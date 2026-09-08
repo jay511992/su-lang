@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor
 
 from model.ast import DataType
 from model.data_types import type_choices, type_label
-from state.subroutine_editor import SubroutineEditor
+from state.structure_editor import SECTION_FIELDS, StructureEditor
 
 
 @dataclass(frozen=True)
@@ -16,46 +16,54 @@ class TableColumn:
     title: str
     field: str
     kind: str = "text"
-    width: int = 140
+    width: int = 116
 
 
 TABLE_COLUMNS = {
+    "assembly": (
+        TableColumn("窗口程序集名", "name", width=210),
+        TableColumn("保留", "", "reserved", 48), TableColumn("保留", "", "reserved", 48),
+        TableColumn("备注", "remark", width=140),
+    ),
     "declaration": (
-        TableColumn("子程序名", "name", width=190),
+        TableColumn("子程序名", "name", width=180),
         TableColumn("返回值类型", "return_type", "type"),
-        TableColumn("公开", "is_public", "bool", 56),
-        TableColumn("易包", "is_package", "bool", 56),
-        TableColumn("备注", "remark", width=200),
+        TableColumn("公开", "is_public", "bool", 44),
+        TableColumn("易包", "is_package", "bool", 44),
+        TableColumn("备注", "remark", width=150),
     ),
     "parameters": (
-        TableColumn("参数名", "name", width=190), TableColumn("类型", "type", "type"),
-        TableColumn("参考", "is_by_ref", "bool", 56), TableColumn("可空", "is_nullable", "bool", 56),
-        TableColumn("数组", "is_array", "bool", 56), TableColumn("备注", "remark", width=180),
+        TableColumn("参数名", "name", width=180), TableColumn("类型", "type", "type"),
+        TableColumn("参考", "is_by_ref", "bool", 44), TableColumn("可空", "is_nullable", "bool", 44),
+        TableColumn("数组", "is_array", "bool", 44), TableColumn("备注", "remark", width=180),
     ),
     "variables": (
-        TableColumn("变量名", "name", width=190), TableColumn("类型", "type", "type"),
-        TableColumn("静态", "is_static", "bool", 56), TableColumn("数组", "is_array", "bool", 56),
-        TableColumn("备注", "remark", width=200),
+        TableColumn("变量名", "name", width=180), TableColumn("类型", "type", "type"),
+        TableColumn("静态", "is_static", "bool", 44), TableColumn("数组", "is_array", "bool", 44),
+        TableColumn("备注", "remark", width=150),
     ),
     "statements": (TableColumn("流程", "", "flow", 36), TableColumn("代码语句", "text", width=600)),
 }
+
+TABLE_COLUMNS["global_variables"] = TABLE_COLUMNS["variables"]
 
 
 class StructureTableModel(QAbstractTableModel):
     changed = Signal()
     validation_failed = Signal(str)
 
-    def __init__(self, commands: SubroutineEditor, section: str, parent=None):
+    def __init__(self, commands: StructureEditor, section: str, parent=None):
         super().__init__(parent)
         self.commands = commands
         self.section = section
         self.columns = TABLE_COLUMNS[section]
         self._rows = self._read_rows()
+        self.before_edit = lambda: True
         self.last_error = ""
 
     def _read_rows(self) -> list:
         routine = self.commands.snapshot()
-        return [routine] if self.section == "declaration" else getattr(routine, self.section)
+        return [routine] if self.section in {"assembly", "declaration"} else getattr(routine, self.section)
 
     def refresh(self) -> None:
         self.beginResetModel()
@@ -89,6 +97,8 @@ class StructureTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.ForegroundRole:
                 return QColor("#6a9955")
             return None
+        if column.kind == "reserved":
+            return None
         value = getattr(node, column.field)
         if column.kind == "bool":
             if role == Qt.ItemDataRole.CheckStateRole:
@@ -119,7 +129,7 @@ class StructureTableModel(QAbstractTableModel):
         kind = self.columns[index.column()].kind
         if kind == "bool":
             return flags | Qt.ItemFlag.ItemIsUserCheckable
-        return flags if kind == "flow" else flags | Qt.ItemFlag.ItemIsEditable
+        return flags if kind in {"flow", "reserved"} else flags | Qt.ItemFlag.ItemIsEditable
 
     def fail(self, error: Exception) -> bool:
         self.last_error = str(error)
@@ -130,12 +140,14 @@ class StructureTableModel(QAbstractTableModel):
         if not index.isValid() or not 0 <= index.row() < self.rowCount():
             return False
         column = self.columns[index.column()]
-        if column.kind == "flow" or role not in {Qt.ItemDataRole.EditRole, Qt.ItemDataRole.CheckStateRole}:
+        if column.kind in {"flow", "reserved"} or role not in {Qt.ItemDataRole.EditRole, Qt.ItemDataRole.CheckStateRole}:
             return False
         if role == Qt.ItemDataRole.CheckStateRole:
             if column.kind != "bool":
                 return False
             value = value == Qt.CheckState.Checked or value == Qt.CheckState.Checked.value
+        if not self.before_edit():
+            return False
         try:
             changed = self.commands.update_field(self.section, self.node_id(index.row()), column.field, value)
         except (ValueError, KeyError) as error:
@@ -151,6 +163,8 @@ class StructureTableModel(QAbstractTableModel):
         return type_choices(self.commands.document.program, self.columns[column].field == "return_type")
 
     def insert_row(self, position: int | None = None) -> str | None:
+        if not self.before_edit():
+            return None
         try:
             node_id = self.commands.insert_row(self.section, position)
         except (ValueError, KeyError) as error:
@@ -161,6 +175,8 @@ class StructureTableModel(QAbstractTableModel):
         return node_id
 
     def delete_rows(self, rows: list[int]) -> bool:
+        if not self.before_edit():
+            return False
         try:
             changed = self.commands.delete_rows(self.section, [self.node_id(row) for row in sorted(set(rows))])
         except (ValueError, KeyError) as error:
@@ -171,6 +187,8 @@ class StructureTableModel(QAbstractTableModel):
         return changed
 
     def move_row(self, row: int, direction: int) -> bool:
+        if not self.before_edit():
+            return False
         try:
             changed = self.commands.move_row(self.section, self.node_id(row), direction)
         except (ValueError, KeyError) as error:
@@ -181,8 +199,14 @@ class StructureTableModel(QAbstractTableModel):
         return changed
 
     def paste_cells(self, row: int, column: int, matrix: list[list[str]]) -> bool:
-        if self.section == "statements":
-            column = 0
+        fields = SECTION_FIELDS[self.section]
+        if self.columns[column].field not in fields:
+            return self.fail(ValueError("保留列不能粘贴"))
+        if self.section == "assembly" and len(matrix[0]) > 1:
+            return self.fail(ValueError("程序集表请逐个粘贴名称或备注，保留列不可写"))
+        column = fields.index(self.columns[column].field)
+        if not self.before_edit():
+            return False
         try:
             changed = self.commands.paste_cells(self.section, row, column, matrix)
         except (ValueError, KeyError) as error:

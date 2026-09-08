@@ -4,3 +4,4 @@ __pycache__/
 *.eindex.sqlite
 *.eproj
 *.e
+*.vs

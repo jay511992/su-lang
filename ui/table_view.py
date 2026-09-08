@@ -89,7 +89,7 @@ class StructureTableView(QTableView):
         super().__init__(parent)
         self.setModel(model)
         self.setObjectName("StructureTable")
-        self.setAccessibleName({"declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
+        self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
         self.cell_delegate = CellDelegate(self)
         self.setItemDelegate(self.cell_delegate)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -98,13 +98,14 @@ class StructureTableView(QTableView):
         self.setAlternatingRowColors(False)
         self.setWordWrap(False)
         self.setTabKeyNavigation(True)
-        self.verticalHeader().setDefaultSectionSize(29)
+        self.verticalHeader().setDefaultSectionSize(24)
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.verticalHeader().setFixedWidth(36)
+        self.verticalHeader().hide()
         self.horizontalHeader().setMinimumSectionSize(36)
-        self.horizontalHeader().setStretchLastSection(True)
+        self.horizontalHeader().setStretchLastSection(False)
         self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for position, column in enumerate(model.columns):
             self.setColumnWidth(position, column.width)
             if column.kind in {"bool", "flow"}:
@@ -113,11 +114,14 @@ class StructureTableView(QTableView):
         self.customContextMenuRequested.connect(self._context_menu)
         self.selectionModel().currentChanged.connect(lambda *_: self.position_changed.emit())
         model.modelReset.connect(self.fit_height)
+        self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self.fit_height()
 
     def fit_height(self) -> None:
         rows = max(1, self.model().rowCount())
-        self.setFixedHeight(self.horizontalHeader().sizeHint().height() + rows * self.verticalHeader().defaultSectionSize() + 18)
+        self.horizontalHeader().setFixedHeight(24)
+        self.setFixedHeight(24 + rows * self.verticalHeader().defaultSectionSize() + 2 * self.frameWidth())
+        self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -160,7 +164,7 @@ class StructureTableView(QTableView):
         if editor is not None:
             (editor.lineEdit() if isinstance(editor, QComboBox) else editor).copy()
             return
-        indexes = [index for index in self.selectedIndexes() if self.model().columns[index.column()].kind != "flow"]
+        indexes = [index for index in self.selectedIndexes() if self.model().columns[index.column()].kind not in {"flow", "reserved"}]
         if not indexes:
             return
         first_row, last_row = min(index.row() for index in indexes), max(index.row() for index in indexes)
@@ -189,7 +193,7 @@ class StructureTableView(QTableView):
             (editor.lineEdit() if isinstance(editor, QComboBox) else editor).cut()
             return
         self.copy()
-        if self.model().section != "declaration":
+        if self.model().section not in {"assembly", "declaration"}:
             self.delete_selected()
 
     def paste(self) -> None:
@@ -224,7 +228,7 @@ class StructureTableView(QTableView):
             self.delete_selected()
         elif event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down} and event.modifiers() == Qt.KeyboardModifier.AltModifier:
             self.move_selected(-1 if event.key() == Qt.Key.Key_Up else 1)
-        elif event.key() in {Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter} and self.model().section != "declaration":
+        elif event.key() in {Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter} and self.model().section not in {"assembly", "declaration"}:
             offset = self.currentIndex().row() + 1 if self.currentIndex().isValid() else 0
             self.add_row(offset)
         else:
@@ -237,7 +241,7 @@ class StructureTableView(QTableView):
         menu = QMenu(self)
         menu.addAction("复制\tCtrl+C", self.copy)
         menu.addAction("粘贴\tCtrl+V", self.paste)
-        if self.model().section != "declaration":
+        if self.model().section not in {"assembly", "declaration"}:
             menu.addSeparator()
             menu.addAction("在下方插入行\tInsert", lambda: self.add_row(self.currentIndex().row() + 1))
             menu.addAction("删除选中行\tCtrl+Delete", self.delete_selected)
