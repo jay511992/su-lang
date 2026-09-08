@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+*.eindex.sqlite
+*.eproj
+*.e

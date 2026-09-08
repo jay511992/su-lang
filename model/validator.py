@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from model.ast import Program
+
+
+_IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationIssue:
+    level: str
+    code: str
+    message: str
+    node_id: str = ""
+
+
+class ModelValidator:
+    def validate(self, program: Program) -> list[ValidationIssue]:
+        issues: list[ValidationIssue] = []
+        ids: set[str] = set()
+
+        def check_id(node_id: str, label: str) -> None:
+            if not node_id:
+                issues.append(ValidationIssue("error", "missing_id", f"{label}缺少稳定 ID"))
+            elif node_id in ids:
+                issues.append(ValidationIssue("error", "duplicate_id", f"重复 ID：{node_id}", node_id))
+            else:
+                ids.add(node_id)
+
+        check_id(program.id, "项目")
+        self._check_name(program.name, "项目", program.id, issues)
+        assembly_names: set[str] = set()
+        for assembly in program.assemblies:
+            check_id(assembly.id, "程序集")
+            self._check_name(assembly.name, "程序集", assembly.id, issues)
+            self._check_unique(assembly_names, assembly.name, "程序集", assembly.id, issues)
+            self._validate_variables(assembly.global_variables, "全局变量", ids, issues)
+            type_names: set[str] = set()
+            for type_definition in assembly.type_definitions:
+                check_id(type_definition.id, "数据类型")
+                self._check_name(type_definition.name, "数据类型", type_definition.id, issues)
+                self._check_unique(type_names, type_definition.name, "数据类型", type_definition.id, issues)
+                self._validate_variables(type_definition.members, "类型成员", ids, issues)
+            subroutine_names: set[str] = set()
+            for subroutine in assembly.subroutines:
+                check_id(subroutine.id, "子程序")
+                self._check_name(subroutine.name, "子程序", subroutine.id, issues)
+                self._check_unique(subroutine_names, subroutine.name, "子程序", subroutine.id, issues)
+                parameter_names: set[str] = set()
+                for parameter in subroutine.parameters:
+                    check_id(parameter.id, "参数")
+                    self._check_name(parameter.name, "参数", parameter.id, issues)
+                    self._check_unique(parameter_names, parameter.name, "参数", parameter.id, issues)
+                variable_names: set[str] = set(parameter_names)
+                for variable in subroutine.variables:
+                    check_id(variable.id, "局部变量")
+                    self._check_name(variable.name, "局部变量", variable.id, issues)
+                    self._check_unique(variable_names, variable.name, "参数或局部变量", variable.id, issues)
+                for statement in subroutine.statements:
+                    check_id(statement.id, "语句")
+        return issues
+
+    def _validate_variables(self, variables, label, ids, issues):
+        names: set[str] = set()
+        for variable in variables:
+            if variable.id in ids:
+                issues.append(ValidationIssue("error", "duplicate_id", f"重复 ID：{variable.id}", variable.id))
+            else:
+                ids.add(variable.id)
+            self._check_name(variable.name, label, variable.id, issues)
+            self._check_unique(names, variable.name, label, variable.id, issues)
+
+    def _check_name(self, name, label, node_id, issues):
+        if not name.strip():
+            issues.append(ValidationIssue("error", "empty_name", f"{label}名称不能为空", node_id))
+        elif not _IDENTIFIER.match(name):
+            issues.append(ValidationIssue("error", "invalid_name", f"{label}名称不符合标识符规则：{name}", node_id))
+
+    def _check_unique(self, names, name, label, node_id, issues):
+        if name in names:
+            issues.append(ValidationIssue("error", "duplicate_name", f"{label}名称重复：{name}", node_id))
+        names.add(name)
