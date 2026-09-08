@@ -48,6 +48,22 @@ class ModelValidator:
             self._check_unique(file_paths, code_file.relative_path, "代码文件路径", code_file.id, issues)
             if not code_file.assembly_ids:
                 issues.append(ValidationIssue("error", "empty_file", f"代码文件没有关联程序集：{code_file.name}", code_file.id))
+            embed_names: set[str] = set()
+            for embed in code_file.cpp_embeds:
+                check_id(embed.id, "C++ 嵌入")
+                self._check_name(embed.name, "C++ 嵌入", embed.id, issues)
+                self._check_unique(embed_names, embed.name, "C++ 嵌入", embed.id, issues)
+                if embed.mode not in {"inline", "file"}:
+                    issues.append(ValidationIssue("error", "invalid_embed_mode", f"不支持的 C++ 嵌入模式：{embed.mode}", embed.id))
+                if embed.mode == "file" and not embed.path.strip():
+                    issues.append(ValidationIssue("error", "empty_embed_path", f"C++ 嵌入文件路径不能为空：{embed.name}", embed.id))
+        reference_names: set[str] = set()
+        for reference in program.module_references:
+            check_id(reference.id, "模块引用")
+            self._check_name(reference.name, "模块引用", reference.id, issues)
+            self._check_unique(reference_names, reference.name, "模块引用", reference.id, issues)
+            if reference.kind not in {"project", "static_library", "dynamic_library", "include_directory", "source_directory", "package"}:
+                issues.append(ValidationIssue("error", "invalid_reference_kind", f"不支持的模块引用类型：{reference.kind}", reference.id))
         assembly_names: set[str] = set()
         referenced_assemblies: set[str] = set()
         for code_file in program.code_files:

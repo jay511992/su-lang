@@ -71,7 +71,7 @@ class ProjectPanel(QWidget):
         folder_layout.setSpacing(6)
         folder_layout.addWidget(self.search)
         folder_layout.addWidget(self.tree, 1)
-        self.tabs.addTab(folder_page, "工作夹")
+        self.tabs.addTab(folder_page, "解决方案")
         self.library_tree = QTreeWidget()
         self.library_tree.setHeaderHidden(True)
         self.library_tree.setUniformRowHeights(True)
@@ -123,8 +123,9 @@ class ProjectPanel(QWidget):
             root = self._item(program.name, "program", program.id)
             self.tree.addTopLevelItem(root)
             program.ensure_code_files()
+            source_root = self._item("代码文件", "sources_root", program.id, root)
             for code_file in program.code_files:
-                file_item = self._item(f"{code_file.name}  [{code_file.relative_path}]", "code_file", code_file.id, root)
+                file_item = self._item(f"{code_file.name}  [{code_file.relative_path}]", "code_file", code_file.id, source_root)
                 for assembly_id in code_file.assembly_ids:
                     assembly = next((node for node in program.assemblies if node.id == assembly_id), None)
                     if assembly is None:
@@ -145,6 +146,24 @@ class ProjectPanel(QWidget):
                             self._item(parameter.name, "parameter", parameter.id, routine_item)
                         for variable in subroutine.variables:
                             self._item(variable.name, "variable", variable.id, routine_item)
+                for embed in code_file.cpp_embeds:
+                    self._item(f"{embed.name}  [C++]", "cpp_embed", embed.id, file_item)
+
+            references_root = self._item("模块引用", "references_root", program.id, root)
+            for reference in program.module_references:
+                suffix = "已启用" if reference.enabled else "已禁用"
+                self._item(f"{reference.name}  [{suffix}]", "module_reference", reference.id, references_root)
+            native_root = self._item("C++ 嵌入", "cpp_root", program.id, root)
+            for code_file in program.code_files:
+                if not code_file.cpp_embeds:
+                    continue
+                file_item = self._item(code_file.name, "cpp_file", code_file.id, native_root)
+                for embed in code_file.cpp_embeds:
+                    self._item(embed.name, "cpp_embed", embed.id, file_item)
+            generated_root = self._item("生成文件", "generated_root", program.id, root)
+            self._item("C++ 工程（generated/cpp）", "generated_cpp", program.id, generated_root)
+            build_root = self._item("构建配置", "build_root", program.id, root)
+            self._item("Debug | x64 | CMake", "build_config", program.id, build_root)
             for item in walk_tree(self.tree):
                 data = item.data(0, NODE_ROLE)
                 item.setExpanded(expanded.get(tuple(data), data[0] != "subroutine"))
@@ -157,7 +176,8 @@ class ProjectPanel(QWidget):
         item.setData(0, NODE_ROLE, (kind, node_id))
         item.setToolTip(0, name)
         icon = QStyle.StandardPixmap.SP_DirIcon if kind in {
-            "program", "code_file", "assembly", "globals", "types", "subroutines"
+            "program", "code_file", "assembly", "globals", "types", "subroutines",
+            "sources_root", "references_root", "cpp_root", "cpp_file", "generated_root", "build_root"
         } else QStyle.StandardPixmap.SP_FileIcon
         item.setIcon(0, self.style().standardIcon(icon))
         if parent is not None:
@@ -231,13 +251,43 @@ class PropertyPanel(QWidget):
                                   ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
                                   ("版本", program.schema_version)])
             return
+        if kind in {"sources_root", "references_root", "cpp_root", "generated_root", "build_root"}:
+            labels = {
+                "sources_root": ("代码文件", [("数量", len(program.code_files)), ("格式", "纯文本 .e"), ("编辑方式", "表格 / 源码")]),
+                "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
+                "cpp_root": ("C++ 嵌入", [("数量", sum(len(item.cpp_embeds) for item in program.code_files)), ("保存位置", ".e 文件源码区块")]),
+                "generated_root": ("生成文件", [("目录", "generated/cpp"), ("生成器", "EIDE C++ Generator")]),
+                "build_root": ("构建配置", [("配置", "Debug"), ("平台", "x64"), ("后端", "CMake")]),
+            }
+            title, rows = labels[kind]
+            self.display(title, rows)
+            return
         if kind == "code_file":
             code_file = program.find_code_file(node_id)
             if code_file is not None:
                 assemblies = [assembly.name for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
                 self.display("代码文件", [("名称", code_file.name), ("相对路径", code_file.relative_path),
-                                           ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies))])
+                                           ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies)),
+                                           ("C++ 嵌入", len(code_file.cpp_embeds)), ("源码权威", ".e 纯文本")])
                 return
+        if kind == "module_reference":
+            reference = next((item for item in program.module_references if item.id == node_id), None)
+            if reference is not None:
+                self.display("模块引用", [("名称", reference.name), ("类型", reference.kind), ("路径", reference.path),
+                                           ("启用", "是" if reference.enabled else "否"),
+                                           ("头文件目录", len(reference.include_dirs)), ("库目录", len(reference.library_dirs)),
+                                           ("链接库", ", ".join(reference.libraries)), ("备注", reference.remark)])
+                return
+        if kind == "cpp_embed":
+            for code_file in program.code_files:
+                embed = next((item for item in code_file.cpp_embeds if item.id == node_id), None)
+                if embed is not None:
+                    self.display("C++ 嵌入", [("名称", embed.name), ("代码文件", code_file.name),
+                                               ("模式", "内嵌源码" if embed.mode == "inline" else "外部文件"),
+                                               ("路径", embed.path or "（内嵌）"), ("语言", embed.language),
+                                               ("编译参与", "是" if embed.enabled else "否"),
+                                               ("代码行数", len(embed.content.splitlines()))])
+                    return
         for assembly in program.assemblies:
             if node_id == assembly.id:
                 self.display("程序集", [("名称", assembly.name), ("子程序", len(assembly.subroutines)),
@@ -261,7 +311,6 @@ class PropertyPanel(QWidget):
                 if subroutine.id == node_id:
                     self.display("子程序", [("名称", subroutine.name), ("返回类型", subroutine.return_type.name),
                                            ("公开", "是" if subroutine.is_public else "否"),
-                                           ("易包", "是" if subroutine.is_package else "否"),
                                            ("参数", len(subroutine.parameters)), ("局部变量", len(subroutine.variables)),
                                            ("程序集", assembly.name), ("备注", subroutine.remark)])
                     return
@@ -297,7 +346,7 @@ class OutputPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
-        for title in ("提示", "输出", "调用表", "监视表", "变量表", "搜寻1", "搜寻2", "编辑历史"):
+        for title in ("错误列表", "输出", "构建", "转换报告", "调用表", "监视表", "变量表", "编辑历史"):
             if title in {"调用表", "监视表", "变量表"}:
                 page = QTableWidget()
                 configure_table(page, ["名称", "值", "备注"])
@@ -307,9 +356,12 @@ class OutputPanel(QWidget):
                 page.setMaximumBlockCount(5000)
                 page.setPlaceholderText("暂无记录")
             self.tabs.addTab(page, title)
+        self.errors = self.tabs.widget(0)
         self.output = self.tabs.widget(1)
+        self.build_log = self.tabs.widget(2)
+        self.conversion_report = self.tabs.widget(3)
         self.hints = self.tabs.widget(0)
-        self.hints.setPlainText("就绪。双击程序树中的子程序可打开代码页。\n运行与调试后端尚未接入。")
+        self.hints.setPlainText("就绪。双击解决方案中的代码文件或子程序可打开编辑页。\nF5 检查项目，Ctrl+F5 生成 C++ 工程。")
         self.clear_button = QToolButton()
         self.clear_button.setText("清空")
         self.clear_button.setToolTip("清空当前面板记录（不修改项目代码）")

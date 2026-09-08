@@ -5,7 +5,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 def new_id(prefix: str) -> str:
@@ -132,6 +132,94 @@ class TypeDefinition:
 
 
 @dataclass(slots=True)
+class ModuleReference:
+    """A project-level dependency consumed by the C++ generator/build."""
+
+    id: str = field(default_factory=lambda: new_id("ref"))
+    name: str = "基础模块"
+    kind: str = "project"
+    path: str = ""
+    include_dirs: list[str] = field(default_factory=list)
+    library_dirs: list[str] = field(default_factory=list)
+    libraries: list[str] = field(default_factory=list)
+    compile_definitions: list[str] = field(default_factory=list)
+    enabled: bool = True
+    remark: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "path": self.path,
+            "include_dirs": list(self.include_dirs),
+            "library_dirs": list(self.library_dirs),
+            "libraries": list(self.libraries),
+            "compile_definitions": list(self.compile_definitions),
+            "enabled": self.enabled,
+            "remark": self.remark,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ModuleReference":
+        def values(key: str) -> list[str]:
+            raw = data.get(key, [])
+            return [str(item) for item in raw] if isinstance(raw, (list, tuple)) else []
+
+        return cls(
+            id=str(data.get("id") or new_id("ref")),
+            name=str(data.get("name", "基础模块")),
+            kind=str(data.get("kind", "project")),
+            path=str(data.get("path", "")),
+            include_dirs=values("include_dirs"),
+            library_dirs=values("library_dirs"),
+            libraries=values("libraries"),
+            compile_definitions=values("compile_definitions"),
+            enabled=bool(data.get("enabled", True)),
+            remark=str(data.get("remark", "")),
+        )
+
+
+@dataclass(slots=True)
+class CppEmbed:
+    """C++ source attached to one .e code file."""
+
+    id: str = field(default_factory=lambda: new_id("cpp"))
+    name: str = "NativeCode"
+    mode: str = "inline"
+    content: str = ""
+    path: str = ""
+    language: str = "cpp"
+    compile_only: bool = False
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "mode": self.mode,
+            "content": self.content,
+            "path": self.path,
+            "language": self.language,
+            "compile_only": self.compile_only,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CppEmbed":
+        return cls(
+            id=str(data.get("id") or new_id("cpp")),
+            name=str(data.get("name", "NativeCode")),
+            mode=str(data.get("mode", "inline")),
+            content=str(data.get("content", "")),
+            path=str(data.get("path", "")),
+            language=str(data.get("language", "cpp")),
+            compile_only=bool(data.get("compile_only", False)),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
+@dataclass(slots=True)
 class Statement:
     id: str = field(default_factory=lambda: new_id("stmt"))
     kind: str = "raw"
@@ -161,7 +249,6 @@ class Subroutine:
     name: str = "新子程序"
     return_type: DataType = field(default_factory=DataType)
     is_public: bool = False
-    is_package: bool = False
     remark: str = ""
     parameters: list[Parameter] = field(default_factory=list)
     variables: list[Variable] = field(default_factory=list)
@@ -173,7 +260,6 @@ class Subroutine:
             "name": self.name,
             "return_type": self.return_type.to_dict(),
             "is_public": self.is_public,
-            "is_package": self.is_package,
             "remark": self.remark,
             "parameters": [item.to_dict() for item in self.parameters],
             "variables": [item.to_dict() for item in self.variables],
@@ -187,7 +273,6 @@ class Subroutine:
             name=str(data.get("name", "新子程序")),
             return_type=DataType.from_dict(data.get("return_type", "无返回值")),
             is_public=bool(data.get("is_public", False)),
-            is_package=bool(data.get("is_package", False)),
             remark=str(data.get("remark", "")),
             parameters=[Parameter.from_dict(item) for item in data.get("parameters", [])],
             variables=[Variable.from_dict(item) for item in data.get("variables", [])],
@@ -234,6 +319,7 @@ class CodeFile:
     name: str = "代码文件1"
     relative_path: str = "代码文件1.e"
     assembly_ids: list[str] = field(default_factory=list)
+    cpp_embeds: list[CppEmbed] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -241,6 +327,7 @@ class CodeFile:
             "name": self.name,
             "relative_path": self.relative_path,
             "assembly_ids": list(self.assembly_ids),
+            "cpp_embeds": [item.to_dict() for item in self.cpp_embeds],
         }
 
     @classmethod
@@ -250,6 +337,7 @@ class CodeFile:
             name=str(data.get("name", "代码文件1")),
             relative_path=str(data.get("relative_path", data.get("path", "代码文件1.e"))),
             assembly_ids=[str(item) for item in data.get("assembly_ids", data.get("assemblies", []))],
+            cpp_embeds=[CppEmbed.from_dict(item) for item in data.get("cpp_embeds", [])],
         )
 
 
@@ -262,6 +350,7 @@ class Program:
     assemblies: list[Assembly] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     code_files: list[CodeFile] = field(default_factory=list)
+    module_references: list[ModuleReference] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -272,6 +361,7 @@ class Program:
             "assemblies": [item.to_dict() for item in self.assemblies],
             "metadata": self.metadata,
             "code_files": [item.to_dict() for item in self.code_files],
+            "module_references": [item.to_dict() for item in self.module_references],
         }
 
     @classmethod
@@ -287,6 +377,7 @@ class Program:
             assemblies=[Assembly.from_dict(item) for item in data.get("assemblies", [])],
             metadata=dict(data.get("metadata", {})),
             code_files=[CodeFile.from_dict(item) for item in data.get("code_files", data.get("files", []))],
+            module_references=[ModuleReference.from_dict(item) for item in data.get("module_references", [])],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:

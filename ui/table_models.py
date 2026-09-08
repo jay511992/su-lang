@@ -29,7 +29,6 @@ TABLE_COLUMNS = {
         TableColumn("子程序名", "name", width=180),
         TableColumn("返回值类型", "return_type", "type"),
         TableColumn("公开", "is_public", "bool", 44),
-        TableColumn("易包", "is_package", "bool", 44),
         TableColumn("备注", "remark", width=150),
     ),
     "parameters": (
@@ -104,6 +103,8 @@ class StructureTableModel(QAbstractTableModel):
             return None
         value = getattr(node, column.field)
         if column.kind == "bool":
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return Qt.AlignmentFlag.AlignCenter
             if role == Qt.ItemDataRole.CheckStateRole:
                 return Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
             if role == Qt.ItemDataRole.EditRole:
@@ -123,6 +124,9 @@ class StructureTableModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole:
             return self.columns[section].title if orientation == Qt.Orientation.Horizontal else str(section + 1)
+        if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Horizontal:
+            if self.columns[section].kind == "bool":
+                return Qt.AlignmentFlag.AlignCenter
         return None
 
     def flags(self, index):

@@ -229,5 +229,48 @@ class LayoutTests(unittest.TestCase):
         QTest.qWait(10)
 
 
+    def test_code_file_tabs_are_independent_and_same_file_does_not_duplicate(self):
+        first, second, other = self.install_fixture()
+        first_file = self.window.document.code_file_for_node(first.id)
+        other_file = self.window.document.code_file_for_node(other.id)
+        self.assertIsNotNone(first_file)
+        self.assertIsNotNone(other_file)
+        self.assertNotEqual(first_file.id, other_file.id)
+        self.window.open_code_page(first.id)
+        self.window.open_code_page(second.id)
+        self.assertEqual(self.window.code_tabs.count(), 1)
+        self.assertEqual(self.window.current_page().code_file_id, first_file.id)
+        self.window.open_code_page(other.id)
+        self.assertEqual(self.window.code_tabs.count(), 2)
+        self.assertEqual(self.window.current_page().code_file_id, other_file.id)
+        file_item = next(item for item in walk_tree(self.window.project_tree)
+                         if item.data(0, NODE_ROLE) == ("code_file", first_file.id))
+        self.window.project_tree.setCurrentItem(file_item)
+        self.application.processEvents()
+        self.assertEqual(self.window.current_page().code_file_id, first_file.id)
+        self.assertEqual(self.window.property_panel.title.text(), "代码文件")
+        self.assertEqual(self.window.code_tabs.tabText(self.window.code_tabs.currentIndex()), first_file.name)
+
+    def test_new_code_file_creates_tab_and_persists_sidecar(self):
+        self.install_fixture()
+        before_files = len(self.window.document.program.code_files)
+        before_tabs = self.window.code_tabs.count()
+        self.window.new_file_action.trigger()
+        self.application.processEvents()
+        self.assertEqual(len(self.window.document.program.code_files), before_files + 1)
+        self.assertEqual(self.window.code_tabs.count(), before_tabs + 1)
+        created = self.window.document.program.code_files[-1]
+        self.assertEqual(self.window.current_page().code_file_id, created.id)
+        with tempfile.TemporaryDirectory() as directory:
+            project_path = Path(directory) / "界面多文件.eproj"
+            self.window._save_to(project_path)
+            self.assertTrue((Path(directory) / created.relative_path).exists())
+            loaded = ProjectDocument.load(project_path)
+            self.assertEqual(
+                [(item.id, item.relative_path) for item in loaded.program.code_files],
+                [(item.id, item.relative_path) for item in self.window.document.program.code_files],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
 
 
+DECLARATION_TABLE_SPACING = 6
+
+
 class InlineBodyEditor(CodeEditor):
     activated = Signal()
     draft_changed = Signal()
@@ -151,7 +154,7 @@ class RoutineBlock(QWidget):
         declarations_layout = QVBoxLayout(declarations)
         self.declarations_layout = declarations_layout
         declarations_layout.setContentsMargins(36, 0, 0, 0)
-        declarations_layout.setSpacing(0)
+        declarations_layout.setSpacing(DECLARATION_TABLE_SPACING)
         for section in ("declaration", "parameters", "variables"):
             model = StructureTableModel(self.commands, section, self)
             model.before_edit = owner.try_sync_bodies
@@ -233,7 +236,7 @@ class StructuredCodeEditor(QScrollArea):
         header_layout = QVBoxLayout(assembly_header)
         self.header_layout = header_layout
         header_layout.setContentsMargins(36, 0, 0, 14)
-        header_layout.setSpacing(0)
+        header_layout.setSpacing(DECLARATION_TABLE_SPACING)
         self.tables: dict[str, StructureTableView] = {}
         for section in ("assembly", "global_variables"):
             model = StructureTableModel(self.commands, section, self)

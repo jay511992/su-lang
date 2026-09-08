@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from model.ast import Statement, Subroutine
+from model.ast import Subroutine
 from state.document import ProjectDocument
 from ui.code_editor import CodeEditor
 from ui.structured_editor import StructuredCodeEditor
@@ -41,10 +41,14 @@ class CodePage(QWidget):
         self.code_file_id = code_file.id if code_file is not None else ""
         self.assembly_id = assembly.id
         self.subroutine_id = found[1].id if found else (assembly.subroutines[0].id if assembly.subroutines else "")
-        self.source_editors: dict[str, CodeEditor] = {}
-        self.source_baselines: dict[str, str] = {}
+        self.source_editor = CodeEditor()
+        self.source_editor.delegate_history = True
+        self.source_editor.history_requested.connect(self.history_requested)
+        self.source_editor.setAccessibleName("当前代码文件源码")
+        self.source_baseline = document.read_code_file_source(self.code_file_id)
         self._loading_source = False
         self._saved_assembly = assembly.to_dict()
+        self._saved_source = self.source_baseline
         self.mode = "table"
         self.setObjectName("CodePage")
         self.structured = StructuredCodeEditor(document, assembly.id, self)
@@ -94,7 +98,7 @@ class CodePage(QWidget):
         self.more_button.setMenu(more_menu)
         actions.addWidget(self.more_button)
         actions.addStretch(1)
-        self.hint = QLabel("双击 / F2 编辑 · Tab 下一格")
+        self.hint = QLabel("单击 / F2 编辑 · Tab 下一格")
         self.hint.setObjectName("MutedLabel")
         actions.addWidget(self.hint)
         self.error_label = QLabel()
@@ -104,7 +108,11 @@ class CodePage(QWidget):
         self.stack = QStackedWidget()
         self.stack.addWidget(self.structured)
         self.source_stack = QStackedWidget()
+        self.source_stack.addWidget(self.source_editor)
         self.stack.addWidget(self.source_stack)
+        self._load_source(self.source_baseline)
+        self.source_editor.textChanged.connect(self._source_draft_changed)
+        self.source_editor.cursorPositionChanged.connect(self.cursor_changed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -138,37 +146,17 @@ class CodePage(QWidget):
         return assembly.name if assembly else "已删除代码文件"
 
     @property
-    def editor(self) -> CodeEditor | None:
-        return self._source_editor(self.subroutine_id) if self.subroutine_id else None
-
-    def _source_editor(self, node_id: str) -> CodeEditor:
-        if node_id not in self.source_editors:
-            editor = CodeEditor()
-            editor.delegate_history = True
-            editor.history_requested.connect(self.history_requested)
-            editor.setAccessibleName("当前子程序源码")
-            source = self.document.read_subroutine_source(node_id)
-            editor.setPlainText(source)
-            editor.document().setModified(False)
-            self.source_baselines[node_id] = source
-            self.source_editors[node_id] = editor
-            self.source_stack.addWidget(editor)
-            editor.textChanged.connect(self._source_draft_changed)
-            editor.cursorPositionChanged.connect(self.cursor_changed)
-        return self.source_editors[node_id]
+    def editor(self) -> CodeEditor:
+        return self.source_editor
 
     def _source_draft_changed(self) -> None:
         if not self._loading_source:
-            editor = self.sender()
-            if self.mode == "table" and editor in self.source_editors.values():
-                self.subroutine_id = next(node_id for node_id, source_editor in self.source_editors.items() if source_editor is editor)
-                self._show_mode("source")
             self.draft_changed.emit()
+            self.cursor_changed.emit()
 
     @property
     def has_source_drafts(self) -> bool:
-        return any(editor.toPlainText() != self.source_baselines[node_id]
-                   for node_id, editor in self.source_editors.items())
+        return self.source_editor.toPlainText() != self.source_baseline
 
     @property
     def has_pending(self) -> bool:
@@ -177,10 +165,13 @@ class CodePage(QWidget):
     @property
     def is_modified(self) -> bool:
         assembly = self.structured.commands.snapshot()
-        return self.has_pending or assembly.to_dict() != self._saved_assembly
+        return self.has_pending or assembly.to_dict() != self._saved_assembly or self.source_editor.toPlainText() != self._saved_source
 
     def mark_saved(self) -> None:
         self._saved_assembly = self.structured.commands.snapshot().to_dict()
+        self._saved_source = self.source_editor.toPlainText()
+        self.source_baseline = self._saved_source
+        self.source_editor.document().setModified(False)
 
     def show_error(self, message: str) -> None:
         self.error_label.setText(message)
@@ -193,6 +184,8 @@ class CodePage(QWidget):
 
     def _on_structure_changed(self) -> None:
         self.clear_error()
+        if not self.has_source_drafts:
+            self._load_source(self.document.read_code_file_source(self.code_file_id))
         self.refresh_navigation()
         self.document_changed.emit()
 
@@ -237,10 +230,9 @@ class CodePage(QWidget):
         self.subroutine_id = node_id
         self.structured.active_id = node_id
         if self.mode == "source":
-            editor = self._source_editor(node_id)
-            self.source_stack.setCurrentWidget(editor)
+            self.source_stack.setCurrentWidget(self.source_editor)
             if focus:
-                editor.setFocus()
+                self.source_editor.setFocus()
         elif focus:
             self.structured.focus_subroutine(node_id)
         self.refresh_navigation()
@@ -256,8 +248,6 @@ class CodePage(QWidget):
             return True
         try:
             self.sync()
-            if mode == "source" and not self.subroutine_id:
-                raise ValueError("请先新建子程序")
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
             self.table_button.setChecked(self.mode == "table")
@@ -274,93 +264,71 @@ class CodePage(QWidget):
         self.source_button.setChecked(mode == "source")
         for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
             button.setEnabled(mode == "table")
-        self.hint.setText("双击 / F2 编辑 · Tab 下一格" if mode == "table" else "当前子程序源码 · 切换时校验")
-        if mode == "source" and self.subroutine_id:
-            self.source_stack.setCurrentWidget(self.editor)
-            self.editor.setFocus()
+        self.hint.setText("单击 / F2 编辑 · Tab 下一格" if mode == "table" else "当前代码文件源码 · 切换时校验")
+        if mode == "source":
+            self.source_stack.setCurrentWidget(self.source_editor)
+            self.source_editor.setFocus()
         elif mode == "table":
             self.structured.focus_subroutine(self.subroutine_id)
         self.refresh_navigation()
         self.cursor_changed.emit()
 
     def read_source(self) -> str:
-        if not self.subroutine_id:
-            return ""
-        editor = self.source_editors.get(self.subroutine_id)
-        if editor is not None and editor.toPlainText() != self.source_baselines[self.subroutine_id]:
-            return editor.toPlainText()
-        block = self.structured.blocks.get(self.subroutine_id)
-        if block and block.body.pending:
-            routine = Subroutine.from_dict(self.document.get_subroutine(self.subroutine_id).to_dict())
-            routine.statements = [Statement(text=line) for line in block.body.toPlainText().split("\n")]
-            return self.document.serializer.serialize_subroutine(routine, self.page_name)
-        return self.document.read_subroutine_source(self.subroutine_id)
+        return self.source_editor.toPlainText()
 
     def write_source(self, source: str) -> None:
-        if not self.subroutine_id:
-            raise ValueError("当前没有选中的子程序")
-        self.sync()
-        self.document.write_subroutine_source(self.subroutine_id, source)
+        self.structured.submit()
+        self.document.write_code_file_source(self.code_file_id, source)
+        self._load_source(self.document.read_code_file_source(self.code_file_id))
         self.refresh_from_document()
         self.document_changed.emit()
 
     def sync(self) -> None:
+        before = self.document.snapshot().to_dict()
         self.structured.submit()
-        updates = {}
-        for node_id, editor in self.source_editors.items():
-            source = editor.toPlainText()
-            baseline = self.source_baselines[node_id]
-            if source == baseline:
-                continue
-            if self.document.read_subroutine_source(node_id) != baseline:
+        source = self.source_editor.toPlainText()
+        if source != self.source_baseline:
+            current = self.document.read_code_file_source(self.code_file_id)
+            if current != self.source_baseline:
                 raise ValueError("源码对应的结构已变化；草稿仍保留，请先核对后再同步")
-            updates[node_id] = source
-        changed = self.document.write_subroutine_sources(updates)
-        for node_id in updates:
-            self._load_source(node_id, self.document.read_subroutine_source(node_id))
-        if changed:
+            self.document.write_code_file_source(self.code_file_id, source)
+        canonical = self.document.read_code_file_source(self.code_file_id)
+        self._load_source(canonical)
+        if self.document.snapshot().to_dict() != before:
             self.document_changed.emit()
         self.refresh_from_document()
         self.clear_error()
 
-    def _load_source(self, node_id: str, source: str) -> None:
-        editor = self.source_editors[node_id]
+    def _load_source(self, source: str) -> None:
         self._loading_source = True
         try:
-            if source != editor.toPlainText():
-                position = editor.textCursor().position()
-                editor.setPlainText(source)
-                cursor = editor.textCursor()
-                cursor.setPosition(min(position, editor.document().characterCount() - 1))
-                editor.setTextCursor(cursor)
-            editor.document().clearUndoRedoStacks()
-            editor.document().setModified(False)
-            self.source_baselines[node_id] = source
+            if source != self.source_editor.toPlainText():
+                position = self.source_editor.textCursor().position()
+                self.source_editor.setPlainText(source)
+                cursor = self.source_editor.textCursor()
+                cursor.setPosition(min(position, self.source_editor.document().characterCount() - 1))
+                self.source_editor.setTextCursor(cursor)
+            self.source_editor.document().clearUndoRedoStacks()
+            self.source_editor.document().setModified(False)
+            self.source_baseline = source
         finally:
             self._loading_source = False
 
     def refresh_from_document(self) -> None:
         self.structured.refresh()
-        ids = set(self.structured.blocks)
-        if self.subroutine_id not in ids:
-            self.subroutine_id = next(iter(self.structured.blocks), "")
-        for node_id in list(self.source_editors):
-            editor = self.source_editors[node_id]
-            if node_id not in ids:
-                self.source_stack.removeWidget(editor)
-                editor.deleteLater()
-                del self.source_editors[node_id]
-                del self.source_baselines[node_id]
-            elif editor.toPlainText() == self.source_baselines[node_id]:
-                source = self.document.read_subroutine_source(node_id)
-                if source != self.source_baselines[node_id]:
-                    self._load_source(node_id, source)
+        assembly = next((node for node in self.document.program.assemblies if node.id == self.assembly_id), None)
+        if assembly is None:
+            code_file = self.document.get_code_file(self.code_file_id)
+            assembly = next((node for node in self.document.program.assemblies if node.id in code_file.assembly_ids), None)
+            if assembly is not None:
+                self.assembly_id = assembly.id
+        if self.subroutine_id and self.document.program.find_subroutine(self.subroutine_id) is None:
+            self.subroutine_id = assembly.subroutines[0].id if assembly and assembly.subroutines else ""
+        if not self.has_source_drafts:
+            self._load_source(self.document.read_code_file_source(self.code_file_id))
         self.structured.active_id = self.subroutine_id
         if self.mode == "source":
-            if self.subroutine_id:
-                self.source_stack.setCurrentWidget(self.editor)
-            else:
-                self._show_mode("table")
+            self.source_stack.setCurrentWidget(self.source_editor)
         self.refresh_navigation()
 
     def add_subroutine(self) -> None:

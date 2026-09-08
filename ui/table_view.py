@@ -3,22 +3,100 @@ from __future__ import annotations
 import csv
 import io
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemDelegate, QAbstractItemView, QComboBox,
-    QHeaderView, QLineEdit, QMenu, QStyledItemDelegate, QTableView,
+    QHeaderView, QLineEdit, QMenu, QStyle, QStyledItemDelegate, QStyleOptionFrame, QStyleOptionViewItem, QTableView,
 )
 
 from ui.table_models import StructureTableModel
 
 
 class CellDelegate(QStyledItemDelegate):
+    LINE_EDIT_HORIZONTAL_MARGIN = 2
+    LINE_EDIT_VERTICAL_MARGIN = 1
+
     draft_changed = Signal()
     def __init__(self, parent=None):
         super().__init__(parent)
         self.active_editor = None
         self._submitting = False
+        self._pressed_check_index = QPersistentModelIndex()
+
+    def paint(self, painter, option, index):
+        cell_option = QStyleOptionViewItem(option)
+        self.initStyleOption(cell_option, index)
+        cell_option.rect = self._content_rect(option.rect, index)
+        cell_option.state &= ~(QStyle.StateFlag.State_HasFocus | QStyle.StateFlag.State_MouseOver)
+        table = self.parent()
+        if isinstance(table, QTableView) and len(table.selectedIndexes()) <= 1:
+            cell_option.state &= ~QStyle.StateFlag.State_Selected
+            cell_option.backgroundBrush = cell_option.palette.brush(QPalette.ColorRole.Base)
+        is_boolean = index.model().columns[index.column()].kind == "bool"
+        if is_boolean:
+            cell_option.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        style = cell_option.widget.style() if cell_option.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, cell_option, painter, cell_option.widget)
+        if is_boolean and cell_option.checkState == Qt.CheckState.Checked:
+            bounds = QRectF(0, 0, 12, 8)
+            bounds.moveCenter(QRectF(cell_option.rect).center())
+            path = QPainterPath()
+            path.moveTo(bounds.left(), bounds.top() + 4)
+            path.lineTo(bounds.left() + 4, bounds.bottom())
+            path.lineTo(bounds.right(), bounds.top())
+            role = QPalette.ColorRole.HighlightedText if cell_option.state & QStyle.StateFlag.State_Selected else QPalette.ColorRole.Text
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(cell_option.palette.color(role), 1.8, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.restore()
+        grid_color = QColor.fromRgba(style.styleHint(QStyle.StyleHint.SH_Table_GridLineColor,
+                                                    None, cell_option.widget) & 0xffffffff)
+        if index.column() < index.model().columnCount() - 1:
+            painter.fillRect(option.rect.right(), option.rect.top(), 1, option.rect.height(), grid_color)
+        if index.row() < index.model().rowCount() - 1:
+            painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, grid_color)
+
+    @staticmethod
+    def _content_rect(rect, index):
+        right = int(index.column() < index.model().columnCount() - 1)
+        bottom = int(index.row() < index.model().rowCount() - 1)
+        return rect.adjusted(0, 0, -right, -bottom)
+
+    def editorEvent(self, event, model, option, index):
+        if model.columns[index.column()].kind != "bool":
+            return super().editorEvent(event, model, option, index)
+        flags = index.flags()
+        if not flags & Qt.ItemFlag.ItemIsEnabled or not flags & Qt.ItemFlag.ItemIsUserCheckable:
+            return False
+        if not option.state & QStyle.StateFlag.State_Enabled:
+            return False
+        event_type = event.type()
+        if event_type in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick}:
+            pressed_index = self._pressed_check_index
+            self._pressed_check_index = QPersistentModelIndex()
+            if event.button() != Qt.MouseButton.LeftButton or event.modifiers() != Qt.KeyboardModifier.NoModifier:
+                return False
+            if not option.rect.contains(event.position().toPoint()):
+                return False
+            if event_type == QEvent.Type.MouseButtonPress:
+                self._pressed_check_index = QPersistentModelIndex(index)
+                return False
+            if event_type == QEvent.Type.MouseButtonDblClick or pressed_index != index:
+                return True
+        elif event_type == QEvent.Type.KeyPress:
+            if event.key() not in {Qt.Key.Key_Space, Qt.Key.Key_Select} or event.modifiers() != Qt.KeyboardModifier.NoModifier:
+                return False
+            if event.isAutoRepeat():
+                return True
+        else:
+            return False
+        checked = index.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
+        return model.setData(index, Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked,
+                             Qt.ItemDataRole.CheckStateRole)
 
     @property
     def pending(self) -> bool:
@@ -31,6 +109,7 @@ class CellDelegate(QStyledItemDelegate):
     def createEditor(self, parent, option, index):
         if index.model().columns[index.column()].kind == "type":
             editor = QComboBox(parent)
+            editor.setFrame(False)
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             editor.addItems(index.model().available_types(index.column()))
@@ -53,7 +132,46 @@ class CellDelegate(QStyledItemDelegate):
             editor.setCurrentText(value)
         else:
             editor.setText(value)
-            editor.selectAll()
+        line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+        line_editor.setSelection(len(value), -len(value))
+
+    def updateEditorGeometry(self, editor, option, index):
+        cell_option = QStyleOptionViewItem(option)
+        self.initStyleOption(cell_option, index)
+        cell_option.rect = self._content_rect(option.rect, index)
+        editor.setFont(cell_option.font)
+        editor.setLayoutDirection(cell_option.direction)
+        editor.setGeometry(cell_option.rect)
+        editor.ensurePolished()
+        line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+        line_editor.setFont(cell_option.font)
+        foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
+        editor.setStyleSheet(f"color: {foreground};")
+        line_editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        line_editor.ensurePolished()
+        style = cell_option.widget.style() if cell_option.widget else QApplication.style()
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, cell_option, cell_option.widget)
+        text_margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, cell_option.widget) + 1
+        text_rect.adjust(text_margin, 0, -text_margin, 0)
+        text_layout = QTextLayout(cell_option.text or " ", cell_option.font)
+        text_option = QTextOption()
+        text_option.setWrapMode(QTextOption.WrapMode.ManualWrap)
+        text_option.setTextDirection(cell_option.direction)
+        text_layout.setTextOption(text_option)
+        text_layout.beginLayout()
+        text_line = text_layout.createLine()
+        text_line.setLineWidth(max(1, text_rect.width()))
+        text_layout.endLayout()
+        aligned_rect = QStyle.alignedRect(cell_option.direction, cell_option.displayAlignment,
+                                         text_layout.boundingRect().size().toSize(), text_rect)
+        baseline = aligned_rect.top() + text_line.ascent()
+        frame_option = QStyleOptionFrame()
+        line_editor.initStyleOption(frame_option)
+        contents = line_editor.style().subElementRect(QStyle.SubElement.SE_LineEditContents, frame_option, line_editor)
+        origin = line_editor.mapTo(editor.parentWidget(), contents.topLeft())
+        left_margin = text_rect.left() - origin.x() - self.LINE_EDIT_HORIZONTAL_MARGIN
+        top_margin = round(baseline) - origin.y() - line_editor.fontMetrics().ascent() - self.LINE_EDIT_VERTICAL_MARGIN
+        line_editor.setTextMargins(left_margin, top_margin, text_margin - self.LINE_EDIT_HORIZONTAL_MARGIN, 0)
 
     def setModelData(self, editor, model, index):
         value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
@@ -116,6 +234,7 @@ class StructureTableView(QTableView):
 
     def __init__(self, model: StructureTableModel, parent=None):
         super().__init__(parent)
+        self._edit_click_position = QPoint()
         self.setModel(model)
         self.setObjectName("StructureTable")
         self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
@@ -125,7 +244,9 @@ class StructureTableView(QTableView):
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed | QAbstractItemView.EditTrigger.AnyKeyPressed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAlternatingRowColors(False)
+        self.setShowGrid(False)
         self.setWordWrap(False)
         self.setTabKeyNavigation(True)
         self.verticalHeader().setDefaultSectionSize(24)
@@ -134,6 +255,10 @@ class StructureTableView(QTableView):
         self.horizontalHeader().setMinimumSectionSize(36)
         self.horizontalHeader().setStretchLastSection(False)
         self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for header in (self.horizontalHeader(), self.verticalHeader()):
+            header.setHighlightSections(False)
+            header.setSectionsClickable(False)
+            header.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for position, column in enumerate(model.columns):
@@ -142,6 +267,7 @@ class StructureTableView(QTableView):
                 self.horizontalHeader().setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
+        self.clicked.connect(self._edit_clicked_cell)
         self.selectionModel().currentChanged.connect(lambda *_: self.position_changed.emit())
         model.modelReset.connect(self.fit_height)
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
@@ -170,6 +296,30 @@ class StructureTableView(QTableView):
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.focused.emit(self)
+
+    def mousePressEvent(self, event):
+        index = self.indexAt(event.position().toPoint())
+        if index != self.currentIndex() and not self.submit():
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _edit_clicked_cell(self, index) -> None:
+        if QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier or len(self.selectedIndexes()) != 1:
+            return
+        if index.flags() & Qt.ItemFlag.ItemIsEditable and self.cell_delegate.active_editor is None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.edit(index)
+            editor = self.cell_delegate.active_editor
+            if editor is not None:
+                line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+                line_editor.setCursorPosition(0)
+                position = line_editor.mapFrom(self.viewport(), self._edit_click_position)
+                line_editor.setCursorPosition(line_editor.cursorPositionAt(position))
+
+    def mouseReleaseEvent(self, event):
+        self._edit_click_position = event.position().toPoint()
+        super().mouseReleaseEvent(event)
 
     def submit(self) -> bool:
         return self.cell_delegate.submit()

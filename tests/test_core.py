@@ -39,6 +39,62 @@ class AstStorageTests(unittest.TestCase):
         self.assertEqual(restored.to_dict(), program.to_dict())
         self.assertEqual(restored.assemblies[0].subroutines[0].parameters[1].id, program.assemblies[0].subroutines[0].parameters[1].id)
 
+    def test_legacy_package_json_migrates_without_losing_ids(self):
+        payload = self.make_program().to_dict()
+        payload["schema_version"] = 3
+        routine_data = payload["assemblies"][0]["subroutines"][0]
+        routine_data["is_package"] = True
+        routine_data["statements"][0]["text"] = ".如果（总价 > 100）"
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "旧项目.eproj"
+            target.write_text(json.dumps({"format": "eide-project", "version": 2, "program": payload},
+                                         ensure_ascii=False), encoding="utf-8")
+            document = ProjectDocument.load(target)
+            routine = document.get_subroutine(routine_data["id"])
+            self.assertNotIn("is_package", routine.to_dict())
+            self.assertTrue(routine.is_public)
+            self.assertEqual(routine.parameters[1].id, routine_data["parameters"][1]["id"])
+            self.assertEqual(document.program.schema_version, 4)
+            document.save(target)
+            self.assertNotIn("is_package", target.read_text(encoding="utf-8"))
+            self.assertNotIn("易包", target.with_suffix(".e").read_text(encoding="utf-8"))
+            self.assertEqual(document.snapshot().to_dict(), ProjectDocument.load(target).snapshot().to_dict())
+
+    def test_legacy_package_in_code_file_is_normalized_only_on_save(self):
+        document = ProjectDocument(self.make_program())
+        with tempfile.TemporaryDirectory() as directory:
+            target = document.save(Path(directory) / "迁移测试.eproj")
+            code_file = document.program.code_files[0]
+            source_path = document.source_path_for_code_file(code_file.id)
+            normalized = source_path.read_text(encoding="utf-8")
+            legacy = normalized.replace(".子程序 计算总价, 小数型, 公开", ".子程序 计算总价, 小数型, 公开, 易包", 1)
+            self.assertNotEqual(legacy, normalized)
+            source_path.write_text(legacy, encoding="utf-8")
+            loaded = ProjectDocument.load(target)
+            self.assertEqual(source_path.read_text(encoding="utf-8"), legacy)
+            self.assertFalse(loaded.dirty)
+            self.assertEqual(loaded.program.code_files[0].id, code_file.id)
+            self.assertEqual(loaded.program.assemblies[0].subroutines[0].id,
+                             document.program.assemblies[0].subroutines[0].id)
+            self.assertEqual(loaded.read_code_file_source(code_file.id), normalized)
+            loaded.save(target)
+            self.assertEqual(source_path.read_text(encoding="utf-8"), normalized)
+            self.assertEqual(loaded.snapshot().to_dict(), ProjectDocument.load(target).snapshot().to_dict())
+
+    def test_legacy_package_source_is_read_but_not_written(self):
+        serializer = SourceSerializer()
+        legacy = ".子程序 读取配置, 整数型, 公开, 易包  // 易包迁移示例\n.参数 数量, 整数型, 参考\n返回（数量）\n"
+        standalone = serializer.deserialize_subroutine(legacy)
+        full = serializer.deserialize(".版本 2\n.程序集 主程序集\n\n" + legacy)
+        for routine in (standalone, next(full.all_subroutines())):
+            with self.subTest(routine=routine.id):
+                self.assertTrue(routine.is_public)
+                self.assertNotIn("is_package", routine.to_dict())
+                normalized = serializer.serialize_subroutine(routine)
+                self.assertTrue(normalized.startswith(".子程序 读取配置, 整数型, 公开  // 易包迁移示例\n"))
+                self.assertIn(".参数 数量, 整数型, 参考", normalized)
+                self.assertIn("返回（数量）", normalized)
+
     def test_source_round_trip_preserves_declarations(self):
         serializer = SourceSerializer()
         program = self.make_program()

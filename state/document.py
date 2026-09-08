@@ -5,7 +5,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable
 
-from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Statement, Subroutine, Variable
+from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
 from model.data_types import resolve_type, type_label
 from model.validator import ModelValidator, ValidationIssue
 from state.history import History
@@ -33,9 +33,14 @@ class ProjectDocument:
     @classmethod
     def load(cls, path: str | Path) -> "ProjectDocument":
         document = cls()
-        document.program = document.store.load_json(path)
+        project_path = Path(path).with_suffix(".eproj")
+        document.program, is_manifest = document.store.load_manifest(project_path)
         document.program.ensure_code_files()
-        document.path = Path(path).with_suffix(".eproj")
+        document.path = project_path
+        if is_manifest:
+            document.reload_all_code_files(project_path.parent, require_all=True)
+        else:
+            document.reload_all_code_files(project_path.parent, require_all=False)
         document.history.clear()
         document.dirty = False
         return document
@@ -156,11 +161,10 @@ class ProjectDocument:
         if errors:
             details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
             raise ValueError(f"项目校验失败：\n{details}")
-        self.store.save_json(self.program, target)
-        if write_source_sidecar:
-            source_path = target.with_suffix(".e")
-            self._atomic_write(source_path, self.read_source())
         self._save_code_file_sidecars(target)
+        if write_source_sidecar:
+            self._atomic_write(target.with_suffix(".e"), self.read_source())
+        self.store.save_manifest(self.program, target)
         self.store.rebuild_index(self.program, target)
         self.path = target
         self.dirty = False
@@ -174,6 +178,111 @@ class ProjectDocument:
     def read_code_file_source(self, code_file_id: str) -> str:
         code_file = self.get_code_file(code_file_id)
         return self.serializer.serialize_code_file(self.program, code_file.id)
+
+    def parse_code_file_source(self, code_file_id: str, source: str) -> Program:
+        code_file = self.get_code_file(code_file_id)
+        parsed = self.serializer.deserialize_code_file(source, code_file.name)
+        candidate = self.snapshot()
+        self._apply_parsed_code_file(candidate, code_file_id, parsed)
+        errors = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
+        if errors:
+            raise ValueError("\n".join(errors))
+        return candidate
+
+    @staticmethod
+    def _apply_parsed_code_file(program: Program, code_file_id: str, parsed: Program) -> None:
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        old_assemblies = [
+            assembly for assembly in program.assemblies
+            if assembly.id in set(code_file.assembly_ids)
+        ]
+        old_positions = [
+            index for index, assembly in enumerate(program.assemblies)
+            if assembly.id in set(code_file.assembly_ids)
+        ]
+        replacements = []
+        for index, new_assembly in enumerate(parsed.assemblies):
+            old_assembly = next(
+                (candidate for candidate in old_assemblies if candidate.name == new_assembly.name and candidate.id not in {item.id for item in replacements}),
+                old_assemblies[index] if index < len(old_assemblies) else None,
+            )
+            if old_assembly is not None:
+                ProjectDocument._preserve_assembly_ids(old_assembly, new_assembly)
+            replacements.append(new_assembly)
+        if not replacements:
+            raise ValueError(f"代码文件“{code_file.name}”中没有程序集声明")
+        old_ids = set(code_file.assembly_ids)
+        program.assemblies = [assembly for assembly in program.assemblies if assembly.id not in old_ids]
+        insertion = min(old_positions, default=len(program.assemblies))
+        insertion = min(insertion, len(program.assemblies))
+        program.assemblies[insertion:insertion] = replacements
+        code_file.assembly_ids = [assembly.id for assembly in replacements]
+        parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get("cpp_embeds", [])]
+        ProjectDocument._preserve_cpp_embed_ids(code_file.cpp_embeds, parsed_embeds)
+        code_file.cpp_embeds = parsed_embeds
+        program.name = program.name or parsed.name
+
+    @staticmethod
+    def _preserve_cpp_embed_ids(old: list[CppEmbed], new: list[CppEmbed]) -> None:
+        for old_embed, new_embed in ProjectDocument._match_nodes(old, new, lambda item: (item.name, item.mode, item.path)):
+            new_embed.id = old_embed.id
+
+    @staticmethod
+    def _preserve_assembly_ids(old: Assembly, new: Assembly) -> None:
+        new.id = old.id
+        for old_variable, new_variable in ProjectDocument._match_nodes(old.global_variables, new.global_variables, lambda item: item.name):
+            new_variable.id = old_variable.id
+            if new_variable.type.name == old_variable.type.name:
+                new_variable.type = old_variable.type
+        for old_type, new_type in ProjectDocument._match_nodes(old.type_definitions, new.type_definitions, lambda item: item.name):
+            new_type.id = old_type.id
+            for old_member, new_member in ProjectDocument._match_nodes(old_type.members, new_type.members, lambda item: item.name):
+                new_member.id = old_member.id
+        for old_subroutine, new_subroutine in ProjectDocument._match_nodes(old.subroutines, new.subroutines, lambda item: item.name):
+            ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
+
+    def write_code_file_source(self, code_file_id: str, source: str) -> bool:
+        candidate = self.parse_code_file_source(code_file_id, source)
+        return self.replace_program(candidate, "写入代码文件源码")
+
+    def source_path_for_code_file(self, code_file_id: str, project_root: str | Path | None = None) -> Path:
+        code_file = self.get_code_file(code_file_id)
+        root = Path(project_root or (self.path.parent if self.path else Path.cwd())).resolve()
+        relative = Path(code_file.relative_path).with_suffix(".e")
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
+        target = (root / relative).resolve()
+        if root not in target.parents and target != root:
+            raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+        return target
+
+    def load_code_file_source(self, code_file_id: str, path: str | Path) -> bool:
+        source_path = Path(path)
+        source = source_path.read_text(encoding="utf-8")
+        candidate = self.parse_code_file_source(code_file_id, source)
+        changed = candidate.to_dict() != self.program.to_dict()
+        if changed:
+            self.program = candidate
+        return changed
+
+    def reload_code_file(self, code_file_id: str, path: str | Path) -> bool:
+        return self.load_code_file_source(code_file_id, path)
+
+    def reload_all_code_files(self, project_root: str | Path, require_all: bool = False) -> None:
+        before = self.snapshot()
+        try:
+            for code_file in list(self.program.code_files):
+                source_path = self.source_path_for_code_file(code_file.id, project_root)
+                if not source_path.exists():
+                    if require_all:
+                        raise FileNotFoundError(f"找不到代码文件源码：{source_path}")
+                    continue
+                self.load_code_file_source(code_file.id, source_path)
+        except Exception:
+            self.program = before
+            raise
 
     def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
         target = Path(path).with_suffix(".e")
@@ -223,6 +332,68 @@ class ProjectDocument:
 
         self.commit_validated("新建代码文件", operation)
         return code_file.id
+
+    def add_module_reference(self, name: str | None = None, kind: str = "project", path: str = "") -> str:
+        names = {item.name for item in self.program.module_references}
+        base = (name or "模块引用").strip() or "模块引用"
+        candidate = base
+        number = 2
+        while candidate in names:
+            candidate = f"{base}{number}"
+            number += 1
+        reference = ModuleReference(name=candidate, kind=kind, path=path)
+
+        def operation(program: Program) -> None:
+            program.module_references.append(reference)
+
+        self.commit_validated("添加模块引用", operation)
+        return reference.id
+
+    def update_module_reference(self, reference_id: str, values: dict[str, object]) -> bool:
+        def operation(program: Program) -> None:
+            reference = next((item for item in program.module_references if item.id == reference_id), None)
+            if reference is None:
+                raise KeyError(f"找不到模块引用：{reference_id}")
+            for field_name in ("name", "kind", "path", "include_dirs", "library_dirs", "libraries", "compile_definitions"):
+                if field_name in values:
+                    setattr(reference, field_name, values[field_name])
+
+        return self.commit_validated("配置模块引用", operation)
+
+    def remove_module_reference(self, reference_id: str) -> bool:
+        def operation(program: Program) -> None:
+            program.module_references[:] = [item for item in program.module_references if item.id != reference_id]
+
+        return self.commit_validated("删除模块引用", operation)
+
+    def add_cpp_embed(self, code_file_id: str, name: str | None = None, content: str = "") -> str:
+        code_file = self.get_code_file(code_file_id)
+        names = {item.name for item in code_file.cpp_embeds}
+        base = (name or "NativeCode").strip() or "NativeCode"
+        candidate = base
+        number = 2
+        while candidate in names:
+            candidate = f"{base}{number}"
+            number += 1
+        embed = CppEmbed(name=candidate, content=content or "// 在这里编写 C++ 代码\n")
+
+        def operation(program: Program) -> None:
+            target = program.find_code_file(code_file_id)
+            if target is None:
+                raise KeyError(f"找不到代码文件：{code_file_id}")
+            target.cpp_embeds.append(embed)
+
+        self.commit_validated("添加 C++ 嵌入", operation)
+        return embed.id
+
+    def remove_cpp_embed(self, code_file_id: str, embed_id: str) -> bool:
+        def operation(program: Program) -> None:
+            target = program.find_code_file(code_file_id)
+            if target is None:
+                raise KeyError(f"找不到代码文件：{code_file_id}")
+            target.cpp_embeds[:] = [item for item in target.cpp_embeds if item.id != embed_id]
+
+        return self.commit_validated("删除 C++ 嵌入", operation)
 
     def _next_assembly_name(self) -> str:
         names = {assembly.name for assembly in self.program.assemblies}
@@ -278,6 +449,8 @@ class ProjectDocument:
         old.ensure_code_files()
         new.ensure_code_files()
         new.id = old.id
+        if not new.module_references:
+            new.module_references = deepcopy(old.module_references)
         assembly_pairs = list(ProjectDocument._match_nodes(old.assemblies, new.assemblies, lambda item: item.name))
         assembly_id_map: dict[str, str] = {}
         for old_assembly, new_assembly in assembly_pairs:
@@ -314,6 +487,7 @@ class ProjectDocument:
             new_file.relative_path = old_file.relative_path
             if expected_assemblies:
                 new_file.assembly_ids = [assembly_id for assembly_id in expected_assemblies if assembly_id in new_assembly_ids]
+            ProjectDocument._preserve_cpp_embed_ids(old_file.cpp_embeds, new_file.cpp_embeds)
         new.normalize_code_files()
 
     @staticmethod

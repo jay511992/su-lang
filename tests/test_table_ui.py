@@ -3,19 +3,21 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from math import ceil
 from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontDatabase, QTextCursor
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QTextCursor
 from PySide6.QtTest import QAbstractItemModelTester, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 from app import MainWindow
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, Variable
 from state.document import ProjectDocument
+from ui.structured_editor import DECLARATION_TABLE_SPACING
 
 
 class InlineTableTests(unittest.TestCase):
@@ -83,11 +85,60 @@ class InlineTableTests(unittest.TestCase):
         self.assertTrue(top.tables["variables"].isHidden())
         self.assertTrue(bottom.tables["parameters"].isVisible())
         self.assertEqual(bottom.tables["declaration"].parent(), bottom.tables["parameters"].parent())
-        self.assertEqual(bottom.tables["parameters"].y(), bottom.tables["declaration"].height())
+        self.assertEqual(bottom.tables["parameters"].y(),
+                         bottom.tables["declaration"].height() + DECLARATION_TABLE_SPACING)
         self.assertFalse(bottom.tables["declaration"].verticalHeader().isVisible())
         self.assertIs(bottom.body.parentWidget(), bottom)
         self.assertFalse(bottom.body.horizontalScrollBar().isVisible())
         self.assertFalse(self.window.document.dirty)
+
+    def test_declaration_tables_have_spacing_without_empty_table_gaps(self):
+        self.page.select_subroutine(self.third.id)
+        block = self.block()
+        tables = [block.tables[section] for section in ("declaration", "parameters", "variables")]
+        self.assertEqual(DECLARATION_TABLE_SPACING, 6)
+        self.assertEqual(block.declarations_layout.spacing(), DECLARATION_TABLE_SPACING)
+        for previous, following in zip(tables, tables[1:]):
+            self.assertEqual(following.y() - previous.geometry().bottom() - 1, DECLARATION_TABLE_SPACING)
+            image = block.grab().toImage()
+            scale = image.devicePixelRatio()
+            previous_origin = previous.mapTo(block, QPoint())
+            following_origin = following.mapTo(block, QPoint())
+            horizontal = int((previous_origin.x() + 15) * scale)
+            first_row = ceil((previous_origin.y() + previous.height()) * scale)
+            last_row = int(following_origin.y() * scale)
+            self.assertTrue(all(image.pixelColor(horizontal, row) == QColor("#1e1e1e")
+                                for row in range(first_row, last_row)))
+        original_height = tables[0].parentWidget().height()
+        block.tables["parameters"].model().delete_rows([0])
+        QTest.qWait(50)
+        self.assertTrue(block.tables["parameters"].isHidden())
+        self.assertEqual(block.tables["variables"].y(), tables[0].height() + DECLARATION_TABLE_SPACING)
+        self.assertEqual(tables[0].parentWidget().height(), original_height - tables[1].height() - DECLARATION_TABLE_SPACING)
+        self.window.undo_current()
+        QTest.qWait(50)
+        self.assertTrue(block.tables["parameters"].isVisible())
+        self.assertEqual(tables[0].parentWidget().height(), original_height)
+        empty_block = self.block(self.first)
+        self.assertEqual(empty_block.tables["declaration"].parentWidget().height(),
+                         empty_block.tables["declaration"].height())
+
+    def test_assembly_and_global_table_spacing_tracks_visibility(self):
+        header = self.page.structured.header_layout
+        assembly = self.page.structured.tables["assembly"]
+        globals_table = self.page.structured.tables["global_variables"]
+        original_height = assembly.parentWidget().height()
+        self.assertTrue(globals_table.isHidden())
+        self.assertEqual(header.spacing(), DECLARATION_TABLE_SPACING)
+        globals_table.model().insert_row()
+        QTest.qWait(50)
+        self.assertTrue(globals_table.isVisible())
+        self.assertEqual(globals_table.y() - assembly.geometry().bottom() - 1, DECLARATION_TABLE_SPACING)
+        self.assertEqual(assembly.parentWidget().height(), original_height + globals_table.height() + DECLARATION_TABLE_SPACING)
+        globals_table.model().delete_rows([0])
+        QTest.qWait(50)
+        self.assertTrue(globals_table.isHidden())
+        self.assertEqual(assembly.parentWidget().height(), original_height)
 
     def test_declared_fields_checkboxes_validation_and_model_contract(self):
         self.page.select_subroutine(self.third.id)
@@ -104,6 +155,375 @@ class InlineTableTests(unittest.TestCase):
         self.assertEqual(self.window.document.get_subroutine(self.third.id).name, "计算消息")
         self.assertIn("*", self.window.code_tabs.tabText(0))
         self.assertIsNotNone(tester)
+
+    def test_declaration_has_four_columns_and_remark_paste(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["declaration"]
+        model = table.model()
+        self.assertEqual([column.title for column in model.columns], ["子程序名", "返回值类型", "公开", "备注"])
+        self.assertEqual(model.columnCount(), 4)
+        table.setCurrentIndex(model.index(0, 0))
+        QApplication.clipboard().setText("新名称\t文本型\t1\t备注内容")
+        table.paste()
+        routine = self.window.document.get_subroutine(self.third.id)
+        self.assertTrue(routine.is_public)
+        self.assertEqual(routine.remark, "备注内容")
+        self.assertNotIn("易包", self.page.read_source())
+        self.window.property_panel.show_node(self.window.document.program, "subroutine", self.third.id)
+        properties = self.window.property_panel.table
+        self.assertNotIn("易包", [properties.item(row, 0).text() for row in range(properties.rowCount())])
+        table.selectAll()
+        table.copy()
+        self.assertEqual(QApplication.clipboard().text(), "新名称\t文本型\t1\t备注内容")
+        self.window.undo_current()
+        self.assertEqual(self.window.document.get_subroutine(self.third.id).name, "函数1")
+
+    def test_single_click_focuses_text_and_type_editors(self):
+        self.assertIn("单击", self.page.hint.text())
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        self.block().body.setFocus()
+        before = self.window.document.snapshot().to_dict()
+        index = table.model().index(0, 0)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(index).center())
+        editor = table.cell_delegate.active_editor
+        self.assertIsNotNone(editor)
+        self.assertTrue(editor.hasFocus())
+        self.assertEqual(table.currentIndex(), index)
+        self.assertEqual(before, self.window.document.snapshot().to_dict())
+        self.assertFalse(self.page.has_pending)
+        editor.setText("输入数量")
+        type_index = table.model().index(0, 1)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(type_index).center())
+        self.assertEqual(self.window.document.get_subroutine(self.third.id).parameters[0].name, "输入数量")
+        type_editor = table.cell_delegate.active_editor
+        self.assertIsNotNone(type_editor)
+        self.assertTrue(type_editor.hasFocus() or type_editor.lineEdit().hasFocus())
+        type_editor.setCurrentText("整数型")
+        QTest.keyClick(type_editor, Qt.Key.Key_Return)
+        self.assertEqual(self.window.document.get_subroutine(self.third.id).parameters[0].type.name, "整数型")
+
+    def test_single_click_places_caret_without_replacing_existing_text(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        for column in (0, 1):
+            with self.subTest(column=column):
+                index = table.model().index(0, column)
+                original = index.data()
+                rectangle = table.visualRect(index)
+                position = QPoint(rectangle.left() + 17, rectangle.center().y())
+                QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=position)
+                editor = table.cell_delegate.active_editor
+                line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+                self.assertFalse(line_editor.hasSelectedText())
+                self.application.processEvents()
+                self.assertFalse(line_editor.hasSelectedText())
+                self.assertEqual(line_editor.cursorPosition(), 1)
+                QTest.keyClicks(line_editor, "X")
+                expected = original[:1] + "X" + original[1:]
+                self.assertEqual(line_editor.text(), expected)
+                QTest.keyClick(editor, Qt.Key.Key_Return)
+                self.assertEqual(index.data(), expected)
+                self.window.undo_current()
+                self.assertEqual(table.model().index(0, column).data(), original)
+
+    def test_single_click_on_current_cell_and_manual_selection(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        index = table.model().index(0, 5)
+        value = "alpha beta"
+        table.model().setData(index, value)
+        table.setCurrentIndex(index)
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        rectangle = table.visualRect(index)
+        position = QPoint(rectangle.left() + 17, rectangle.center().y())
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        editor = table.cell_delegate.active_editor
+        self.assertFalse(editor.hasSelectedText())
+        self.assertGreater(editor.cursorPosition(), 0)
+        self.assertLess(editor.cursorPosition(), len(value))
+        QTest.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.selectedText(), value)
+        QTest.mouseClick(editor, Qt.MouseButton.LeftButton, pos=QPoint(10, editor.height() // 2))
+        self.assertFalse(editor.hasSelectedText())
+        QTest.mouseDClick(editor, Qt.MouseButton.LeftButton, pos=QPoint(10, editor.height() // 2))
+        self.assertEqual(editor.selectedText().strip(), "alpha")
+        self.assertFalse(self.page.has_pending)
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+
+    def test_cell_text_does_not_shift_when_editor_opens(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        table.model().setData(table.model().index(0, 5), "备注Text123")
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        before_document = self.window.document.snapshot().to_dict()
+        fonts = (table.font(), QFont("Microsoft YaHei UI", 10), QFont("Consolas", 12))
+        for font in fonts:
+            table.setFont(font)
+            for row_height in (24, 31):
+                table.verticalHeader().setDefaultSectionSize(row_height)
+                table.fit_height()
+                self.application.processEvents()
+                for column in (0, 1, 5):
+                    with self.subTest(font=font.toString(), height=row_height, column=column):
+                        index = table.model().index(0, column)
+                        rectangle = table.visualRect(index)
+                        before = table.viewport().grab(rectangle.adjusted(1, 1, -25, -1)).toImage()
+                        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+                        editor = table.cell_delegate.active_editor
+                        line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+                        self.assertTrue(line_editor.hasFocus() or editor.hasFocus())
+                        self.assertEqual(line_editor.font(), font)
+                        self.assertFalse(line_editor.hasSelectedText())
+                        line_editor.deselect()
+                        line_editor.setCursorPosition(len(line_editor.text()))
+                        line_editor.setReadOnly(True)
+                        self.application.processEvents()
+                        after = table.viewport().grab(rectangle.adjusted(1, 1, -25, -1)).toImage()
+                        bounds = []
+                        for image in (before, after):
+                            pixels = [(horizontal, vertical)
+                                      for vertical in range(image.height()) for horizontal in range(image.width())
+                                      if max(image.pixelColor(horizontal, vertical).getRgb()[:3]) > 110]
+                            self.assertTrue(pixels)
+                            bounds.append((min(horizontal for horizontal, vertical in pixels),
+                                           min(vertical for horizontal, vertical in pixels),
+                                           max(horizontal for horizontal, vertical in pixels),
+                                           max(vertical for horizontal, vertical in pixels)))
+                        self.assertEqual(bounds[0], bounds[1])
+                        self.assertEqual(table.visualRect(index), rectangle)
+                        table.cell_delegate.cancel()
+        self.assertEqual(before_document, self.window.document.snapshot().to_dict())
+
+    def test_long_cell_text_keeps_start_visible_on_single_click(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        index = table.model().index(0, 5)
+        value = "较长的备注内容" * 20
+        table.model().setData(index, value)
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        rectangle = table.visualRect(index)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton,
+                         pos=QPoint(rectangle.left() + 3, rectangle.center().y()))
+        editor = table.cell_delegate.active_editor
+        self.assertEqual(editor.text(), value)
+        self.assertFalse(editor.hasSelectedText())
+        self.assertEqual(editor.cursorPosition(), 0)
+        self.assertFalse(self.page.has_pending)
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+
+    def test_single_click_preserves_invalid_cell_draft(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        editor = self.edit_cell(table, 0, 0, "非法 名称")
+        before = self.window.document.snapshot().to_dict()
+        destination = table.model().index(0, 1)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(destination).center())
+        self.application.processEvents()
+        self.assertIs(table.cell_delegate.active_editor, editor)
+        self.assertEqual(editor.text(), "非法 名称")
+        self.assertTrue(editor.hasFocus())
+        self.assertEqual(table.currentIndex().column(), 0)
+        self.assertEqual(before, self.window.document.snapshot().to_dict())
+        self.assertTrue(self.page.has_pending)
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+
+    def test_header_click_has_no_highlight_or_selection(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        header = table.horizontalHeader()
+        for current_header in (header, table.verticalHeader()):
+            self.assertFalse(current_header.highlightSections())
+            self.assertFalse(current_header.sectionsClickable())
+        position = QPoint(header.sectionViewportPosition(1) + header.sectionSize(1) // 2, header.height() // 2)
+        original = header.grab().toImage()
+        before = self.window.document.snapshot().to_dict()
+        selection = table.selectedIndexes()
+        QTest.mousePress(header.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        self.assertEqual(original, header.grab().toImage())
+        QTest.mouseRelease(header.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        self.assertEqual(selection, table.selectedIndexes())
+        self.assertEqual(before, self.window.document.snapshot().to_dict())
+        self.assertIsNone(table.cell_delegate.active_editor)
+
+    def test_table_outer_frame_does_not_overlap_trailing_grid_lines(self):
+        self.page.select_subroutine(self.third.id)
+        tables = [self.page.structured.tables["assembly"], *self.block().tables.values()]
+        self.block().tables["parameters"].model().insert_row()
+        for table in tables:
+            with self.subTest(section=table.model().section):
+                self.page.structured.ensureWidgetVisible(table)
+                self.application.processEvents()
+                self.assertFalse(table.showGrid())
+                self.assertEqual(table.frameWidth(), 1)
+                self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+                self.assertEqual(table.verticalScrollBar().maximum(), 0)
+                image = table.grab().toImage()
+                scale = image.devicePixelRatio()
+                body_row = round((table.viewport().y() + 3) * scale)
+                header_row = round((table.horizontalHeader().y() + 3) * scale)
+                column = round((table.width() - 15) * scale)
+                depth = ceil(3 * scale)
+                profiles = (
+                    ([image.pixelColor(offset, body_row) for offset in range(depth)], "#1e1e1e"),
+                    ([image.pixelColor(image.width() - 1 - offset, body_row) for offset in range(depth)], "#1e1e1e"),
+                    ([image.pixelColor(image.width() - 1 - offset, header_row) for offset in range(depth)], "#252526"),
+                    ([image.pixelColor(column, offset) for offset in range(depth)], "#252526"),
+                    ([image.pixelColor(column, image.height() - 1 - offset) for offset in range(depth)], "#1e1e1e"),
+                )
+                for profile, background in profiles:
+                    self.assertNotEqual(profile[0], QColor(background))
+                    if scale.is_integer():
+                        self.assertEqual(profile[:int(scale)], [QColor("#515154")] * int(scale))
+                    self.assertTrue(all(color == QColor(background) for color in profile[ceil(scale):]))
+                viewport_image = table.viewport().grab().toImage()
+                self.assertEqual(viewport_image.pixelColor(viewport_image.width() - 1, viewport_image.height() - 1),
+                                 QColor("#1e1e1e"))
+
+    def test_internal_grid_remains_visible_during_edit_resize_and_empty_rows(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        table.model().insert_row()
+        table.setColumnWidth(0, table.columnWidth(0) + 17)
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        first = table.model().index(0, 0)
+        cell = table.visualRect(first)
+        editor = self.edit_cell(table, 0, 0, "输入参数")
+        self.assertEqual(editor.geometry(), cell.adjusted(0, 0, -1, -1))
+        image = table.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        self.assertEqual(image.pixelColor(int((cell.right() + 0.5) * scale), round((cell.top() + 3) * scale)),
+                         QColor("#515154"))
+        self.assertEqual(image.pixelColor(round((table.viewport().width() - 15) * scale), int((cell.bottom() + 0.5) * scale)),
+                         QColor("#515154"))
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        last = table.model().index(table.model().rowCount() - 1, table.model().columnCount() - 1)
+        editor = self.edit_cell(table, last.row(), last.column(), "备注")
+        self.assertEqual(editor.geometry(), table.visualRect(last))
+        table.submit()
+        self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(table.verticalScrollBar().maximum(), 0)
+        table.model().delete_rows(list(range(table.model().rowCount())))
+        self.assertEqual(table.model().rowCount(), 0)
+        table.show()
+        self.application.processEvents()
+        empty = table.grab().toImage()
+        scale = empty.devicePixelRatio()
+        self.assertNotEqual(empty.pixelColor(empty.width() - 1, round((table.viewport().y() + 3) * scale)),
+                            QColor("#1e1e1e"))
+        self.assertNotEqual(empty.pixelColor(round((table.width() - 15) * scale), empty.height() - 1),
+                            QColor("#1e1e1e"))
+
+    def test_borderless_checkmark_is_centered_and_single_click_toggles_once(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        index = table.model().index(0, 2)
+        self.assertEqual(index.data(Qt.ItemDataRole.TextAlignmentRole), Qt.AlignmentFlag.AlignCenter)
+        rectangle = table.visualRect(index).adjusted(2, 2, -2, -2)
+        empty = table.viewport().grab(rectangle).toImage()
+        background = empty.pixelColor(0, 0)
+        self.assertTrue(all(empty.pixelColor(column, row) == background
+                            for row in range(empty.height()) for column in range(empty.width())))
+        before_count = len(self.window.document.history.past)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(index).center())
+        self.assertTrue(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        self.assertEqual(len(self.window.document.history.past), before_count + 1)
+        self.assertTrue(table.hasFocus())
+        self.assertEqual(table.currentIndex(), index)
+        self.assertIsNone(table.cell_delegate.active_editor)
+        marked = table.viewport().grab(rectangle).toImage()
+        pixels = [(column, row) for row in range(marked.height()) for column in range(marked.width())
+                  if marked.pixelColor(column, row) != empty.pixelColor(column, row)]
+        self.assertTrue(pixels)
+        left = min(column for column, row in pixels)
+        right = max(column for column, row in pixels)
+        top = min(row for column, row in pixels)
+        bottom = max(row for column, row in pixels)
+        self.assertAlmostEqual((left + right) / 2, (marked.width() - 1) / 2, delta=1)
+        self.assertAlmostEqual((top + bottom) / 2, (marked.height() - 1) / 2, delta=1)
+        self.assertLess(right - left, 17 * marked.devicePixelRatio())
+        self.assertLess(bottom - top, 13 * marked.devicePixelRatio())
+        self.window.undo_current()
+        self.assertFalse(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        self.window.redo_current()
+        self.assertTrue(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        QTest.keyClick(table, Qt.Key.Key_Space)
+        self.assertFalse(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        self.assertEqual(empty, table.viewport().grab(rectangle).toImage())
+
+    def test_checkbox_entire_cell_hit_target_and_modifier_selection(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        index = table.model().index(0, 2)
+        rectangle = table.visualRect(index)
+        left = QPoint(rectangle.left() + 3, rectangle.center().y())
+        right = QPoint(rectangle.right() - 3, rectangle.center().y())
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=left)
+        self.assertTrue(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=right)
+        self.assertFalse(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        history_count = len(self.window.document.history.past)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, pos=left)
+        self.assertEqual(len(self.window.document.history.past), history_count)
+        table.setCurrentIndex(table.model().index(0, 0))
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=right)
+        self.assertEqual({selected.column() for selected in table.selectedIndexes()}, {0, 1, 2})
+        self.assertIsNone(table.cell_delegate.active_editor)
+        self.assertEqual(len(self.window.document.history.past), history_count)
+
+    def test_all_boolean_columns_click_and_space_keep_model_and_source_in_sync(self):
+        self.page.select_subroutine(self.third.id)
+        for section, table in self.block().tables.items():
+            self.page.structured.ensureWidgetVisible(table)
+            self.application.processEvents()
+            for column, definition in enumerate(table.model().columns):
+                if definition.kind != "bool":
+                    continue
+                with self.subTest(section=section, field=definition.field):
+                    index = table.model().index(0, column)
+                    history_count = len(self.window.document.history.past)
+                    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(index).center())
+                    self.assertEqual(index.data(Qt.ItemDataRole.CheckStateRole), Qt.CheckState.Checked)
+                    self.assertEqual(table.currentIndex(), index)
+                    self.assertEqual(len(self.window.document.history.past), history_count + 1)
+                    restored = self.window.document.serializer.deserialize_subroutine(
+                        self.window.document.read_subroutine_source(self.third.id))
+                    node = restored if section == "declaration" else getattr(restored, section)[0]
+                    self.assertTrue(getattr(node, definition.field))
+                    QTest.keyClick(table, Qt.Key.Key_Space)
+                    self.assertEqual(index.data(Qt.ItemDataRole.CheckStateRole), Qt.CheckState.Unchecked)
+                    self.assertEqual(len(self.window.document.history.past), history_count + 2)
+
+    def test_checkbox_drag_and_right_click_do_not_toggle(self):
+        self.page.select_subroutine(self.third.id)
+        table = self.block().tables["parameters"]
+        self.page.structured.ensureWidgetVisible(table)
+        self.application.processEvents()
+        start = table.visualRect(table.model().index(0, 2)).center()
+        end = table.visualRect(table.model().index(0, 3)).center()
+        QTest.mousePress(table.viewport(), Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(table.viewport(), pos=end)
+        QTest.mouseRelease(table.viewport(), Qt.MouseButton.LeftButton, pos=end)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.RightButton, pos=start)
+        self.assertFalse(self.window.document.history.can_undo)
+        self.assertFalse(self.window.document.get_subroutine(self.third.id).parameters[0].is_by_ref)
+        self.assertFalse(self.window.document.get_subroutine(self.third.id).parameters[0].is_nullable)
 
     def test_add_parameter_edit_and_keyboard_move_delete_undo(self):
         self.page.select_subroutine(self.first.id)

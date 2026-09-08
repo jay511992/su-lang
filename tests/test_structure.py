@@ -128,11 +128,18 @@ class StructuredCommandTests(unittest.TestCase):
         self.document.write_subroutine_source(self.routine.id, self.document.read_subroutine_source(self.routine.id))
         self.assertEqual(before, self.document.snapshot().to_dict())
 
+    def test_declaration_rejects_removed_package_field(self):
+        before = self.document.snapshot().to_dict()
+        with self.assertRaisesRegex(ValueError, "不允许修改字段"):
+            self.commands.update_field("declaration", self.routine.id, "is_package", True)
+        self.assertEqual(before, self.document.snapshot().to_dict())
+        self.assertFalse(self.document.history.can_undo)
+
     def test_json_save_load_preserves_all_table_fields(self):
         parameter_id = self.routine.parameters[0].id
         for field in ("is_by_ref", "is_nullable", "is_array"):
             self.commands.update_field("parameters", parameter_id, field, True)
-        self.commands.update_field("declaration", self.routine.id, "is_package", True)
+        self.commands.update_field("declaration", self.routine.id, "is_public", True)
         self.commands.replace_body("返回（数量）\n\n")
         before = self.document.snapshot().to_dict()
         with tempfile.TemporaryDirectory() as directory:

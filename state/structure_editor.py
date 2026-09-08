@@ -12,7 +12,7 @@ from state.document import ProjectDocument
 SECTION_FIELDS = {
     "assembly": ("name", "remark"),
     "global_variables": ("name", "type", "is_static", "is_array", "remark"),
-    "declaration": ("name", "return_type", "is_public", "is_package", "remark"),
+    "declaration": ("name", "return_type", "is_public", "remark"),
     "parameters": ("name", "type", "is_by_ref", "is_nullable", "is_array", "remark"),
     "variables": ("name", "type", "is_static", "is_array", "remark"),
     "statements": ("text",),
