@@ -5,7 +5,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def new_id(prefix: str) -> str:
@@ -227,6 +227,33 @@ class Assembly:
 
 
 @dataclass(slots=True)
+class CodeFile:
+    """A project source file and the assemblies declared in it."""
+
+    id: str = field(default_factory=lambda: new_id("file"))
+    name: str = "代码文件1"
+    relative_path: str = "代码文件1.e"
+    assembly_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "relative_path": self.relative_path,
+            "assembly_ids": list(self.assembly_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CodeFile":
+        return cls(
+            id=str(data.get("id") or new_id("file")),
+            name=str(data.get("name", "代码文件1")),
+            relative_path=str(data.get("relative_path", data.get("path", "代码文件1.e"))),
+            assembly_ids=[str(item) for item in data.get("assembly_ids", data.get("assemblies", []))],
+        )
+
+
+@dataclass(slots=True)
 class Program:
     schema_version: int = SCHEMA_VERSION
     id: str = field(default_factory=lambda: new_id("program"))
@@ -234,6 +261,7 @@ class Program:
     description: str = ""
     assemblies: list[Assembly] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    code_files: list[CodeFile] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -243,6 +271,7 @@ class Program:
             "description": self.description,
             "assemblies": [item.to_dict() for item in self.assemblies],
             "metadata": self.metadata,
+            "code_files": [item.to_dict() for item in self.code_files],
         }
 
     @classmethod
@@ -257,6 +286,7 @@ class Program:
             description=str(data.get("description", "")),
             assemblies=[Assembly.from_dict(item) for item in data.get("assemblies", [])],
             metadata=dict(data.get("metadata", {})),
+            code_files=[CodeFile.from_dict(item) for item in data.get("code_files", data.get("files", []))],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:
@@ -269,6 +299,57 @@ class Program:
     def all_subroutines(self) -> Iterable[Subroutine]:
         for assembly in self.assemblies:
             yield from assembly.subroutines
+
+    def find_code_file(self, code_file_id: str) -> CodeFile | None:
+        return next((item for item in self.code_files if item.id == code_file_id), None)
+
+    def code_file_for_assembly(self, assembly_id: str) -> CodeFile | None:
+        return next((item for item in self.code_files if assembly_id in item.assembly_ids), None)
+
+    def code_file_for_subroutine(self, subroutine_id: str) -> CodeFile | None:
+        found = self.find_subroutine(subroutine_id)
+        return self.code_file_for_assembly(found[0].id) if found else None
+
+    def ensure_code_files(self) -> list[CodeFile]:
+        """Create and normalize one stable source file entry for every assembly."""
+        if not self.code_files and self.assemblies:
+            self.code_files = [
+                CodeFile(
+                    name=assembly.name,
+                    relative_path=f"{assembly.name}.e",
+                    assembly_ids=[assembly.id],
+                )
+                for assembly in self.assemblies
+            ]
+        return self.normalize_code_files()
+
+    def normalize_code_files(self) -> list[CodeFile]:
+        """Keep file references valid and assign unowned assemblies to new files."""
+        assembly_ids = {assembly.id for assembly in self.assemblies}
+        normalized: list[CodeFile] = []
+        owned: set[str] = set()
+        for code_file in self.code_files:
+            references = []
+            for assembly_id in code_file.assembly_ids:
+                if assembly_id in assembly_ids and assembly_id not in owned:
+                    references.append(assembly_id)
+                    owned.add(assembly_id)
+            if references:
+                code_file.assembly_ids = references
+                if not code_file.name.strip():
+                    code_file.name = "代码文件"
+                if not code_file.relative_path.strip():
+                    code_file.relative_path = f"{code_file.name}.e"
+                normalized.append(code_file)
+        for assembly in self.assemblies:
+            if assembly.id not in owned:
+                normalized.append(CodeFile(
+                    name=assembly.name,
+                    relative_path=f"{assembly.name}.e",
+                    assembly_ids=[assembly.id],
+                ))
+        self.code_files = normalized
+        return self.code_files
 
     @classmethod
     def create_default(cls) -> "Program":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from dataclasses import dataclass
 
 from model.ast import Program
@@ -32,11 +33,37 @@ class ModelValidator:
 
         check_id(program.id, "项目")
         self._check_name(program.name, "项目", program.id, issues)
+        file_names: set[str] = set()
+        file_paths: set[str] = set()
+        file_ids: set[str] = set()
+        for code_file in program.code_files:
+            check_id(code_file.id, "代码文件")
+            file_ids.add(code_file.id)
+            self._check_name(code_file.name, "代码文件", code_file.id, issues)
+            self._check_unique(file_names, code_file.name, "代码文件", code_file.id, issues)
+            if not code_file.relative_path.strip():
+                issues.append(ValidationIssue("error", "empty_path", "代码文件路径不能为空", code_file.id))
+            elif Path(code_file.relative_path).is_absolute() or ".." in Path(code_file.relative_path).parts:
+                issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
+            self._check_unique(file_paths, code_file.relative_path, "代码文件路径", code_file.id, issues)
+            if not code_file.assembly_ids:
+                issues.append(ValidationIssue("error", "empty_file", f"代码文件没有关联程序集：{code_file.name}", code_file.id))
         assembly_names: set[str] = set()
+        referenced_assemblies: set[str] = set()
+        for code_file in program.code_files:
+            for assembly_id in code_file.assembly_ids:
+                if assembly_id not in {assembly.id for assembly in program.assemblies}:
+                    issues.append(ValidationIssue("error", "missing_assembly", f"代码文件引用了不存在的程序集：{assembly_id}", code_file.id))
+                elif assembly_id in referenced_assemblies:
+                    issues.append(ValidationIssue("error", "duplicate_assembly_reference", f"程序集被多个代码文件引用：{assembly_id}", code_file.id))
+                else:
+                    referenced_assemblies.add(assembly_id)
         for assembly in program.assemblies:
             check_id(assembly.id, "程序集")
             self._check_name(assembly.name, "程序集", assembly.id, issues)
             self._check_unique(assembly_names, assembly.name, "程序集", assembly.id, issues)
+            if program.code_files and assembly.id not in referenced_assemblies:
+                issues.append(ValidationIssue("error", "unassigned_assembly", f"程序集未归属代码文件：{assembly.name}", assembly.id))
             self._validate_variables(assembly.global_variables, "全局变量", ids, issues)
             type_names: set[str] = set()
             for type_definition in assembly.type_definitions:

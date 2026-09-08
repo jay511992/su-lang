@@ -5,7 +5,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable
 
-from model.ast import Assembly, Parameter, Program, Statement, Subroutine, Variable
+from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Statement, Subroutine, Variable
+from model.data_types import resolve_type, type_label
 from model.validator import ModelValidator, ValidationIssue
 from state.history import History
 from storage.project_store import ProjectStore
@@ -17,6 +18,7 @@ class ProjectDocument:
 
     def __init__(self, program: Program | None = None):
         self.program = program or Program.create_default()
+        self.program.ensure_code_files()
         self.path: Path | None = None
         self.history = History(limit=50)
         self.store = ProjectStore()
@@ -32,6 +34,7 @@ class ProjectDocument:
     def load(cls, path: str | Path) -> "ProjectDocument":
         document = cls()
         document.program = document.store.load_json(path)
+        document.program.ensure_code_files()
         document.path = Path(path).with_suffix(".eproj")
         document.history.clear()
         document.dirty = False
@@ -44,6 +47,7 @@ class ProjectDocument:
         before = self.snapshot()
         try:
             operation(self.program)
+            self.program.ensure_code_files()
         except Exception:
             self.program = before
             raise
@@ -51,6 +55,7 @@ class ProjectDocument:
         if after.to_dict() == before.to_dict():
             return False
         self.program = after
+        self.program.ensure_code_files()
         self.history.record(before, after, description)
         self.dirty = True
         return True
@@ -58,6 +63,7 @@ class ProjectDocument:
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
         def validated(program: Program) -> None:
             operation(program)
+            program.ensure_code_files()
             errors = [issue.message for issue in self.validator.validate(program) if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
@@ -70,6 +76,7 @@ class ProjectDocument:
         if after.to_dict() == before.to_dict():
             return False
         self.program = after
+        self.program.ensure_code_files()
         self.history.record(before, after, description)
         self.dirty = True
         return True
@@ -79,6 +86,7 @@ class ProjectDocument:
         if restored is None:
             return False
         self.program = restored
+        self.program.ensure_code_files()
         self.dirty = True
         return True
 
@@ -87,6 +95,7 @@ class ProjectDocument:
         if restored is None:
             return False
         self.program = restored
+        self.program.ensure_code_files()
         self.dirty = True
         return True
 
@@ -106,29 +115,43 @@ class ProjectDocument:
         return self.serializer.serialize_subroutine(subroutine, assembly.name)
 
     def write_subroutine_source(self, subroutine_id: str, source: str) -> None:
-        target = self.get_subroutine(subroutine_id)
-        assembly, _ = self.program.find_subroutine(subroutine_id)
-        parsed_subroutine = self.serializer.deserialize_subroutine(source, assembly.name)
-        self._preserve_subroutine_ids(target, parsed_subroutine)
+        self.write_subroutine_sources({subroutine_id: source})
+
+    def write_subroutine_sources(self, sources: dict[str, str]) -> bool:
+        """Validate all source drafts before recording one atomic document change."""
+        replacements: dict[str, Subroutine] = {}
+        for subroutine_id, source in sources.items():
+            target = self.get_subroutine(subroutine_id)
+            if source == self.read_subroutine_source(subroutine_id):
+                continue
+            assembly, _ = self.program.find_subroutine(subroutine_id)
+            parsed = self.serializer.deserialize_subroutine(source, assembly.name)
+            self._preserve_subroutine_ids(target, parsed)
+            old_nodes = {node.id: node for node in [target, *target.parameters, *target.variables]}
+            for node in [parsed, *parsed.parameters, *parsed.variables]:
+                field = "return_type" if isinstance(node, Subroutine) else "type"
+                previous = old_nodes.get(node.id)
+                current_type = getattr(previous, field) if previous is not None else DataType("")
+                declared = getattr(node, field)
+                setattr(node, field, resolve_type(self.program, type_label(declared), current_type, field == "return_type"))
+            replacements[subroutine_id] = parsed
+        if not replacements:
+            return False
 
         def operation(program: Program) -> None:
-            current = program.find_subroutine(subroutine_id)
-            if current is None:
-                raise KeyError(f"找不到子程序：{subroutine_id}")
-            _, destination = current
-            destination.name = parsed_subroutine.name
-            destination.return_type = parsed_subroutine.return_type
-            destination.is_public = parsed_subroutine.is_public
-            destination.is_package = parsed_subroutine.is_package
-            destination.remark = parsed_subroutine.remark
-            destination.parameters = deepcopy(parsed_subroutine.parameters)
-            destination.variables = deepcopy(parsed_subroutine.variables)
-            destination.statements = deepcopy(parsed_subroutine.statements)
+            for subroutine_id, parsed in replacements.items():
+                current = program.find_subroutine(subroutine_id)
+                if current is None:
+                    raise KeyError(f"找不到子程序：{subroutine_id}")
+                assembly, destination = current
+                position = assembly.subroutines.index(destination)
+                assembly.subroutines[position] = deepcopy(parsed)
 
-        self.commit_validated(f"写入子程序源码：{target.name}", operation)
+        return self.commit_validated("写入子程序源码", operation)
 
     def save(self, path: str | Path | None = None, write_source_sidecar: bool = True) -> Path:
         target = Path(path or self.path or f"{self.program.name}.eproj").with_suffix(".eproj")
+        self.program.ensure_code_files()
         errors = [issue for issue in self.validate() if issue.level == "error"]
         if errors:
             details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
@@ -136,9 +159,8 @@ class ProjectDocument:
         self.store.save_json(self.program, target)
         if write_source_sidecar:
             source_path = target.with_suffix(".e")
-            temporary = source_path.with_suffix(source_path.suffix + ".tmp")
-            temporary.write_text(self.read_source(), encoding="utf-8")
-            temporary.replace(source_path)
+            self._atomic_write(source_path, self.read_source())
+        self._save_code_file_sidecars(target)
         self.store.rebuild_index(self.program, target)
         self.path = target
         self.dirty = False
@@ -146,10 +168,89 @@ class ProjectDocument:
 
     def save_source(self, path: str | Path) -> Path:
         target = Path(path).with_suffix(".e")
-        temporary = target.with_suffix(target.suffix + ".tmp")
-        temporary.write_text(self.read_source(), encoding="utf-8")
-        temporary.replace(target)
+        self._atomic_write(target, self.read_source())
         return target
+
+    def read_code_file_source(self, code_file_id: str) -> str:
+        code_file = self.get_code_file(code_file_id)
+        return self.serializer.serialize_code_file(self.program, code_file.id)
+
+    def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
+        target = Path(path).with_suffix(".e")
+        self._atomic_write(target, self.read_code_file_source(code_file_id))
+        return target
+
+    def get_code_file(self, code_file_id: str) -> CodeFile:
+        code_file = self.program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        return code_file
+
+    def code_file_for_node(self, node_id: str) -> CodeFile | None:
+        code_file = self.program.find_code_file(node_id)
+        if code_file is not None:
+            return code_file
+        return self.program.code_file_for_subroutine(node_id) or next(
+            (item for item in self.program.code_files if node_id in item.assembly_ids),
+            None,
+        )
+
+    def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
+        file_number = 1
+        names = {item.name for item in self.program.code_files}
+        paths = {item.relative_path for item in self.program.code_files}
+        while not name or name in names:
+            candidate = f"代码文件{file_number}"
+            if name is None or name in names:
+                name = candidate
+            file_number += 1
+        if not relative_path:
+            relative_path = f"{name}.e"
+        base_path = Path(relative_path).with_suffix(".e").name
+        stem = Path(base_path).stem
+        suffix = 1
+        candidate = base_path
+        while candidate in paths:
+            suffix += 1
+            candidate = f"{stem}{suffix}.e"
+        relative_path = candidate
+        assembly = Assembly(name=self._next_assembly_name())
+        code_file = CodeFile(name=name, relative_path=relative_path, assembly_ids=[assembly.id])
+
+        def operation(program: Program) -> None:
+            program.assemblies.append(assembly)
+            program.code_files.append(code_file)
+
+        self.commit_validated("新建代码文件", operation)
+        return code_file.id
+
+    def _next_assembly_name(self) -> str:
+        names = {assembly.name for assembly in self.program.assemblies}
+        number = 1
+        while f"程序集{number}" in names:
+            number += 1
+        return f"程序集{number}"
+
+    def _save_code_file_sidecars(self, project_path: Path) -> None:
+        root = project_path.parent.resolve()
+        aggregate = project_path.with_suffix(".e").resolve()
+        for code_file in self.program.code_files:
+            relative = Path(code_file.relative_path)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
+            target = (root / relative.with_suffix(".e")).resolve()
+            if target == aggregate:
+                continue
+            if root not in target.parents:
+                raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+            self._atomic_write(target, self.read_code_file_source(code_file.id))
+
+    @staticmethod
+    def _atomic_write(target: Path, content: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(target)
 
     def validate(self) -> list[ValidationIssue]:
         return self.validator.validate(self.program)
@@ -174,9 +275,14 @@ class ProjectDocument:
 
     @staticmethod
     def _preserve_program_ids(old: Program, new: Program) -> None:
+        old.ensure_code_files()
+        new.ensure_code_files()
         new.id = old.id
-        for old_assembly, new_assembly in ProjectDocument._match_nodes(old.assemblies, new.assemblies, lambda item: item.name):
+        assembly_pairs = list(ProjectDocument._match_nodes(old.assemblies, new.assemblies, lambda item: item.name))
+        assembly_id_map: dict[str, str] = {}
+        for old_assembly, new_assembly in assembly_pairs:
             new_assembly.id = old_assembly.id
+            assembly_id_map[old_assembly.id] = new_assembly.id
             for old_variable, new_variable in ProjectDocument._match_nodes(old_assembly.global_variables, new_assembly.global_variables, lambda item: item.name):
                 new_variable.id = old_variable.id
             for old_type, new_type in ProjectDocument._match_nodes(old_assembly.type_definitions, new_assembly.type_definitions, lambda item: item.name):
@@ -185,6 +291,30 @@ class ProjectDocument:
                     new_member.id = old_member.id
             for old_subroutine, new_subroutine in ProjectDocument._match_nodes(old_assembly.subroutines, new_assembly.subroutines, lambda item: item.name):
                 ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
+
+        unmatched_files = list(new.code_files)
+        new_assembly_ids = {assembly.id for assembly in new.assemblies}
+        for file_index, old_file in enumerate(old.code_files):
+            expected_assemblies = {
+                assembly_id_map[assembly_id]
+                for assembly_id in old_file.assembly_ids
+                if assembly_id in assembly_id_map
+            }
+            new_file = next(
+                (candidate for candidate in unmatched_files if expected_assemblies.intersection(candidate.assembly_ids)),
+                None,
+            )
+            if new_file is None and file_index < len(unmatched_files):
+                new_file = unmatched_files[file_index]
+            if new_file is None:
+                continue
+            unmatched_files.remove(new_file)
+            new_file.id = old_file.id
+            new_file.name = old_file.name
+            new_file.relative_path = old_file.relative_path
+            if expected_assemblies:
+                new_file.assembly_ids = [assembly_id for assembly_id in expected_assemblies if assembly_id in new_assembly_ids]
+        new.normalize_code_files()
 
     @staticmethod
     def _preserve_subroutine_ids(old: Subroutine, new: Subroutine) -> None:

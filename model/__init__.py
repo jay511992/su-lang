@@ -2,6 +2,7 @@
 
 from .ast import (
     Assembly,
+    CodeFile,
     DataType,
     Parameter,
     Program,
@@ -15,6 +16,7 @@ from .validator import ModelValidator, ValidationIssue
 
 __all__ = [
     "Assembly",
+    "CodeFile",
     "DataType",
     "ModelValidator",
     "Parameter",

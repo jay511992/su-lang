@@ -12,7 +12,7 @@ class ProjectStore:
     """Persist a Program without coupling storage to the Qt UI."""
 
     FORMAT = "eide-project"
-    VERSION = 1
+    VERSION = 2
 
     def save_json(self, program: Program, path: str | Path) -> Path:
         target = Path(path).with_suffix(".eproj")
@@ -34,6 +34,7 @@ class ProjectStore:
         return Program.from_dict(payload.get("program", payload))
 
     def save_sqlite(self, program: Program, path: str | Path) -> Path:
+        program.ensure_code_files()
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(target) as connection:
@@ -41,6 +42,8 @@ class ProjectStore:
                 """
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS code_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, relative_path TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS code_file_assemblies (code_file_id TEXT NOT NULL REFERENCES code_files(id) ON DELETE CASCADE, assembly_id TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE, PRIMARY KEY(code_file_id, assembly_id));
                 CREATE TABLE IF NOT EXISTS assemblies (id TEXT PRIMARY KEY, name TEXT NOT NULL, remark TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS type_definitions (id TEXT PRIMARY KEY, assembly_id TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE, name TEXT NOT NULL, kind TEXT NOT NULL, remark TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS global_variables (id TEXT PRIMARY KEY, assembly_id TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE, name TEXT NOT NULL, data_type TEXT NOT NULL, is_static INTEGER NOT NULL, is_array INTEGER NOT NULL, remark TEXT NOT NULL);
@@ -53,9 +56,10 @@ class ProjectStore:
                 CREATE INDEX IF NOT EXISTS idx_variables_name ON variables(name);
                 """
             )
-            for table in ("statements", "variables", "parameters", "subroutines", "global_variables", "type_definitions", "assemblies", "project_meta"):
+            for table in ("code_file_assemblies", "statements", "variables", "parameters", "subroutines", "global_variables", "type_definitions", "assemblies", "code_files", "project_meta"):
                 connection.execute(f"DELETE FROM {table}")
             connection.executemany("INSERT INTO project_meta(key, value) VALUES(?, ?)", [("format", self.FORMAT), ("version", str(self.VERSION)), ("program_id", program.id), ("program_name", program.name)])
+            connection.executemany("INSERT INTO code_files(id, name, relative_path) VALUES(?, ?, ?)", [(item.id, item.name, item.relative_path) for item in program.code_files])
             for assembly in program.assemblies:
                 connection.execute("INSERT INTO assemblies(id, name, remark) VALUES(?, ?, ?)", (assembly.id, assembly.name, assembly.remark))
                 connection.executemany("INSERT INTO global_variables(id, assembly_id, name, data_type, is_static, is_array, remark) VALUES(?, ?, ?, ?, ?, ?, ?)", [(v.id, assembly.id, v.name, v.type.name, int(v.is_static), int(v.is_array), v.remark) for v in assembly.global_variables])
@@ -65,6 +69,7 @@ class ProjectStore:
                     connection.executemany("INSERT INTO parameters(id, subroutine_id, name, data_type, is_by_ref, is_nullable, is_array, remark) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", [(p.id, subroutine.id, p.name, p.type.name, int(p.is_by_ref), int(p.is_nullable), int(p.is_array), p.remark) for p in subroutine.parameters])
                     connection.executemany("INSERT INTO variables(id, subroutine_id, name, data_type, is_static, is_array, remark) VALUES(?, ?, ?, ?, ?, ?, ?)", [(v.id, subroutine.id, v.name, v.type.name, int(v.is_static), int(v.is_array), v.remark) for v in subroutine.variables])
                     connection.executemany("INSERT INTO statements(id, subroutine_id, ordinal, kind, text) VALUES(?, ?, ?, ?, ?)", [(s.id, subroutine.id, ordinal, s.kind, s.text) for ordinal, s in enumerate(subroutine.statements)])
+            connection.executemany("INSERT INTO code_file_assemblies(code_file_id, assembly_id) VALUES(?, ?)", [(item.id, assembly_id) for item in program.code_files for assembly_id in item.assembly_ids])
         connection.close()
         return target
 

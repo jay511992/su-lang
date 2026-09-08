@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.data_types import type_label
 
 
 class SourceSerializer:
@@ -13,18 +14,34 @@ class SourceSerializer:
         if program.description:
             lines.append(f".说明 {program.description}")
         for assembly in program.assemblies:
-            lines.append("")
-            lines.append(f".程序集 {assembly.name}" + self._remark(assembly.remark))
-            for variable in assembly.global_variables:
-                lines.append(self._global_variable_line(variable))
-            for type_definition in assembly.type_definitions:
-                lines.append(f".数据类型 {type_definition.name}, {type_definition.kind}" + self._remark(type_definition.remark))
-                for member in type_definition.members:
-                    lines.append(f".成员 {member.name}, {self._variable_flags(member.type.name, member.is_static, member.is_array)}" + self._remark(member.remark))
-            for subroutine in assembly.subroutines:
-                lines.append("")
-                lines.extend(self.serialize_subroutine_lines(subroutine))
+            lines.extend(self._serialize_assembly_lines(assembly))
         return "\n".join(lines) + "\n"
+
+    def serialize_code_file(self, program: Program, code_file_id: str) -> str:
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        assembly_ids = set(code_file.assembly_ids)
+        assemblies = [assembly for assembly in program.assemblies if assembly.id in assembly_ids]
+        if not assemblies:
+            raise ValueError(f"代码文件没有可序列化的程序集：{code_file.name}")
+        lines = [self.VERSION_LINE, f".项目 {program.name}"]
+        for assembly in assemblies:
+            lines.extend(self._serialize_assembly_lines(assembly))
+        return "\n".join(lines) + "\n"
+
+    def _serialize_assembly_lines(self, assembly: Assembly) -> list[str]:
+        lines = ["", f".程序集 {assembly.name}" + self._remark(assembly.remark)]
+        for variable in assembly.global_variables:
+            lines.append(self._global_variable_line(variable))
+        for type_definition in assembly.type_definitions:
+            lines.append(f".数据类型 {type_definition.name}, {type_definition.kind}" + self._remark(type_definition.remark))
+            for member in type_definition.members:
+                lines.append(f".成员 {member.name}, {self._variable_flags(type_label(member.type), member.is_static, member.is_array)}" + self._remark(member.remark))
+        for subroutine in assembly.subroutines:
+            lines.append("")
+            lines.extend(self.serialize_subroutine_lines(subroutine))
+        return lines
 
     def serialize_subroutine(self, subroutine: Subroutine, assembly_name: str | None = None) -> str:
         lines = []
@@ -35,14 +52,14 @@ class SourceSerializer:
         return "\n".join(lines) + "\n"
 
     def serialize_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
-        signature = [subroutine.name, subroutine.return_type.name]
+        signature = [subroutine.name, type_label(subroutine.return_type)]
         if subroutine.is_public:
             signature.append("公开")
         if subroutine.is_package:
             signature.append("易包")
         lines = [f".子程序 {', '.join(signature)}" + self._remark(subroutine.remark)]
         for parameter in subroutine.parameters:
-            flags = [parameter.type.name]
+            flags = [type_label(parameter.type)]
             if parameter.is_by_ref:
                 flags.append("参考")
             if parameter.is_nullable:
@@ -51,7 +68,7 @@ class SourceSerializer:
                 flags.append("数组")
             lines.append(f".参数 {parameter.name}, {', '.join(flags)}" + self._remark(parameter.remark))
         for variable in subroutine.variables:
-            lines.append(f".局部变量 {variable.name}, {self._variable_flags(variable.type.name, variable.is_static, variable.is_array)}" + self._remark(variable.remark))
+            lines.append(f".局部变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark))
         lines.extend(self._statement_line(statement) for statement in subroutine.statements)
         return lines
 
@@ -121,6 +138,7 @@ class SourceSerializer:
 
         if not program.assemblies:
             program.assemblies.append(Assembly())
+        program.ensure_code_files()
         return program
 
     def deserialize_subroutine(self, source: str, assembly_name: str | None = None) -> Subroutine:
@@ -212,6 +230,12 @@ class SourceSerializer:
             flags.append("数组")
         return ", ".join(flags)
 
+    def classify_statement(self, text: str) -> str:
+        return self._statement_kind(text)
+
+    def statement_source(self, statement: Statement) -> str:
+        return self._statement_line(statement)
+
     def _statement_kind(self, text: str) -> str:
         if text.startswith(".如果"):
             return "if"
@@ -230,7 +254,7 @@ class SourceSerializer:
         return statement.text
 
     def _global_variable_line(self, variable: Variable) -> str:
-        return f".全局变量 {variable.name}, {self._variable_flags(variable.type.name, variable.is_static, variable.is_array)}" + self._remark(variable.remark)
+        return f".全局变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark)
 
     def _parts(self, value: str) -> list[str]:
         return [item.strip() for item in value.split(",") if item.strip()]

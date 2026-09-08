@@ -66,8 +66,11 @@ class StructureTableModel(QAbstractTableModel):
         return [routine] if self.section in {"assembly", "declaration"} else getattr(routine, self.section)
 
     def refresh(self) -> None:
+        rows = self._read_rows()
+        if rows == self._rows:
+            return
         self.beginResetModel()
-        self._rows = self._read_rows()
+        self._rows = rows
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()) -> int:
@@ -200,6 +203,8 @@ class StructureTableModel(QAbstractTableModel):
 
     def paste_cells(self, row: int, column: int, matrix: list[list[str]]) -> bool:
         fields = SECTION_FIELDS[self.section]
+        if not matrix or not 0 <= column < len(self.columns):
+            return self.fail(ValueError("粘贴位置或内容无效"))
         if self.columns[column].field not in fields:
             return self.fail(ValueError("保留列不能粘贴"))
         if self.section == "assembly" and len(matrix[0]) > 1:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRegularExpression, QRect, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtCore import QRegularExpression, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
 
@@ -14,6 +14,7 @@ KEYWORDS = [
     "返回",
     "调用",
     "调试输出",
+    "信息框",
     "程序集",
     "子程序",
     "参数",
@@ -84,8 +85,13 @@ class LineNumberArea(QWidget):
 
 
 class CodeEditor(QPlainTextEdit):
+    history_requested = Signal(bool)
+
     def __init__(self):
         super().__init__()
+        self.delegate_history = False
+        self._first_line_number = 1
+        self._minimum_line_number_width = 36
         self.line_number_area = LineNumberArea(self)
         self.setObjectName("CodeEditor")
         self.setFont(QFont("Consolas", 10))
@@ -99,12 +105,29 @@ class CodeEditor(QPlainTextEdit):
         self.update_line_number_width(0)
         self.highlight_current_line()
 
+    def display_line_number(self, block_number: int) -> int:
+        return self._first_line_number + block_number
+
+    def set_line_number_origin(self, first_line_number: int, minimum_width: int = 36) -> None:
+        if first_line_number < 1:
+            raise ValueError("起始行号必须大于零")
+        if (first_line_number, minimum_width) == (self._first_line_number, self._minimum_line_number_width):
+            return
+        self._first_line_number = first_line_number
+        self._minimum_line_number_width = minimum_width
+        self.update_line_number_width(0)
+        self.line_number_area.update()
+
     def line_number_width(self):
-        digits = len(str(max(1, self.blockCount())))
-        return max(36, 16 + self.fontMetrics().horizontalAdvance("9") * digits)
+        last_line = str(self.display_line_number(self.blockCount() - 1))
+        return max(self._minimum_line_number_width, 16 + self.fontMetrics().horizontalAdvance(last_line))
 
     def update_line_number_width(self, _new_block_count):
         self.setViewportMargins(self.line_number_width(), 0, 0, 0)
+        content_rect = self.contentsRect()
+        self.line_number_area.setGeometry(
+            QRect(content_rect.left(), content_rect.top(), self.line_number_width(), content_rect.height())
+        )
 
     def update_line_number_area(self, rect, dy):
         if dy:
@@ -137,7 +160,7 @@ class CodeEditor(QPlainTextEdit):
                     self.line_number_area.width() - 6,
                     self.fontMetrics().height(),
                     Qt.AlignmentFlag.AlignRight,
-                    str(block_number + 1),
+                    str(self.display_line_number(block_number)),
                 )
             block = block.next()
             top = bottom
@@ -153,6 +176,12 @@ class CodeEditor(QPlainTextEdit):
         self.setExtraSelections([selection])
 
     def keyPressEvent(self, event):
+        if self.delegate_history and event.matches(QKeySequence.StandardKey.Undo):
+            self.history_requested.emit(False)
+            return
+        if self.delegate_history and event.matches(QKeySequence.StandardKey.Redo):
+            self.history_requested.emit(True)
+            return
         if event.key() == Qt.Key.Key_Tab:
             self.insertPlainText("    ")
             return

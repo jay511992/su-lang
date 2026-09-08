@@ -36,8 +36,9 @@ class StructureEditor:
     def _scope(self, program: Program):
         raise NotImplementedError
 
-    def _rows(self, routine: Subroutine, section: str) -> list:
-        if section not in SECTION_FIELDS:
+    def _rows(self, routine: Subroutine | Assembly, section: str) -> list:
+        allowed = {"assembly", "global_variables"} if isinstance(routine, Assembly) else {"declaration", "parameters", "variables", "statements"}
+        if section not in allowed:
             raise ValueError(f"不支持的表格区域：{section}")
         return [routine] if section in {"assembly", "declaration"} else getattr(routine, section)
 
@@ -63,7 +64,7 @@ class StructureEditor:
             if directive and directive[0] in DECLARATION_DIRECTIVES:
                 raise ValueError("声明不能作为代码行，请在声明、参数或变量表中编辑")
             if value != node.text:
-                node.kind = self.document.serializer._statement_kind(value.strip())
+                node.kind = self.document.serializer.classify_statement(value.strip())
                 node.source_position = None
         if section == "assembly" and field == "name" and node.name != value:
             prefix = node.name + "."
@@ -180,12 +181,17 @@ class SubroutineEditor(StructureEditor):
             raise KeyError(f"找不到子程序：{self.node_id}")
         return found[1]
 
+    def read_body(self) -> str:
+        return "\n".join(self.document.serializer.statement_source(node) for node in self.snapshot().statements)
+
     def replace_body(self, text: str) -> bool:
         if not isinstance(text, str):
             raise ValueError("代码正文必须是字符串")
 
         def operation(program: Program) -> None:
             routine = self._scope(program)
+            if text == self.read_body():
+                return
             lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
             statements = []
             for line in lines:

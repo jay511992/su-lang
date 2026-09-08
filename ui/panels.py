@@ -122,23 +122,29 @@ class ProjectPanel(QWidget):
             self.tree.clear()
             root = self._item(program.name, "program", program.id)
             self.tree.addTopLevelItem(root)
-            for assembly in program.assemblies:
-                assembly_item = self._item(assembly.name, "assembly", assembly.id, root)
-                globals_item = self._item("全局变量", "globals", assembly.id, assembly_item)
-                for variable in assembly.global_variables:
-                    self._item(variable.name, "global_variable", variable.id, globals_item)
-                types_item = self._item("数据类型", "types", assembly.id, assembly_item)
-                for definition in assembly.type_definitions:
-                    type_item = self._item(definition.name, "type_definition", definition.id, types_item)
-                    for member in definition.members:
-                        self._item(member.name, "type_member", member.id, type_item)
-                routines_item = self._item("子程序", "subroutines", assembly.id, assembly_item)
-                for subroutine in assembly.subroutines:
-                    routine_item = self._item(subroutine.name, "subroutine", subroutine.id, routines_item)
-                    for parameter in subroutine.parameters:
-                        self._item(parameter.name, "parameter", parameter.id, routine_item)
-                    for variable in subroutine.variables:
-                        self._item(variable.name, "variable", variable.id, routine_item)
+            program.ensure_code_files()
+            for code_file in program.code_files:
+                file_item = self._item(f"{code_file.name}  [{code_file.relative_path}]", "code_file", code_file.id, root)
+                for assembly_id in code_file.assembly_ids:
+                    assembly = next((node for node in program.assemblies if node.id == assembly_id), None)
+                    if assembly is None:
+                        continue
+                    assembly_item = self._item(assembly.name, "assembly", assembly.id, file_item)
+                    globals_item = self._item("全局变量", "globals", assembly.id, assembly_item)
+                    for variable in assembly.global_variables:
+                        self._item(variable.name, "global_variable", variable.id, globals_item)
+                    types_item = self._item("数据类型", "types", assembly.id, assembly_item)
+                    for definition in assembly.type_definitions:
+                        type_item = self._item(definition.name, "type_definition", definition.id, types_item)
+                        for member in definition.members:
+                            self._item(member.name, "type_member", member.id, type_item)
+                    routines_item = self._item("子程序", "subroutines", assembly.id, assembly_item)
+                    for subroutine in assembly.subroutines:
+                        routine_item = self._item(subroutine.name, "subroutine", subroutine.id, routines_item)
+                        for parameter in subroutine.parameters:
+                            self._item(parameter.name, "parameter", parameter.id, routine_item)
+                        for variable in subroutine.variables:
+                            self._item(variable.name, "variable", variable.id, routine_item)
             for item in walk_tree(self.tree):
                 data = item.data(0, NODE_ROLE)
                 item.setExpanded(expanded.get(tuple(data), data[0] != "subroutine"))
@@ -151,7 +157,7 @@ class ProjectPanel(QWidget):
         item.setData(0, NODE_ROLE, (kind, node_id))
         item.setToolTip(0, name)
         icon = QStyle.StandardPixmap.SP_DirIcon if kind in {
-            "program", "assembly", "globals", "types", "subroutines"
+            "program", "code_file", "assembly", "globals", "types", "subroutines"
         } else QStyle.StandardPixmap.SP_FileIcon
         item.setIcon(0, self.style().standardIcon(icon))
         if parent is not None:
@@ -196,7 +202,7 @@ class PropertyPanel(QWidget):
         self.notice = QLabel()
         self.notice.setObjectName("PendingNotice")
         self.notice.setWordWrap(True)
-        hint = QLabel("只读预览 · 在代码页编辑声明，保存时同步文档。")
+        hint = QLabel("只读预览 · 声明请在代码区表格中编辑；保存项目后写入文件。")
         hint.setObjectName("PanelHint")
         hint.setWordWrap(True)
         layout = QVBoxLayout(self)
@@ -221,9 +227,17 @@ class PropertyPanel(QWidget):
         self.selection = (kind, node_id)
         self.set_pending(False)
         if kind == "program":
-            self.display("项目", [("名称", program.name), ("程序集", len(program.assemblies)),
-                                  ("子程序", len(list(program.all_subroutines()))), ("版本", program.schema_version)])
+            self.display("项目", [("名称", program.name), ("代码文件", len(program.code_files)),
+                                  ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
+                                  ("版本", program.schema_version)])
             return
+        if kind == "code_file":
+            code_file = program.find_code_file(node_id)
+            if code_file is not None:
+                assemblies = [assembly.name for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
+                self.display("代码文件", [("名称", code_file.name), ("相对路径", code_file.relative_path),
+                                           ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies))])
+                return
         for assembly in program.assemblies:
             if node_id == assembly.id:
                 self.display("程序集", [("名称", assembly.name), ("子程序", len(assembly.subroutines)),
@@ -265,7 +279,6 @@ class PropertyPanel(QWidget):
                         return
         self.selection = None
         self.display("未选择对象", [])
-
     def _show_variable(self, variable, kind: str, owner: str) -> None:
         self.display(kind, [("名称", variable.name), ("类型", variable.type.name),
                             ("静态", "是" if variable.is_static else "否"),

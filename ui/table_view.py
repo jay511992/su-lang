@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemDelegate, QAbstractItemView, QComboBox,
@@ -14,9 +14,19 @@ from ui.table_models import StructureTableModel
 
 
 class CellDelegate(QStyledItemDelegate):
+    draft_changed = Signal()
     def __init__(self, parent=None):
         super().__init__(parent)
         self.active_editor = None
+        self._submitting = False
+
+    @property
+    def pending(self) -> bool:
+        editor = self.active_editor
+        if editor is None:
+            return False
+        value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
+        return value != editor.property("original_value")
 
     def createEditor(self, parent, option, index):
         if index.model().columns[index.column()].kind == "type":
@@ -29,10 +39,16 @@ class CellDelegate(QStyledItemDelegate):
             editor.setFrame(False)
         self.active_editor = editor
         editor.setProperty("commit_ok", True)
+        editor.setProperty("original_value", str(index.data(Qt.ItemDataRole.EditRole) or ""))
+        if isinstance(editor, QComboBox):
+            editor.currentTextChanged.connect(self.draft_changed)
+        else:
+            editor.textChanged.connect(self.draft_changed)
         return editor
 
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
+        editor.setProperty("original_value", value)
         if isinstance(editor, QComboBox):
             editor.setCurrentText(value)
         else:
@@ -41,23 +57,35 @@ class CellDelegate(QStyledItemDelegate):
 
     def setModelData(self, editor, model, index):
         value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
-        editor.setProperty("commit_ok", model.setData(index, value))
+        accepted = model.setData(index, value)
+        editor.setProperty("commit_ok", accepted)
+        if accepted:
+            editor.setProperty("original_value", value)
 
     def destroyEditor(self, editor, index):
         if self.active_editor is editor:
             self.active_editor = None
         super().destroyEditor(editor, index)
+        self.draft_changed.emit()
 
     def submit(self) -> bool:
         editor = self.active_editor
-        if editor is None:
+        if editor is None or self._submitting:
             return True
-        self.commitData.emit(editor)
-        if not editor.property("commit_ok"):
-            editor.setFocus()
-            return False
-        self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
-        return True
+        self._submitting = True
+        try:
+            self.commitData.emit(editor)
+            if not editor.property("commit_ok"):
+                editor.setFocus()
+                return False
+            self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+            return True
+        finally:
+            self._submitting = False
+
+    def cancel(self) -> None:
+        if self.active_editor is not None:
+            self.closeEditor.emit(self.active_editor, QAbstractItemDelegate.EndEditHint.RevertModelCache)
 
     def eventFilter(self, watched, event):
         if watched is self.active_editor:
@@ -84,6 +112,7 @@ class CellDelegate(QStyledItemDelegate):
 class StructureTableView(QTableView):
     focused = Signal(object)
     position_changed = Signal()
+    draft_changed = Signal()
 
     def __init__(self, model: StructureTableModel, parent=None):
         super().__init__(parent)
@@ -92,6 +121,7 @@ class StructureTableView(QTableView):
         self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
         self.cell_delegate = CellDelegate(self)
         self.setItemDelegate(self.cell_delegate)
+        self.cell_delegate.draft_changed.connect(self.draft_changed)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed | QAbstractItemView.EditTrigger.AnyKeyPressed)
@@ -122,6 +152,20 @@ class StructureTableView(QTableView):
         self.horizontalHeader().setFixedHeight(24)
         self.setFixedHeight(24 + rows * self.verticalHeader().defaultSectionSize() + 2 * self.frameWidth())
         self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
+
+    def refresh_from_document(self) -> None:
+        if self.cell_delegate.active_editor is not None:
+            return
+        index = self.currentIndex()
+        node_id = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        column = index.column()
+        with QSignalBlocker(self.selectionModel()):
+            self.model().refresh()
+            if node_id is not None:
+                for row in range(self.model().rowCount()):
+                    if self.model().node_id(row) == node_id:
+                        self.setCurrentIndex(self.model().index(row, column))
+                        break
 
     def focusInEvent(self, event):
         super().focusInEvent(event)

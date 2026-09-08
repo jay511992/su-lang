@@ -11,8 +11,9 @@ from PySide6.QtWidgets import (
     QToolBar, QVBoxLayout, QWidget,
 )
 
-from model.ast import Assembly, DataType, Statement, Subroutine
+from model.ast import Assembly, CodeFile, DataType, Statement, Subroutine
 from state.document import ProjectDocument
+from state.structure_editor import AssemblyEditor
 from storage.source_serializer import SourceSerializer
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
@@ -38,9 +39,9 @@ class MainWindow(QMainWindow):
         self._create_toolbar()
         self._apply_style()
         self.reset_layout()
-        first = next(self.document.program.all_subroutines(), None)
-        if first:
-            self.open_code_page(first.id)
+        first_file = next(iter(self.document.program.code_files), None)
+        if first_file:
+            self.open_code_file(first_file.id)
         self._update_window_title()
         self.statusBar().showMessage("就绪", 3000)
 
@@ -152,7 +153,7 @@ class MainWindow(QMainWindow):
             self.property_panel.show_node(self.document.program, "program", self.document.program.id)
         page = self.current_page()
         if page and self.property_panel.selection == ("subroutine", page.subroutine_id):
-            self.property_panel.set_pending(page.editor.document().isModified())
+            self.property_panel.set_pending(page.has_pending)
 
     def _create_actions(self):
         self.new_action = QAction("新建项目", self, shortcut=QKeySequence.New, triggered=self.new_project)
@@ -171,6 +172,7 @@ class MainWindow(QMainWindow):
         self.stop_action = QAction("停止（未接入）", self, shortcut="Shift+F5")
         self.stop_action.setEnabled(False)
         self.new_page_action = QAction("新建子程序", self, shortcut="Ctrl+Shift+N", triggered=self.new_subroutine)
+        self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=self.new_code_file)
         self.close_page_action = QAction("关闭代码页", self, shortcut="Ctrl+W", triggered=self.close_current_page)
         self.next_page_action = QAction("下一个代码页", self, shortcut="Ctrl+Tab", triggered=lambda: self.cycle_page(1))
         self.previous_page_action = QAction("上一个代码页", self, shortcut="Ctrl+Shift+Tab", triggered=lambda: self.cycle_page(-1))
@@ -190,9 +192,10 @@ class MainWindow(QMainWindow):
             (self.redo_action, QStyle.StandardPixmap.SP_ArrowForward),
             (self.run_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.new_page_action, QStyle.StandardPixmap.SP_FileDialogNewFolder),
+            (self.new_file_action, QStyle.StandardPixmap.SP_FileIcon),
         ):
             action.setIcon(self.style().standardIcon(standard_icon))
-        for action in (self.new_action, self.open_action, self.save_action, self.new_page_action):
+        for action in (self.new_action, self.open_action, self.save_action, self.new_file_action, self.new_page_action):
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}")
 
     def close_current_page(self) -> None:
@@ -221,7 +224,9 @@ class MainWindow(QMainWindow):
             view_menu.addAction(action)
         view_menu.addSeparator()
         view_menu.addAction(self.reset_layout_action)
-        self.menuBar().addMenu("插入(&I)").addAction(self.new_page_action)
+        insert_menu = self.menuBar().addMenu("插入(&I)")
+        insert_menu.addAction(self.new_file_action)
+        insert_menu.addAction(self.new_page_action)
         run_menu = self.menuBar().addMenu("运行(&R)")
         run_menu.addAction(self.run_action)
         run_menu.addAction(self.stop_action)
@@ -239,7 +244,7 @@ class MainWindow(QMainWindow):
         for group in (
             (self.new_action, self.open_action, self.save_action),
             (self.undo_action, self.redo_action),
-            (self.new_page_action, self.run_action),
+            (self.new_file_action, self.new_page_action, self.run_action),
         ):
             if self.toolbar.actions():
                 self.toolbar.addSeparator()
@@ -248,7 +253,7 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.toolbar.addWidget(spacer)
-        mode_label = QLabel("源码编辑")
+        mode_label = QLabel("结构化代码编辑")
         mode_label.setObjectName("RuntimeLabel")
         self.toolbar.addWidget(mode_label)
         self.addToolBar(self.toolbar)
@@ -259,43 +264,84 @@ class MainWindow(QMainWindow):
             self._on_node_selected(*data)
 
     def _on_node_selected(self, kind: str, node_id: str) -> None:
-        if kind == "subroutine":
+        if kind == "code_file":
+            self.open_code_file(node_id)
+        elif kind in {"assembly", "subroutine"}:
             self.open_code_page(node_id)
+        elif kind in {"parameter", "variable"}:
+            for routine in self.document.program.all_subroutines():
+                if any(node.id == node_id for node in [*routine.parameters, *routine.variables]):
+                    self.open_code_page(routine.id)
+                    page = self.current_page()
+                    if page.mode == "table":
+                        section = "parameters" if kind == "parameter" else "variables"
+                        table = page.structured.blocks[routine.id].tables[section]
+                        for row in range(table.model().rowCount()):
+                            if table.model().node_id(row) == node_id:
+                                table.setCurrentIndex(table.model().index(row, 0))
+                                table.setFocus()
+                                page.structured.ensureWidgetVisible(table)
+                                break
+                    break
+        self._on_editor_selection(kind, node_id)
+
+    def _on_editor_selection(self, kind: str, node_id: str) -> None:
+        self.project_panel.select_node(kind, node_id)
         self.property_panel.show_node(self.document.program, kind, node_id)
         page = self.current_page()
-        if page and kind == "subroutine" and page.subroutine_id == node_id:
-            self.property_panel.set_pending(page.editor.document().isModified())
+        self.property_panel.set_pending(bool(page and page.has_pending))
+        self._update_cursor_status()
 
-    def open_code_page(self, subroutine_id: str):
-        for index in range(self.code_tabs.count()):
-            page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage) and page.subroutine_id == subroutine_id:
-                self.code_tabs.setCurrentIndex(index)
-                self.on_code_tab_changed(index)
-                page.editor.setFocus()
-                return
+    def _on_document_changed(self) -> None:
+        if self._syncing_page:
+            return
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+
+    def open_code_file(self, code_file_id: str):
         try:
-            page = CodePage(self.document, subroutine_id)
+            code_file = self.document.get_code_file(code_file_id)
+            page = next((self.code_tabs.widget(index) for index in range(self.code_tabs.count())
+                         if isinstance(self.code_tabs.widget(index), CodePage)
+                         and self.code_tabs.widget(index).code_file_id == code_file.id), None)
+            if page is None:
+                page = self._create_code_page(code_file.id)
+            index = self.code_tabs.indexOf(page)
+            self.code_tabs.setCurrentIndex(index)
+            self.on_code_tab_changed(index)
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "打开代码页失败", str(error))
+
+    def open_code_page(self, node_id: str):
+        code_file = self.document.code_file_for_node(node_id)
+        if code_file is not None:
+            self.open_code_file(code_file.id)
+            page = self.current_page()
+            if page and self.document.program.find_subroutine(node_id):
+                page.select_subroutine(node_id)
             return
+        self.open_code_file(node_id)
+
+    def _create_code_page(self, node_id: str) -> CodePage:
+        page = CodePage(self.document, node_id)
         page.navigate_requested.connect(self.open_code_page)
-        page.editor.document().modificationChanged.connect(
-            lambda changed, page_ref=page: self.on_page_modified(page_ref, changed)
-        )
-        page.editor.cursorPositionChanged.connect(self._update_cursor_status)
+        page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
+        page.draft_changed.connect(lambda page_ref=page: self.on_page_modified(page_ref, page_ref.has_pending))
+        page.document_changed.connect(self._on_document_changed)
+        page.selection_changed.connect(self._on_editor_selection)
+        page.cursor_changed.connect(self._update_cursor_status)
+        page.validation_failed.connect(lambda message: self.statusBar().showMessage(message, 7000))
         index = self.code_tabs.addTab(page, page.page_name)
         self.code_tabs.setTabToolTip(index, page.page_name)
-        self.code_tabs.setCurrentIndex(index)
-        page.editor.setFocus()
+        return page
 
     def close_code_tab(self, index):
         page = self.code_tabs.widget(index)
         if page is None:
             return
-        if isinstance(page, CodePage) and page.editor.document().isModified():
+        if isinstance(page, CodePage) and page.has_pending:
             result = QMessageBox.question(
-                self, "关闭代码页", f"代码页“{page.page_name}”有未保存修改，是否保存项目？",
+                self, "关闭代码页", f"代码页“{page.page_name}”有尚未同步的输入，是否保存项目？\n放弃仅丢弃当前草稿；已提交到项目的结构修改仍然保留。",
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             )
@@ -303,8 +349,10 @@ class MainWindow(QMainWindow):
                 return
             if result == QMessageBox.StandardButton.Save:
                 self.save_project()
-                if self.document.dirty or page.editor.document().isModified():
+                if self.document.dirty or page.has_pending:
                     return
+        if isinstance(page, CodePage):
+            page.shutdown()
         self.code_tabs.removeTab(index)
         page.deleteLater()
         self.on_code_tab_changed(self.code_tabs.currentIndex())
@@ -314,9 +362,10 @@ class MainWindow(QMainWindow):
         self.editor_stack.setCurrentWidget(self.code_tabs if page else self.empty_editor)
         if page and page.document is self.document:
             page.refresh_navigation()
-            self.project_panel.select_node("subroutine", page.subroutine_id)
-            self.property_panel.show_node(self.document.program, "subroutine", page.subroutine_id)
-            self.property_panel.set_pending(page.editor.document().isModified())
+            kind, node_id = ("subroutine", page.subroutine_id) if page.subroutine_id else ("assembly", page.assembly_id)
+            self.project_panel.select_node(kind, node_id)
+            self.property_panel.show_node(self.document.program, kind, node_id)
+            self.property_panel.set_pending(page.has_pending)
         else:
             self.property_panel.show_node(self.document.program, "program", self.document.program.id)
         if hasattr(self, "close_page_action"):
@@ -328,23 +377,15 @@ class MainWindow(QMainWindow):
     def _update_cursor_status(self) -> None:
         if not hasattr(self, "cursor_status"):
             return
-        editor = self.current_editor()
-        if editor:
-            cursor = editor.textCursor()
-            self.cursor_status.setText(f"行 {cursor.blockNumber() + 1}，列 {cursor.positionInBlock() + 1}")
-        else:
-            self.cursor_status.setText("未打开代码页")
+        page = self.current_page()
+        self.cursor_status.setText(page.cursor_text() if page else "未打开代码页")
 
     def on_page_modified(self, page: CodePage, changed: bool):
         if self._syncing_page:
             return
         self.document.dirty = self.document.dirty or changed
-        for index in range(self.code_tabs.count()):
-            if self.code_tabs.widget(index) is page:
-                self.code_tabs.setTabText(index, page.page_name + (" *" if changed else ""))
-                break
-        if self.property_panel.selection == ("subroutine", page.subroutine_id):
-            self.property_panel.set_pending(changed)
+        self._update_tab_titles()
+        self.property_panel.set_pending(page.has_pending)
         self._update_window_title()
 
     def current_page(self) -> CodePage | None:
@@ -353,7 +394,7 @@ class MainWindow(QMainWindow):
 
     def current_editor(self) -> CodeEditor | None:
         page = self.current_page()
-        return page.editor if page else None
+        return page.current_editor() if page else None
 
     def read_current_code_source(self) -> str:
         page = self.current_page()
@@ -366,25 +407,19 @@ class MainWindow(QMainWindow):
         if page is None:
             raise RuntimeError("当前没有打开的代码页")
         page.write_source(source)
-        self.document.dirty = True
-        self.sync_page_to_document(page)
         self.refresh_project_tree()
 
     def sync_page_to_document(self, page: CodePage) -> None:
         if self._syncing_page:
             return
-        canonical = self.document.read_subroutine_source(page.subroutine_id)
-        source = page.read_source()
-        if source == canonical:
-            return
         self._syncing_page = True
         try:
-            self.document.write_subroutine_source(page.subroutine_id, source)
-            page.write_source(self.document.read_subroutine_source(page.subroutine_id))
+            page.sync()
         finally:
             self._syncing_page = False
         self.refresh_project_tree()
         self._update_tab_titles()
+        self._update_window_title()
 
     def sync_all_pages(self) -> None:
         for index in range(self.code_tabs.count()):
@@ -396,53 +431,90 @@ class MainWindow(QMainWindow):
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, CodePage):
-                self.code_tabs.setTabText(index, page.page_name + (" *" if page.editor.document().isModified() else ""))
+                self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
                 self.code_tabs.setTabToolTip(index, page.page_name)
                 page.refresh_navigation()
         self._refresh_properties()
 
+    def _local_history(self, redo: bool) -> bool:
+        page = self.current_page()
+        if page is None:
+            return False
+        table = page.active_table()
+        if table and table.cell_delegate.active_editor is not None:
+            editor = table.cell_delegate.active_editor
+            target = editor.lineEdit() if hasattr(editor, "lineEdit") else editor
+            getattr(target, "redo" if redo else "undo")()
+            return True
+        editor = page.current_editor()
+        if editor is None:
+            return False
+        pending = page.has_source_drafts if page.mode == "source" else getattr(editor, "pending", False)
+        available = editor.document().isRedoAvailable() if redo else editor.document().isUndoAvailable()
+        if available and (redo or pending):
+            getattr(editor, "redo" if redo else "undo")()
+            return True
+        return False
+
     def undo_current(self):
-        self.sync_all_pages()
-        if self.document.undo():
-            self.refresh_project_tree()
-            self.refresh_open_pages()
-            self.output_message("已撤销")
+        if self._local_history(False):
+            return
+        try:
+            self.sync_all_pages()
+            if self.document.undo():
+                self.refresh_project_tree()
+                self.refresh_open_pages()
+                self.output_message("已撤销")
+        except (KeyError, ValueError) as error:
+            self.statusBar().showMessage(str(error), 7000)
 
     def redo_current(self):
-        self.sync_all_pages()
-        if self.document.redo():
-            self.refresh_project_tree()
-            self.refresh_open_pages()
-            self.output_message("已重做")
+        if self._local_history(True):
+            return
+        try:
+            self.sync_all_pages()
+            if self.document.redo():
+                self.refresh_project_tree()
+                self.refresh_open_pages()
+                self.output_message("已重做")
+        except (KeyError, ValueError) as error:
+            self.statusBar().showMessage(str(error), 7000)
 
     def refresh_open_pages(self):
+        code_file_ids = {item.id for item in self.document.program.code_files}
         for index in reversed(range(self.code_tabs.count())):
             page = self.code_tabs.widget(index)
             if isinstance(page, CodePage):
-                try:
-                    page.write_source(self.document.read_subroutine_source(page.subroutine_id))
-                except KeyError:
+                if page.code_file_id not in code_file_ids:
+                    page.shutdown()
                     self.code_tabs.removeTab(index)
                     page.deleteLater()
+                else:
+                    page.refresh_from_document()
         self._update_tab_titles()
         self._update_window_title()
-        self.on_code_tab_changed(self.code_tabs.currentIndex())
+
+    def new_code_file(self):
+        try:
+            code_file_id = self.document.create_code_file()
+            self.refresh_project_tree()
+            self.open_code_file(code_file_id)
+            self.output_message(f"已新建代码文件：{self.document.get_code_file(code_file_id).name}")
+        except (KeyError, ValueError) as error:
+            QMessageBox.critical(self, "新建代码文件失败", str(error))
 
     def new_subroutine(self):
-        assembly = self.document.program.assemblies[0] if self.document.program.assemblies else Assembly()
+        page = self.current_page()
+        if page:
+            page.add_subroutine()
+            return
         if not self.document.program.assemblies:
-            self.document.program.assemblies.append(assembly)
-        counter = len(assembly.subroutines) + 1
-        name = f"新子程序{counter}"
-        existing = {item.name for item in assembly.subroutines}
-        while name in existing:
-            counter += 1
-            name = f"新子程序{counter}"
-        subroutine = Subroutine(name=name, return_type=DataType("无返回值"), statements=[Statement(text="", kind="raw")])
-        self.document.commit("新建子程序", lambda program: program.assemblies[0].subroutines.append(subroutine))
+            self.document.commit_validated("新建程序集", lambda program: program.assemblies.append(Assembly()))
+        commands = AssemblyEditor(self.document, self.document.program.assemblies[0].id)
+        node_id = commands.add_subroutine()
         self.refresh_project_tree()
-        self.open_code_page(subroutine.id)
-        self.output_message(f"已新建子程序：{name}")
+        self.open_code_page(node_id)
+        self._update_window_title()
 
     def new_project(self):
         if not self._confirm_discard_or_save():
@@ -451,9 +523,9 @@ class MainWindow(QMainWindow):
         self.current_file = None
         self._close_all_tabs_without_prompt()
         self.refresh_project_tree()
-        first = next(self.document.program.all_subroutines(), None)
-        if first:
-            self.open_code_page(first.id)
+        first_file = next(iter(self.document.program.code_files), None)
+        if first_file:
+            self.open_code_file(first_file.id)
         self._update_window_title()
         self.output_message("已新建项目")
 
@@ -492,22 +564,28 @@ class MainWindow(QMainWindow):
     def save_as_project(self):
         file_name, _ = QFileDialog.getSaveFileName(self, "保存项目", "项目.eproj", "易语言项目 (*.eproj)")
         if file_name:
-            self.current_file = Path(file_name).with_suffix(".eproj")
-            self._save_to(self.current_file)
+            self._save_to(Path(file_name).with_suffix(".eproj"))
 
     def _save_to(self, path: Path):
         try:
             self.sync_all_pages()
             saved = self.document.save(path)
             self.current_file = saved
+            for index in range(self.code_tabs.count()):
+                self.code_tabs.widget(index).mark_saved()
+            self._update_tab_titles()
             self._update_window_title()
             self.output_message(f"项目已保存：{saved}")
             self.statusBar().showMessage("项目已保存")
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError) as error:
             QMessageBox.critical(self, "保存失败", str(error))
 
     def save_source_file(self):
-        self.sync_all_pages()
+        try:
+            self.sync_all_pages()
+        except (KeyError, ValueError) as error:
+            QMessageBox.critical(self, "导出源码失败", str(error))
+            return
         file_name, _ = QFileDialog.getSaveFileName(self, "保存源码", "项目.e", "易语言源码 (*.e)")
         if file_name:
             try:
@@ -519,13 +597,15 @@ class MainWindow(QMainWindow):
     def _close_all_tabs_without_prompt(self):
         while self.code_tabs.count():
             page = self.code_tabs.widget(0)
+            if page:
+                page.shutdown()
             self.code_tabs.removeTab(0)
             if page:
                 page.deleteLater()
 
     def _confirm_discard_or_save(self) -> bool:
         if not self.document.dirty and not any(
-            isinstance(self.code_tabs.widget(index), CodePage) and self.code_tabs.widget(index).editor.document().isModified()
+            isinstance(self.code_tabs.widget(index), CodePage) and self.code_tabs.widget(index).has_pending
             for index in range(self.code_tabs.count())
         ):
             return True
@@ -561,19 +641,19 @@ class MainWindow(QMainWindow):
         self.output.appendPlainText(message)
 
     def cut_current(self):
-        editor = self.current_editor()
-        if editor:
-            editor.cut()
+        page = self.current_page()
+        if page:
+            page.clipboard_action("cut")
 
     def copy_current(self):
-        editor = self.current_editor()
-        if editor:
-            editor.copy()
+        page = self.current_page()
+        if page:
+            page.clipboard_action("copy")
 
     def paste_current(self):
-        editor = self.current_editor()
-        if editor:
-            editor.paste()
+        page = self.current_page()
+        if page:
+            page.clipboard_action("paste")
 
     def _update_window_title(self):
         name = self.current_file.name if self.current_file else self.document.program.name
@@ -588,6 +668,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._confirm_discard_or_save():
+            for index in range(self.code_tabs.count()):
+                self.code_tabs.widget(index).shutdown()
             event.accept()
         else:
             event.ignore()
