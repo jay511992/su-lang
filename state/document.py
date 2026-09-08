@@ -55,6 +55,15 @@ class ProjectDocument:
         self.dirty = True
         return True
 
+    def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
+        def validated(program: Program) -> None:
+            operation(program)
+            errors = [issue.message for issue in self.validator.validate(program) if issue.level == "error"]
+            if errors:
+                raise ValueError("\n".join(errors))
+
+        return self.commit(description, validated)
+
     def replace_program(self, program: Program, description: str = "替换项目") -> bool:
         before = self.snapshot()
         after = Program.from_dict(program.to_dict())
@@ -98,7 +107,8 @@ class ProjectDocument:
 
     def write_subroutine_source(self, subroutine_id: str, source: str) -> None:
         target = self.get_subroutine(subroutine_id)
-        parsed_subroutine = self.serializer.deserialize_subroutine(source)
+        assembly, _ = self.program.find_subroutine(subroutine_id)
+        parsed_subroutine = self.serializer.deserialize_subroutine(source, assembly.name)
         self._preserve_subroutine_ids(target, parsed_subroutine)
 
         def operation(program: Program) -> None:
@@ -115,7 +125,7 @@ class ProjectDocument:
             destination.variables = deepcopy(parsed_subroutine.variables)
             destination.statements = deepcopy(parsed_subroutine.statements)
 
-        self.commit(f"写入子程序源码：{target.name}", operation)
+        self.commit_validated(f"写入子程序源码：{target.name}", operation)
 
     def save(self, path: str | Path | None = None, write_source_sidecar: bool = True) -> Path:
         target = Path(path or self.path or f"{self.program.name}.eproj").with_suffix(".eproj")
@@ -179,10 +189,16 @@ class ProjectDocument:
     @staticmethod
     def _preserve_subroutine_ids(old: Subroutine, new: Subroutine) -> None:
         new.id = old.id
+        if new.return_type.name == old.return_type.name:
+            new.return_type = old.return_type
         for old_parameter, new_parameter in ProjectDocument._match_nodes(old.parameters, new.parameters, lambda item: item.name):
             new_parameter.id = old_parameter.id
+            if new_parameter.type.name == old_parameter.type.name:
+                new_parameter.type = old_parameter.type
         for old_variable, new_variable in ProjectDocument._match_nodes(old.variables, new.variables, lambda item: item.name):
             new_variable.id = old_variable.id
+            if new_variable.type.name == old_variable.type.name:
+                new_variable.type = old_variable.type
         ProjectDocument._preserve_statement_ids(old.statements, new.statements)
 
     @staticmethod
@@ -212,4 +228,9 @@ class ProjectDocument:
                 for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
                     mapped[new_index] = old_index
         for new_index, old_index in mapped.items():
-            new_items[new_index].id = old_items[old_index].id
+            previous, current = old_items[old_index], new_items[new_index]
+            current.id = previous.id
+            current.metadata = deepcopy(previous.metadata)
+            if current.text == previous.text:
+                current.kind = previous.kind
+                current.source_position = previous.source_position

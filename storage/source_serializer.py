@@ -24,7 +24,7 @@ class SourceSerializer:
             for subroutine in assembly.subroutines:
                 lines.append("")
                 lines.extend(self.serialize_subroutine_lines(subroutine))
-        return "\n".join(lines).rstrip() + "\n"
+        return "\n".join(lines) + "\n"
 
     def serialize_subroutine(self, subroutine: Subroutine, assembly_name: str | None = None) -> str:
         lines = []
@@ -32,7 +32,7 @@ class SourceSerializer:
             lines.append(f".程序集 {assembly_name}")
             lines.append("")
         lines.extend(self.serialize_subroutine_lines(subroutine))
-        return "\n".join(lines).rstrip() + "\n"
+        return "\n".join(lines) + "\n"
 
     def serialize_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
         signature = [subroutine.name, subroutine.return_type.name]
@@ -123,9 +123,57 @@ class SourceSerializer:
             program.assemblies.append(Assembly())
         return program
 
-    def deserialize_subroutine(self, source: str) -> Subroutine:
-        program = self.deserialize(source)
-        subroutine = next(program.all_subroutines(), None)
+    def deserialize_subroutine(self, source: str, assembly_name: str | None = None) -> Subroutine:
+        """Parse one routine without silently discarding declarations or blank code lines."""
+        subroutine = None
+        assembly_seen = False
+        body_started = False
+        variable_started = False
+        forbidden = {".版本", ".项目", ".说明", ".全局变量", ".数据类型", ".成员"}
+        for line_number, preserved in enumerate(source.splitlines(), 1):
+            stripped = preserved.strip()
+            if not stripped and subroutine is None:
+                continue
+            directive = stripped.split(maxsplit=1)[0] if stripped else ""
+            if directive in forbidden:
+                raise ValueError(f"第 {line_number} 行：单子程序页不支持 {directive} 声明，请使用项目接口")
+            value, remark = self._split_remark(stripped)
+            if directive == ".程序集":
+                name = value[len(directive):].strip()
+                if assembly_seen or subroutine is not None or not name or remark:
+                    raise ValueError(f"第 {line_number} 行：程序集声明无效或位置不正确")
+                if assembly_name is not None and name != assembly_name:
+                    raise ValueError("请通过项目接口修改程序集，不能在单子程序页中重命名程序集")
+                assembly_seen = True
+                continue
+            if directive in {".子程序", ".参数", ".局部变量"}:
+                parts = [part.strip() for part in value[len(directive):].strip().split(",")]
+                allowed = {
+                    ".子程序": {"公开", "易包"},
+                    ".参数": {"参考", "可空", "数组"},
+                    ".局部变量": {"静态", "数组"},
+                }[directive]
+                if len(parts) < 2 or not parts[0] or not parts[1] or any(flag not in allowed for flag in parts[2:]):
+                    raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称、类型和受支持的标志")
+                if len(set(parts[2:])) != len(parts[2:]):
+                    raise ValueError(f"第 {line_number} 行：声明标志重复")
+                if directive == ".子程序":
+                    if subroutine is not None:
+                        raise ValueError("单个代码页只能编辑一个子程序；请新建代码页后编辑其他子程序")
+                    subroutine = Subroutine(name=parts[0], return_type=DataType(parts[1]),
+                                            is_public="公开" in parts[2:], is_package="易包" in parts[2:], remark=remark)
+                elif subroutine is None or body_started or (directive == ".参数" and variable_started):
+                    raise ValueError(f"第 {line_number} 行：声明顺序应为子程序、参数、局部变量、代码")
+                elif directive == ".参数":
+                    subroutine.parameters.append(self._parse_parameter_parts(parts, remark))
+                else:
+                    subroutine.variables.append(self._parse_variable_parts(parts, remark))
+                    variable_started = True
+                continue
+            if subroutine is None:
+                raise ValueError(f"第 {line_number} 行：子程序定义之前存在无法归属的内容")
+            body_started = True
+            subroutine.statements.append(Statement(kind=self._statement_kind(stripped), text=preserved))
         if subroutine is None:
             raise ValueError("源码中没有 .子程序 定义")
         return subroutine
