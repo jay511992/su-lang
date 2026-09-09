@@ -198,7 +198,8 @@ class ProjectStore:
         program.ensure_code_files()
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(target) as connection:
+        connection = sqlite3.connect(target)
+        try:
             connection.executescript(
                 """
                 PRAGMA foreign_keys = ON;
@@ -235,7 +236,12 @@ class ProjectStore:
                     connection.executemany("INSERT INTO variables(id, subroutine_id, name, data_type, is_static, is_array, remark) VALUES(?, ?, ?, ?, ?, ?, ?)", [(v.id, subroutine.id, v.name, v.type.name, int(v.is_static), int(v.is_array), v.remark) for v in subroutine.variables])
                     connection.executemany("INSERT INTO statements(id, subroutine_id, ordinal, kind, text) VALUES(?, ?, ?, ?, ?)", [(s.id, subroutine.id, ordinal, s.kind, s.text) for ordinal, s in enumerate(subroutine.statements)])
             connection.executemany("INSERT INTO code_file_assemblies(code_file_id, assembly_id) VALUES(?, ?)", [(item.id, assembly_id) for item in program.code_files for assembly_id in item.assembly_ids])
-        connection.close()
+            connection.commit()
+        except sqlite3.Error as error:
+            connection.rollback()
+            raise ValueError(f"保存 SQLite 索引失败：{error}") from error
+        finally:
+            connection.close()
         return target
 
     def rebuild_index(self, program: Program, project_path: str | Path) -> Path:

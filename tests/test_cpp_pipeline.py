@@ -98,6 +98,18 @@ int legacy_value = 1;
         self.assertIn("add_executable", project.cmake)
         self.assertIn("CMAKE_CXX_STANDARD 20", project.cmake)
 
+    def test_cpp_generator_maps_module_paths_and_msvc_encoding(self):
+        program = Program.create_default()
+        program.ensure_code_files()
+        program.module_references.extend([
+            ModuleReference(name="本地头文件", kind="include_directory", path="third_party/include"),
+            ModuleReference(name="本地库", kind="static_library", path="third_party/base.lib"),
+        ])
+        project = CppGenerator().generate(program)
+        self.assertIn("add_compile_options(/utf-8)", project.cmake)
+        self.assertIn("third_party/include", project.cmake)
+        self.assertIn("third_party/base.lib", project.cmake)
+
     def test_build_manager_dry_run_generates_inside_project_root(self):
         document = ProjectDocument.create_default()
         document.add_cpp_embed(document.program.code_files[0].id, "Native", "int native_value = 1;")

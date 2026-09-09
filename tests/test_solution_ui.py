@@ -41,8 +41,10 @@ class SolutionUiTests(unittest.TestCase):
         self.assertTrue(any("项目" in title for title in menu_titles))
         self.assertTrue(any("构建" in title for title in menu_titles))
         self.assertIs(self.window.findChild(type(self.window.toolbar), "MainToolbar"), self.window.toolbar)
+        self.assertIs(self.window.findChild(type(self.window.toolbar), "DebugToolbar"), self.window.debug_toolbar)
         self.assertIsNone(self.window.findChild(type(self.window.toolbar), "BuildToolbar"))
         self.assertIn(self.window.build_action, self.window.toolbar.actions())
+        self.assertIn(self.window.run_action, self.window.debug_toolbar.actions())
         kinds = {item.data(0, NODE_ROLE)[0] for item in walk_tree(self.window.project_tree) if item.data(0, NODE_ROLE)}
         self.assertTrue({"sources_root", "references_root", "generated_root", "build_root"}.issubset(kinds))
         self.assertNotIn("cpp_root", kinds)

@@ -60,8 +60,6 @@ class SourceSerializer:
     def _serialize_cpp_embeds(self, embeds: list[CppEmbed]) -> list[str]:
         lines: list[str] = []
         for embed in embeds:
-            if not embed.enabled:
-                continue
             if embed.mode == "file":
                 line = f".嵌入C++文件 {embed.path}"
                 if embed.name:
@@ -112,7 +110,8 @@ class SourceSerializer:
             lines.append(f".参数 {parameter.name}, {', '.join(flags)}" + self._remark(parameter.remark))
         for variable in subroutine.variables:
             lines.append(f".局部变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark))
-        lines.extend(self._statement_line(statement) for statement in subroutine.statements)
+        for statement in subroutine.statements:
+            lines.extend(self._statement_lines(statement))
         return lines
 
     def deserialize(self, source: str) -> Program:
@@ -124,6 +123,10 @@ class SourceSerializer:
         cpp_embeds_by_assembly: dict[str, list[CppEmbed]] = {}
         current_cpp: CppEmbed | None = None
         current_cpp_assembly_id: str | None = None
+        current_cpp_subroutine: Subroutine | None = None
+        current_cpp_file_scope = False
+        subroutine_body_started = False
+        subroutine_variable_started = False
         source_lines = source.splitlines()
 
         for line_index, raw_line in enumerate(source_lines):
@@ -131,15 +134,33 @@ class SourceSerializer:
             line = preserved.strip()
             if current_cpp is not None:
                 if line in self.CPP_END_MARKERS:
-                    cpp_embeds.append(current_cpp)
-                    if current_cpp_assembly_id:
-                        cpp_embeds_by_assembly.setdefault(current_cpp_assembly_id, []).append(current_cpp)
+                    owner_subroutine = current_cpp_subroutine
+                    file_scope_embed = current_cpp_file_scope
+                    if owner_subroutine is not None and not file_scope_embed:
+                        owner_subroutine.statements.append(
+                            Statement(
+                                kind="cpp_embed",
+                                text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
+                                metadata={"cpp_embed": current_cpp.to_dict()},
+                            )
+                        )
+                    else:
+                        cpp_embeds.append(current_cpp)
+                        if current_cpp_assembly_id:
+                            cpp_embeds_by_assembly.setdefault(current_cpp_assembly_id, []).append(current_cpp)
                     current_cpp = None
                     current_cpp_assembly_id = None
+                    current_cpp_subroutine = None
+                    current_cpp_file_scope = False
+                    if owner_subroutine is not None and not file_scope_embed:
+                        subroutine_body_started = True
                 else:
                     current_cpp.content += ("\n" if current_cpp.content else "") + preserved
                 continue
             if not line:
+                next_line = self._next_nonempty_line(source_lines, line_index)
+                if current_subroutine is not None and self._is_structural_separator(next_line):
+                    continue
                 if current_subroutine is not None:
                     current_subroutine.statements.append(Statement(kind="raw", text=preserved))
                 continue
@@ -150,7 +171,8 @@ class SourceSerializer:
                 name = line[len(cpp_begin):].strip()
                 current_cpp = CppEmbed(name=name or "NativeCode")
                 current_cpp_assembly_id = current_assembly.id if current_assembly is not None else None
-                current_subroutine = None
+                current_cpp_subroutine = current_subroutine
+                current_cpp_file_scope = current_subroutine is not None and line_index > 0 and not source_lines[line_index - 1].strip()
                 current_type = None
                 continue
             if line.startswith(".嵌入C++文件 "):
@@ -170,53 +192,66 @@ class SourceSerializer:
                 program.description = line[4:].strip()
                 continue
             if line.startswith(".程序集 "):
-                current_assembly = Assembly(name=line[5:].strip(), remark=remark)
+                name = line[5:].strip()
+                if not name:
+                    raise ValueError(f"第 {line_index + 1} 行：程序集名称不能为空")
+                current_assembly = Assembly(name=name, remark=remark)
                 program.assemblies.append(current_assembly)
                 current_subroutine = None
                 current_type = None
+                subroutine_body_started = False
+                subroutine_variable_started = False
                 continue
             if line.startswith(".数据类型 "):
                 current_assembly = self._ensure_assembly(program, current_assembly)
                 value = line[6:].strip()
                 parts = self._parts(value)
-                current_type = TypeDefinition(name=parts[0] if parts else "新数据类型", kind=parts[1] if len(parts) > 1 else "struct", remark=remark)
+                if len(parts) < 2 or not parts[0] or not parts[1]:
+                    raise ValueError(f"第 {line_index + 1} 行：.数据类型 需要有效的名称和类型")
+                current_type = TypeDefinition(name=parts[0], kind=parts[1], remark=remark)
                 current_assembly.type_definitions.append(current_type)
                 current_subroutine = None
+                subroutine_body_started = False
+                subroutine_variable_started = False
                 continue
             if line.startswith(".成员 ") and current_type is not None:
                 parts = self._parts(line[4:].strip())
-                current_type.members.append(self._parse_variable_parts(parts, remark))
+                current_type.members.append(self._parse_variable_declaration(line[4:].strip(), remark, line_index + 1))
                 continue
             if line.startswith(".全局变量 "):
                 current_assembly = self._ensure_assembly(program, current_assembly)
-                current_assembly.global_variables.append(self._parse_variable_parts(self._parts(line[6:].strip()), remark))
+                current_assembly.global_variables.append(self._parse_variable_declaration(line[6:].strip(), remark, line_index + 1))
                 current_subroutine = None
                 current_type = None
+                subroutine_body_started = False
+                subroutine_variable_started = False
                 continue
             if line.startswith(".子程序 "):
                 if current_subroutine is not None and line_index > 0 and source_lines[line_index - 1].strip():
                     raise ValueError("子程序声明之间必须使用空行分隔")
                 current_assembly = self._ensure_assembly(program, current_assembly)
-                parts = self._parts(line[4:].strip())
-                current_subroutine = Subroutine(
-                    name=parts[0] if parts else "新子程序",
-                    return_type=DataType(parts[1]) if len(parts) > 1 else DataType(),
-                    is_public="公开" in parts[2:],
-                    remark=remark,
-                )
+                current_subroutine = self._parse_subroutine_declaration(line[4:].strip(), remark, line_index + 1)
                 current_assembly.subroutines.append(current_subroutine)
                 current_type = None
+                subroutine_body_started = False
+                subroutine_variable_started = False
                 continue
             if line.startswith(".参数 ") and current_subroutine:
-                current_subroutine.parameters.append(self._parse_parameter_parts(self._parts(line[4:].strip()), remark))
+                if subroutine_body_started or subroutine_variable_started:
+                    raise ValueError(f"第 {line_index + 1} 行：声明顺序应为子程序、参数、局部变量、代码")
+                current_subroutine.parameters.append(self._parse_parameter_declaration(line[4:].strip(), remark, line_index + 1))
                 continue
             if line.startswith(".局部变量 ") and current_subroutine:
-                current_subroutine.variables.append(self._parse_variable_parts(self._parts(line[6:].strip()), remark))
+                if subroutine_body_started:
+                    raise ValueError(f"第 {line_index + 1} 行：声明顺序应为子程序、参数、局部变量、代码")
+                current_subroutine.variables.append(self._parse_variable_declaration(line[6:].strip(), remark, line_index + 1))
+                subroutine_variable_started = True
                 continue
             if current_subroutine:
                 if line.startswith(".") and not self._is_statement_directive(line):
                     raise ValueError(f"不支持的子程序指令：{line}")
                 current_subroutine.statements.append(Statement(kind=self._statement_kind(line), text=preserved))
+                subroutine_body_started = True
                 continue
             raise ValueError(f"不支持或位置错误的源码内容：{line}")
 
@@ -242,15 +277,34 @@ class SourceSerializer:
         assembly_seen = False
         body_started = False
         variable_started = False
+        current_cpp: CppEmbed | None = None
         forbidden = {".版本", ".项目", ".说明", ".全局变量", ".数据类型", ".成员"}
         for line_number, preserved in enumerate(source.splitlines(), 1):
             stripped = preserved.strip()
+            if current_cpp is not None:
+                if stripped in self.CPP_END_MARKERS:
+                    subroutine.statements.append(Statement(
+                        kind="cpp_embed",
+                        text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
+                        metadata={"cpp_embed": current_cpp.to_dict()},
+                    ))
+                    current_cpp = None
+                else:
+                    current_cpp.content += ("\n" if current_cpp.content else "") + preserved
+                continue
             if not stripped and subroutine is None:
                 continue
             directive = stripped.split(maxsplit=1)[0] if stripped else ""
             if directive in forbidden:
                 raise ValueError(f"第 {line_number} 行：单子程序页不支持 {directive} 声明，请使用项目接口")
             value, remark = self._split_remark(stripped)
+            cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if stripped.startswith(marker)), None)
+            if cpp_begin is not None:
+                if subroutine is None:
+                    raise ValueError(f"第 {line_number} 行：C++ 嵌入必须位于子程序代码之后")
+                current_cpp = CppEmbed(name=stripped[len(cpp_begin):].strip() or "NativeCode")
+                body_started = True
+                continue
             if directive == ".程序集":
                 name = value[len(directive):].strip()
                 if assembly_seen or subroutine is not None or not name or remark:
@@ -260,27 +314,17 @@ class SourceSerializer:
                 assembly_seen = True
                 continue
             if directive in {".子程序", ".参数", ".局部变量"}:
-                parts = [part.strip() for part in value[len(directive):].strip().split(",")]
-                allowed = {
-                    ".子程序": {"公开", "易包"},
-                    ".参数": {"参考", "可空", "数组"},
-                    ".局部变量": {"静态", "数组"},
-                }[directive]
-                if len(parts) < 2 or not parts[0] or not parts[1] or any(flag not in allowed for flag in parts[2:]):
-                    raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称、类型和受支持的标志")
-                if len(set(parts[2:])) != len(parts[2:]):
-                    raise ValueError(f"第 {line_number} 行：声明标志重复")
+                declaration = self._parse_declaration(directive, value[len(directive):].strip(), remark, line_number)
                 if directive == ".子程序":
                     if subroutine is not None:
                         raise ValueError("单个代码页只能编辑一个子程序；请新建代码页后编辑其他子程序")
-                    subroutine = Subroutine(name=parts[0], return_type=DataType(parts[1]),
-                                            is_public="公开" in parts[2:], remark=remark)
+                    subroutine = declaration
                 elif subroutine is None or body_started or (directive == ".参数" and variable_started):
                     raise ValueError(f"第 {line_number} 行：声明顺序应为子程序、参数、局部变量、代码")
                 elif directive == ".参数":
-                    subroutine.parameters.append(self._parse_parameter_parts(parts, remark))
+                    subroutine.parameters.append(declaration)
                 else:
-                    subroutine.variables.append(self._parse_variable_parts(parts, remark))
+                    subroutine.variables.append(declaration)
                     variable_started = True
                 continue
             if subroutine is None:
@@ -289,6 +333,8 @@ class SourceSerializer:
             subroutine.statements.append(Statement(kind=self._statement_kind(stripped), text=preserved))
         if subroutine is None:
             raise ValueError("源码中没有 .子程序 定义")
+        if current_cpp is not None:
+            raise ValueError("C++ 嵌入区块缺少 #嵌入C结束")
         return subroutine
 
     def _ensure_assembly(self, program: Program, current: Assembly | None) -> Assembly:
@@ -308,10 +354,59 @@ class SourceSerializer:
             remark=remark,
         )
 
+    def _parse_parameter_declaration(self, value: str, remark: str, line_number: int) -> Parameter:
+        return self._parse_declaration(".参数", value, remark, line_number)
+
     def _parse_variable_parts(self, parts: list[str], remark: str) -> Variable:
         return Variable(
             name=parts[0] if parts else "变量",
             type=DataType(parts[1] if len(parts) > 1 else "通用型"),
+            is_static="静态" in parts[2:],
+            is_array="数组" in parts[2:],
+            remark=remark,
+        )
+
+    def _parse_variable_declaration(self, value: str, remark: str, line_number: int) -> Variable:
+        return self._parse_declaration(".局部变量", value, remark, line_number)
+
+    def _parse_member_declaration(self, value: str, remark: str, line_number: int) -> Variable:
+        return self._parse_declaration(".局部变量", value, remark, line_number)
+
+    def _parse_subroutine_declaration(self, value: str, remark: str, line_number: int) -> Subroutine:
+        return self._parse_declaration(".子程序", value, remark, line_number)
+
+    def _parse_declaration(self, directive: str, value: str, remark: str, line_number: int):
+        parts = [part.strip() for part in value.split(",")]
+        allowed = {
+            ".子程序": {"公开", "易包"},
+            ".参数": {"参考", "可空", "数组"},
+            ".局部变量": {"静态", "数组"},
+        }[directive]
+        if len(parts) < 2 or not parts[0] or not parts[1] or any(flag not in allowed for flag in parts[2:]):
+            raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称、类型和受支持的标志")
+        if len(set(parts[2:])) != len(parts[2:]):
+            raise ValueError(f"第 {line_number} 行：声明标志重复")
+        if parts[1] == "无返回值" and directive != ".子程序":
+            raise ValueError(f"第 {line_number} 行：参数和变量不能使用无返回值类型")
+        if directive == ".子程序":
+            return Subroutine(
+                name=parts[0],
+                return_type=DataType(parts[1]),
+                is_public="公开" in parts[2:],
+                remark=remark,
+            )
+        if directive == ".参数":
+            return Parameter(
+                name=parts[0],
+                type=DataType(parts[1]),
+                is_by_ref="参考" in parts[2:],
+                is_nullable="可空" in parts[2:],
+                is_array="数组" in parts[2:],
+                remark=remark,
+            )
+        return Variable(
+            name=parts[0],
+            type=DataType(parts[1]),
             is_static="静态" in parts[2:],
             is_array="数组" in parts[2:],
             remark=remark,
@@ -328,11 +423,38 @@ class SourceSerializer:
     def classify_statement(self, text: str) -> str:
         return self._statement_kind(text)
 
+    def deserialize_statements(self, source: str) -> list[Statement]:
+        statements: list[Statement] = []
+        current_cpp: CppEmbed | None = None
+        for line in source.replace("\r\n", "\n").replace("\r", "\n").split("\n") if source else []:
+            stripped = line.strip()
+            if current_cpp is not None:
+                if stripped in self.CPP_END_MARKERS:
+                    statements.append(Statement(
+                        kind="cpp_embed",
+                        text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
+                        metadata={"cpp_embed": current_cpp.to_dict()},
+                    ))
+                    current_cpp = None
+                else:
+                    current_cpp.content += ("\n" if current_cpp.content else "") + line
+                continue
+            cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if stripped.startswith(marker)), None)
+            if cpp_begin is not None:
+                current_cpp = CppEmbed(name=stripped[len(cpp_begin):].strip() or "NativeCode")
+                continue
+            if stripped.startswith(".") and not self._is_statement_directive(stripped):
+                raise ValueError(f"不支持的子程序指令：{stripped}")
+            statements.append(Statement(kind=self._statement_kind(stripped), text=line))
+        if current_cpp is not None:
+            raise ValueError("C++ 嵌入区块缺少 #嵌入C结束")
+        return statements
+
     def _is_statement_directive(self, text: str) -> bool:
         return any(text.startswith(prefix) for prefix in self.STATEMENT_DIRECTIVE_PREFIXES)
 
     def statement_source(self, statement: Statement) -> str:
-        return self._statement_line(statement)
+        return "\n".join(self._statement_lines(statement))
 
     def _statement_kind(self, text: str) -> str:
         if text.startswith(".如果"):
@@ -350,6 +472,31 @@ class SourceSerializer:
             indentation = statement.text[: len(statement.text) - len(statement.text.lstrip())]
             return f"{indentation}.{statement.text.lstrip()}"
         return statement.text
+
+    def _statement_lines(self, statement: Statement) -> list[str]:
+        embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None
+        if not isinstance(embed_data, dict):
+            return [self._statement_line(statement)]
+        embed = CppEmbed.from_dict(embed_data)
+        title = f" {embed.name}" if embed.name else ""
+        lines = [f"{self.CPP_BEGIN}{title}".rstrip()]
+        if embed.content:
+            lines.extend(embed.content.splitlines())
+        lines.append(self.CPP_END)
+        return lines
+
+    @staticmethod
+    def _next_nonempty_line(source_lines: list[str], current_index: int) -> str:
+        for raw_line in source_lines[current_index + 1:]:
+            if raw_line.strip():
+                return raw_line.strip()
+        return ""
+
+    def _is_structural_separator(self, line: str) -> bool:
+        return (
+            line.startswith((".程序集 ", ".子程序 ", ".数据类型 ", ".全局变量 ", ".参数 ", ".局部变量 ", ".成员 ", ".嵌入C++文件 "))
+            or any(line.startswith(marker) for marker in self.CPP_BEGIN_MARKERS)
+        )
 
     def _global_variable_line(self, variable: Variable) -> str:
         return f".全局变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark)

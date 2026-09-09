@@ -126,6 +126,33 @@ class CodeFileModelTests(unittest.TestCase):
             self.assertEqual(restored.code_files[0].to_dict(), program.code_files[0].to_dict())
             self.assertEqual(SourceSerializer().serialize_code_file(restored, restored.code_files[0].id).count(".程序集"), 1)
 
+    def test_snapshot_metadata_is_deeply_isolated(self):
+        document = ProjectDocument.create_default()
+        document.program.metadata["extension"] = {"values": [1]}
+        snapshot = document.snapshot()
+        snapshot.metadata["extension"]["values"].append(2)
+        self.assertEqual(document.program.metadata["extension"]["values"], [1])
+
+    def test_inserting_subroutine_does_not_shift_stable_ids(self):
+        document = ProjectDocument(self.make_program())
+        original_ids = {item.name: item.id for item in document.program.assemblies[0].subroutines}
+        inserted = Subroutine(name="新增")
+        document.commit_validated("插入子程序", lambda program: program.assemblies[0].subroutines.insert(0, inserted))
+        self.assertEqual(
+            {item.name: item.id for item in document.program.assemblies[0].subroutines},
+            {"新增": inserted.id, **original_ids},
+        )
+
+    def test_windows_path_validation_is_case_insensitive_and_rejects_reserved_names(self):
+        document = ProjectDocument(self.make_program())
+        document.program.code_files[0].relative_path = "src/Alpha.e"
+        document.program.code_files[1].relative_path = "src\\alpha.e"
+        issues = document.validate()
+        self.assertTrue(any(issue.code == "duplicate_name" for issue in issues))
+        document.program.code_files[1].relative_path = "src/CON.e"
+        issues = document.validate()
+        self.assertTrue(any(issue.code == "reserved_path" for issue in issues))
+
 
 if __name__ == "__main__":
     unittest.main()

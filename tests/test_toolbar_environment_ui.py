@@ -60,10 +60,11 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
     def test_toolbars_menus_and_shortcuts_share_actions(self):
         window = self.window
         self.assertEqual(window.toolbar.objectName(), "MainToolbar")
+        self.assertEqual(window.debug_toolbar.objectName(), "DebugToolbar")
         self.assertIn(window.save_all_action, window.toolbar.actions())
-        self.assertIn(window.stop_action, window.toolbar.actions())
         self.assertIn(window.rebuild_action, window.toolbar.actions())
-        self.assertIn(window.remove_breakpoints_action, window.run_button.menu().actions())
+        self.assertIn(window.stop_action, window.debug_toolbar.actions())
+        self.assertIn(window.remove_breakpoints_action, window.debug_toolbar.actions())
         menus = window.menuBar().findChildren(QMenu)
         debug = next(menu for menu in menus if menu.title().startswith("调试"))
         self.assertIn(window.run_action, debug.actions())
@@ -75,15 +76,17 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         for action in (window.run_action, window.environment_action, window.stop_action, window.step_into_action):
             self.assertFalse(action.icon().isNull())
 
-    def test_single_toolbar_order_excludes_duplicate_output_entries(self):
+    def test_main_and_debug_toolbar_order_excludes_duplicate_output_entries(self):
         window = self.window
         toolbars = window.findChildren(QToolBar, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        self.assertEqual(toolbars, [window.toolbar])
+        self.assertEqual(toolbars, [window.toolbar, window.debug_toolbar])
         self.assertIsNone(window.findChild(QToolBar, "BuildToolbar"))
-        self.assertIsNone(window.findChild(QToolBar, "DebugToolbar"))
-        self.assertEqual(window.toolbars_menu.actions(), [window.toolbar.toggleViewAction()])
-        self.assertFalse(window.toolbar.isMovable())
-        self.assertFalse(window.toolbar.isFloatable())
+        self.assertEqual(window.toolbars_menu.actions(), [window.toolbar.toggleViewAction(),
+                                                          window.debug_toolbar.toggleViewAction()])
+        for toolbar in (window.toolbar, window.debug_toolbar):
+            self.assertFalse(toolbar.isMovable())
+            self.assertFalse(toolbar.isFloatable())
+            self.assertEqual(toolbar.orientation(), Qt.Orientation.Horizontal)
         self.assertEqual(window.run_button.toolButtonStyle(), Qt.ToolButtonStyle.ToolButtonIconOnly)
         for combo in (window.configuration_combo, window.platform_combo):
             self.assertEqual(combo.sizeAdjustPolicy(), QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -102,12 +105,22 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             [window.configuration_combo, window.platform_combo],
             [window.generate_cpp_action, window.build_action, window.rebuild_action,
              window.clean_action, window.check_action, window.preview_action],
-            [window.run_action, window.restart_debug_action, window.stop_action],
-            [window.break_debug_action, window.step_over_action, window.step_into_action, window.step_out_action],
             [window.environment_action, window.detect_environment_action],
         ])
-        toolbar_actions = window.toolbar.actions() + [
-            action for menu in window.toolbar.findChildren(QMenu) for action in menu.actions()
+        debug_groups = [[]]
+        for action in window.debug_toolbar.actions():
+            if action.isSeparator():
+                debug_groups.append([])
+            else:
+                debug_groups[-1].append(action)
+        self.assertEqual(debug_groups, [
+            [window.run_action, window.start_without_debug_action, window.restart_debug_action, window.stop_action],
+            [window.break_debug_action, window.step_over_action, window.step_into_action, window.step_out_action],
+            [window.breakpoint_action, window.remove_breakpoints_action],
+        ])
+        toolbar_actions = window.toolbar.actions() + window.debug_toolbar.actions() + [
+            action for toolbar in (window.toolbar, window.debug_toolbar)
+            for menu in toolbar.findChildren(QMenu) for action in menu.actions()
         ]
         for action, page in ((window.show_call_stack_action, window.output_panel.call_stack),
                              (window.show_watch_action, window.output_panel.watch),
@@ -125,7 +138,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             (window.new_button, window.new_action, [window.new_action, window.new_file_action,
              window.new_page_action, window.add_reference_action]),
             (window.run_button, window.run_action, [window.run_action, window.start_without_debug_action,
-             window.breakpoint_action, window.remove_breakpoints_action]),
+             ]),
         )
         for button, default, actions in menus:
             with self.subTest(action=default.text()):
@@ -417,26 +430,37 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
     def test_toolbar_visibility_and_narrow_layout(self):
         window = self.window
         window.toolbar.toggleViewAction().trigger()
+        window.debug_toolbar.toggleViewAction().trigger()
         self.assertFalse(window.toolbar.isVisible())
+        self.assertFalse(window.debug_toolbar.isVisible())
         window.reset_layout_action.trigger()
         for width, height in ((1400, 900), (1000, 650), (920, 580)):
             with self.subTest(width=width):
                 window.resize(width, height)
                 self.application.processEvents()
                 self.assertTrue(window.toolbar.isVisible())
+                self.assertTrue(window.debug_toolbar.isVisible())
                 self.assertEqual(window.width(), width)
                 self.assertGreaterEqual(window.editor_stack.width(), 400)
                 self.assertGreaterEqual(window.editor_stack.height(), 240)
                 self.assertLessEqual(window.toolbar.height(), 40)
+                self.assertLessEqual(window.debug_toolbar.height(), 40)
                 self.assertFalse(window.toolBarBreak(window.toolbar))
-                self.assertEqual(window.editor_stack.y(), window.toolbar.geometry().bottom() + 1)
-                previous_right = -1
-                for action in window.toolbar.actions():
-                    widget = window.toolbar.widgetForAction(action)
-                    self.assertTrue(widget.isVisible(), action.text())
-                    self.assertTrue(window.toolbar.rect().contains(widget.geometry()), action.text())
-                    self.assertGreater(widget.x(), previous_right, action.text())
-                    previous_right = widget.geometry().right()
+                self.assertTrue(window.toolBarBreak(window.debug_toolbar))
+                self.assertEqual(window.toolBarArea(window.toolbar), Qt.ToolBarArea.TopToolBarArea)
+                self.assertEqual(window.toolBarArea(window.debug_toolbar), Qt.ToolBarArea.TopToolBarArea)
+                self.assertGreater(window.debug_toolbar.geometry().top(), window.toolbar.geometry().bottom())
+                self.assertEqual(window.editor_stack.y(), window.debug_toolbar.geometry().bottom() + 1)
+                for toolbar in (window.toolbar, window.debug_toolbar):
+                    previous_right = -1
+                    for action in toolbar.actions():
+                        widget = toolbar.widgetForAction(action)
+                        if widget is None:
+                            continue
+                        self.assertTrue(widget.isVisible(), action.text())
+                        self.assertTrue(toolbar.rect().contains(widget.geometry()), action.text())
+                        self.assertGreater(widget.x(), previous_right, action.text())
+                        previous_right = widget.geometry().right()
 
 
 if __name__ == "__main__":

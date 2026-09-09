@@ -177,14 +177,55 @@ class ProjectDocument:
         if errors:
             details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
             raise ValueError(f"项目校验失败：\n{details}")
-        self._save_code_file_sidecars(target)
-        if write_source_sidecar:
-            self._atomic_write(target.with_suffix(".e"), self.read_source())
-        self.store.save_manifest(self.program, target)
-        self.store.rebuild_index(self.program, target)
+        self._save_project_transaction(target, write_source_sidecar)
         self.path = target
         self.dirty = False
         return target
+
+    def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
+        root = target.parent.resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        temporary_root = root / f".{target.stem}.eide-save-{self.program.id}"
+        if temporary_root.exists():
+            self._remove_tree(temporary_root)
+        temporary_root.mkdir(parents=True)
+        try:
+            temporary_project = temporary_root / target.name
+            self._save_code_file_sidecars(temporary_project)
+            if write_source_sidecar:
+                self._atomic_write(temporary_project.with_suffix(".e"), self.read_source())
+            self.store.save_manifest(self.program, temporary_project)
+            self.store.rebuild_index(self.program, temporary_project)
+            staged_files = [path for path in temporary_root.rglob("*") if path.is_file()]
+            backup_root = temporary_root / "__backup__"
+            backups: dict[Path, Path] = {}
+            committed: list[Path] = []
+            try:
+                for staged in staged_files:
+                    relative = staged.relative_to(temporary_root)
+                    destination = root / relative
+                    if destination == backup_root or backup_root in destination.parents:
+                        continue
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists():
+                        backup = backup_root / relative
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        destination.replace(backup)
+                        backups[destination] = backup
+                    staged.replace(destination)
+                    committed.append(destination)
+            except Exception:
+                for destination in reversed(committed):
+                    if destination.exists():
+                        destination.unlink()
+                for destination, backup in backups.items():
+                    if backup.exists():
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        backup.replace(destination)
+                raise
+        finally:
+            if temporary_root.exists():
+                self._remove_tree(temporary_root)
 
     def save_source(self, path: str | Path) -> Path:
         target = Path(path).with_suffix(".e")
@@ -244,6 +285,8 @@ class ProjectDocument:
     def _preserve_cpp_embed_ids(old: list[CppEmbed], new: list[CppEmbed]) -> None:
         for old_embed, new_embed in ProjectDocument._match_nodes(old, new, lambda item: (item.name, item.mode, item.path)):
             new_embed.id = old_embed.id
+            new_embed.enabled = old_embed.enabled
+            new_embed.compile_only = old_embed.compile_only
 
     @staticmethod
     def _preserve_assembly_ids(old: Assembly, new: Assembly) -> None:
@@ -477,11 +520,20 @@ class ProjectDocument:
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
             target = (root / relative.with_suffix(".e")).resolve()
-            if target == aggregate:
-                continue
+            if str(target).casefold() == str(aggregate).casefold():
+                raise ValueError(f"代码文件不能覆盖项目汇总源码：{code_file.relative_path}")
             if root not in target.parents:
                 raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
             self._atomic_write(target, self.read_code_file_source(code_file.id))
+
+    @staticmethod
+    def _remove_tree(path: Path) -> None:
+        for child in sorted(path.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+            elif child.is_dir():
+                child.rmdir()
+        path.rmdir()
 
     @staticmethod
     def _atomic_write(target: Path, content: str) -> None:
@@ -574,15 +626,14 @@ class ProjectDocument:
 
     @staticmethod
     def _match_nodes(old_items: list, new_items: list, key: Callable) -> Iterable[tuple]:
-        used: set[int] = set()
         pairs: list[tuple] = []
-        for index, new_item in enumerate(new_items):
-            match_index = next((candidate for candidate, old_item in enumerate(old_items) if candidate not in used and key(old_item) == key(new_item)), None)
-            if match_index is None and index < len(old_items) and index not in used:
-                match_index = index
-            if match_index is not None:
-                used.add(match_index)
-                pairs.append((old_items[match_index], new_item))
+        old_keys = [key(item) for item in old_items]
+        new_keys = [key(item) for item in new_items]
+        matcher = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
+        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+            if tag in {"equal", "replace"}:
+                for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
+                    pairs.append((old_items[old_index], new_items[new_index]))
         return pairs
 
     @staticmethod

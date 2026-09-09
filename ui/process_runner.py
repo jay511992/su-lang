@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 from pathlib import Path
 import subprocess
+import sys
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
@@ -96,7 +97,14 @@ class ProcessRunner(QObject):
             return
         self._cancelled = True
         self._commands.clear()
-        self.process.terminate()
+        if sys.platform == "win32" and self.process.processId():
+            subprocess.run(
+                ["taskkill", "/PID", str(self.process.processId()), "/T", "/F"],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            self.process.terminate()
         self.stop_timer.start()
 
     def shutdown(self) -> None:

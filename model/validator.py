@@ -50,9 +50,15 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "empty_path", "代码文件路径不能为空", code_file.id))
             elif Path(code_file.relative_path).is_absolute() or ".." in Path(code_file.relative_path).parts:
                 issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
-            self._check_unique(file_paths, code_file.relative_path, "代码文件路径", code_file.id, issues)
+            else:
+                normalized_path = self._normalize_relative_path(code_file.relative_path)
+                if any(Path(part).stem.upper() in self._WINDOWS_RESERVED_NAMES for part in Path(normalized_path).parts):
+                    issues.append(ValidationIssue("error", "reserved_path", f"代码文件路径包含 Windows 保留名称：{code_file.relative_path}", code_file.id))
+                self._check_unique(file_paths, normalized_path, "代码文件路径", code_file.id, issues)
             if not code_file.assembly_ids:
                 issues.append(ValidationIssue("error", "empty_file", f"代码文件没有关联程序集：{code_file.name}", code_file.id))
+            elif len(code_file.assembly_ids) > 1:
+                issues.append(ValidationIssue("error", "multiple_assemblies_in_file", f"代码文件只能关联一个程序集：{code_file.name}", code_file.id))
             embed_names: set[str] = set()
             for embed in code_file.cpp_embeds:
                 check_id(embed.id, "C++ 嵌入")
@@ -110,6 +116,17 @@ class ModelValidator:
                 for statement in subroutine.statements:
                     check_id(statement.id, "语句")
         return issues
+
+    _WINDOWS_RESERVED_NAMES = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+
+    @staticmethod
+    def _normalize_relative_path(value: str) -> str:
+        normalized = value.replace("\\", "/").strip()
+        return normalized.casefold()
 
     def _validate_variables(self, variables, label, ids, issues):
         names: set[str] = set()

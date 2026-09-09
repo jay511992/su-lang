@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 from uuid import uuid4
@@ -239,7 +240,7 @@ class Statement:
             kind=str(data.get("kind", "raw")),
             text=str(data.get("text", "")),
             source_position=SourcePosition.from_dict(data.get("source_position")),
-            metadata=dict(data.get("metadata", {})),
+            metadata=deepcopy(data.get("metadata", {})),
         )
 
 
@@ -359,7 +360,7 @@ class Program:
             "name": self.name,
             "description": self.description,
             "assemblies": [item.to_dict() for item in self.assemblies],
-            "metadata": self.metadata,
+            "metadata": deepcopy(self.metadata),
             "code_files": [item.to_dict() for item in self.code_files],
             "module_references": [item.to_dict() for item in self.module_references],
         }
@@ -375,7 +376,7 @@ class Program:
             name=str(data.get("name", "未命名项目")),
             description=str(data.get("description", "")),
             assemblies=[Assembly.from_dict(item) for item in data.get("assemblies", [])],
-            metadata=dict(data.get("metadata", {})),
+            metadata=deepcopy(data.get("metadata", {})),
             code_files=[CodeFile.from_dict(item) for item in data.get("code_files", data.get("files", []))],
             module_references=[ModuleReference.from_dict(item) for item in data.get("module_references", [])],
         )

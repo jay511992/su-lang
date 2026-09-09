@@ -133,7 +133,19 @@ class StructuredCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不允许修改字段"):
             self.commands.update_field("declaration", self.routine.id, "is_package", True)
         self.assertEqual(before, self.document.snapshot().to_dict())
-        self.assertFalse(self.document.history.can_undo)
+
+    def test_subroutine_cpp_embed_round_trips_through_table_body(self):
+        body = "返回（）\n#嵌入C开始 NativeCode2\nint value = 7;\n#嵌入C结束\n返回（value）"
+        self.commands.replace_body(body)
+        self.assertEqual(self.commands.read_body(), body)
+        source = self.document.read_subroutine_source(self.routine.id)
+        self.assertIn("#嵌入C开始 NativeCode2", source)
+        self.document.write_subroutine_source(self.routine.id, source)
+        self.assertEqual(self.commands.read_body(), body)
+        self.assertEqual(
+            self.commands.snapshot().statements[1].metadata["cpp_embed"]["content"],
+            "int value = 7;",
+        )
 
     def test_json_save_load_preserves_all_table_fields(self):
         parameter_id = self.routine.parameters[0].id

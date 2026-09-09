@@ -636,7 +636,7 @@ class InlineTableTests(unittest.TestCase):
             self.page.structured.delete_subroutine(routine.id)
         self.assertEqual(self.window.code_tabs.count(), 1)
         self.assertEqual(len(self.page.structured.blocks), 0)
-        self.assertFalse(self.page.source_button.isEnabled())
+        self.assertTrue(self.page.source_button.isEnabled())
         self.window.undo_current()
         self.assertEqual(list(self.page.structured.blocks), [self.third.id])
         self.page.add_subroutine()

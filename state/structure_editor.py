@@ -192,12 +192,9 @@ class SubroutineEditor(StructureEditor):
             routine = self._scope(program)
             if text == self.read_body():
                 return
-            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
-            statements = []
-            for line in lines:
-                statement = Statement()
-                self._assign(program, statement, "statements", "text", line)
-                statements.append(statement)
+            statements = self.document.serializer.deserialize_statements(text)
+            for statement in statements:
+                self._assign(program, statement, "statements", "text", statement.text)
             self.document._preserve_statement_ids(routine.statements, statements)
             routine.statements = statements
 

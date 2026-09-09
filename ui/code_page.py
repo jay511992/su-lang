@@ -203,7 +203,7 @@ class CodePage(QWidget):
                 self.member_combo.setCurrentIndex(self.member_combo.findData(self.subroutine_id))
                 self.object_combo.setToolTip(assembly.name)
                 self.member_combo.setToolTip(self.member_combo.currentText())
-        self.source_button.setEnabled(bool(self.subroutine_id))
+        self.source_button.setEnabled(bool(self.code_file_id))
 
     def _navigate_assembly(self, index: int) -> None:
         node_id = self.object_combo.itemData(index)
