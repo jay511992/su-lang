@@ -9,4 +9,5 @@ __pycache__/
 *.sumod
 *.su
 *.vs
+.trae/
 debug/
