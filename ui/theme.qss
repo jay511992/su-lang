@@ -61,6 +61,32 @@ QPlainTextEdit#CodeEditor { padding: 6px 2px; }
 QWidget#CodeNavigation { background: #252526; border-bottom: 1px solid #3c3c3c; }
 QWidget#WorkspacePanel, QWidget#PropertyPanel, QWidget#LibraryPanel, QWidget#OutputPanel { background: #252526; }
 QWidget#EmptyEditor { background: #1e1e1e; }
+QWidget#StartupPage { background: #181a1f; }
+QWidget#StartupBrandPanel { background: #20242c; border-right: 1px solid #343a46; min-width: 245px; max-width: 300px; }
+QWidget#StartupContentPanel { background: #181a1f; }
+QLabel#StartupLogo { background: #1677b7; color: #ffffff; border-radius: 12px; font-size: 32px; font-weight: 700; }
+QLabel#StartupTitle { font-size: 30px; font-weight: 600; color: #ffffff; padding-top: 4px; }
+QLabel#StartupSubtitle { font-size: 15px; color: #c9d2df; }
+QLabel#StartupDescription { color: #9ba6b5; line-height: 1.4; }
+QLabel#StartupVersion { color: #727278; font-size: 11px; }
+QLabel#StartupHeading { font-size: 22px; font-weight: 600; color: #ffffff; padding-bottom: 2px; }
+QLabel#StartupSectionTitle { font-size: 15px; font-weight: 600; color: #d9c98c; padding-top: 12px; }
+QListWidget#RecentProjects { background: #20242b; border: 1px solid #363d49; border-radius: 5px; padding: 5px; outline: none; }
+QListWidget#RecentProjects::item { padding: 12px 10px; border-bottom: 1px solid #303641; border-radius: 3px; }
+QListWidget#RecentProjects::item:selected { background: #174d73; color: #ffffff; }
+QListWidget#RecentProjects::item:hover:!selected { background: #2a3039; }
+QFrame#StartupActionCard { background: #20242b; border: 1px solid #3b4350; border-radius: 6px; }
+QFrame#StartupActionCard:hover { background: #252c35; border-color: #4da3d8; }
+QPushButton#StartupActionButton { background: transparent; border: 0; color: #ffffff; font-size: 15px; font-weight: 600; padding: 0; }
+QPushButton#StartupActionButton[primary="true"] { color: #4fc1ff; }
+QLabel#StartupActionHint { color: #929298; font-size: 11px; }
+QPushButton#StartupSmallButton, QPushButton#StartupFooterButton { padding: 4px 9px; font-size: 11px; border-color: transparent; background: transparent; }
+QPushButton#StartupSmallButton:hover, QPushButton#StartupFooterButton:hover { background: #303844; border-color: #4b5664; }
+QPushButton#StartupSmallButton:disabled { color: #66666b; }
+QListWidget#ProjectTemplateList { background: #20242b; color: #e7edf5; border: 1px solid #3b4350; border-radius: 5px; padding: 5px; outline: none; }
+QListWidget#ProjectTemplateList::item { padding: 9px 10px; border-radius: 3px; }
+QListWidget#ProjectTemplateList::item:selected { background: #174d73; color: #ffffff; }
+QListWidget#ProjectTemplateList::item:hover:!selected { background: #2a3039; }
 QLabel#EmptyTitle { font-size: 19px; color: #d4d4d4; }
 QLabel#PropertyTitle { font-size: 14px; color: #dcdcaa; font-weight: 600; }
 QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel { color: #929298; }

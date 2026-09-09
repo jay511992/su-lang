@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 from uuid import uuid4
 
+from project_formats import SOURCE_SUFFIX
+
 
 SCHEMA_VERSION = 4
 
@@ -183,7 +185,7 @@ class ModuleReference:
 
 @dataclass(slots=True)
 class CppEmbed:
-    """C++ source attached to one .e code file."""
+    """C++ source attached to one .su code file."""
 
     id: str = field(default_factory=lambda: new_id("cpp"))
     name: str = "NativeCode"
@@ -318,7 +320,7 @@ class CodeFile:
 
     id: str = field(default_factory=lambda: new_id("file"))
     name: str = "代码文件1"
-    relative_path: str = "代码文件1.e"
+    relative_path: str = f"代码文件1{SOURCE_SUFFIX}"
     assembly_ids: list[str] = field(default_factory=list)
     cpp_embeds: list[CppEmbed] = field(default_factory=list)
 
@@ -336,7 +338,7 @@ class CodeFile:
         return cls(
             id=str(data.get("id") or new_id("file")),
             name=str(data.get("name", "代码文件1")),
-            relative_path=str(data.get("relative_path", data.get("path", "代码文件1.e"))),
+            relative_path=str(data.get("relative_path", data.get("path", f"代码文件1{SOURCE_SUFFIX}"))),
             assembly_ids=[str(item) for item in data.get("assembly_ids", data.get("assemblies", []))],
             cpp_embeds=[CppEmbed.from_dict(item) for item in data.get("cpp_embeds", [])],
         )
@@ -408,7 +410,7 @@ class Program:
             self.code_files = [
                 CodeFile(
                     name=assembly.name,
-                    relative_path=f"{assembly.name}.e",
+                    relative_path=f"{assembly.name}{SOURCE_SUFFIX}",
                     assembly_ids=[assembly.id],
                 )
                 for assembly in self.assemblies
@@ -431,13 +433,13 @@ class Program:
                 if not code_file.name.strip():
                     code_file.name = "代码文件"
                 if not code_file.relative_path.strip():
-                    code_file.relative_path = f"{code_file.name}.e"
+                    code_file.relative_path = f"{code_file.name}{SOURCE_SUFFIX}"
                 normalized.append(code_file)
         for assembly in self.assemblies:
             if assembly.id not in owned:
                 normalized.append(CodeFile(
                     name=assembly.name,
-                    relative_path=f"{assembly.name}.e",
+                    relative_path=f"{assembly.name}{SOURCE_SUFFIX}",
                     assembly_ids=[assembly.id],
                 ))
         self.code_files = normalized
@@ -445,9 +447,6 @@ class Program:
 
     @classmethod
     def create_default(cls) -> "Program":
-        startup = Subroutine(
-            name="启动",
-            return_type=DataType("无返回值"),
-            statements=[Statement(kind="raw", text='调试输出（“程序启动”）')],
-        )
-        return cls(assemblies=[Assembly(name="程序集1", subroutines=[startup])])
+        from model.project_templates import create_project
+
+        return create_project("console")

@@ -112,7 +112,7 @@ class SolutionUiTests(unittest.TestCase):
             self.trigger_context_action("code_file", file_id, "重命名…")
         renamed = self.window.document.get_code_file(file_id)
         self.assertEqual(renamed.name, "重命名文件")
-        self.assertTrue(renamed.relative_path.endswith("重命名文件.e"))
+        self.assertTrue(renamed.relative_path.endswith("重命名文件.su"))
         self.window.undo_current()
         self.assertEqual(self.window.document.get_code_file(file_id).name, original_name)
 
@@ -129,6 +129,14 @@ class SolutionUiTests(unittest.TestCase):
         self.assertEqual(len(self.window.document.program.find_subroutine(routine_id)[1].parameters), initial_parameters + 1)
         self.trigger_context_action("subroutine", routine_id, "添加局部变量")
         self.assertEqual(len(self.window.document.program.find_subroutine(routine_id)[1].variables), initial_variables + 1)
+
+    def test_context_action_creates_source_folder(self):
+        program = self.install_solution()
+        with patch("ui.main_window.QInputDialog.getText", return_value=("components", True)):
+            self.trigger_context_action("sources_root", program.id, "新建文件夹")
+        self.assertIn("components", self.window.document.program.metadata["source_folders"])
+        folder = self.node("source_folder", "components")
+        self.assertEqual(folder.text(0), "components")
 
     def test_context_remove_code_file_keeps_disk_scope_and_closes_tab(self):
         program = self.install_solution()

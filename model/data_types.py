@@ -26,7 +26,7 @@ def type_label(data_type: DataType) -> str:
 
 def resolve_type(program: Program, value: str, current: DataType, allow_void: bool) -> DataType:
     name = value.strip()
-    if name in {current.name, type_label(current)}:
+    if current.is_custom and name in {current.name, type_label(current)}:
         return current
     if not _TYPE_NAME.fullmatch(name):
         raise ValueError("类型名称不能为空，且必须是有效的类型名或限定名称")

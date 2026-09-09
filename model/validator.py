@@ -38,6 +38,23 @@ class ModelValidator:
         except ValueError as error:
             issues.append(ValidationIssue("error", "invalid_build_configuration", str(error), program.id))
         self._check_name(program.name, "项目", program.id, issues)
+        source_folders = program.metadata.get("source_folders", [])
+        if not isinstance(source_folders, list):
+            issues.append(ValidationIssue("error", "invalid_source_folders", "源码目录必须是字符串列表", program.id))
+        else:
+            folder_paths: set[str] = set()
+            for folder in source_folders:
+                if not isinstance(folder, str) or not folder.strip():
+                    issues.append(ValidationIssue("error", "invalid_source_folder", "源码目录不能为空", program.id))
+                    continue
+                normalized = folder.replace("\\", "/").strip().strip("/")
+                path = Path(normalized)
+                if path.is_absolute() or ".." in path.parts or "." in path.parts:
+                    issues.append(ValidationIssue("error", "invalid_source_folder", f"源码目录必须位于项目目录内：{folder}", program.id))
+                elif normalized.casefold() in folder_paths:
+                    issues.append(ValidationIssue("error", "duplicate_source_folder", f"源码目录重复：{folder}", program.id))
+                else:
+                    folder_paths.add(normalized.casefold())
         file_names: set[str] = set()
         file_paths: set[str] = set()
         file_ids: set[str] = set()

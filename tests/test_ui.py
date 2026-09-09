@@ -63,6 +63,7 @@ class LayoutTests(unittest.TestCase):
         return first, second, other
 
     def test_compatibility_entry_and_four_regions(self):
+        self.assertIs(self.window.editor_stack.currentWidget(), self.window.startup_page)
         self.assertIsInstance(self.window.current_page(), CodePage)
         self.assertIsInstance(self.window.current_editor(), CodeEditor)
         self.assertEqual(self.window.left_tabs.count(), 2)
@@ -255,7 +256,8 @@ class LayoutTests(unittest.TestCase):
         self.install_fixture()
         before_files = len(self.window.document.program.code_files)
         before_tabs = self.window.code_tabs.count()
-        self.window.new_file_action.trigger()
+        with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(Path.cwd() / "代码文件.e"), "")):
+            self.window.new_file_action.trigger()
         self.application.processEvents()
         self.assertEqual(len(self.window.document.program.code_files), before_files + 1)
         self.assertEqual(self.window.code_tabs.count(), before_tabs + 1)

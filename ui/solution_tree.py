@@ -100,10 +100,23 @@ def build_solution_tree(program: Program, configuration: BuildConfiguration | No
     root = SolutionNode(program.name, "program", program.id, expanded=True,
                         tooltip=f"项目：{program.name}\n{len(program.code_files)} 个代码文件 · 单项目解决方案")
     sources = SolutionNode(f"源文件 ({len(program.code_files)})", "sources_root", program.id, expanded=True,
-                           tooltip="项目清单中的 .e 纯文本文件，按相对目录归类；展开文件可查看声明。")
+                           tooltip="项目清单中的 .su 纯文本文件，按相对目录归类；展开文件可查看声明。")
     root.children.append(sources)
     folders = {".": sources}
     assemblies = {assembly.id: assembly for assembly in program.assemblies}
+    for folder_name in program.metadata.get("source_folders", []):
+        if not isinstance(folder_name, str):
+            continue
+        parent = sources
+        current_path = PurePosixPath()
+        for part in source_path(folder_name).parts:
+            current_path /= part
+            folder_id = current_path.as_posix()
+            if folder_id not in folders:
+                folders[folder_id] = SolutionNode(part, "source_folder", folder_id, expanded=True,
+                                                  tooltip=f"源码目录：{folder_id}")
+                parent.children.append(folders[folder_id])
+            parent = folders[folder_id]
     for code_file in program.code_files:
         path = source_path(code_file.relative_path)
         parent = sources
@@ -117,7 +130,7 @@ def build_solution_tree(program: Program, configuration: BuildConfiguration | No
                 parent.children.append(folders[folder_id])
             parent = folders[folder_id]
         file_node = SolutionNode(path.name, "code_file", code_file.id,
-                                 tooltip=f"{path.as_posix()}\n代码文件：{code_file.name}\n格式：.e 纯文本")
+                                 tooltip=f"{path.as_posix()}\n代码文件：{code_file.name}\n格式：.su 纯文本")
         parent.children.append(file_node)
         file_node.children.extend(_assembly_node(assemblies[assembly_id])
                                   for assembly_id in code_file.assembly_ids if assembly_id in assemblies)
@@ -153,3 +166,75 @@ def build_solution_tree(program: Program, configuration: BuildConfiguration | No
                      tooltip=f"{config.cmake_generator} · 当前活动配置\n" + ("构建预演，不执行外部编译器。" if config.dry_run else "实际构建前需要确认。")),
     ]))
     return root
+
+
+def build_modern_solution_tree(program: Program, configuration: BuildConfiguration | None = None) -> SolutionNode:
+    """Build the VS-style solution organization used by the workspace panel."""
+    classic = build_solution_tree(program, configuration)
+    sources, references, generated, build = classic.children
+    code = sources
+    code.label = f"代码 ({len(program.code_files)})"
+    code.tooltip = "速语言 .su 源代码文件，按工程目录归类。"
+    references.children = [
+        child for child in references.children
+        if child.node_id not in {"static_library", "dynamic_library", "package"}
+    ]
+    resources = SolutionNode(
+        "资源 (0)", "resources_root", program.id, expanded=True,
+        tooltip="窗口、图标和其他工程资源；资源设计器接入后将在此显示。",
+        children=[SolutionNode("资源文件 (0)", "resource_files", program.id,
+                               tooltip="当前项目暂无资源文件。")],
+    )
+    references.label = f"引用 ({len(program.module_references)})"
+    def declaration_root(label: str, kind: str, item_kind: str) -> SolutionNode:
+        children = []
+        for assembly in program.assemblies:
+            values = assembly.global_variables if item_kind == "global_variable" else assembly.type_definitions
+            if not values:
+                continue
+            if item_kind == "global_variable":
+                nodes = [_variable_node(item, item_kind) for item in values]
+            else:
+                nodes = [SolutionNode(
+                    item.name, "type_definition", item.id,
+                    tooltip=f"{item.kind} {item.name}\n{item.remark}",
+                    icon="class" if item.kind == "class" else "type_definition",
+                    children=[_variable_node(member, "type_member") for member in item.members],
+                ) for item in values]
+            legacy_kind = "globals" if item_kind == "global_variable" else "types"
+            children.append(SolutionNode(
+                assembly.name, legacy_kind, assembly.id,
+                tooltip=f"{label}所属程序集：{assembly.name}", children=nodes,
+            ))
+        return SolutionNode(f"{label} ({sum(len(assembly.global_variables if item_kind == 'global_variable' else assembly.type_definitions) for assembly in program.assemblies)})",
+                            kind, program.id, expanded=True, children=children,
+                            tooltip=f"工程级{label}声明，按程序集归类。")
+
+    globals_root = declaration_root("全局变量", "global_variables_root", "global_variable")
+    types_root = declaration_root("数据类型", "types_root", "type_definition")
+    module_items = [item for item in program.module_references
+                    if item.kind in {"static_library", "dynamic_library", "package"}]
+    modules = SolutionNode(f"模块 ({len(module_items)})", "modules_root", program.id,
+                           expanded=True, tooltip="C++ 支持库和模块引用。")
+    for kind in ("static_library", "dynamic_library", "package"):
+        members = [item for item in module_items if item.kind == kind]
+        if not members:
+            continue
+        label, icon = REFERENCE_CATEGORIES.get(kind, (kind, "references_root"))
+        modules.children.append(_group(label, "module_group", kind, [
+            SolutionNode(
+                item.name if item.enabled else f"{item.name}（禁用）", "module_reference", item.id,
+                icon=icon, muted=not item.enabled,
+                tooltip=f"{label}：{item.name}\n{item.path or '未配置路径'}",
+            ) for item in sorted(members, key=lambda value: _name_key(value.name))
+        ], icon=icon))
+    return SolutionNode(
+        classic.label, classic.kind, classic.node_id, classic.tooltip, classic.icon, True,
+        children=[resources, code, references, globals_root, types_root, modules, generated, build],
+    )
+
+
+def _tree_nodes(root: SolutionNode):
+    for child in root.children:
+        yield child
+        yield from _tree_nodes(child)

@@ -250,7 +250,10 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 self.assertEqual(opened.count(), 1)
                 self.assertEqual(triggered.count(), 0)
                 if button is window.new_button:
-                    QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=icon_center)
+                    with patch("ui.main_window.ProjectTemplateDialog") as dialog_type:
+                        dialog = dialog_type.return_value
+                        dialog.exec.return_value = QDialog.DialogCode.Rejected
+                        QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=icon_center)
                     self.assertEqual(triggered.count(), 1)
                     self.assertEqual(opened.count(), 1)
 
@@ -307,7 +310,11 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             window._save_to(Path(directory) / "环境项目.eproj")
             loaded = ProjectDocument.load(window.current_file)
             self.assertEqual(loaded.get_build_configuration().platform, "ARM64")
-            window.new_project()
+            with patch("ui.main_window.ProjectTemplateDialog") as dialog_type:
+                dialog = dialog_type.return_value
+                dialog.exec.return_value = QDialog.DialogCode.Accepted
+                dialog.values.return_value = ("console", "未命名项目")
+                window.new_project()
             self.assertEqual(window.configuration_combo.currentText(), "Debug")
             self.assertEqual(window.platform_combo.currentText(), "x64")
             self.assertFalse(window.document.dirty)

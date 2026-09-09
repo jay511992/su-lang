@@ -80,24 +80,31 @@ class LineNumberArea(QWidget):
     def sizeHint(self):
         return QSize(self.editor.line_number_width(), 0)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.editor.breakpoint_requested.emit(self.editor.block_at_y(event.position().y()))
+        super().mousePressEvent(event)
+
     def paintEvent(self, event):
         self.editor.paint_line_numbers(event)
 
 
 class CodeEditor(QPlainTextEdit):
     history_requested = Signal(bool)
+    breakpoint_requested = Signal(int)
 
     def __init__(self):
         super().__init__()
         self.delegate_history = False
         self._first_line_number = 1
         self._minimum_line_number_width = 36
+        self._breakpoint_lines: set[int] = set()
         self.line_number_area = LineNumberArea(self)
         self.setObjectName("CodeEditor")
         self.setFont(QFont("Consolas", 10))
         self.setTabStopDistance(4 * self.fontMetrics().horizontalAdvance(" "))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.setPlaceholderText("在此输入易语言源码…")
+        self.setPlaceholderText("在此输入 SuLang / C++ 风格源码…")
         self.highlighter = CodeHighlighter(self.document())
         self.blockCountChanged.connect(self.update_line_number_width)
         self.updateRequest.connect(self.update_line_number_area)
@@ -153,6 +160,10 @@ class CodeEditor(QPlainTextEdit):
         bottom = top + round(self.blockBoundingRect(block).height())
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
+                if block_number + 1 in self._breakpoint_lines:
+                    painter.setBrush(QColor("#e51400"))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(5, top + 4, 10, 10)
                 painter.setPen(QColor("#858585"))
                 painter.drawText(
                     0,
@@ -166,6 +177,21 @@ class CodeEditor(QPlainTextEdit):
             top = bottom
             bottom = top + round(self.blockBoundingRect(block).height())
             block_number += 1
+
+    def block_at_y(self, y: float) -> int:
+        block = self.firstVisibleBlock()
+        top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+        while block.isValid():
+            height = self.blockBoundingRect(block).height()
+            if top <= y < top + height:
+                return self.display_line_number(block.blockNumber())
+            top += height
+            block = block.next()
+        return self.display_line_number(max(0, self.blockCount() - 1))
+
+    def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
+        self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
+        self.line_number_area.update()
 
     def highlight_current_line(self):
         selection = QTextEdit.ExtraSelection()

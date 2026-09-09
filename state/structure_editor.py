@@ -195,6 +195,7 @@ class SubroutineEditor(StructureEditor):
             statements = self.document.serializer.deserialize_statements(text)
             for statement in statements:
                 self._assign(program, statement, "statements", "text", statement.text)
+                statement.source_position = None
             self.document._preserve_statement_ids(routine.statements, statements)
             routine.statements = statements
 

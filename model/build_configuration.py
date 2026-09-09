@@ -23,6 +23,7 @@ class BuildConfiguration:
     cmake_path: str = "cmake"
     cmake_generator: str = "Visual Studio 17 2022"
     dry_run: bool = True
+    debugger: str = ""
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
     working_directory: str = ""

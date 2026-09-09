@@ -1,6 +1,6 @@
-# 易语言风格 IDE
+# SuLang（速语言）IDE
 
-这是一个以 AST 为核心、面向后续代码转换和模块扩展的中文结构化 IDE 原型。
+这是一个以 AST 为核心、面向后续代码转换和模块扩展的速语言结构化 IDE 原型，编辑体验保持易语言的表格式编程风格。
 
 ## 环境
 
@@ -34,13 +34,16 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## 项目存储
 
-保存 `项目.eproj` 时会生成：
+保存 `项目.suproj` 时会生成：
 
 ```text
-项目.eproj              # 项目清单：配置、代码文件路径、稳定 ID、符号摘要
-src/*.e                 # 代码文件：纯文本源码，打开/保存的权威内容
-项目.e                  # 所有代码文件拼接的可选汇总源码
-项目.eindex.sqlite      # SQLite 符号索引缓存，可删除后重建
+项目.suproj             # 项目清单：配置、代码文件路径、稳定 ID、符号摘要
+src/*.su                # 代码文件：纯文本源码，打开/保存的权威内容
+项目.su                 # 所有代码文件拼接的可选汇总源码
+项目.suindex.sqlite     # SQLite 符号索引缓存，可删除后重建
+```
+
+`.e`、`.eproj` 和 `.eindex.sqlite` 仅作为旧版 EIDE 工程兼容格式读取；新建和保存默认使用 `.su`、`.suproj` 和 `.suindex.sqlite`。模块清单统一使用 `.sumod`。`.su` 内的函数、参数、变量和数据类型使用常规 C++ 声明语法，表格视图直接读写同一套 AST；旧 `.e` 文件仍兼容原有点号语法。
 ```
 
 项目文件中的核心层级为：
@@ -72,20 +75,20 @@ document.write_source(source)
 subroutine = next(document.program.all_subroutines())
 source = document.read_subroutine_source(subroutine.id)
 document.write_subroutine_source(subroutine.id, source)
-document.save("项目.eproj")
+document.save("项目.suproj")
 ```
 
 接口职责：
 
-- `read_source()`：读取完整项目 `.e` 源码
+- `read_source()`：读取完整项目 `.su` 源码
 - `write_source(source)`：解析并替换完整 AST
 - `read_subroutine_source(id)`：读取单个子程序源码
 - `write_subroutine_source(id, source)`：解析并更新单个子程序
-- `save(path)`：校验后写入 `.eproj`、`.e` 和 SQLite 索引
+- `save(path)`：校验后写入 `.suproj`、`.su` 和 SQLite 索引
 - `validate()`：检查空名称、非法名称、重复名称和重复 ID
 - `undo()` / `redo()`：统一 AST 快照撤销重做
 
-界面以程序集为一个 `CodePage`，`read_source()` / `write_source(source)` 操作当前选中的子程序；写入成功后同步表格和源码，失败时抛出异常。`sync()` 提交当前页的单元格、正文及源码草稿，随后可从文档读取结构快照。源码视图只编辑当前子程序，切换成员不会丢弃其他成员的草稿。
+界面以程序集为一个 `CodePage`，`read_source()` / `write_source(source)` 操作当前选中的子程序；写入成功后同步表格和源码，失败时抛出异常。源码视图使用 C++ 风格的 `namespace`、函数、参数、变量和 `struct/class` 声明，表格视图与源码视图共同维护同一套稳定 ID AST。旧版 `.e` 工程仍使用兼容解析器。
 
 ## 目录规范
 
@@ -101,6 +104,7 @@ ui/                     # Qt 界面层
     panels.py           # 工作夹、支持库参考、只读属性及输出
     solution_tree.py     # 解决方案树只读投影、分类、目录排序与稳定导航键
     icons.py             # 缓存的语义图标与高 DPI 渲染
+    startup_page.py      # VS 风格启动页与最近项目入口
     theme.qss           # 统一深色主题
 model/                  # AST、数据类型、模型校验
 state/                  # 文档状态、统一提交、撤销重做
@@ -108,6 +112,10 @@ state/                  # 文档状态、统一提交、撤销重做
     structure_editor.py # 不依赖 Qt 的程序集/子程序结构编辑命令
     subroutine_editor.py # 旧模块导入兼容入口
 storage/                # JSON、.e、SQLite、路径规范
+converter/              # 源码 → AST → C++ 工程转换管线
+compiler/               # C++ 生成、CMake、工具链连接器和工程导出
+modules/                # C++ 支持库清单、发现和依赖解析
+docs/                   # 架构和支持库开发文档
 tests/                  # 核心契约及 Qt 界面回归测试
 DESIGN.md               # 产品和技术设计基线
 ```
@@ -169,7 +177,7 @@ DESIGN.md               # 产品和技术设计基线
 | 开始执行（不调试） | Ctrl+F5 |
 | 停止运行 / 取消构建 | Shift+F5 |
 
-**当前边界**：已实现下述内嵌连续表格编辑、C++ 工程生成、CMake 构建编排和异步不调试运行。属性面板仍只读；原生 C++ 调试适配器、源码映射、支持库加载和完整表达式编译诊断仍待后续接入。
+**当前边界**：已实现内嵌连续表格编辑、C++ 工程生成、CMake 构建编排、工具链检测、C/C++ 工程导出、支持库清单加载和异步不调试运行。属性面板仍只读；原生 C++ 调试适配器、源码映射和完整表达式编译诊断仍待后续接入。
 
 兼容 `from app import MainWindow, CodePage, CodeEditor`，代码页仍使用 `read_source()` / `write_source()`。页面导航不触发源码重解析，未完成输入可保留在原标签；保存流程继续通过 `ProjectDocument`。
 

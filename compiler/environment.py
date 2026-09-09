@@ -42,6 +42,8 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
         lines.append(f"C++ 编译器：{compiler or '未找到配置的编译器'}")
     else:
         lines.append("C++ 编译器：由生成器选择；是否可用以 CMake 配置结果为准")
-    lines.extend(["调试适配器：尚未接入；不支持断点命中、单步或运行时变量读取",
+    debugger = resolve_executable(configuration.debugger, project_root, environment) if configuration.debugger else ""
+    lines.append(f"调试器：{debugger or ('未配置' if not configuration.debugger else '未找到')}")
+    lines.extend(["断点/单步/变量：需要配置 GDB 或 LLDB MI 调试器",
                   "检测仅检查路径，不执行工具、不安装组件、不修改系统环境。"])
     return lines

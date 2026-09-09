@@ -933,3 +933,37 @@ UI 默认打开“仅构建预演（dry-run）”，避免在没有确认的情�
 工具栏下拉框指定普通列表弹出模式（`combobox-popup: 0`），不使用以当前项为锚点的菜单弹出模式；空间允许时按控件左下角定位，屏幕空间不足时保留 Qt 的边界处理。边框和箭头保持真实交互状态，仅绘制标签时消除按下偏移状态，避免文字跳动；鼠标点击文字/箭头、Esc 取消及所有选中索引均有位置与像素回归测试。
 
 当前可执行能力仅承诺真实行为：不调试运行会使用配置的可执行文件、参数、工作目录和项目环境异步启动；停止会终止子进程，重新启动会复用上次启动请求；构建操作会按命令队列执行并在失败时停止后续命令。原生断点、单步、调用堆栈、监视和运行时变量暂不模拟，相关按钮保持禁用并说明需要后续调试适配器和源码映射。
+
+### 可扩展编译与转换接口
+
+编译相关逻辑分为三个边界：`CppGenerator` 负责 AST 到 C++/CMake 的生成，`BuildManager` 负责项目路径与构建计划，`CompilerConnector` 负责工具链检测、配置校验和外部进程执行。Qt 界面只消费构建计划与诊断，不直接拼接编译命令。后续接入 MSVC、MinGW、Clang、Ninja 或远程构建时，应新增连接器实现或工具链适配器，不修改 AST。
+
+代码转换统一经过 `converter.SourceConverter`：源码文本解析为 AST，使用 `ModelValidator` 校验，再交给生成器输出。转换失败返回带 `level`、`code`、`message` 和稳定节点 ID 的诊断，不静默丢弃无法识别的内容。后续可在 `converter` 下增加 IR、规范化 pass 和其他语言 emitter。
+
+`CProjectExporter` 支持可执行文件、静态库、动态库和 MODULE 模块四种导出目标，并生成 CMake 与 `BUILDING.md`。导出目录只接收生成文件，原始 `.e` 文件不被覆盖；C++ 嵌入仍来自同一份 `.e` 纯文本源码。
+
+### 支持库开发协议
+
+支持库目录使用 `eide-module.json` 清单描述 C++ 动态库或静态库：
+
+```json
+{
+  "id": "graphics",
+  "name": "图形库",
+  "version": "1.0.0",
+  "kind": "dynamic",
+  "platforms": ["windows-x64"],
+  "include_dirs": ["include"],
+  "library_dirs": ["lib"],
+  "libraries": ["graphics"],
+  "runtime_files": ["bin/graphics.dll"],
+  "dependencies": [],
+  "documentation": "docs/index.md"
+}
+```
+
+`modules.ModuleLoader` 负责发现和读取清单，`ModuleRegistry` 负责注册、重复 ID 检查和依赖拓扑排序。模块清单与 `Program.module_references` 分离：前者描述可安装的支持库，后者描述当前工程的使用关系。未来插件系统可在注册表之上增加命令、类型、控件和文档贡献点，AI 助手可通过稳定 AST/诊断接口读取工程，而不依赖 Qt 控件。
+
+### 启动页与用户状态
+
+`ui.StartupPage` 提供最近项目、新建项目、打开项目和环境检测入口；最近项目由 `storage.RecentProjects` 保存到用户配置目录，不写入 `.suproj`、`.su` 或 SQLite 索引。启动时会清理已经不存在的历史项目文件，避免启动页残留不可打开的记录。主工作区可通过“视图 → 启动页”或 `Ctrl+Alt+Home` 返回启动页。

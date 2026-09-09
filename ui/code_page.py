@@ -21,6 +21,7 @@ class CodePage(QWidget):
     cursor_changed = Signal()
     validation_failed = Signal(str)
     history_requested = Signal(bool)
+    breakpoint_requested = Signal(str, int)
 
     def __init__(self, document: ProjectDocument, node_id: str):
         super().__init__()
@@ -113,6 +114,7 @@ class CodePage(QWidget):
         self._load_source(self.source_baseline)
         self.source_editor.textChanged.connect(self._source_draft_changed)
         self.source_editor.cursorPositionChanged.connect(self.cursor_changed)
+        self.source_editor.breakpoint_requested.connect(self._breakpoint_requested)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -130,6 +132,12 @@ class CodePage(QWidget):
         self.structured.active_changed.connect(self._active_changed)
         self.structured.history_requested.connect(self.history_requested)
         self.refresh_navigation()
+
+    def _breakpoint_requested(self, line: int) -> None:
+        self.breakpoint_requested.emit(self.code_file_id, line)
+
+    def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
+        self.source_editor.set_breakpoint_lines(lines)
     @staticmethod
     def _button(text: str, callback) -> QToolButton:
         button = QToolButton()

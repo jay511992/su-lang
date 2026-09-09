@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from model.ast import Assembly, CppEmbed, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
+import re
+
+from model.ast import Assembly, CppEmbed, DataType, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
 
 
 class SourceSerializer:
-    """Serialize and parse the stable, human-readable e_ide source format."""
+    """Serialize and parse the stable, human-readable SuLang source format."""
 
     VERSION_LINE = ".版本 2"
     CPP_BEGIN = "#嵌入C开始"
@@ -18,6 +20,18 @@ class SourceSerializer:
         ".如果", ".否则", ".判断", ".选择", ".计次循环", ".循环",
         ".变量循环", ".数组循环", ".返回", ".跳出循环", ".继续循环",
     )
+    CPP_HEADER = "// SuLang source v1"
+    CPP_TO_SULANG_TYPES = {
+        "void": "无返回值", "bool": "逻辑型", "char": "字节型", "std::uint8_t": "字节型",
+        "short": "短整数型", "int16_t": "短整数型", "int": "整数型", "long": "长整数型",
+        "long long": "长整数型", "float": "小数型", "double": "小数型",
+        "long double": "双精度小数型", "std::string": "文本型", "string": "文本型",
+        "std::vector<std::uint8_t>": "字节集",
+    }
+    SULANG_TO_CPP_TYPES = {
+        value: key for key, value in CPP_TO_SULANG_TYPES.items()
+        if key not in {"char", "int16_t", "float", "long", "string"}
+    }
 
     def deserialize_code_file(self, source: str, file_name: str | None = None) -> Program:
         parsed = self.deserialize(source)
@@ -26,6 +40,8 @@ class SourceSerializer:
         return parsed
 
     def serialize(self, program: Program) -> str:
+        if program.metadata.get("source_format") == "cpp":
+            return self.serialize_cpp(program)
         lines = [self.VERSION_LINE, f".项目 {program.name}"]
         if program.description:
             lines.append(f".说明 {program.description}")
@@ -42,6 +58,8 @@ class SourceSerializer:
         return "\n".join(lines) + "\n"
 
     def serialize_code_file(self, program: Program, code_file_id: str) -> str:
+        if program.metadata.get("source_format") == "cpp":
+            return self.serialize_cpp_code_file(program, code_file_id)
         code_file = program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
@@ -56,6 +74,79 @@ class SourceSerializer:
             lines.append("")
             lines.extend(self._serialize_cpp_embeds(code_file.cpp_embeds))
         return "\n".join(lines) + "\n"
+
+    def serialize_cpp(self, program: Program) -> str:
+        lines = [self.CPP_HEADER, f"// project: {program.name}"]
+        embeds_by_assembly = {
+            assembly_id: code_file.cpp_embeds
+            for code_file in program.code_files
+            for assembly_id in code_file.assembly_ids
+        }
+        for assembly in program.assemblies:
+            lines.extend(self._serialize_cpp_assembly_lines(assembly))
+            embeds = embeds_by_assembly.get(assembly.id, [])
+            if embeds:
+                lines.append("")
+                lines.extend(self._serialize_cpp_embeds(embeds))
+        return "\n".join(lines) + "\n"
+
+    def serialize_cpp_code_file(self, program: Program, code_file_id: str) -> str:
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        assembly_ids = set(code_file.assembly_ids)
+        assemblies = [assembly for assembly in program.assemblies if assembly.id in assembly_ids]
+        if not assemblies:
+            raise ValueError(f"代码文件没有可序列化的程序集：{code_file.name}")
+        lines = [self.CPP_HEADER, f"// project: {program.name}"]
+        for assembly in assemblies:
+            lines.extend(self._serialize_cpp_assembly_lines(assembly))
+        if code_file.cpp_embeds:
+            lines.append("")
+            lines.extend(self._serialize_cpp_embeds(code_file.cpp_embeds))
+        return "\n".join(lines) + "\n"
+
+    def _serialize_cpp_assembly_lines(self, assembly: Assembly) -> list[str]:
+        lines = ["", f"namespace {assembly.name} {{"]
+        for variable in assembly.global_variables:
+            lines.append(f"    {self._cpp_variable_type(variable)} {variable.name};" + self._remark(variable.remark))
+        for definition in assembly.type_definitions:
+            lines.append("")
+            lines.append(f"    {('class' if definition.kind == 'class' else 'struct')} {definition.name} {{")
+            for member in definition.members:
+                lines.append(f"        {self._cpp_variable_type(member)} {member.name};" + self._remark(member.remark))
+            lines.append("    };")
+        for routine in assembly.subroutines:
+            lines.append("")
+            lines.extend(self._serialize_cpp_subroutine_lines(routine))
+        lines.append("}")
+        return lines
+
+    def _serialize_cpp_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
+        parameters = ", ".join(self._cpp_parameter(parameter) for parameter in subroutine.parameters)
+        visibility = "  // 公开" if subroutine.is_public else ""
+        lines = [f"    {self._cpp_type(subroutine.return_type)} {subroutine.name}({parameters}) {{{visibility}" + self._remark(subroutine.remark)]
+        for variable in subroutine.variables:
+            lines.append(f"        {self._cpp_variable_type(variable)} {variable.name};" + self._remark(variable.remark))
+        for statement in subroutine.statements:
+            for source_line in self._statement_lines(statement):
+                lines.append(f"        {source_line}")
+        lines.append("    }")
+        return lines
+
+    def _cpp_parameter(self, parameter: Parameter) -> str:
+        prefix = "const " if parameter.is_nullable else ""
+        reference = "&" if parameter.is_by_ref else ""
+        array = "[]" if parameter.is_array else ""
+        return f"{prefix}{self._cpp_type(parameter.type)}{reference} {parameter.name}{array}"
+
+    def _cpp_variable_type(self, variable: Variable) -> str:
+        prefix = "static " if variable.is_static else ""
+        array = "[]" if variable.is_array else ""
+        return f"{prefix}{self._cpp_type(variable.type)}{array}"
+
+    def _cpp_type(self, data_type: DataType) -> str:
+        return self.SULANG_TO_CPP_TYPES.get(type_label(data_type), type_label(data_type))
 
     def _serialize_cpp_embeds(self, embeds: list[CppEmbed]) -> list[str]:
         lines: list[str] = []
@@ -115,6 +206,8 @@ class SourceSerializer:
         return lines
 
     def deserialize(self, source: str) -> Program:
+        if self._looks_like_cpp_source(source):
+            return self.deserialize_cpp(source)
         program = Program(name="未命名项目")
         current_assembly: Assembly | None = None
         current_subroutine: Subroutine | None = None
@@ -162,7 +255,8 @@ class SourceSerializer:
                 if current_subroutine is not None and self._is_structural_separator(next_line):
                     continue
                 if current_subroutine is not None:
-                    current_subroutine.statements.append(Statement(kind="raw", text=preserved))
+                    current_subroutine.statements.append(Statement(kind="raw", text=preserved,
+                                                                   source_position=SourcePosition(line_index + 1, 1)))
                 continue
             if line == self.VERSION_LINE:
                 continue
@@ -250,7 +344,8 @@ class SourceSerializer:
             if current_subroutine:
                 if line.startswith(".") and not self._is_statement_directive(line):
                     raise ValueError(f"不支持的子程序指令：{line}")
-                current_subroutine.statements.append(Statement(kind=self._statement_kind(line), text=preserved))
+                current_subroutine.statements.append(Statement(kind=self._statement_kind(line), text=preserved,
+                                                               source_position=SourcePosition(line_index + 1, 1)))
                 subroutine_body_started = True
                 continue
             raise ValueError(f"不支持或位置错误的源码内容：{line}")
@@ -271,8 +366,172 @@ class SourceSerializer:
             program.code_files[0].cpp_embeds = cpp_embeds
         return program
 
+    def deserialize_cpp(self, source: str) -> Program:
+        program = Program(name="未命名项目")
+        current_assembly: Assembly | None = None
+        current_type: TypeDefinition | None = None
+        current_subroutine: Subroutine | None = None
+        current_cpp: CppEmbed | None = None
+        current_cpp_assembly: Assembly | None = None
+        current_cpp_subroutine: Subroutine | None = None
+        body_started = False
+        brace_depth = 0
+        source_lines = source.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        for line_number, raw_line in enumerate(source_lines, 1):
+            preserved = raw_line.rstrip()
+            stripped = preserved.strip()
+            if current_cpp is not None:
+                if stripped in self.CPP_END_MARKERS:
+                    if current_cpp_subroutine is not None:
+                        current_cpp_subroutine.statements.append(Statement(
+                            kind="cpp_embed",
+                            text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
+                            metadata={"cpp_embed": current_cpp.to_dict()},
+                            source_position=SourcePosition(line_number, 1),
+                        ))
+                    else:
+                        program.metadata.setdefault("cpp_embeds", []).append(current_cpp.to_dict())
+                    current_cpp = None
+                    current_cpp_assembly = None
+                    current_cpp_subroutine = None
+                else:
+                    current_cpp.content += ("\n" if current_cpp.content else "") + preserved
+                continue
+            if not stripped or stripped.startswith("//"):
+                continue
+            if stripped == self.CPP_HEADER:
+                continue
+            if stripped.startswith("// project:"):
+                program.name = stripped.split(":", 1)[1].strip() or program.name
+                continue
+            cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if stripped.startswith(marker)), None)
+            if cpp_begin is not None:
+                current_cpp = CppEmbed(name=stripped[len(cpp_begin):].strip() or "NativeCode")
+                current_cpp_assembly = current_assembly
+                current_cpp_subroutine = current_subroutine
+                continue
+            if current_subroutine is not None:
+                if stripped == "}" and brace_depth == 1:
+                    current_subroutine = None
+                    body_started = False
+                    brace_depth = 1
+                    continue
+                if not body_started:
+                    declaration = self._parse_cpp_variable_line(stripped, line_number)
+                    if declaration is not None:
+                        current_subroutine.variables.append(declaration)
+                        continue
+                body_started = True
+                body_text = preserved[8:] if preserved.startswith("        ") else preserved
+                current_subroutine.statements.append(Statement(
+                    kind=self._statement_kind(stripped), text=body_text,
+                    source_position=SourcePosition(line_number, 1),
+                ))
+                brace_depth += stripped.count("{") - stripped.count("}")
+                continue
+            if current_type is not None:
+                if stripped in {"};", "}"}:
+                    current_type = None
+                    continue
+                member = self._parse_cpp_variable_line(stripped, line_number)
+                if member is None:
+                    raise ValueError(f"第 {line_number} 行：结构体成员声明无效")
+                current_type.members.append(member)
+                continue
+            namespace_match = re.fullmatch(r"namespace\s+([^\s{]+)\s*\{", stripped)
+            if namespace_match:
+                current_assembly = Assembly(name=namespace_match.group(1))
+                program.assemblies.append(current_assembly)
+                brace_depth = 1
+                continue
+            if stripped == "}" and current_assembly is not None:
+                current_assembly = None
+                continue
+            if current_assembly is None:
+                continue
+            type_match = re.fullmatch(r"(struct|class)\s+([^\s{]+)\s*\{", stripped)
+            if type_match:
+                current_type = TypeDefinition(name=type_match.group(2), kind=type_match.group(1))
+                current_assembly.type_definitions.append(current_type)
+                continue
+            function_match = re.fullmatch(
+                r"(.+?)\s+([^\s(]+)\s*\((.*?)\)\s*\{(?:\s*//\s*(.*))?", stripped
+            )
+            if function_match:
+                return_type = self._cpp_data_type(function_match.group(1).strip(), True)
+                routine = Subroutine(
+                    name=function_match.group(2), return_type=return_type,
+                    is_public=(function_match.group(4) or "").strip() == "公开",
+                    remark="" if (function_match.group(4) or "").strip() == "公开" else (function_match.group(4) or "").strip(),
+                )
+                routine.parameters = self._parse_cpp_parameters(function_match.group(3), line_number)
+                current_assembly.subroutines.append(routine)
+                current_subroutine = routine
+                body_started = False
+                brace_depth = 1
+                continue
+            variable = self._parse_cpp_variable_line(stripped, line_number)
+            if variable is not None:
+                current_assembly.global_variables.append(variable)
+                continue
+            raise ValueError(f"第 {line_number} 行：无法解析 C++ 声明：{stripped}")
+        if current_cpp is not None:
+            raise ValueError("C++ 嵌入区块缺少 #嵌入C结束")
+        if current_subroutine is not None or current_type is not None or current_assembly is not None:
+            raise ValueError("C++ 源码存在未闭合的函数、类型或命名空间")
+        if not program.assemblies:
+            raise ValueError("C++ 源码中没有 namespace 程序集")
+        program.metadata["source_format"] = "cpp"
+        program.ensure_code_files()
+        embeds = program.metadata.get("cpp_embeds", [])
+        if embeds and program.code_files:
+            program.code_files[0].cpp_embeds = [CppEmbed.from_dict(item) for item in embeds]
+        return program
+
+    def _parse_cpp_parameters(self, value: str, line_number: int) -> list[Parameter]:
+        if not value.strip():
+            return []
+        result = []
+        for item in value.split(","):
+            value = item.strip()
+            match = re.fullmatch(r"(?:(const)\s+)?(.+?)(&)??\s+([^\s\[\]]+)(\[\])?", value)
+            if not match:
+                raise ValueError(f"第 {line_number} 行：参数声明无效：{value}")
+            data_type = self._cpp_data_type(match.group(2).strip(), False)
+            result.append(Parameter(name=match.group(4), type=data_type,
+                                    is_by_ref=bool(match.group(3)), is_nullable=bool(match.group(1)),
+                                    is_array=bool(match.group(5))))
+        return result
+
+    def _parse_cpp_variable_line(self, value: str, line_number: int) -> Variable | None:
+        match = re.fullmatch(r"(?:(static)\s+)?(.+?)\s+([^\W\d][\w]*)(\[\])?;(?:\s*//\s*(.*))?", value, re.UNICODE)
+        if not match:
+            return None
+        data_type = self._cpp_data_type(match.group(2).strip(), False)
+        return Variable(name=match.group(3), type=data_type, is_static=bool(match.group(1)),
+                        is_array=bool(match.group(4)), remark=(match.group(5) or "").strip())
+
+    def _cpp_data_type(self, value: str, allow_void: bool) -> DataType:
+        normalized = " ".join(value.split())
+        name = self.CPP_TO_SULANG_TYPES.get(normalized, normalized)
+        if name == "无返回值" and not allow_void:
+            raise ValueError("参数和变量不能使用 void 类型")
+        return DataType(name)
+
+    def _looks_like_cpp_source(self, source: str) -> bool:
+        first_lines = [line.strip() for line in source.splitlines() if line.strip()][:8]
+        return self.CPP_HEADER in first_lines or any(line.startswith("namespace ") for line in first_lines)
+
     def deserialize_subroutine(self, source: str, assembly_name: str | None = None) -> Subroutine:
         """Parse one routine without silently discarding declarations or blank code lines."""
+        if self._looks_like_cpp_source(source):
+            parsed = self.deserialize_cpp(source)
+            if assembly_name:
+                if len(parsed.assemblies) != 1 or parsed.assemblies[0].name != assembly_name:
+                    raise ValueError("子程序所属程序集与当前代码页不一致")
+            if len(parsed.assemblies[0].subroutines) != 1:
+                raise ValueError("单个代码页只能编辑一个子程序")
+            return parsed.assemblies[0].subroutines[0]
         subroutine = None
         assembly_seen = False
         body_started = False
@@ -287,6 +546,7 @@ class SourceSerializer:
                         kind="cpp_embed",
                         text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
                         metadata={"cpp_embed": current_cpp.to_dict()},
+                        source_position=SourcePosition(line_number, 1),
                     ))
                     current_cpp = None
                 else:
@@ -330,7 +590,8 @@ class SourceSerializer:
             if subroutine is None:
                 raise ValueError(f"第 {line_number} 行：子程序定义之前存在无法归属的内容")
             body_started = True
-            subroutine.statements.append(Statement(kind=self._statement_kind(stripped), text=preserved))
+            subroutine.statements.append(Statement(kind=self._statement_kind(stripped), text=preserved,
+                                                   source_position=SourcePosition(line_number, 1)))
         if subroutine is None:
             raise ValueError("源码中没有 .子程序 定义")
         if current_cpp is not None:
@@ -426,7 +687,7 @@ class SourceSerializer:
     def deserialize_statements(self, source: str) -> list[Statement]:
         statements: list[Statement] = []
         current_cpp: CppEmbed | None = None
-        for line in source.replace("\r\n", "\n").replace("\r", "\n").split("\n") if source else []:
+        for line_number, line in enumerate(source.replace("\r\n", "\n").replace("\r", "\n").split("\n") if source else [], 1):
             stripped = line.strip()
             if current_cpp is not None:
                 if stripped in self.CPP_END_MARKERS:
@@ -434,6 +695,7 @@ class SourceSerializer:
                         kind="cpp_embed",
                         text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
                         metadata={"cpp_embed": current_cpp.to_dict()},
+                        source_position=SourcePosition(line_number, 1),
                     ))
                     current_cpp = None
                 else:
@@ -445,7 +707,8 @@ class SourceSerializer:
                 continue
             if stripped.startswith(".") and not self._is_statement_directive(stripped):
                 raise ValueError(f"不支持的子程序指令：{stripped}")
-            statements.append(Statement(kind=self._statement_kind(stripped), text=line))
+            statements.append(Statement(kind=self._statement_kind(stripped), text=line,
+                                        source_position=SourcePosition(line_number, 1)))
         if current_cpp is not None:
             raise ValueError("C++ 嵌入区块缺少 #嵌入C结束")
         return statements

@@ -15,6 +15,10 @@ from .ast import (
     Variable,
 )
 from .validator import ModelValidator, ValidationIssue
+from .project_templates import (
+    PROJECT_METADATA_KEYS, PROJECT_TEMPLATES, ProjectTemplate, create_project,
+    template_by_id, validate_project_name,
+)
 
 __all__ = [
     "Assembly",
@@ -31,4 +35,10 @@ __all__ = [
     "TypeDefinition",
     "ValidationIssue",
     "Variable",
+    "PROJECT_TEMPLATES",
+    "PROJECT_METADATA_KEYS",
+    "ProjectTemplate",
+    "create_project",
+    "template_by_id",
+    "validate_project_name",
 ]

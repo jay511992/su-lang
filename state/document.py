@@ -3,15 +3,25 @@ from __future__ import annotations
 from copy import deepcopy
 from difflib import SequenceMatcher
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Callable, Iterable
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
+from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
 from state.history import History
 from storage.project_store import ProjectStore
 from storage.source_serializer import SourceSerializer
+from project_formats import (
+    PROJECT_SUFFIX,
+    SOURCE_SUFFIX,
+    LEGACY_SOURCE_SUFFIX,
+    is_legacy_project_path,
+    project_path,
+    source_suffix_for_project,
+)
 
 
 class ProjectDocument:
@@ -29,19 +39,25 @@ class ProjectDocument:
 
     @classmethod
     def create_default(cls) -> "ProjectDocument":
-        return cls(Program.create_default())
+        program = Program.create_default()
+        program.metadata.pop("source_format", None)
+        return cls(program)
 
     @classmethod
     def load(cls, path: str | Path) -> "ProjectDocument":
         document = cls()
-        project_path = Path(path).with_suffix(".eproj")
-        document.program, is_manifest = document.store.load_manifest(project_path)
+        project_file = project_path(path)
+        document.program, is_manifest = document.store.load_manifest(project_file)
         document.program.ensure_code_files()
-        document.path = project_path
-        if is_manifest:
-            document.reload_all_code_files(project_path.parent, require_all=True)
+        document.path = project_file
+        if is_legacy_project_path(project_file):
+            document.program.metadata.pop("source_format", None)
         else:
-            document.reload_all_code_files(project_path.parent, require_all=False)
+            document.program.metadata["source_format"] = "cpp"
+        if is_manifest:
+            document.reload_all_code_files(project_file.parent, require_all=True)
+        else:
+            document.reload_all_code_files(project_file.parent, require_all=False)
         document.history.clear()
         document.dirty = False
         return document
@@ -106,7 +122,7 @@ class ProjectDocument:
         return True
 
     def read_source(self) -> str:
-        return self.serializer.serialize(self.program)
+        return self.serializer.serialize(self._serialization_program())
 
     def get_build_configuration(self) -> BuildConfiguration:
         return BuildConfiguration.from_dict(self.program.metadata.get("build_configuration"))
@@ -121,11 +137,25 @@ class ProjectDocument:
 
         return self.commit_validated("更新构建和运行环境", operation)
 
+    def get_debug_breakpoints(self) -> list[dict[str, object]]:
+        value = self.program.metadata.get("debug_breakpoints", [])
+        return [dict(item) for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+    def set_debug_breakpoints(self, breakpoints: list[dict[str, object]]) -> bool:
+        normalized = [dict(item) for item in breakpoints]
+
+        def operation(program: Program) -> None:
+            program.metadata["debug_breakpoints"] = normalized
+
+        return self.commit("更新断点", operation)
+
     def write_source(self, source: str) -> None:
         parsed = self.serializer.deserialize(source)
-        if "build_configuration" in self.program.metadata:
-            parsed.metadata["build_configuration"] = deepcopy(self.program.metadata["build_configuration"])
+        for key in ("build_configuration", *PROJECT_METADATA_KEYS, "source_folders"):
+            if key in self.program.metadata:
+                parsed.metadata[key] = deepcopy(self.program.metadata[key])
         self._preserve_program_ids(self.program, parsed)
+        self._resolve_program_types(parsed)
         self.replace_program(parsed, "写入源码")
 
     def read_subroutine_source(self, subroutine_id: str) -> str:
@@ -133,6 +163,12 @@ class ProjectDocument:
         if found is None:
             raise KeyError(f"找不到子程序：{subroutine_id}")
         assembly, subroutine = found
+        if self._serialization_program().metadata.get("source_format") == "cpp":
+            lines = [self.serializer.CPP_HEADER, f"// project: {self.program.name}", "",
+                     f"namespace {assembly.name} {{"]
+            lines.extend(self.serializer._serialize_cpp_subroutine_lines(subroutine))
+            lines.append("}")
+            return "\n".join(lines) + "\n"
         return self.serializer.serialize_subroutine(subroutine, assembly.name)
 
     def write_subroutine_source(self, subroutine_id: str, source: str) -> None:
@@ -171,14 +207,16 @@ class ProjectDocument:
         return self.commit_validated("写入子程序源码", operation)
 
     def save(self, path: str | Path | None = None, write_source_sidecar: bool = True) -> Path:
-        target = Path(path or self.path or f"{self.program.name}.eproj").with_suffix(".eproj")
+        target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
         self.program.ensure_code_files()
+        self._apply_source_format(target, self.program)
         errors = [issue for issue in self.validate() if issue.level == "error"]
         if errors:
             details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
             raise ValueError(f"项目校验失败：\n{details}")
         self._save_project_transaction(target, write_source_sidecar)
         self.path = target
+        self._apply_source_format(target, self.program)
         self.dirty = False
         return target
 
@@ -191,11 +229,15 @@ class ProjectDocument:
         temporary_root.mkdir(parents=True)
         try:
             temporary_project = temporary_root / target.name
-            self._save_code_file_sidecars(temporary_project)
+            stored_program = deepcopy(self.program)
+            self._save_code_file_sidecars(temporary_project, stored_program)
             if write_source_sidecar:
-                self._atomic_write(temporary_project.with_suffix(".e"), self.read_source())
-            self.store.save_manifest(self.program, temporary_project)
-            self.store.rebuild_index(self.program, temporary_project)
+                self._atomic_write(
+                    temporary_project.with_suffix(source_suffix_for_project(target)),
+                    self.serializer.serialize(stored_program),
+                )
+            self.store.save_manifest(stored_program, temporary_project)
+            self.store.rebuild_index(stored_program, temporary_project)
             staged_files = [path for path in temporary_root.rglob("*") if path.is_file()]
             backup_root = temporary_root / "__backup__"
             backups: dict[Path, Path] = {}
@@ -228,19 +270,37 @@ class ProjectDocument:
                 self._remove_tree(temporary_root)
 
     def save_source(self, path: str | Path) -> Path:
-        target = Path(path).with_suffix(".e")
+        target = Path(path)
+        if target.suffix.casefold() not in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
+            target = target.with_suffix(SOURCE_SUFFIX)
         self._atomic_write(target, self.read_source())
         return target
 
     def read_code_file_source(self, code_file_id: str) -> str:
         code_file = self.get_code_file(code_file_id)
-        return self.serializer.serialize_code_file(self.program, code_file.id)
+        return self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
+
+    def _serialization_program(self) -> Program:
+        source_format = None
+        if self.path is not None and not is_legacy_project_path(self.path):
+            source_format = "cpp"
+        elif self.path is None:
+            source_format = self.program.metadata.get("source_format")
+        if source_format == self.program.metadata.get("source_format"):
+            return self.program
+        program = deepcopy(self.program)
+        if source_format:
+            program.metadata["source_format"] = source_format
+        else:
+            program.metadata.pop("source_format", None)
+        return program
 
     def parse_code_file_source(self, code_file_id: str, source: str) -> Program:
         code_file = self.get_code_file(code_file_id)
         parsed = self.serializer.deserialize_code_file(source, code_file.name)
         candidate = self.snapshot()
         self._apply_parsed_code_file(candidate, code_file_id, parsed)
+        self._resolve_program_types(candidate)
         errors = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
         if errors:
             raise ValueError("\n".join(errors))
@@ -282,6 +342,26 @@ class ProjectDocument:
         program.name = program.name or parsed.name
 
     @staticmethod
+    def _resolve_program_types(program: Program) -> None:
+        for assembly in program.assemblies:
+            for variable in assembly.global_variables:
+                variable.type = resolve_type(program, type_label(variable.type), variable.type, False)
+            for type_definition in assembly.type_definitions:
+                for member in type_definition.members:
+                    member.type = resolve_type(program, type_label(member.type), member.type, False)
+            for subroutine in assembly.subroutines:
+                subroutine.return_type = resolve_type(
+                    program,
+                    type_label(subroutine.return_type),
+                    subroutine.return_type,
+                    True,
+                )
+                for parameter in subroutine.parameters:
+                    parameter.type = resolve_type(program, type_label(parameter.type), parameter.type, False)
+                for variable in subroutine.variables:
+                    variable.type = resolve_type(program, type_label(variable.type), variable.type, False)
+
+    @staticmethod
     def _preserve_cpp_embed_ids(old: list[CppEmbed], new: list[CppEmbed]) -> None:
         for old_embed, new_embed in ProjectDocument._match_nodes(old, new, lambda item: (item.name, item.mode, item.path)):
             new_embed.id = old_embed.id
@@ -309,7 +389,13 @@ class ProjectDocument:
     def source_path_for_code_file(self, code_file_id: str, project_root: str | Path | None = None) -> Path:
         code_file = self.get_code_file(code_file_id)
         root = Path(project_root or (self.path.parent if self.path else Path.cwd())).resolve()
-        relative = Path(code_file.relative_path).with_suffix(".e")
+        suffix = ".e" if self.path is not None and self.path.suffix.casefold() == ".eproj" else SOURCE_SUFFIX
+        relative_path = Path(code_file.relative_path)
+        candidates = []
+        if relative_path.suffix.casefold() in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
+            candidates.append(relative_path)
+        candidates.append(relative_path.with_suffix(suffix))
+        relative = next((candidate for candidate in candidates if (root / candidate).resolve().exists()), candidates[0])
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
         target = (root / relative).resolve()
@@ -344,7 +430,9 @@ class ProjectDocument:
             raise
 
     def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
-        target = Path(path).with_suffix(".e")
+        target = Path(path)
+        if target.suffix.casefold() not in {SOURCE_SUFFIX, ".e"}:
+            target = target.with_suffix(SOURCE_SUFFIX)
         self._atomic_write(target, self.read_code_file_source(code_file_id))
         return target
 
@@ -366,7 +454,7 @@ class ProjectDocument:
     def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
         names = {item.name for item in self.program.code_files}
         paths = {item.relative_path for item in self.program.code_files}
-        requested_path = Path(relative_path).with_suffix(".e") if relative_path else None
+        requested_path = Path(relative_path).with_suffix(SOURCE_SUFFIX) if relative_path else None
         base_name = (name or (requested_path.stem if requested_path else "代码文件")).strip()
         base_name = base_name or "代码文件"
         candidate_name = base_name
@@ -376,16 +464,16 @@ class ProjectDocument:
             suffix += 1
         name = candidate_name
         if requested_path is None:
-            requested_path = Path(f"{name}.e")
+            requested_path = Path(f"{name}{SOURCE_SUFFIX}")
         elif not name == requested_path.stem:
-            requested_path = requested_path.with_name(f"{name}.e")
+            requested_path = requested_path.with_name(f"{name}{SOURCE_SUFFIX}")
         directory = requested_path.parent
         candidate = requested_path.name
         stem = requested_path.stem
         candidate_path = str(directory / candidate) if str(directory) != "." else candidate
         path_suffix = 2
         while candidate_path in paths:
-            candidate = f"{stem}{path_suffix}.e"
+            candidate = f"{stem}{path_suffix}{SOURCE_SUFFIX}"
             path_suffix += 1
             candidate_path = str(directory / candidate) if str(directory) != "." else candidate
         relative_path = candidate_path
@@ -399,9 +487,38 @@ class ProjectDocument:
         self.commit_validated("新建代码文件", operation)
         return code_file.id
 
+    def create_source_folder(self, relative_path: str) -> str:
+        normalized = self._normalize_source_folder(relative_path)
+        folders = self.program.metadata.get("source_folders", [])
+        if not isinstance(folders, list):
+            raise ValueError("源码目录索引格式无效")
+        if normalized in folders:
+            return normalized
+
+        def operation(program: Program) -> None:
+            values = program.metadata.setdefault("source_folders", [])
+            if normalized not in values:
+                values.append(normalized)
+                values.sort(key=lambda item: (item.casefold().count("/"), item.casefold()))
+
+        self.commit_validated("新建源码文件夹", operation)
+        return normalized
+
+    @staticmethod
+    def _normalize_source_folder(value: str) -> str:
+        normalized = value.replace("\\", "/").strip().strip("/")
+        path = PurePosixPath(normalized)
+        if not normalized or path.is_absolute() or ".." in path.parts or "." in path.parts:
+            raise ValueError("源码目录必须是项目内的相对目录")
+        if any(not part or any(character in part for character in ':*?"<>|\0\r\n') for part in path.parts):
+            raise ValueError("源码目录名称包含非法字符")
+        return path.as_posix()
+
     def rename_code_file(self, code_file_id: str, name: str) -> bool:
         new_name = name.strip()
-        if new_name.lower().endswith(".e"):
+        if new_name.lower().endswith(SOURCE_SUFFIX):
+            new_name = new_name[:-len(SOURCE_SUFFIX)].rstrip()
+        elif new_name.lower().endswith(".e"):
             new_name = new_name[:-2].rstrip()
         if not new_name or new_name in {".", ".."} or any(separator in new_name for separator in ("/", "\\")):
             raise ValueError("代码文件名不能包含目录分隔符")
@@ -411,7 +528,7 @@ class ProjectDocument:
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
             target.name = new_name
-            target.relative_path = str(Path(target.relative_path).with_name(f"{new_name}.e"))
+            target.relative_path = str(Path(target.relative_path).with_name(f"{new_name}{SOURCE_SUFFIX}"))
 
         return self.commit_validated("重命名代码文件", operation)
 
@@ -512,19 +629,41 @@ class ProjectDocument:
             number += 1
         return f"程序集{number}"
 
-    def _save_code_file_sidecars(self, project_path: Path) -> None:
+    def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None) -> None:
         root = project_path.parent.resolve()
-        aggregate = project_path.with_suffix(".e").resolve()
-        for code_file in self.program.code_files:
+        aggregate = project_path.with_suffix(source_suffix_for_project(project_path)).resolve()
+        program = program or self.program
+        for code_file in program.code_files:
             relative = Path(code_file.relative_path)
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
-            target = (root / relative.with_suffix(".e")).resolve()
-            if str(target).casefold() == str(aggregate).casefold():
-                raise ValueError(f"代码文件不能覆盖项目汇总源码：{code_file.relative_path}")
-            if root not in target.parents:
-                raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
-            self._atomic_write(target, self.read_code_file_source(code_file.id))
+            suffix = source_suffix_for_project(project_path)
+            targets = [relative.with_suffix(suffix)]
+            if suffix == LEGACY_SOURCE_SUFFIX:
+                targets.append(relative.with_suffix(SOURCE_SUFFIX))
+            source = self.serializer.serialize_code_file(program, code_file.id)
+            for relative_target in targets:
+                target = (root / relative_target).resolve()
+                if str(target).casefold() == str(aggregate).casefold():
+                    raise ValueError(f"代码文件不能覆盖项目汇总源码：{code_file.relative_path}")
+                if root not in target.parents:
+                    raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+                self._atomic_write(target, source)
+
+    @staticmethod
+    def _normalize_code_file_suffixes(program: Program, project_path: Path) -> None:
+        suffix = source_suffix_for_project(project_path)
+        for code_file in program.code_files:
+            relative = Path(code_file.relative_path)
+            if relative.suffix.casefold() in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
+                code_file.relative_path = relative.with_suffix(suffix).as_posix()
+
+    @classmethod
+    def _apply_source_format(cls, project_path: Path, program: Program) -> None:
+        if is_legacy_project_path(project_path):
+            program.metadata.pop("source_format", None)
+        else:
+            program.metadata["source_format"] = "cpp"
 
     @staticmethod
     def _remove_tree(path: Path) -> None:
@@ -626,30 +765,51 @@ class ProjectDocument:
 
     @staticmethod
     def _match_nodes(old_items: list, new_items: list, key: Callable) -> Iterable[tuple]:
-        pairs: list[tuple] = []
+        return [
+            (old_items[old_index], new_items[new_index])
+            for old_index, new_index in ProjectDocument._match_indices(old_items, new_items, key)
+        ]
+
+    @staticmethod
+    def _match_indices(old_items: list, new_items: list, key: Callable) -> list[tuple[int, int]]:
         old_keys = [key(item) for item in old_items]
         new_keys = [key(item) for item in new_items]
         matcher = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
+        pairs: list[tuple[int, int]] = []
+        matched_old: set[int] = set()
+        matched_new: set[int] = set()
+
+        def add_pair(old_index: int, new_index: int) -> None:
+            if old_index in matched_old or new_index in matched_new:
+                return
+            matched_old.add(old_index)
+            matched_new.add(new_index)
+            pairs.append((old_index, new_index))
+
         for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
-            if tag in {"equal", "replace"}:
+            if tag == "equal":
                 for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
-                    pairs.append((old_items[old_index], new_items[new_index]))
-        return pairs
+                    add_pair(old_index, new_index)
+        old_positions: dict[object, list[int]] = {}
+        new_positions: dict[object, list[int]] = {}
+        for index, item_key in enumerate(old_keys):
+            old_positions.setdefault(item_key, []).append(index)
+        for index, item_key in enumerate(new_keys):
+            new_positions.setdefault(item_key, []).append(index)
+        for item_key, old_indexes in old_positions.items():
+            new_indexes = new_positions.get(item_key, [])
+            if len(old_indexes) == 1 and len(new_indexes) == 1:
+                add_pair(old_indexes[0], new_indexes[0])
+        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+            if tag != "replace":
+                continue
+            for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
+                add_pair(old_index, new_index)
+        return sorted(pairs)
 
     @staticmethod
     def _preserve_statement_ids(old_items: list[Statement], new_items: list[Statement]) -> None:
-        old_text = [item.text for item in old_items]
-        new_text = [item.text for item in new_items]
-        matcher = SequenceMatcher(a=old_text, b=new_text, autojunk=False)
-        mapped: dict[int, int] = {}
-        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
-            if tag == "equal":
-                for offset in range(new_end - new_start):
-                    mapped[new_start + offset] = old_start + offset
-            elif tag == "replace":
-                for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
-                    mapped[new_index] = old_index
-        for new_index, old_index in mapped.items():
+        for old_index, new_index in ProjectDocument._match_indices(old_items, new_items, lambda item: item.text):
             previous, current = old_items[old_index], new_items[new_index]
             current.id = previous.id
             current.metadata = deepcopy(previous.metadata)

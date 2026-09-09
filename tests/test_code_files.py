@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from model import Assembly, Program, Statement, Subroutine
+from model import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from state.document import ProjectDocument
 from storage.project_store import ProjectStore
 from storage.source_serializer import SourceSerializer
@@ -51,6 +51,17 @@ class CodeFileModelTests(unittest.TestCase):
         self.assertIn(".程序集 程序集1", source)
         self.assertNotIn(".程序集 主程序集", source)
         self.assertEqual([item.id for item in document.program.code_files[:2]], [item.id for item in original_files])
+
+    def test_source_folders_are_project_metadata_and_survive_round_trip(self):
+        document = ProjectDocument(self.make_program())
+        self.assertEqual(document.create_source_folder("src"), "src")
+        self.assertEqual(document.create_source_folder("src/config"), "src/config")
+        self.assertEqual(document.create_source_folder("src"), "src")
+        self.assertEqual(document.program.metadata["source_folders"], ["src", "src/config"])
+        with tempfile.TemporaryDirectory() as directory:
+            project_path = document.save(Path(directory) / "目录工程.eproj")
+            restored = ProjectDocument.load(project_path)
+            self.assertEqual(restored.program.metadata["source_folders"], ["src", "src/config"])
 
     def test_aggregate_source_rename_preserves_code_file_identity(self):
         document = ProjectDocument(self.make_program())
@@ -142,6 +153,53 @@ class CodeFileModelTests(unittest.TestCase):
             {item.name: item.id for item in document.program.assemblies[0].subroutines},
             {"新增": inserted.id, **original_ids},
         )
+
+    def test_moving_subroutines_preserves_stable_ids(self):
+        document = ProjectDocument(Program(
+            name="移动测试",
+            assemblies=[Assembly(name="主程序集", subroutines=[
+                Subroutine(name="Alpha"),
+                Subroutine(name="Beta"),
+            ])],
+        ))
+        first, second = document.program.assemblies[0].subroutines
+        source = document.read_source()
+        alpha_start = source.index(".子程序 Alpha")
+        beta_start = source.index(".子程序 Beta")
+        beta_block = source[beta_start:]
+        alpha_block = source[alpha_start:beta_start]
+        document.write_source(source[:alpha_start] + beta_block + "\n" + alpha_block)
+
+        routines = document.program.assemblies[0].subroutines
+        self.assertEqual([item.name for item in routines], ["Beta", "Alpha"])
+        self.assertEqual(routines[0].id, second.id)
+        self.assertEqual(routines[1].id, first.id)
+
+    def test_full_code_file_source_resolves_custom_types(self):
+        document = ProjectDocument(Program(
+            name="类型解析测试",
+            assemblies=[Assembly(name="主程序集", type_definitions=[
+                TypeDefinition(name="人员信息", members=[Variable(name="姓名", type=DataType("文本型"))]),
+            ], subroutines=[Subroutine(name="读取")])],
+        ))
+        code_file_id = document.program.code_files[0].id
+        source = """.版本 2
+.项目 类型解析测试
+
+.程序集 主程序集
+.数据类型 人员信息, struct
+.成员 姓名, 文本型
+
+.子程序 读取, 无返回值
+.参数 item, 主程序集.人员信息
+返回（）
+"""
+
+        document.write_code_file_source(code_file_id, source)
+        parameter = document.program.assemblies[0].subroutines[0].parameters[0]
+        member = document.program.assemblies[0].type_definitions[0].members[0]
+        self.assertEqual(parameter.type, DataType("人员信息", "主程序集.人员信息", True))
+        self.assertEqual(member.type, DataType("文本型", "", False))
 
     def test_windows_path_validation_is_case_insensitive_and_rejects_reserved_names(self):
         document = ProjectDocument(self.make_program())

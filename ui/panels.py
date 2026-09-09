@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from model.build_configuration import BuildConfiguration
 from model.ast import Program
 from ui.icons import SolutionIcons
-from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_solution_tree, source_path
+from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
 
 
 NODE_ROLE = Qt.ItemDataRole.UserRole
@@ -185,6 +185,7 @@ class ProjectPanel(QWidget):
 
         if kind in {"program", "sources_root", "source_folder"}:
             request("new_code_file", "新建代码文件", "code_file")
+            request("new_source_folder", "新建文件夹", "source_folder")
         if kind in {"program", "references_root", "reference_group"}:
             request("add_module_reference", "添加模块引用", "references_root")
         if kind == "code_file":
@@ -276,7 +277,7 @@ class ProjectPanel(QWidget):
         with QSignalBlocker(self.tree):
             self._nodes.clear()
             self.tree.clear()
-            root = self._item(build_solution_tree(program, self._configuration))
+            root = self._item(build_modern_solution_tree(program, self._configuration))
             self.tree.addTopLevelItem(root)
             self._restore_expanded(expanded)
             if selected_data in self._nodes:
@@ -403,9 +404,9 @@ class PropertyPanel(QWidget):
         if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config"}:
             configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
             labels = {
-                "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .e"), ("编辑方式", "表格 / 源码")]),
+                "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
-                "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "EIDE C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
+                "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
                 "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("生成器", configuration.cmake_generator), ("模式", "dry-run" if configuration.dry_run else "实际构建")]),
             }
             title, rows = labels[{"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)]
@@ -444,7 +445,7 @@ class PropertyPanel(QWidget):
                 assemblies = [assembly.name for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
                 self.display("代码文件", [("名称", code_file.name), ("相对路径", code_file.relative_path),
                                            ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies)),
-                                           ("源码内嵌 C++", len(code_file.cpp_embeds)), ("源码权威", ".e 纯文本")])
+                                           ("源码内嵌 C++", len(code_file.cpp_embeds)), ("源码权威", ".su 纯文本")])
                 return
         if kind == "module_reference":
             reference = next((item for item in program.module_references if item.id == node_id), None)
@@ -549,6 +550,18 @@ class OutputPanel(QWidget):
             if self.tabs.tabText(index) == title:
                 self.tabs.setCurrentIndex(index)
                 return
+
+    def set_watch_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self.watch.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                self.watch.setItem(row, column, QTableWidgetItem(value))
+
+    def set_variable_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self.variables.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                self.variables.setItem(row, column, QTableWidgetItem(value))
 
     def clear_current(self) -> None:
         page = self.tabs.currentWidget()

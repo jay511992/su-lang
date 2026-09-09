@@ -49,6 +49,8 @@ class BuildConfigurationDialog(QDialog):
 
         self.executable_edit = QLineEdit(configuration.executable)
         self.executable_edit.setPlaceholderText("选择已构建的可执行程序；不会自动猜测目标")
+        self.debugger_edit = QLineEdit(configuration.debugger)
+        self.debugger_edit.setPlaceholderText("GDB/LLDB 路径；留空则不启用原生调试")
         self.working_directory_edit = QLineEdit(configuration.working_directory)
         self.working_directory_edit.setPlaceholderText("留空使用项目目录")
         self.arguments_edit = QPlainTextEdit()
@@ -59,6 +61,7 @@ class BuildConfigurationDialog(QDialog):
         run_form = QFormLayout(run_page)
         run_form.setSpacing(12)
         run_form.addRow("启动程序", self._path_field(self.executable_edit))
+        run_form.addRow("调试器程序", self._path_field(self.debugger_edit))
         run_form.addRow("工作目录", self._path_field(self.working_directory_edit, directory=True))
         run_form.addRow("程序参数", self.arguments_edit)
         debugger_hint = QLabel("调试后端：尚未接入\n当前支持真实的“不调试运行”、输出捕获和停止程序。原生 C++ 断点、单步、调用堆栈和运行时变量需要后续调试适配器及源码映射，不以文档检查代替执行。")
@@ -77,7 +80,7 @@ class BuildConfigurationDialog(QDialog):
         self.detect_button.clicked.connect(self.detect_environment)
         environment_page = QWidget()
         environment_layout = QVBoxLayout(environment_page)
-        notice = QLabel("项目级环境覆盖（随 .eproj 保存，请勿填写密码或密钥）")
+        notice = QLabel("项目级环境覆盖（随 .suproj 保存，请勿填写密码或密钥）")
         notice.setWordWrap(True)
         environment_layout.addWidget(notice)
         environment_layout.addWidget(self.environment_edit, 1)
@@ -147,7 +150,8 @@ class BuildConfigurationDialog(QDialog):
             platform=self.platform_edit.currentText(), cmake_path=self.cmake_edit.text().strip(),
             compiler=self.compiler_edit.text().strip(), build_dir=self.build_dir_edit.text().strip(),
             output_dir=self.output_dir_edit.text().strip(), environment=environment,
-            dry_run=self.preview_check.isChecked(), executable=self.executable_edit.text().strip(),
+            dry_run=self.preview_check.isChecked(), debugger=self.debugger_edit.text().strip(),
+            executable=self.executable_edit.text().strip(),
             working_directory=self.working_directory_edit.text().strip(),
             arguments=arguments.split("\n") if arguments else [],
         )

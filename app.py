@@ -1,6 +1,18 @@
-from ui.main_window import CodeEditor, CodePage, MainWindow, main
+from ui.main_window import CodeEditor, CodePage, MainWindow
+from ui.startup_page import StartupWindow
 
-__all__ = ["CodeEditor", "CodePage", "MainWindow", "main"]
+
+def main():
+    from PySide6.QtWidgets import QApplication
+    import sys
+    app = QApplication(sys.argv)
+    app.setApplicationName("SuLang IDE")
+    app.setStyle("Fusion")
+    window = StartupWindow()
+    window.show()
+    return app.exec()
+
+__all__ = ["CodeEditor", "CodePage", "MainWindow", "StartupWindow", "main"]
 
 
 if __name__ == "__main__":

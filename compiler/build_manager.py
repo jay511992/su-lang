@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from compiler.cpp_generator import CppGenerator, CppProject
+from compiler.connector import CompilerConnector, ConnectorRequest
 from compiler.environment import process_environment, resolve_executable
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
@@ -29,8 +30,9 @@ class BuildResult:
 
 
 class BuildManager:
-    def __init__(self, generator: CppGenerator | None = None):
+    def __init__(self, generator: CppGenerator | None = None, connector: CompilerConnector | None = None):
         self.generator = generator or CppGenerator()
+        self.connector = connector or CompilerConnector()
 
     def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None) -> tuple[CppProject, list[Path]]:
         config = configuration or BuildConfiguration()
@@ -40,7 +42,7 @@ class BuildManager:
             source = (root / code_file.relative_path).resolve()
             if source.is_relative_to(source_dir):
                 raise ValueError("生成目录不能包含项目源码")
-        project = self.generator.generate(program, root)
+        project = self.generator.generate(program, root, source_dir)
         generated = project.write_to(source_dir)
         return project, generated
 
@@ -81,11 +83,11 @@ class BuildManager:
             return BuildResult(False, False, plan.commands[-1], "找不到 cmake，请检查构建环境。", generated, plan.commands)
         if operation == "clean" and not (plan.build_dir / "CMakeCache.txt").is_file():
             return BuildResult(False, False, plan.commands[-1], "构建目录尚未配置，无需清理。", generated, plan.commands)
-        output: list[str] = []
-        for command in plan.commands:
-            completed = subprocess.run([cmake, *command[1:]], cwd=root, env=plan.environment,
-                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-            output.append((completed.stdout + "\n" + completed.stderr).strip())
-            if completed.returncode != 0:
-                return BuildResult(False, False, command, "\n".join(output), generated, plan.commands)
-        return BuildResult(True, False, plan.commands[-1], "\n".join(output), generated, plan.commands)
+        connector_result = self.connector.execute(
+            ConnectorRequest(root, config, operation, dry_run=False, cmake_executable=cmake, validated=True,
+                             runner=subprocess.run), plan.commands
+        )
+        output = connector_result.output
+        if connector_result.diagnostics:
+            output += "\n" + "\n".join(item.message for item in connector_result.diagnostics)
+        return BuildResult(connector_result.success, False, plan.commands[-1], output, generated, plan.commands)

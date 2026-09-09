@@ -6,17 +6,19 @@ from pathlib import Path
 
 from model.ast import Assembly, CodeFile, DataType, ModuleReference, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
 from storage.paths import ProjectPaths
+from project_formats import project_path
 
 
 class ProjectStore:
     """Persist a Program without coupling storage to the Qt UI."""
 
-    FORMAT = "eide-project"
+    FORMAT = "sulang-project"
+    LEGACY_FORMAT = "eide-project"
     VERSION = 2
     MANIFEST_VERSION = 4
 
     def save_json(self, program: Program, path: str | Path) -> Path:
-        target = Path(path).with_suffix(".eproj")
+        target = project_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {"format": self.FORMAT, "version": self.VERSION, "program": program.to_dict()}
         temporary = target.with_suffix(target.suffix + ".tmp")
@@ -27,7 +29,7 @@ class ProjectStore:
     def load_json(self, path: str | Path) -> Program:
         source = Path(path)
         payload = json.loads(source.read_text(encoding="utf-8"))
-        if payload.get("format") not in (None, self.FORMAT):
+        if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
             raise ValueError(f"不支持的项目格式：{payload.get('format')}")
         version = int(payload.get("version", 1))
         if version > self.VERSION:
@@ -36,13 +38,13 @@ class ProjectStore:
 
     def save_manifest(self, program: Program, path: str | Path) -> Path:
         """Save project metadata without making the AST the source of truth."""
-        target = Path(path).with_suffix(".eproj")
+        target = project_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         program.ensure_code_files()
         payload = {
             "format": self.FORMAT,
             "version": self.MANIFEST_VERSION,
-            "source_format": "e-source",
+            "source_format": "cpp-source",
             "project": {
                 "id": program.id,
                 "name": program.name,
@@ -62,7 +64,7 @@ class ProjectStore:
         """Load metadata and report whether the project uses the new manifest."""
         source = Path(path)
         payload = json.loads(source.read_text(encoding="utf-8"))
-        if payload.get("format") not in (None, self.FORMAT):
+        if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
             raise ValueError(f"不支持的项目格式：{payload.get('format')}")
         version = int(payload.get("version", 1))
         if version <= self.VERSION and "program" in payload:

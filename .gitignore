@@ -4,5 +4,9 @@ __pycache__/
 *.eindex.sqlite
 *.eproj
 *.e
+*.suindex.sqlite
+*.suproj
+*.sumod
+*.su
 *.vs
 debug/

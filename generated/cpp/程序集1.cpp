@@ -7,15 +7,15 @@
 #include <string>
 #include <vector>
 
-namespace asm_1448bcc90d8643adb880c551f42940d8 {
+namespace asm_2bc7f8a4d6644abaa6b77161bef3cdcd {
 
-void sub_632b61681f74430f9efe01cd9c3dcb6f() {
+void sub_b9b50be834514be18bd7bc450f163e7a() {
     // E: 调试输出（“程序启动”）
 }
 
-}  // namespace asm_1448bcc90d8643adb880c551f42940d8
+}  // namespace asm_2bc7f8a4d6644abaa6b77161bef3cdcd
 
 int main() {
-    asm_1448bcc90d8643adb880c551f42940d8::sub_632b61681f74430f9efe01cd9c3dcb6f();
+    asm_2bc7f8a4d6644abaa6b77161bef3cdcd::sub_b9b50be834514be18bd7bc450f163e7a();
     return 0;
 }

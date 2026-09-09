@@ -5,11 +5,12 @@ import unittest
 from pathlib import Path
 
 from compiler import BuildConfiguration, BuildManager, CppGenerator
-from model import CppEmbed, ModuleReference, Program
+from model import Assembly, CppEmbed, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.validator import ModelValidator
 from state.document import ProjectDocument
 from storage.project_store import ProjectStore
 from storage.source_serializer import SourceSerializer
+from model.project_templates import create_project, template_by_id, validate_project_name
 
 
 class CppPipelineTests(unittest.TestCase):
@@ -110,6 +111,89 @@ int legacy_value = 1;
         self.assertIn("third_party/include", project.cmake)
         self.assertIn("third_party/base.lib", project.cmake)
 
+    def test_cpp_generator_maps_chinese_symbols_in_expressions(self):
+        parameter = Parameter(name="数量", type=DataType("整数型"))
+        variable = Variable(name="总价", type=DataType("整数型"))
+        routine = Subroutine(
+            name="计算总价",
+            return_type=DataType("整数型"),
+            parameters=[parameter],
+            variables=[variable],
+            statements=[Statement(text="总价 ＝ 数量"), Statement(text="返回（数量）")],
+        )
+        program = Program(name="中文符号项目", assemblies=[Assembly(name="主程序集", subroutines=[routine])])
+        program.ensure_code_files()
+
+        generator = CppGenerator()
+        project = generator.generate(program)
+
+        content = project.files[0].content
+        expected_parameter = generator._symbol(parameter)
+        expected_variable = generator._symbol(variable)
+        self.assertIn(f"{expected_variable} = {expected_parameter};", content)
+        self.assertIn(f"return {expected_parameter};", content)
+        self.assertNotIn("总价 = 数量", content)
+        self.assertNotIn("return 数量", content)
+
+    def test_cpp_generator_passes_defaults_to_startup_parameters(self):
+        routine = Subroutine(
+            name="启动",
+            return_type=DataType("无返回值"),
+            parameters=[Parameter(name="数量", type=DataType("整数型"))],
+        )
+        program = Program(name="启动参数项目", assemblies=[Assembly(name="主程序集", subroutines=[routine])])
+        program.ensure_code_files()
+
+        project = CppGenerator().generate(program)
+
+        generator = CppGenerator()
+        generated_parameter = generator._symbol(routine.parameters[0])
+        self.assertIn("main()", project.files[0].content)
+        self.assertIn("::" + generator._symbol(routine) + "(0);", project.files[0].content)
+        self.assertNotIn(f"::{generator._symbol(routine)}();", project.files[0].content)
+
+    def test_cpp_generator_shares_cross_file_types_and_function_declarations(self):
+        type_definition = TypeDefinition(
+            name="人员信息",
+            members=[Variable(name="编号", type=DataType("整数型"))],
+        )
+        type_assembly = Assembly(name="类型程序集", type_definitions=[type_definition])
+        business_routine = Subroutine(
+            name="启动",
+            parameters=[Parameter(name="item", type=DataType("人员信息", "类型程序集.人员信息", True))],
+            statements=[Statement(text="返回（）")],
+        )
+        business_assembly = Assembly(name="业务程序集", subroutines=[business_routine])
+        program = Program(name="跨文件类型项目", assemblies=[type_assembly, business_assembly])
+        program.ensure_code_files()
+
+        project = CppGenerator().generate(program)
+
+        header = next(item for item in project.files if item.relative_path == "eide_generated_types.hpp")
+        business = next(item for item in project.files if item.source_id == program.code_files[1].id)
+        self.assertIn("struct", header.content)
+        self.assertIn("eide_generated_types.hpp", business.content)
+        self.assertIn("void", header.content)
+        self.assertNotIn("eide_generated_types.hpp", project.cmake.split("add_executable", 1)[1].split(")", 1)[0])
+
+    def test_cpp_generator_resolves_file_embed_from_project_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root / "native" / "value.hpp"
+            native.parent.mkdir(parents=True)
+            native.write_text("#pragma once\ninline int native_value() { return 7; }\n", encoding="utf-8")
+
+            program = Program.create_default()
+            program.ensure_code_files()
+            program.code_files[0].cpp_embeds.append(CppEmbed(mode="file", path="native/value.hpp"))
+            generated_root = root / "generated" / "cpp"
+            project = CppGenerator().generate(program, root, generated_root)
+
+            generated = next(item for item in project.files if item.source_id == program.code_files[0].id)
+            self.assertIn('#include "native/value.hpp"', generated.content)
+            self.assertIn("../..", project.cmake)
+
+
     def test_build_manager_dry_run_generates_inside_project_root(self):
         document = ProjectDocument.create_default()
         document.add_cpp_embed(document.program.code_files[0].id, "Native", "int native_value = 1;")
@@ -133,6 +217,45 @@ int legacy_value = 1;
         program.code_files[0].cpp_embeds.append(CppEmbed(name="Bad", mode="wat"))
         issues = ModelValidator().validate(program)
         self.assertTrue(any(issue.code == "invalid_embed_mode" for issue in issues))
+
+    def test_project_templates_emit_expected_cmake_targets(self):
+        for template_id, expected in (("window", "WIN32"), ("console", "add_executable"),
+                                      ("static_library", "add_library(${PROJECT_NAME} STATIC"),
+                                      ("dynamic_library", "add_library(${PROJECT_NAME} SHARED"),
+                                      ("module", "add_library(${PROJECT_NAME} MODULE")):
+            with self.subTest(template_id=template_id):
+                program = create_project(template_id, "模板项目")
+                project = CppGenerator().generate(program)
+                self.assertIn(expected, project.cmake)
+
+    def test_library_templates_have_exportable_sample_and_no_entry_point(self):
+        for template_id in ("dynamic_library", "static_library", "module"):
+            with self.subTest(template_id=template_id):
+                program = create_project(template_id, "库项目")
+                project = CppGenerator().generate(program)
+                source = "\n".join(item.content for item in project.files)
+                self.assertIn("return", source)
+                if template_id in {"dynamic_library", "module"}:
+                    self.assertIn("_API", source)
+                self.assertNotIn("int main()", source)
+                self.assertNotIn("WinMain(", source)
+                self.assertEqual(project.diagnostics, [])
+
+    def test_window_template_contains_editable_win32_skeleton(self):
+        program = create_project("window", "窗口项目")
+        source = "\n".join(item.content for item in CppGenerator().generate(program).files)
+        self.assertIn("EideWindowProc", source)
+        self.assertIn("CreateWindowExW", source)
+        self.assertIn("WinMain(", source)
+
+    def test_template_and_project_name_validation_are_explicit(self):
+        self.assertEqual(template_by_id("module").target_kind, "module")
+        with self.assertRaises(ValueError):
+            template_by_id("missing")
+        with self.assertRaises(ValueError):
+            validate_project_name("bad/name")
+        with self.assertRaises(ValueError):
+            create_project("console", "CON")
 
 
 if __name__ == "__main__":
