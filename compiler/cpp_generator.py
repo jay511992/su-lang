@@ -63,6 +63,10 @@ class CppGenerator:
         self._custom_type_map: dict[str, str] = {}
         self._assembly_names: dict[str, str] = {}
         self._symbol_names: dict[str, str] = {}
+        self._assembly_symbol_maps: dict[str, dict[str, str]] = {}
+        self._subroutine_symbol_maps: dict[str, dict[str, str]] = {}
+        self._qualified_subroutine_symbols: dict[str, str] = {}
+        self._current_expression_symbols: dict[str, str] = {}
 
     def generate(self, program: Program, project_root: str | Path | None = None) -> CppProject:
         program.ensure_code_files()
@@ -87,6 +91,25 @@ class CppGenerator:
             for subroutine in assembly.subroutines
             for variable in subroutine.variables
         })
+        self._assembly_symbol_maps = {
+            assembly.id: {
+                variable.name: self._symbol(variable)
+                for variable in assembly.global_variables
+            }
+            for assembly in program.assemblies
+        }
+        self._subroutine_symbol_maps = {
+            assembly.id: {
+                subroutine.name: self._symbol(subroutine)
+                for subroutine in assembly.subroutines
+            }
+            for assembly in program.assemblies
+        }
+        self._qualified_subroutine_symbols = {
+            f"{assembly.name}.{subroutine.name}": f"{self._assembly_symbol(assembly)}::{self._symbol(subroutine)}"
+            for assembly in program.assemblies
+            for subroutine in assembly.subroutines
+        }
         self._custom_type_map = self._build_custom_type_map(program)
         root = Path(project_root).resolve() if project_root else None
         files: list[GeneratedCppFile] = []
@@ -154,7 +177,7 @@ class CppGenerator:
         if assembly.global_variables:
             lines.append("")
         for subroutine in assembly.subroutines:
-            lines.extend(self._render_subroutine(subroutine))
+            lines.extend(self._render_subroutine(assembly, subroutine))
             lines.append("")
         lines.extend([f"}}  // namespace {namespace}", ""])
         return lines
@@ -170,7 +193,19 @@ class CppGenerator:
         lines.append("};")
         return lines
 
-    def _render_subroutine(self, subroutine: Subroutine) -> list[str]:
+    def _render_subroutine(self, assembly: Assembly, subroutine: Subroutine) -> list[str]:
+        self._current_expression_symbols = {
+            **self._assembly_symbol_maps.get(assembly.id, {}),
+            **self._subroutine_symbol_maps.get(assembly.id, {}),
+            **{
+                parameter.name: self._symbol(parameter)
+                for parameter in subroutine.parameters
+            },
+            **{
+                variable.name: self._symbol(variable)
+                for variable in subroutine.variables
+            },
+        }
         params = ", ".join(self._parameter_type(parameter) + " " + self._symbol(parameter) for parameter in subroutine.parameters)
         name = self._symbol(subroutine)
         lines = [f"{self._data_type(subroutine.return_type)} {name}({params}) {{"]
@@ -185,6 +220,7 @@ class CppGenerator:
         if not subroutine.statements and self._data_type(subroutine.return_type) != "void":
             lines.append(f"    return {self._default_value(subroutine.return_type)};")
         lines.append("}")
+        self._current_expression_symbols = {}
         return lines
 
     def _render_statement(self, statement: Statement) -> str:
@@ -297,7 +333,63 @@ class CppGenerator:
         return f"// E: {text}"
 
     def _expression(self, value: str) -> str:
-        return value.replace("＝", "=").replace("×", "*").replace("（", "(").replace("）", ")")
+        converted = value.replace("＝", "=").replace("×", "*").replace("（", "(").replace("）", ")")
+        return self._replace_expression_symbols(converted)
+
+    def _replace_expression_symbols(self, value: str) -> str:
+        replacements = {
+            **self._qualified_subroutine_symbols,
+            **self._current_expression_symbols,
+        }
+        if not replacements:
+            return value
+        parts: list[str] = []
+        buffer: list[str] = []
+        quote: str | None = None
+        escaped = False
+
+        def flush() -> None:
+            if not buffer:
+                return
+            segment = "".join(buffer)
+            for name in sorted(replacements, key=len, reverse=True):
+                segment = re.sub(
+                    rf"(?<![\w]){re.escape(name)}(?![\w])",
+                    replacements[name],
+                    segment,
+                    flags=re.UNICODE,
+                )
+            parts.append(segment)
+            buffer.clear()
+
+        for character in value:
+            if quote is not None:
+                buffer.append(character)
+                if escaped:
+                    escaped = False
+                elif character == "\\" and quote in {'"', "'"}:
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                continue
+            if character in {'"', "'"}:
+                flush()
+                parts.append(character)
+                quote = character
+                continue
+            if character == chr(0x201c):
+                flush()
+                parts.append(character)
+                quote = chr(0x201d)
+                continue
+            if character == chr(0x2018):
+                flush()
+                parts.append(character)
+                quote = chr(0x2019)
+                continue
+            buffer.append(character)
+        flush()
+        return "".join(parts)
 
     @staticmethod
     def _unwrap_parentheses(value: str) -> str:
