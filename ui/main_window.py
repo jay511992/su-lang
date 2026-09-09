@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QDockWidget, QFileDialog, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QSizePolicy, QStackedWidget, QStatusBar, QStyle, QTabWidget,
-    QToolBar, QVBoxLayout, QWidget,
+    QApplication, QDockWidget, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+    QInputDialog, QPushButton, QStackedWidget, QStatusBar, QStyle, QTabWidget,
+    QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from compiler import BuildConfiguration, BuildManager
+from compiler.environment import environment_report, process_environment, resolve_executable
 from model.ast import Assembly, CodeFile, DataType, Statement, Subroutine
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor
@@ -20,6 +22,10 @@ from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel
 from ui.project_dialogs import ModuleReferenceDialog
+from ui.build_environment_dialog import BuildConfigurationDialog
+from ui.icons import SolutionIcons
+from ui.process_runner import ProcessRunner
+from ui.toolbar_controls import ToolbarComboBox
 
 
 class MainWindow(QMainWindow):
@@ -27,8 +33,20 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.document = ProjectDocument.create_default()
         self.build_manager = BuildManager()
+        self.build_configuration = BuildConfiguration.from_dict(
+            self.document.program.metadata.get("build_configuration")
+        )
         self.current_file: Path | None = None
         self._syncing_page = False
+        self.process_runner = ProcessRunner(self)
+        self._process_kind = ""
+        self._restart_requested = False
+        self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
+        self.process_runner.active_changed.connect(lambda _active: self._update_debug_actions())
+        self.process_runner.command_started.connect(self._on_process_command)
+        self.process_runner.output.connect(self._on_process_output)
+        self.process_runner.finished.connect(self._on_process_finished)
+        self._updating_build_controls = False
         self.setObjectName("MainWindow")
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.setWindowTitle("EIDE · 易语言转 C++ IDE - 未命名项目")
@@ -38,8 +56,8 @@ class MainWindow(QMainWindow):
         self._create_workspace()
         self._create_status_widgets()
         self._create_actions()
-        self._create_menus()
         self._create_toolbar()
+        self._create_menus()
         self._apply_style()
         self.reset_layout()
         first_file = next(iter(self.document.program.code_files), None)
@@ -71,6 +89,9 @@ class MainWindow(QMainWindow):
         self.left_tabs = self.project_panel.tabs
         self.library_tree = self.project_panel.library_tree
         self.project_panel.node_selected.connect(self._on_node_selected)
+        self.project_panel.context_node_selected.connect(self._on_context_node_selected)
+        self.project_panel.node_action_requested.connect(self._on_project_node_action)
+        self.project_panel.locate_current_requested.connect(self.locate_current_code_file)
         self.project_dock = self._make_dock("解决方案资源管理器", "ProjectDock", self.project_panel)
 
         self.property_panel = PropertyPanel()
@@ -117,11 +138,14 @@ class MainWindow(QMainWindow):
         return dock
 
     def _create_status_widgets(self) -> None:
+        self.debug_status = QLabel("调试器未接入")
+        self.debug_status.setObjectName("RuntimeLabel")
+        self.debug_status.setToolTip("不调试运行可用；断点和单步需要原生调试适配器")
         self.document_status = QLabel("未保存到文件")
         self.cursor_status = QLabel("行 1，列 1")
         self.encoding_status = QLabel("UTF-8")
         self.runtime_status = QLabel(f"Python {sys.version_info.major}.{sys.version_info.minor}")
-        for label in (self.document_status, self.cursor_status, self.encoding_status, self.runtime_status):
+        for label in (self.debug_status, self.document_status, self.cursor_status, self.encoding_status, self.runtime_status):
             self.statusBar().addPermanentWidget(label)
 
     def reset_layout(self) -> None:
@@ -134,19 +158,23 @@ class MainWindow(QMainWindow):
             self.removeDockWidget(dock)
             self.addDockWidget(area, dock)
             dock.show()
-        self.resizeDocks([self.project_dock, self.property_dock], [230, 250], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.project_dock, self.property_dock], [280, 250], Qt.Orientation.Horizontal)
         self.resizeDocks([self.bottom_dock], [190], Qt.Orientation.Vertical)
         self.left_tabs.setCurrentIndex(0)
-
-
+        self.toolbar.show()
+        self.debug_toolbar.show()
 
     def refresh_project_tree(self):
-        self.project_panel.refresh(self.document.program)
+        self.build_configuration = BuildConfiguration.from_dict(
+            self.document.program.metadata.get("build_configuration")
+        )
+        self.project_panel.refresh(self.document.program, self.build_configuration)
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, CodePage) and page.document is self.document:
                 page.refresh_navigation()
         self._refresh_properties()
+        self._sync_build_controls()
 
     def _refresh_properties(self) -> None:
         selection = self.property_panel.selection
@@ -162,7 +190,8 @@ class MainWindow(QMainWindow):
         self.new_action = QAction("新建项目", self, shortcut=QKeySequence.New, triggered=self.new_project)
         self.open_action = QAction("打开项目…", self, shortcut=QKeySequence.Open, triggered=self.open_project)
         self.save_action = QAction("保存", self, shortcut=QKeySequence.Save, triggered=self.save_project)
-        self.save_as_action = QAction("另存为…", self, shortcut="Ctrl+Shift+S", triggered=self.save_as_project)
+        self.save_all_action = QAction("全部保存", self, shortcut="Ctrl+Shift+S", triggered=self.save_project)
+        self.save_as_action = QAction("另存为…", self, triggered=self.save_as_project)
         self.save_source_action = QAction("导出源码…", self, triggered=self.save_source_file)
         self.exit_action = QAction("退出", self, shortcut=QKeySequence.Quit, triggered=self.close)
         self.undo_action = QAction("撤销", self, shortcut=QKeySequence.Undo, triggered=self.undo_current)
@@ -170,16 +199,34 @@ class MainWindow(QMainWindow):
         self.cut_action = QAction("剪切", self, shortcut=QKeySequence.Cut, triggered=self.cut_current)
         self.copy_action = QAction("复制", self, shortcut=QKeySequence.Copy, triggered=self.copy_current)
         self.paste_action = QAction("粘贴", self, shortcut=QKeySequence.Paste, triggered=self.paste_current)
-        self.run_action = QAction("检查项目", self, shortcut="F5", triggered=self.run_project)
-        self.run_action.setToolTip("检查文档声明；不执行外部编译器")
+        self.run_action = QAction("启动调试…", self, shortcut="F5", triggered=self.run_project)
+        self.start_without_debug_action = QAction("开始执行（不调试）", self, shortcut="Ctrl+F5", triggered=self.start_without_debug)
+        self.check_action = QAction("检查项目", self, shortcut="Ctrl+Alt+F7", triggered=self.check_project)
         self.generate_cpp_action = QAction("生成 C++ 工程", self, shortcut="Ctrl+F7", triggered=self.generate_cpp_project)
         self.build_action = QAction("构建 C++（dry-run）", self, shortcut="Ctrl+Shift+B", triggered=self.build_cpp_project)
-        self.stop_action = QAction("停止（未接入）", self, shortcut="Shift+F5")
+        self.rebuild_action = QAction("重新构建", self, triggered=lambda: self.build_cpp_project("rebuild"))
+        self.clean_action = QAction("清理构建", self, triggered=lambda: self.build_cpp_project("clean"))
+        self.preview_action = QAction("仅构建预演（dry-run）", self, checkable=True)
+        self.preview_action.toggled.connect(self._preview_changed)
+        self.restart_debug_action = QAction("重新启动（不调试）", self, shortcut="Ctrl+Shift+F5", triggered=self.restart_debug)
+        self.break_debug_action = QAction("中断调试", self, triggered=self.break_debug)
+        self.stop_action = QAction("停止运行 / 取消构建", self, shortcut="Shift+F5", triggered=self.stop_project)
         self.stop_action.setEnabled(False)
+        self.step_over_action = QAction("单步跳过", self, shortcut="F10", triggered=lambda: self.debug_step("单步跳过"))
+        self.step_into_action = QAction("单步执行", self, shortcut="F11", triggered=lambda: self.debug_step("单步执行"))
+        self.step_out_action = QAction("跳出函数", self, shortcut="Shift+F11", triggered=lambda: self.debug_step("跳出函数"))
+        self.breakpoint_action = QAction("切换断点", self, shortcut="F9")
+        self.remove_breakpoints_action = QAction("删除所有断点", self, shortcut="Ctrl+Shift+F9")
+        self.environment_action = QAction("项目环境…", self, shortcut="Alt+Enter", triggered=self.configure_build_environment)
+        self.detect_environment_action = QAction("检测开发环境", self, triggered=self.detect_build_environment)
+        self.show_call_stack_action = QAction("调用堆栈", self, triggered=lambda: self.show_output_tab("调用表"))
+        self.show_watch_action = QAction("监视", self, triggered=lambda: self.show_output_tab("监视表"))
+        self.show_variables_action = QAction("局部变量", self, triggered=lambda: self.show_output_tab("变量表"))
+        self.show_errors_action = QAction("错误列表", self, triggered=lambda: self.show_output_tab("错误列表"))
+        self.show_build_log_action = QAction("构建输出", self, triggered=lambda: self.show_output_tab("构建"))
         self.new_page_action = QAction("新建子程序", self, shortcut="Ctrl+Shift+N", triggered=self.new_subroutine)
         self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=self.new_code_file)
         self.add_reference_action = QAction("添加模块引用", self, shortcut="Ctrl+Alt+R", triggered=self.add_module_reference)
-        self.add_cpp_embed_action = QAction("添加 C++ 嵌入", self, shortcut="Ctrl+Alt+C", triggered=self.add_cpp_embed)
         self.close_page_action = QAction("关闭代码页", self, shortcut="Ctrl+W", triggered=self.close_current_page)
         self.next_page_action = QAction("下一个代码页", self, shortcut="Ctrl+Tab", triggered=lambda: self.cycle_page(1))
         self.previous_page_action = QAction("上一个代码页", self, shortcut="Ctrl+Shift+Tab", triggered=lambda: self.cycle_page(-1))
@@ -198,14 +245,45 @@ class MainWindow(QMainWindow):
             (self.undo_action, QStyle.StandardPixmap.SP_ArrowBack),
             (self.redo_action, QStyle.StandardPixmap.SP_ArrowForward),
             (self.run_action, QStyle.StandardPixmap.SP_DialogApplyButton),
+            (self.start_without_debug_action, QStyle.StandardPixmap.SP_DialogApplyButton),
+            (self.check_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.generate_cpp_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.build_action, QStyle.StandardPixmap.SP_DialogApplyButton),
+            (self.restart_debug_action, QStyle.StandardPixmap.SP_BrowserReload),
+            (self.stop_action, QStyle.StandardPixmap.SP_DialogCancelButton),
             (self.new_page_action, QStyle.StandardPixmap.SP_FileDialogNewFolder),
             (self.new_file_action, QStyle.StandardPixmap.SP_FileIcon),
         ):
             action.setIcon(self.style().standardIcon(standard_icon))
-        for action in (self.new_action, self.open_action, self.save_action, self.new_file_action, self.new_page_action, self.generate_cpp_action, self.build_action):
+        for action in (self.new_action, self.open_action, self.save_action, self.new_file_action, self.new_page_action,
+                       self.generate_cpp_action, self.build_action, self.run_action, self.check_action):
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}")
+        icons = SolutionIcons()
+        for action, icon in (
+            (self.new_action, "code_file"), (self.open_action, "source_folder"),
+            (self.save_action, "save"), (self.save_all_action, "save_all"), (self.save_source_action, "generated_root"),
+            (self.undo_action, "undo"), (self.redo_action, "redo"),
+            (self.cut_action, "cut"), (self.copy_action, "copy"), (self.paste_action, "paste"),
+            (self.new_file_action, "code_file"), (self.new_page_action, "subroutine"), (self.add_reference_action, "references_root"),
+            (self.run_action, "run"), (self.start_without_debug_action, "run"), (self.stop_action, "stop"),
+            (self.restart_debug_action, "restart"), (self.break_debug_action, "pause"),
+            (self.step_over_action, "step_over"), (self.step_into_action, "step_into"), (self.step_out_action, "step_out"),
+            (self.breakpoint_action, "breakpoint"), (self.remove_breakpoints_action, "breakpoint"),
+            (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
+            (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
+            (self.preview_action, "preview"),
+            (self.environment_action, "settings"), (self.detect_environment_action, "search"),
+            (self.show_call_stack_action, "assembly"), (self.show_watch_action, "watch"), (self.show_variables_action, "variable"),
+        ):
+            action.setIcon(icons.icon(icon))
+            action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
+        self.run_action.setToolTip("F5 · 设置原生 C++ 调试；调试适配器尚未接入，不会模拟执行")
+        for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
+                       self.step_out_action, self.breakpoint_action, self.remove_breakpoints_action):
+            action.setEnabled(False)
+            action.setToolTip(f"{action.text()}：需接入 C++ 调试适配器和源码映射，当前不可用")
+        self.preview_action.setToolTip("预演生成 C++ 并显示命令，不运行 CMake 或程序")
+        self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
 
     def close_current_page(self) -> None:
         if self.code_tabs.currentIndex() >= 0:
@@ -218,7 +296,7 @@ class MainWindow(QMainWindow):
 
     def _create_menus(self):
         file_menu = self.menuBar().addMenu("文件(&F)")
-        for action in (self.new_action, self.open_action, self.save_action, self.save_as_action, self.save_source_action):
+        for action in (self.new_action, self.open_action, self.save_action, self.save_all_action, self.save_as_action, self.save_source_action):
             file_menu.addAction(action)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
@@ -233,28 +311,56 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("视图(&V)")
         for action in (self.project_panel_action, self.property_panel_action, self.bottom_panel_action):
             view_menu.addAction(action)
+        view_menu.addAction(self.show_errors_action)
+        view_menu.addAction(self.show_build_log_action)
+        self.toolbars_menu = view_menu.addMenu("工具栏")
+        self.toolbars_menu.addAction(self.toolbar.toggleViewAction())
+        self.toolbars_menu.addAction(self.debug_toolbar.toggleViewAction())
         view_menu.addSeparator()
         view_menu.addAction(self.reset_layout_action)
 
         project_menu = self.menuBar().addMenu("项目(&P)")
-        for action in (self.new_file_action, self.new_page_action, self.add_reference_action, self.add_cpp_embed_action):
+        for action in (self.new_file_action, self.new_page_action, self.add_reference_action):
             project_menu.addAction(action)
         project_menu.addSeparator()
         project_menu.addAction(self.save_source_action)
+        project_menu.addAction(self.environment_action)
 
         build_menu = self.menuBar().addMenu("构建(&B)")
         build_menu.addAction(self.generate_cpp_action)
         build_menu.addAction(self.build_action)
+        build_menu.addAction(self.rebuild_action)
+        build_menu.addAction(self.clean_action)
+        build_menu.addAction(self.stop_action)
         build_menu.addSeparator()
-        build_menu.addAction(self.run_action)
+        build_menu.addAction(self.check_action)
+        build_menu.addAction(self.preview_action)
+        build_menu.addAction(self.environment_action)
 
         debug_menu = self.menuBar().addMenu("调试(&D)")
         debug_menu.addAction(self.run_action)
+        debug_menu.addAction(self.start_without_debug_action)
+        debug_menu.addAction(self.restart_debug_action)
+        debug_menu.addAction(self.break_debug_action)
         debug_menu.addAction(self.stop_action)
+        debug_menu.addSeparator()
+        debug_menu.addAction(self.step_over_action)
+        debug_menu.addAction(self.step_into_action)
+        debug_menu.addAction(self.step_out_action)
+        debug_menu.addSeparator()
+        debug_menu.addAction(self.breakpoint_action)
+        debug_menu.addAction(self.remove_breakpoints_action)
+        debug_windows_menu = debug_menu.addMenu("窗口")
+        debug_windows_menu.addAction(self.show_call_stack_action)
+        debug_windows_menu.addAction(self.show_watch_action)
+        debug_windows_menu.addAction(self.show_variables_action)
+        debug_menu.addSeparator()
+        debug_menu.addAction(self.environment_action)
 
         tools_menu = self.menuBar().addMenu("工具(&T)")
         tools_menu.addAction(self.add_reference_action)
-        tools_menu.addAction(self.add_cpp_embed_action)
+        tools_menu.addAction(self.environment_action)
+        tools_menu.addAction(self.detect_environment_action)
 
         window_menu = self.menuBar().addMenu("窗口(&W)")
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action):
@@ -262,43 +368,377 @@ class MainWindow(QMainWindow):
         self.menuBar().addMenu("帮助(&H)").addAction(self.about_action)
 
     def _create_toolbar(self):
-        self.toolbar = QToolBar("标准工具栏", self)
+        self.toolbar = QToolBar("主工具栏", self)
         self.toolbar.setObjectName("MainToolbar")
         self.toolbar.setMovable(False)
+        self.toolbar.setFloatable(False)
+        self.toolbar.setAllowedAreas(Qt.ToolBarArea.TopToolBarArea)
         self.toolbar.setIconSize(QSize(16, 16))
-        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        for group in (
-            (self.new_action, self.open_action, self.save_action),
-            (self.undo_action, self.redo_action),
-            (self.new_file_action, self.new_page_action, self.add_reference_action, self.add_cpp_embed_action),
-        ):
-            if self.toolbar.actions():
-                self.toolbar.addSeparator()
-            for action in group:
-                self.toolbar.addAction(action)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.toolbar.addWidget(spacer)
-        mode_label = QLabel("EIDE · 表格声明 / 源码 / C++")
-        mode_label.setObjectName("RuntimeLabel")
-        self.toolbar.addWidget(mode_label)
-        self.addToolBar(self.toolbar)
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.new_button = self._add_toolbar_menu(self.toolbar, self.new_action, (
+            self.new_action, self.new_file_action, self.new_page_action, None, self.add_reference_action,
+        ))
+        for action in (self.open_action, self.save_action, self.save_all_action):
+            self.toolbar.addAction(action)
+        self.toolbar.addSeparator()
+        for action in (self.undo_action, self.redo_action):
+            self.toolbar.addAction(action)
+        for action in (self.cut_action, self.copy_action, self.paste_action):
+            self.toolbar.addAction(action)
+        self.toolbar.addSeparator()
 
-        self.build_toolbar = QToolBar("构建工具栏", self)
-        self.build_toolbar.setObjectName("BuildToolbar")
-        self.build_toolbar.setMovable(False)
-        self.build_toolbar.setIconSize(QSize(16, 16))
-        for action in (self.generate_cpp_action, self.build_action, self.run_action, self.stop_action):
-            self.build_toolbar.addAction(action)
-        self.build_toolbar.addSeparator()
-        self.build_toolbar.addWidget(QLabel("配置：Debug"))
-        self.build_toolbar.addWidget(QLabel("平台：x64"))
-        self.addToolBar(self.build_toolbar)
+        self.configuration_combo = ToolbarComboBox()
+        self.configuration_combo.setObjectName("BuildConfigurationCombo")
+        self.configuration_combo.addItems(BuildConfiguration.CONFIGURATIONS)
+        self.configuration_combo.setToolTip("选择当前构建和调试配置")
+        self.configuration_combo.setAccessibleName("活动构建配置")
+        self.configuration_combo.currentTextChanged.connect(self._configuration_changed)
+        self.toolbar.addWidget(self.configuration_combo)
+        self.platform_combo = ToolbarComboBox()
+        self.platform_combo.setObjectName("BuildPlatformCombo")
+        self.platform_combo.addItems(BuildConfiguration.PLATFORMS)
+        self.platform_combo.setToolTip("选择目标平台")
+        self.platform_combo.setAccessibleName("目标平台")
+        self.platform_combo.currentTextChanged.connect(self._platform_changed)
+        self.toolbar.addWidget(self.platform_combo)
+        self.toolbar.addSeparator()
+
+        for action in (self.generate_cpp_action, self.build_action, self.rebuild_action,
+                       self.clean_action, self.check_action, self.preview_action):
+            self.toolbar.addAction(action)
+        self.toolbar.addSeparator()
+        for action in (self.environment_action, self.detect_environment_action):
+            self.toolbar.addAction(action)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
+
+        self.debug_toolbar = QToolBar("调试工具栏", self)
+        self.debug_toolbar.setObjectName("DebugToolbar")
+        self.debug_toolbar.setMovable(False)
+        self.debug_toolbar.setFloatable(False)
+        self.debug_toolbar.setAllowedAreas(Qt.ToolBarArea.TopToolBarArea)
+        self.debug_toolbar.setOrientation(Qt.Orientation.Horizontal)
+        self.debug_toolbar.setIconSize(QSize(16, 16))
+        self.debug_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.run_button = self._add_toolbar_menu(self.debug_toolbar, self.run_action, (
+            self.run_action, self.start_without_debug_action,
+        ))
+        for action in (self.start_without_debug_action, self.restart_debug_action, self.stop_action):
+            self.debug_toolbar.addAction(action)
+        self.debug_toolbar.addSeparator()
+        for action in (self.break_debug_action, self.step_over_action, self.step_into_action, self.step_out_action):
+            self.debug_toolbar.addAction(action)
+        self.debug_toolbar.addSeparator()
+        for action in (self.breakpoint_action, self.remove_breakpoints_action):
+            self.debug_toolbar.addAction(action)
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.debug_toolbar)
+        self._sync_build_controls()
+        self._update_debug_actions()
+
+    def _add_toolbar_menu(
+        self, toolbar: QToolBar, action: QAction, entries: tuple[QAction | None, ...],
+    ) -> QToolButton:
+        toolbar.addAction(action)
+        button = toolbar.widgetForAction(action)
+        menu = QMenu(button)
+        menu.setToolTipsVisible(True)
+        for entry in entries:
+            if entry is None:
+                menu.addSeparator()
+            else:
+                menu.addAction(entry)
+        button.setMenu(menu)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        return button
+
+    def _sync_build_controls(self) -> None:
+        if not hasattr(self, "configuration_combo"):
+            return
+        self._updating_build_controls = True
+        try:
+            for combo, value in (
+                (self.configuration_combo, self.build_configuration.name),
+                (self.platform_combo, self.build_configuration.platform),
+            ):
+                if combo.findText(value) < 0:
+                    combo.addItem(value)
+                combo.setCurrentText(value)
+        finally:
+            self._updating_build_controls = False
+        with QSignalBlocker(self.preview_action):
+            self.preview_action.setChecked(self.build_configuration.dry_run)
+        self.build_action.setText("构建 C++（dry-run）" if self.build_configuration.dry_run else "构建 C++")
+        self.build_action.setToolTip(f"{self.build_action.text()}  Ctrl+Shift+B\n"
+                                     f"{self.build_configuration.name} · {self.build_configuration.platform}\n"
+                                     "使用工具栏独立按钮重新构建、清理、检查项目和切换预演")
+        self._update_debug_actions()
+
+    def _configuration_changed(self, value: str) -> None:
+        if self._updating_build_controls or not value:
+            return
+        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration.name = value
+        self._apply_build_configuration(configuration)
+
+    def _platform_changed(self, value: str) -> None:
+        if self._updating_build_controls or not value:
+            return
+        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration.platform = value
+        self._apply_build_configuration(configuration)
+
+    def _apply_build_configuration(self, configuration: BuildConfiguration) -> None:
+        try:
+            if self.process_runner.active:
+                raise ValueError("请先停止当前构建或程序，再修改环境")
+            configuration.resolve_directories(self._project_root())
+            changed = self.document.set_build_configuration(configuration)
+            self.refresh_project_tree()
+            self._update_window_title()
+            if changed:
+                self.output_message(f"[配置] 当前环境：{configuration.name} · {configuration.platform}")
+        except ValueError as error:
+            self._sync_build_controls()
+            QMessageBox.warning(self, "环境配置无效", str(error))
+
+    def _preview_changed(self, checked: bool) -> None:
+        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration.dry_run = checked
+        self._apply_build_configuration(configuration)
+
+    def configure_build_environment(self, _checked: bool = False, *, tab: str = "build") -> None:
+        if self.process_runner.active:
+            return
+        dialog = BuildConfigurationDialog(self.build_configuration, self, self._project_root(), tab)
+        try:
+            if dialog.exec() == dialog.DialogCode.Accepted:
+                self._apply_build_configuration(dialog.values())
+        finally:
+            dialog.deleteLater()
+
+    def _update_debug_actions(self) -> None:
+        if not hasattr(self, "run_action"):
+            return
+        active = self.process_runner.active
+        self.stop_action.setEnabled(active)
+        self.restart_debug_action.setEnabled((not active or self._process_kind == "run") and bool(self.build_configuration.executable))
+        for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
+                       self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
+                       self.preview_action, self.new_action, self.open_action):
+            action.setEnabled(not active)
+        for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
+                       self.step_out_action, self.breakpoint_action, self.remove_breakpoints_action):
+            action.setEnabled(False)
+        if hasattr(self, "configuration_combo"):
+            self.configuration_combo.setEnabled(not active)
+            self.platform_combo.setEnabled(not active)
+        if hasattr(self, "debug_status"):
+            self.debug_status.setText("程序运行中（未调试）" if active and self._process_kind == "run"
+                                      else "构建执行中" if active else "调试器未接入")
 
     def on_tree_item_clicked(self, item, _column):
         data = item.data(0, NODE_ROLE)
         if data:
             self._on_node_selected(*data)
+
+    def locate_current_code_file(self) -> None:
+        page = self.current_page()
+        if page is not None and page.document is self.document:
+            self.project_dock.show()
+            self.project_dock.raise_()
+            self.project_panel.select_node("code_file", page.code_file_id, reveal=True)
+            self.property_panel.show_node(self.document.program, "code_file", page.code_file_id)
+            self.property_panel.set_pending(page.has_pending)
+            self.project_tree.setFocus()
+
+    def _on_context_node_selected(self, kind: str, node_id: str) -> None:
+        self.property_panel.show_node(self.document.program, kind, node_id)
+        page = self.current_page()
+        self.property_panel.set_pending(bool(page and page.has_pending))
+
+    def _on_project_node_action(self, command: str, kind: str, node_id: str) -> None:
+        try:
+            if command == "open_code_file":
+                self.open_code_file(node_id)
+            elif command == "open_source":
+                self.open_code_file(node_id)
+                page = self.current_page()
+                if page is not None:
+                    page.set_mode("source")
+            elif command == "open_code_page":
+                self.open_code_page(node_id)
+            elif command == "open_symbol":
+                self.open_symbol_from_tree(kind, node_id)
+            elif command == "show_properties":
+                self.property_dock.show()
+                self.property_dock.raise_()
+                self.property_panel.show_node(self.document.program, kind, node_id)
+            elif command == "new_code_file":
+                self.new_code_file_for_node(kind, node_id)
+            elif command == "add_module_reference":
+                self.add_module_reference()
+            elif command == "new_subroutine":
+                self.new_subroutine_for_node(kind, node_id)
+            elif command in {"add_global_variable", "add_parameter", "add_variable"}:
+                section = {
+                    "add_global_variable": "global_variables",
+                    "add_parameter": "parameters",
+                    "add_variable": "variables",
+                }[command]
+                self.add_declaration_for_node(kind, node_id, section)
+            elif command == "rename_code_file":
+                self.rename_code_file(node_id)
+            elif command == "remove_code_file":
+                self.remove_code_file(node_id)
+            elif command == "delete_subroutine":
+                self.delete_subroutine_from_tree(node_id)
+            elif command == "configure_module_reference":
+                self.configure_module_reference(node_id)
+            elif command == "toggle_module_reference":
+                self.toggle_module_reference(node_id)
+            elif command == "remove_module_reference":
+                self.remove_module_reference(node_id)
+            elif command == "generate_cpp":
+                self.generate_cpp_project()
+            elif command == "build_cpp":
+                self.build_cpp_project()
+            elif command == "configure_environment":
+                self.configure_build_environment()
+        except (KeyError, ValueError, OSError) as error:
+            QMessageBox.critical(self, "解决方案操作失败", str(error))
+
+    def new_subroutine_for_node(self, kind: str, node_id: str) -> None:
+        assembly_id = node_id if kind in {"assembly", "subroutines"} else None
+        if assembly_id is None and kind == "code_file":
+            code_file = self.document.get_code_file(node_id)
+            assembly_id = code_file.assembly_ids[0] if code_file.assembly_ids else None
+        if assembly_id is None:
+            self.new_subroutine()
+            return
+        self.sync_all_pages()
+        node_id = AssemblyEditor(self.document, assembly_id).add_subroutine()
+        self.refresh_project_tree()
+        self.open_code_page(node_id)
+        self._update_window_title()
+
+    def add_declaration_for_node(self, kind: str, node_id: str, section: str) -> None:
+        if kind in {"assembly", "globals"}:
+            assembly_id = node_id
+            code_file = self.document.program.code_file_for_assembly(assembly_id)
+            if code_file is None:
+                raise KeyError(f"找不到程序集所属代码文件：{assembly_id}")
+            self.open_code_file(code_file.id)
+        else:
+            routine = self.document.program.find_subroutine(node_id)
+            if routine is None:
+                raise KeyError(f"找不到子程序：{node_id}")
+            self.open_code_page(node_id)
+        page = self.current_page()
+        if page is None:
+            raise KeyError("无法打开目标代码页")
+        page.add_row(section)
+        self._update_window_title()
+
+    def new_code_file_for_node(self, kind: str, node_id: str) -> None:
+        relative_directory = node_id if kind == "source_folder" else ""
+        self.new_code_file(relative_directory)
+
+    def open_symbol_from_tree(self, kind: str, node_id: str) -> None:
+        if kind in {"parameter", "variable"}:
+            self._on_node_selected(kind, node_id)
+            return
+        owner = None
+        for assembly in self.document.program.assemblies:
+            if kind == "global_variable" and any(item.id == node_id for item in assembly.global_variables):
+                owner = assembly
+                break
+            if kind == "type_definition" and any(item.id == node_id for item in assembly.type_definitions):
+                owner = assembly
+                break
+            if kind == "type_member" and any(
+                member.id == node_id for definition in assembly.type_definitions for member in definition.members
+            ):
+                owner = assembly
+                break
+        if owner is None:
+            raise KeyError(f"找不到声明所属程序集：{node_id}")
+        code_file = self.document.program.code_file_for_assembly(owner.id)
+        if code_file is None:
+            raise KeyError(f"找不到程序集所属代码文件：{owner.name}")
+        self.open_code_file(code_file.id)
+        page = self.current_page()
+        if page is not None:
+            page.set_mode("table")
+        self._on_editor_selection(kind, node_id)
+
+    def rename_code_file(self, code_file_id: str) -> None:
+        code_file = self.document.get_code_file(code_file_id)
+        name, accepted = QInputDialog.getText(self, "重命名代码文件", "文件名（不含扩展名）：", text=code_file.name)
+        if not accepted or not name.strip() or name.strip() == code_file.name:
+            return
+        self.sync_all_pages()
+        self.document.rename_code_file(code_file_id, name)
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+        self._update_window_title()
+
+    def remove_code_file(self, code_file_id: str) -> None:
+        code_file = self.document.get_code_file(code_file_id)
+        answer = QMessageBox.question(
+            self, "从项目移除代码文件",
+            f"确定从当前项目移除“{code_file.name}”吗？\n磁盘上的 .e 源码文件不会被删除，可通过撤销恢复项目关系。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.sync_all_pages()
+        self.document.remove_code_file(code_file_id)
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+        self._update_window_title()
+
+    def delete_subroutine_from_tree(self, subroutine_id: str) -> None:
+        code_file = self.document.code_file_for_subroutine(subroutine_id)
+        if code_file is None:
+            raise KeyError(f"找不到子程序所属代码文件：{subroutine_id}")
+        self.open_code_page(subroutine_id)
+        page = self.current_page()
+        if page is not None:
+            page.delete_subroutine()
+
+    def configure_module_reference(self, reference_id: str) -> None:
+        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
+        if reference is None:
+            raise KeyError(f"找不到模块引用：{reference_id}")
+        dialog = ModuleReferenceDialog(reference, self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self.document.update_module_reference(reference_id, dialog.values())
+        self.refresh_project_tree()
+        self._update_window_title()
+
+    def toggle_module_reference(self, reference_id: str) -> None:
+        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
+        if reference is None:
+            raise KeyError(f"找不到模块引用：{reference_id}")
+        self.document.set_module_reference_enabled(reference_id, not reference.enabled)
+        self.refresh_project_tree()
+        self._update_window_title()
+
+    def remove_module_reference(self, reference_id: str) -> None:
+        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
+        if reference is None:
+            raise KeyError(f"找不到模块引用：{reference_id}")
+        answer = QMessageBox.question(
+            self, "移除模块引用", f"确定移除模块引用“{reference.name}”吗？可通过撤销恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.document.remove_module_reference(reference_id)
+            self.refresh_project_tree()
+            self._update_window_title()
 
     def _on_node_selected(self, kind: str, node_id: str) -> None:
         if kind == "code_file":
@@ -306,14 +746,6 @@ class MainWindow(QMainWindow):
         elif kind in {"assembly", "subroutine"}:
             self.open_code_page(node_id)
         elif kind == "module_reference":
-            self.property_panel.show_node(self.document.program, kind, node_id)
-        elif kind == "cpp_embed":
-            code_file = next((item for item in self.document.program.code_files if any(embed.id == node_id for embed in item.cpp_embeds)), None)
-            if code_file is not None:
-                self.open_code_file(code_file.id)
-                page = self.current_page()
-                if page is not None:
-                    page.set_mode("source")
             self.property_panel.show_node(self.document.program, kind, node_id)
         elif kind in {"parameter", "variable"}:
             for routine in self.document.program.all_subroutines():
@@ -407,10 +839,11 @@ class MainWindow(QMainWindow):
     def on_code_tab_changed(self, _index):
         page = self.current_page()
         self.editor_stack.setCurrentWidget(self.code_tabs if page else self.empty_editor)
+        self.project_panel.locate_action.setEnabled(page is not None and page.document is self.document)
         if page and page.document is self.document:
             page.refresh_navigation()
             kind, node_id = ("subroutine", page.subroutine_id) if page.subroutine_id else ("assembly", page.assembly_id)
-            self.project_panel.select_node(kind, node_id)
+            self.project_panel.select_node("code_file", page.code_file_id)
             self.property_panel.show_node(self.document.program, kind, node_id)
             self.property_panel.set_pending(page.has_pending)
         else:
@@ -541,9 +974,11 @@ class MainWindow(QMainWindow):
         self._update_tab_titles()
         self._update_window_title()
 
-    def new_code_file(self):
+    def new_code_file(self, relative_directory: str = ""):
         try:
-            code_file_id = self.document.create_code_file()
+            self.sync_all_pages()
+            relative_path = f"{relative_directory.rstrip('/\\')}/代码文件.e" if relative_directory else None
+            code_file_id = self.document.create_code_file(relative_path=relative_path)
             self.refresh_project_tree()
             self.open_code_file(code_file_id)
             self.output_message(f"已新建代码文件：{self.document.get_code_file(code_file_id).name}")
@@ -564,6 +999,8 @@ class MainWindow(QMainWindow):
         self._update_window_title()
 
     def new_project(self):
+        if self.process_runner.active:
+            return
         if not self._confirm_discard_or_save():
             return
         self.document = ProjectDocument.create_default()
@@ -577,6 +1014,8 @@ class MainWindow(QMainWindow):
         self.output_message("已新建项目")
 
     def open_project(self):
+        if self.process_runner.active:
+            return
         if not self._confirm_discard_or_save():
             return
         file_name, _ = QFileDialog.getOpenFileName(self, "打开项目或源码", "", "项目 (*.eproj *.e);;所有文件 (*.*)")
@@ -665,6 +1104,11 @@ class MainWindow(QMainWindow):
         return True
 
     def run_project(self):
+        self.show_output_tab("输出")
+        self.output_message("[调试] 尚未接入 C++ 调试适配器和源码映射；未启动进程，也未模拟断点、单步或变量值。")
+        self.configure_build_environment(tab="run")
+
+    def check_project(self) -> bool:
         self.bottom_dock.show()
         self.bottom_tabs.setCurrentIndex(1)
         try:
@@ -674,15 +1118,107 @@ class MainWindow(QMainWindow):
                 for issue in errors:
                     self.output_message(f"[错误] {issue.message}")
                 self.statusBar().showMessage("文档检查未通过", 5000)
-                return
+                return False
             self.output_message(f"[检查] {self.document.program.name}：声明检查通过。")
             self.output_message("[说明] 仅检查文档结构；尚未执行或编译代码。")
             self.statusBar().showMessage("文档检查通过", 5000)
+            return True
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "文档检查失败", str(error))
+            return False
 
     def stop_project(self):
-        self.output_message("[说明] 运行后端尚未接入，没有正在运行的程序。")
+        self._restart_requested = False
+        self.process_runner.stop()
+
+    def break_debug(self) -> None:
+        self.statusBar().showMessage("中断执行需要原生调试适配器，当前未接入", 5000)
+
+    def debug_step(self, operation: str) -> None:
+        self.statusBar().showMessage(f"{operation}需要原生调试适配器，当前未接入", 5000)
+
+    def restart_debug(self) -> None:
+        if self.process_runner.active and self._process_kind == "run":
+            self._restart_requested = True
+            self.process_runner.stop()
+        elif not self.process_runner.active:
+            self.start_without_debug()
+
+    def _restart_last_run(self) -> None:
+        if not self._restart_requested or self._last_run_request is None:
+            return
+        self._restart_requested = False
+        commands, directory, environment = self._last_run_request
+        try:
+            self._process_kind = "run"
+            self.process_runner.start(commands, directory, environment)
+        except ValueError as error:
+            self.output_message(f"[错误] 重新启动失败：{error}")
+            self._process_kind = ""
+
+    def start_without_debug(self) -> None:
+        if self.process_runner.active:
+            return
+        configuration = self.document.get_build_configuration()
+        if not configuration.executable:
+            self.configure_build_environment(tab="run")
+            return
+        try:
+            environment = process_environment(configuration.environment)
+            executable = resolve_executable(configuration.executable, self._project_root(), environment)
+            if not executable:
+                raise ValueError("启动程序不存在，请先构建并在项目环境中选择可执行程序")
+            directory = (self._project_root() / configuration.working_directory).resolve()
+            if not directory.is_dir():
+                raise ValueError(f"工作目录不存在：{directory}")
+            if any(self.code_tabs.widget(index).has_pending for index in range(self.code_tabs.count())) or self.document.dirty:
+                message = "项目有未保存修改。将运行已有程序，不自动保存或重新构建；是否继续？"
+            else:
+                message = "将启动以下已有程序（不调试，不自动构建），是否继续？"
+            answer = QMessageBox.question(self, "运行程序", f"{message}\n{executable}",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self.show_output_tab("输出")
+            self._restart_requested = False
+            self._last_run_request = ([[executable, *configuration.arguments]], directory, environment)
+            self._process_kind = "run"
+            self.process_runner.start(*self._last_run_request)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "无法启动程序", str(error))
+
+    def show_output_tab(self, title: str) -> None:
+        self.bottom_dock.show()
+        self.output_panel.show_tab(title)
+
+    def detect_build_environment(self) -> None:
+        self.show_output_tab("输出")
+        self.output_message(f"[IDE] Python {sys.version.split()[0]} · {sys.executable}")
+        for line in environment_report(self.document.get_build_configuration(), self._project_root()):
+            self.output_message(f"[环境] {line}")
+
+    def _on_process_command(self, command: str) -> None:
+        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        target.appendPlainText(f"[命令] {command}\n")
+
+    def _on_process_output(self, text: str) -> None:
+        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        cursor = target.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        target.setTextCursor(cursor)
+        target.ensureCursorVisible()
+
+    def _on_process_finished(self, successful: bool, cancelled: bool) -> None:
+        state = "已取消" if cancelled else "成功" if successful else "失败"
+        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        target.appendPlainText(f"[完成] {state}")
+        self.statusBar().showMessage(f"进程{state}", 5000)
+        self._process_kind = ""
+        self._update_debug_actions()
+        if self._restart_requested:
+            QTimer.singleShot(0, self._restart_last_run)
 
     def _project_root(self) -> Path:
         if self.current_file is not None:
@@ -709,24 +1245,9 @@ class MainWindow(QMainWindow):
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "模块引用失败", str(error))
 
-    def add_cpp_embed(self) -> None:
-        page = self.current_page()
-        code_file_id = page.code_file_id if page is not None else next(iter(self.document.program.code_files), None).id if self.document.program.code_files else ""
-        if not code_file_id:
-            QMessageBox.warning(self, "添加 C++ 嵌入", "当前项目没有可用的代码文件。")
-            return
-        try:
-            embed_id = self.document.add_cpp_embed(code_file_id)
-            self.refresh_project_tree()
-            self.refresh_open_pages()
-            self.output_message(f"[C++] 已添加嵌入区块：{embed_id}")
-            self._update_window_title()
-            if page is not None:
-                page.set_mode("source")
-        except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "添加 C++ 嵌入失败", str(error))
-
     def generate_cpp_project(self) -> None:
+        if self.process_runner.active:
+            return
         self.bottom_dock.show()
         self.bottom_tabs.setCurrentWidget(self.output_panel.conversion_report)
         try:
@@ -739,7 +1260,7 @@ class MainWindow(QMainWindow):
                     self.output_panel.conversion_report.appendPlainText(f"[错误] {issue.code}: {issue.message}")
                 self.statusBar().showMessage("C++ 转换未执行", 5000)
                 return
-            project, generated = self.build_manager.generate(self.document.program, self._project_root())
+            project, generated = self.build_manager.generate(self.document.program, self._project_root(), self.build_configuration)
             self.output_panel.conversion_report.appendPlainText(f"项目：{project.name}")
             for diagnostic in project.diagnostics:
                 self.output_panel.conversion_report.appendPlainText(f"[警告] {diagnostic}")
@@ -752,24 +1273,49 @@ class MainWindow(QMainWindow):
             self.output_panel.conversion_report.appendPlainText(f"[错误] {error}")
             QMessageBox.critical(self, "生成 C++ 工程失败", str(error))
 
-    def build_cpp_project(self) -> None:
+    def build_cpp_project(self, operation: str = "build") -> None:
+        if self.process_runner.active:
+            return
+        if isinstance(operation, bool):
+            operation = "build"
         self.bottom_dock.show()
         self.bottom_tabs.setCurrentWidget(self.output_panel.build_log)
         try:
             self.sync_all_pages()
-            result = self.build_manager.build(
-                self.document.program,
-                self._project_root(),
-                BuildConfiguration(),
-                dry_run=True,
-            )
+            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            if errors:
+                raise ValueError("\n".join(errors))
+            configuration = self.document.get_build_configuration()
+            root = self._project_root()
+            plan = self.build_manager.plan(root, configuration, operation)
             self.output_panel.build_log.clear()
-            self.output_panel.build_log.appendPlainText("命令：" + " ".join(result.command))
-            self.output_panel.build_log.appendPlainText(result.output)
-            for target in result.generated:
-                self.output_panel.build_log.appendPlainText(f"[生成] {target}")
-            self.output_panel.build_log.appendPlainText("[dry-run] 未执行外部编译器；请确认后续 CMake/MSBuild 配置。")
-            self.statusBar().showMessage("C++ 构建 dry-run 完成", 5000)
+            self.output_panel.build_log.appendPlainText(f"[配置] {configuration.name} · {configuration.platform} · {configuration.cmake_generator}")
+            if configuration.dry_run:
+                result = self.build_manager.build(self.document.program, root, configuration, dry_run=True, operation=operation)
+                for command in result.commands:
+                    self.output_panel.build_log.appendPlainText("[预演命令] " + subprocess.list2cmdline(command))
+                self.output_panel.build_log.appendPlainText(result.output)
+                self.statusBar().showMessage("C++ 构建预演完成，未执行编译器", 5000)
+                return
+            if self.current_file is None:
+                raise ValueError("请先保存项目，再执行实际构建")
+            cmake = resolve_executable(configuration.cmake_path, root, plan.environment)
+            if not cmake:
+                raise ValueError("未找到 CMake，请检查项目环境")
+            if operation == "clean" and not (plan.build_dir / "CMakeCache.txt").is_file():
+                raise ValueError("当前配置尚未生成构建缓存，无需清理")
+            if configuration.compiler and not resolve_executable(configuration.compiler, root, plan.environment):
+                raise ValueError("未找到配置的 C++ 编译器")
+            label = {"build": "构建", "rebuild": "重新构建", "clean": "清理构建产物"}[operation]
+            answer = QMessageBox.question(self, "执行外部构建", f"确认{label}？\n{cmake}\n构建目录：{plan.build_dir}\n不修改系统环境，不删除项目源码。",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            if operation != "clean":
+                self.build_manager.generate(self.document.program, root, configuration)
+            self._process_kind = "build"
+            self.process_runner.start([[cmake, *command[1:]] for command in plan.commands], root, plan.environment)
         except (OSError, KeyError, ValueError) as error:
             self.output_panel.build_log.appendPlainText(f"[错误] {error}")
             QMessageBox.critical(self, "C++ 构建失败", str(error))
@@ -806,7 +1352,16 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "关于", "易语言风格 IDE\nPython 3.14 + PySide6\nAST 驱动项目编辑器")
 
     def closeEvent(self, event):
+        if self.process_runner.active:
+            answer = QMessageBox.question(self, "退出 IDE", "仍有构建或程序运行，停止并退出？",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         if self._confirm_discard_or_save():
+            self._restart_requested = False
+            self.process_runner.shutdown()
             for index in range(self.code_tabs.count()):
                 self.code_tabs.widget(index).shutdown()
             event.accept()
@@ -828,7 +1383,9 @@ class MainWindow(QMainWindow):
         ):
             palette.setColor(role, QColor(color))
         self.setPalette(palette)
-        self.setStyleSheet(Path(__file__).with_name("theme.qss").read_text(encoding="utf-8-sig"))
+        theme_path = Path(__file__).with_name("theme.qss")
+        stylesheet = theme_path.read_text(encoding="utf-8-sig")
+        self.setStyleSheet(stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix()))
 
 
 def main():

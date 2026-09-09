@@ -35,7 +35,8 @@ class CppPipelineTests(unittest.TestCase):
         code_file_id = document.program.code_files[0].id
         document.add_cpp_embed(code_file_id, "NativeAggregate", "int aggregate_value = 1;")
         source = document.read_source()
-        self.assertIn(".嵌入C++ 开始 NativeAggregate", source)
+        self.assertIn("#嵌入C开始 NativeAggregate", source)
+        self.assertNotIn(".嵌入C++ 开始", source)
         restored = ProjectDocument(SourceSerializer().deserialize(source))
         self.assertEqual(restored.program.code_files[0].cpp_embeds[0].name, "NativeAggregate")
 
@@ -44,13 +45,34 @@ class CppPipelineTests(unittest.TestCase):
         code_file_id = document.program.code_files[0].id
         document.add_cpp_embed(code_file_id, "NativeMath", "int NativeAdd() { return 1; }")
         source = document.read_code_file_source(code_file_id)
-        self.assertIn(".嵌入C++ 开始 NativeMath", source)
-        self.assertIn(".嵌入C++ 结束", source)
+        self.assertIn("#嵌入C开始 NativeMath", source)
+        self.assertIn("#嵌入C结束", source)
         document.write_code_file_source(code_file_id, source)
         self.assertEqual(document.program.code_files[0].cpp_embeds[0].name, "NativeMath")
-        broken = source.replace(".嵌入C++ 结束", "", 1)
+        broken = source.replace("#嵌入C结束", "", 1)
         with self.assertRaises(ValueError):
             SourceSerializer().deserialize(broken)
+
+    def test_legacy_cpp_embed_markers_are_read_and_normalized_on_write(self):
+        source = """.版本 2
+.项目 兼容项目
+
+.程序集 程序集1
+
+.子程序 启动, 无返回值
+调试输出（“启动”）
+
+.嵌入C++ 开始 LegacyNative
+int legacy_value = 1;
+.嵌入C++ 结束
+"""
+        document = ProjectDocument(SourceSerializer().deserialize(source))
+        code_file_id = document.program.code_files[0].id
+        self.assertEqual(document.program.code_files[0].cpp_embeds[0].name, "LegacyNative")
+        normalized = document.read_code_file_source(code_file_id)
+        self.assertIn("#嵌入C开始 LegacyNative", normalized)
+        self.assertIn("#嵌入C结束", normalized)
+        self.assertNotIn(".嵌入C++ 开始", normalized)
 
     def test_manifest_and_sqlite_preserve_project_extensions(self):
         document = ProjectDocument.create_default()

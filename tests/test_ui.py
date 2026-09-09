@@ -209,7 +209,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.window.new_page_action.shortcut().toString(), "Ctrl+Shift+N")
         self.assertFalse(self.window.stop_action.isEnabled())
         self.window.bottom_dock.hide()
-        self.window.run_action.trigger()
+        self.window.check_action.trigger()
         self.assertTrue(self.window.bottom_dock.isVisible())
         self.assertIn("尚未执行或编译代码", self.window.output.toPlainText())
         self.window.output_panel.clear_button.click()

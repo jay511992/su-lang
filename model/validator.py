@@ -5,6 +5,7 @@ from pathlib import Path
 from dataclasses import dataclass
 
 from model.ast import Program
+from model.build_configuration import BuildConfiguration
 
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
@@ -32,6 +33,10 @@ class ModelValidator:
                 ids.add(node_id)
 
         check_id(program.id, "项目")
+        try:
+            BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+        except ValueError as error:
+            issues.append(ValidationIssue("error", "invalid_build_configuration", str(error), program.id))
         self._check_name(program.name, "项目", program.id, issues)
         file_names: set[str] = set()
         file_paths: set[str] = set()

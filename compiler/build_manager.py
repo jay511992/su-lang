@@ -2,21 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-import shutil
 import subprocess
 
 from compiler.cpp_generator import CppGenerator, CppProject
+from compiler.environment import process_environment, resolve_executable
 from model.ast import Program
+from model.build_configuration import BuildConfiguration
 
 
 @dataclass(slots=True)
-class BuildConfiguration:
-    name: str = "Debug"
-    generator: str = "cmake"
-    compiler: str = ""
-    platform: str = "x64"
-    build_dir: str = "build"
-    output_dir: str = "generated/cpp"
+class BuildPlan:
+    commands: list[list[str]]
+    source_dir: Path
+    build_dir: Path
+    environment: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -26,6 +25,7 @@ class BuildResult:
     command: list[str] = field(default_factory=list)
     output: str = ""
     generated: list[Path] = field(default_factory=list)
+    commands: list[list[str]] = field(default_factory=list)
 
 
 class BuildManager:
@@ -35,48 +35,57 @@ class BuildManager:
     def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None) -> tuple[CppProject, list[Path]]:
         config = configuration or BuildConfiguration()
         root = Path(project_root).resolve()
+        source_dir, _build_dir = config.resolve_directories(root)
+        for code_file in program.code_files:
+            source = (root / code_file.relative_path).resolve()
+            if source.is_relative_to(source_dir):
+                raise ValueError("生成目录不能包含项目源码")
         project = self.generator.generate(program, root)
-        generated = project.write_to(root / config.output_dir)
+        generated = project.write_to(source_dir)
         return project, generated
 
-    def build(
-        self,
-        program: Program,
-        project_root: str | Path,
-        configuration: BuildConfiguration | None = None,
-        dry_run: bool = True,
-    ) -> BuildResult:
+    def plan(self, project_root: str | Path, configuration: BuildConfiguration | None = None, operation: str = "build") -> BuildPlan:
+        config = configuration or BuildConfiguration()
+        if operation not in {"build", "rebuild", "clean"}:
+            raise ValueError(f"不支持的构建操作：{operation}")
+        source_dir, build_dir = config.resolve_directories(project_root)
+        environment = process_environment(config.environment)
+        configure = [config.cmake_path, "-S", str(source_dir), "-B", str(build_dir), "-G", config.cmake_generator]
+        if config.cmake_generator.startswith("Visual Studio"):
+            configure.extend(["-A", config.platform])
+        else:
+            configure.append(f"-DCMAKE_BUILD_TYPE={config.name}")
+            if config.compiler:
+                compiler = resolve_executable(config.compiler, project_root, environment) or config.compiler
+                configure.append(f"-DCMAKE_CXX_COMPILER={compiler}")
+        build = [config.cmake_path, "--build", str(build_dir), "--config", config.name]
+        if operation == "clean":
+            build.extend(["--target", "clean"])
+            commands = [build]
+        else:
+            if operation == "rebuild":
+                build.append("--clean-first")
+            commands = [configure, build]
+        return BuildPlan(commands, source_dir, build_dir, environment)
+
+    def build(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
+              dry_run: bool = True, operation: str = "build") -> BuildResult:
         config = configuration or BuildConfiguration()
         root = Path(project_root).resolve()
-        project, generated = self.generate(program, root, config)
-        source_dir = (root / config.output_dir).resolve()
-        build_dir = (root / config.build_dir).resolve()
-        configure_command = ["cmake", "-S", str(source_dir), "-B", str(build_dir)]
-        build_command = ["cmake", "--build", str(build_dir), "--config", config.name]
+        plan = self.plan(root, config, operation)
+        generated = self.generate(program, root, config)[1] if operation != "clean" else []
         if dry_run:
-            output = "生成 C++ 工程完成；dry-run 未执行 CMake 配置或编译。"
-            return BuildResult(True, True, build_command, output, generated)
-        cmake = shutil.which("cmake")
+            return BuildResult(True, True, plan.commands[-1], "dry-run 未执行 CMake 配置、编译或清理。", generated, plan.commands)
+        cmake = resolve_executable(config.cmake_path, root, plan.environment)
         if not cmake:
-            return BuildResult(False, False, build_command, "找不到 cmake，请安装 CMake 或使用 dry-run。", generated)
-        configure = subprocess.run(
-            [cmake, *configure_command[1:]],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        configure_output = (configure.stdout + "\n" + configure.stderr).strip()
-        if configure.returncode != 0:
-            return BuildResult(False, False, build_command, configure_output, generated)
-        completed = subprocess.run(
-            [cmake, *build_command[1:]],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        output = (configure_output + "\n" + completed.stdout + "\n" + completed.stderr).strip()
-        return BuildResult(completed.returncode == 0, False, build_command, output, generated)
+            return BuildResult(False, False, plan.commands[-1], "找不到 cmake，请检查构建环境。", generated, plan.commands)
+        if operation == "clean" and not (plan.build_dir / "CMakeCache.txt").is_file():
+            return BuildResult(False, False, plan.commands[-1], "构建目录尚未配置，无需清理。", generated, plan.commands)
+        output: list[str] = []
+        for command in plan.commands:
+            completed = subprocess.run([cmake, *command[1:]], cwd=root, env=plan.environment,
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+            output.append((completed.stdout + "\n" + completed.stderr).strip())
+            if completed.returncode != 0:
+                return BuildResult(False, False, command, "\n".join(output), generated, plan.commands)
+        return BuildResult(True, False, plan.commands[-1], "\n".join(output), generated, plan.commands)

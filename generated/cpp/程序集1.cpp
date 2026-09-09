@@ -7,10 +7,8 @@
 
 namespace 程序集1 {
 
-void 启动(int& 参数1) {
-    std::vector<int> 变量1;
-
-    // E: 调试输出（“程序启动”）多少啊萨达
+void 启动() {
+    // E: 调试输出（“程序启动”）
 }
 
 }  // namespace 程序集1

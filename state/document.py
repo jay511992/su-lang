@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
+from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
 from model.validator import ModelValidator, ValidationIssue
 from state.history import History
@@ -107,8 +108,23 @@ class ProjectDocument:
     def read_source(self) -> str:
         return self.serializer.serialize(self.program)
 
+    def get_build_configuration(self) -> BuildConfiguration:
+        return BuildConfiguration.from_dict(self.program.metadata.get("build_configuration"))
+
+    def set_build_configuration(self, configuration: BuildConfiguration) -> bool:
+        configuration.validate()
+        if configuration == self.get_build_configuration():
+            return False
+
+        def operation(program: Program) -> None:
+            program.metadata["build_configuration"] = configuration.to_dict()
+
+        return self.commit_validated("更新构建和运行环境", operation)
+
     def write_source(self, source: str) -> None:
         parsed = self.serializer.deserialize(source)
+        if "build_configuration" in self.program.metadata:
+            parsed.metadata["build_configuration"] = deepcopy(self.program.metadata["build_configuration"])
         self._preserve_program_ids(self.program, parsed)
         self.replace_program(parsed, "写入源码")
 
@@ -305,24 +321,31 @@ class ProjectDocument:
         )
 
     def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
-        file_number = 1
         names = {item.name for item in self.program.code_files}
         paths = {item.relative_path for item in self.program.code_files}
-        while not name or name in names:
-            candidate = f"代码文件{file_number}"
-            if name is None or name in names:
-                name = candidate
-            file_number += 1
-        if not relative_path:
-            relative_path = f"{name}.e"
-        base_path = Path(relative_path).with_suffix(".e").name
-        stem = Path(base_path).stem
-        suffix = 1
-        candidate = base_path
-        while candidate in paths:
+        requested_path = Path(relative_path).with_suffix(".e") if relative_path else None
+        base_name = (name or (requested_path.stem if requested_path else "代码文件")).strip()
+        base_name = base_name or "代码文件"
+        candidate_name = base_name
+        suffix = 1 if not name and requested_path is None else 2
+        while candidate_name in names:
+            candidate_name = f"{base_name}{suffix}"
             suffix += 1
-            candidate = f"{stem}{suffix}.e"
-        relative_path = candidate
+        name = candidate_name
+        if requested_path is None:
+            requested_path = Path(f"{name}.e")
+        elif not name == requested_path.stem:
+            requested_path = requested_path.with_name(f"{name}.e")
+        directory = requested_path.parent
+        candidate = requested_path.name
+        stem = requested_path.stem
+        candidate_path = str(directory / candidate) if str(directory) != "." else candidate
+        path_suffix = 2
+        while candidate_path in paths:
+            candidate = f"{stem}{path_suffix}.e"
+            path_suffix += 1
+            candidate_path = str(directory / candidate) if str(directory) != "." else candidate
+        relative_path = candidate_path
         assembly = Assembly(name=self._next_assembly_name())
         code_file = CodeFile(name=name, relative_path=relative_path, assembly_ids=[assembly.id])
 
@@ -332,6 +355,41 @@ class ProjectDocument:
 
         self.commit_validated("新建代码文件", operation)
         return code_file.id
+
+    def rename_code_file(self, code_file_id: str, name: str) -> bool:
+        new_name = name.strip()
+        if new_name.lower().endswith(".e"):
+            new_name = new_name[:-2].rstrip()
+        if not new_name or new_name in {".", ".."} or any(separator in new_name for separator in ("/", "\\")):
+            raise ValueError("代码文件名不能包含目录分隔符")
+
+        def operation(program: Program) -> None:
+            target = program.find_code_file(code_file_id)
+            if target is None:
+                raise KeyError(f"找不到代码文件：{code_file_id}")
+            target.name = new_name
+            target.relative_path = str(Path(target.relative_path).with_name(f"{new_name}.e"))
+
+        return self.commit_validated("重命名代码文件", operation)
+
+    def remove_code_file(self, code_file_id: str) -> bool:
+        def operation(program: Program) -> None:
+            target = program.find_code_file(code_file_id)
+            if target is None:
+                raise KeyError(f"找不到代码文件：{code_file_id}")
+            owned_assembly_ids = set(target.assembly_ids)
+            other_references = {
+                assembly_id
+                for code_file in program.code_files
+                if code_file.id != code_file_id
+                for assembly_id in code_file.assembly_ids
+            }
+            if owned_assembly_ids & other_references:
+                raise ValueError("代码文件包含被其他代码文件引用的程序集，无法移除")
+            program.code_files[:] = [item for item in program.code_files if item.id != code_file_id]
+            program.assemblies[:] = [item for item in program.assemblies if item.id not in owned_assembly_ids]
+
+        return self.commit_validated("移除代码文件", operation)
 
     def add_module_reference(self, name: str | None = None, kind: str = "project", path: str = "") -> str:
         names = {item.name for item in self.program.module_references}
@@ -359,6 +417,15 @@ class ProjectDocument:
                     setattr(reference, field_name, values[field_name])
 
         return self.commit_validated("配置模块引用", operation)
+
+    def set_module_reference_enabled(self, reference_id: str, enabled: bool) -> bool:
+        def operation(program: Program) -> None:
+            reference = next((item for item in program.module_references if item.id == reference_id), None)
+            if reference is None:
+                raise KeyError(f"找不到模块引用：{reference_id}")
+            reference.enabled = bool(enabled)
+
+        return self.commit_validated("切换模块引用", operation)
 
     def remove_module_reference(self, reference_id: str) -> bool:
         def operation(program: Program) -> None:

@@ -2,17 +2,20 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
-    QStyle,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolBar,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -20,10 +23,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from model.build_configuration import BuildConfiguration
 from model.ast import Program
+from ui.icons import SolutionIcons
+from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_solution_tree, source_path
 
 
 NODE_ROLE = Qt.ItemDataRole.UserRole
+SEARCH_ROLE = int(NODE_ROLE) + 1
+DEFAULT_EXPANDED_ROLE = int(NODE_ROLE) + 2
 
 
 def configure_table(table: QTableWidget, headers: list[str]) -> None:
@@ -47,29 +55,66 @@ def walk_tree(tree: QTreeWidget) -> Iterable[QTreeWidgetItem]:
 
 class ProjectPanel(QWidget):
     node_selected = Signal(str, str)
+    context_node_selected = Signal(str, str)
+    node_action_requested = Signal(str, str, str)
+    locate_current_requested = Signal()
 
     def __init__(self):
         super().__init__()
         self.setObjectName("WorkspacePanel")
+        self.icons = SolutionIcons()
+        self._program: Program | None = None
+        self._configuration = BuildConfiguration()
+        self._program_id: str | None = None
+        self._nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
+        self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.TabPosition.South)
         self.tabs.setDocumentMode(True)
         self.tree = QTreeWidget()
+        self.tree.setObjectName("SolutionTree")
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setIndentation(16)
-        self.tree.setAccessibleName("程序结构树")
+        self.tree.setIconSize(QSize(16, 16))
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.setAccessibleName("解决方案资源管理器")
         self.tree.currentItemChanged.connect(self._select_node)
         self.tree.itemActivated.connect(lambda item, column: self._select_node(item, None))
+        self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("筛选程序结构…")
+        self.search.setObjectName("SolutionSearch")
+        self.search.setPlaceholderText("搜索文件、符号或路径…")
+        self.search.setAccessibleName("搜索解决方案")
+        self.search.addAction(self.icons.icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_tree)
+        self.toolbar = QToolBar()
+        self.toolbar.setObjectName("SolutionToolbar")
+        self.toolbar.setMovable(False)
+        self.toolbar.setIconSize(QSize(16, 16))
+        self.locate_action = self.toolbar.addAction(self.icons.icon("locate"), "定位当前代码文件")
+        self.locate_action.setToolTip("定位当前代码文件（清除筛选并展开所属目录）")
+        self.locate_action.setEnabled(False)
+        self.locate_action.triggered.connect(lambda: self.locate_current_requested.emit())
+        self.collapse_action = self.toolbar.addAction(self.icons.icon("collapse"), "全部折叠")
+        self.collapse_action.setToolTip("折叠所有分类，保留项目根节点（清除筛选）")
+        self.collapse_action.triggered.connect(self.collapse_all)
+        self.filter_hint = QLabel("没有匹配的文件或符号")
+        self.filter_hint.setObjectName("PanelHint")
+        self.filter_hint.setWordWrap(True)
+        self.filter_hint.hide()
         folder_page = QWidget()
         folder_layout = QVBoxLayout(folder_page)
         folder_layout.setContentsMargins(6, 6, 6, 0)
-        folder_layout.setSpacing(6)
+        folder_layout.setSpacing(4)
+        folder_layout.addWidget(self.toolbar)
         folder_layout.addWidget(self.search)
+        folder_layout.addWidget(self.filter_hint)
         folder_layout.addWidget(self.tree, 1)
         self.tabs.addTab(folder_page, "解决方案")
         self.library_tree = QTreeWidget()
@@ -89,7 +134,7 @@ class ProjectPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
-        self.setMinimumWidth(170)
+        self.setMinimumWidth(210)
 
     def _build_library(self) -> None:
         for title, commands in (
@@ -111,92 +156,196 @@ class ProjectPanel(QWidget):
             if data:
                 self.node_selected.emit(*data)
 
-    def refresh(self, program: Program) -> None:
-        expanded = {
-            tuple(item.data(0, NODE_ROLE)): item.isExpanded()
-            for item in walk_tree(self.tree) if item.data(0, NODE_ROLE)
-        }
-        selected = self.tree.currentItem()
-        selected_data = selected.data(0, NODE_ROLE) if selected else None
+    def _show_context_menu(self, position) -> None:
+        item = self.tree.itemAt(position)
+        if item is None:
+            return
+        data = item.data(0, NODE_ROLE)
+        if not data:
+            return
         with QSignalBlocker(self.tree):
+            self.tree.setCurrentItem(item)
+        self.context_node_selected.emit(*data)
+        menu = self.build_context_menu(item)
+        if menu.actions():
+            menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def build_context_menu(self, item: QTreeWidgetItem) -> QMenu:
+        menu = QMenu(self.tree)
+        data = item.data(0, NODE_ROLE)
+        if not data:
+            return menu
+        kind, node_id = data
+
+        def request(command: str, label: str, icon: str = ""):
+            action = menu.addAction(self.icons.icon(icon or kind), label)
+            action.setData(command)
+            action.triggered.connect(lambda _checked=False, command=command: self.node_action_requested.emit(command, kind, node_id))
+            return action
+
+        if kind in {"program", "sources_root", "source_folder"}:
+            request("new_code_file", "新建代码文件", "code_file")
+        if kind in {"program", "references_root", "reference_group"}:
+            request("add_module_reference", "添加模块引用", "references_root")
+        if kind == "code_file":
+            if menu.actions():
+                menu.addSeparator()
+            request("open_code_file", "打开代码文件", "code_file")
+            request("open_source", "打开源码视图", "code_file")
+            request("new_subroutine", "新建子程序", "subroutine")
+            menu.addSeparator()
+            request("rename_code_file", "重命名…", "code_file")
+            request("remove_code_file", "从项目移除", "code_file")
+        if kind in {"assembly", "subroutine"}:
+            if menu.actions():
+                menu.addSeparator()
+            request("open_code_page", "打开代码页", "subroutine" if kind == "subroutine" else "assembly")
+            if kind == "assembly":
+                request("new_subroutine", "新建子程序", "subroutine")
+                request("add_global_variable", "添加全局变量", "global_variable")
+            else:
+                request("add_parameter", "添加参数", "parameter")
+                request("add_variable", "添加局部变量", "variable")
+                request("delete_subroutine", "删除子程序…", "subroutine")
+        if kind == "subroutines":
+            request("new_subroutine", "新建子程序", "subroutine")
+        if kind in {"globals", "parameters", "variables"}:
+            if kind == "globals":
+                request("add_global_variable", "添加全局变量", "global_variable")
+            else:
+                request("add_parameter" if kind == "parameters" else "add_variable",
+                        "添加参数" if kind == "parameters" else "添加局部变量",
+                        "parameter" if kind == "parameters" else "variable")
+        if kind in {"global_variable", "type_definition", "type_member", "parameter", "variable"}:
+            if menu.actions():
+                menu.addSeparator()
+            request("open_symbol", "定位到声明", kind)
+        if kind == "module_reference":
+            request("configure_module_reference", "配置模块引用…", "references_root")
+            reference = next((item for item in self._reference_items(node_id)), None)
+            if reference is not None:
+                label = "禁用模块引用" if reference.enabled else "启用模块引用"
+                request("toggle_module_reference", label, "references_root")
+            request("remove_module_reference", "移除模块引用…", "references_root")
+        if kind in {"generated_root", "generated_cpp"}:
+            request("generate_cpp", "生成 C++ 工程", "generated_root")
+        if kind in {"build_root", "build_config"}:
+            request("generate_cpp", "生成 C++ 工程", "generated_root")
+            request("build_cpp", "构建 C++（dry-run）" if self._configuration.dry_run else "构建 C++", "build_root")
+            request("configure_environment", "项目环境…", "settings")
+
+        if item.childCount():
+            if menu.actions():
+                menu.addSeparator()
+            expand_action = menu.addAction(self.icons.icon("locate"), "展开")
+            expand_action.setEnabled(not item.isExpanded())
+            expand_action.triggered.connect(lambda: item.setExpanded(True))
+            collapse_action = menu.addAction(self.icons.icon("collapse"), "折叠")
+            collapse_action.setEnabled(item.isExpanded())
+            collapse_action.triggered.connect(lambda: item.setExpanded(False))
+        if menu.actions():
+            menu.addSeparator()
+        properties_action = menu.addAction("属性")
+        properties_action.triggered.connect(
+            lambda: self.node_action_requested.emit("show_properties", kind, node_id)
+        )
+        menu.addSeparator()
+        copy_action = menu.addAction("复制名称")
+        copy_action.triggered.connect(lambda: QApplication.clipboard().setText(item.text(0)))
+        return menu
+
+    def _reference_items(self, node_id: str):
+        program = getattr(self, "_program", None)
+        if program is None:
+            return ()
+        return (item for item in program.module_references if item.id == node_id)
+
+    def refresh(self, program: Program, configuration: BuildConfiguration | None = None) -> None:
+        self._program = program
+        self._configuration = configuration or BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+        same_project = self._program_id == program.id
+        expanded = self._expanded_state() if same_project else {}
+        if not same_project:
+            with QSignalBlocker(self.search):
+                self.search.clear()
+            self._unfiltered_expanded = None
+        selected = self.tree.currentItem()
+        selected_data = selected.data(0, NODE_ROLE) if same_project and selected else None
+        scroll_position = self.tree.verticalScrollBar().value() if same_project else 0
+        self._program_id = program.id
+        with QSignalBlocker(self.tree):
+            self._nodes.clear()
             self.tree.clear()
-            root = self._item(program.name, "program", program.id)
+            root = self._item(build_solution_tree(program, self._configuration))
             self.tree.addTopLevelItem(root)
-            program.ensure_code_files()
-            source_root = self._item("代码文件", "sources_root", program.id, root)
-            for code_file in program.code_files:
-                file_item = self._item(f"{code_file.name}  [{code_file.relative_path}]", "code_file", code_file.id, source_root)
-                for assembly_id in code_file.assembly_ids:
-                    assembly = next((node for node in program.assemblies if node.id == assembly_id), None)
-                    if assembly is None:
-                        continue
-                    assembly_item = self._item(assembly.name, "assembly", assembly.id, file_item)
-                    globals_item = self._item("全局变量", "globals", assembly.id, assembly_item)
-                    for variable in assembly.global_variables:
-                        self._item(variable.name, "global_variable", variable.id, globals_item)
-                    types_item = self._item("数据类型", "types", assembly.id, assembly_item)
-                    for definition in assembly.type_definitions:
-                        type_item = self._item(definition.name, "type_definition", definition.id, types_item)
-                        for member in definition.members:
-                            self._item(member.name, "type_member", member.id, type_item)
-                    routines_item = self._item("子程序", "subroutines", assembly.id, assembly_item)
-                    for subroutine in assembly.subroutines:
-                        routine_item = self._item(subroutine.name, "subroutine", subroutine.id, routines_item)
-                        for parameter in subroutine.parameters:
-                            self._item(parameter.name, "parameter", parameter.id, routine_item)
-                        for variable in subroutine.variables:
-                            self._item(variable.name, "variable", variable.id, routine_item)
-                for embed in code_file.cpp_embeds:
-                    self._item(f"{embed.name}  [C++]", "cpp_embed", embed.id, file_item)
-
-            references_root = self._item("模块引用", "references_root", program.id, root)
-            for reference in program.module_references:
-                suffix = "已启用" if reference.enabled else "已禁用"
-                self._item(f"{reference.name}  [{suffix}]", "module_reference", reference.id, references_root)
-            native_root = self._item("C++ 嵌入", "cpp_root", program.id, root)
-            for code_file in program.code_files:
-                if not code_file.cpp_embeds:
-                    continue
-                file_item = self._item(code_file.name, "cpp_file", code_file.id, native_root)
-                for embed in code_file.cpp_embeds:
-                    self._item(embed.name, "cpp_embed", embed.id, file_item)
-            generated_root = self._item("生成文件", "generated_root", program.id, root)
-            self._item("C++ 工程（generated/cpp）", "generated_cpp", program.id, generated_root)
-            build_root = self._item("构建配置", "build_root", program.id, root)
-            self._item("Debug | x64 | CMake", "build_config", program.id, build_root)
-            for item in walk_tree(self.tree):
-                data = item.data(0, NODE_ROLE)
-                item.setExpanded(expanded.get(tuple(data), data[0] != "subroutine"))
-                if data == selected_data:
-                    self.tree.setCurrentItem(item)
+            self._restore_expanded(expanded)
+            if selected_data in self._nodes:
+                self.tree.setCurrentItem(self._nodes[selected_data])
         self.filter_tree(self.search.text())
+        self.tree.verticalScrollBar().setValue(scroll_position)
 
-    def _item(self, name: str, kind: str, node_id: str, parent=None) -> QTreeWidgetItem:
-        item = QTreeWidgetItem([name])
-        item.setData(0, NODE_ROLE, (kind, node_id))
-        item.setToolTip(0, name)
-        icon = QStyle.StandardPixmap.SP_DirIcon if kind in {
-            "program", "code_file", "assembly", "globals", "types", "subroutines",
-            "sources_root", "references_root", "cpp_root", "cpp_file", "generated_root", "build_root"
-        } else QStyle.StandardPixmap.SP_FileIcon
-        item.setIcon(0, self.style().standardIcon(icon))
-        if parent is not None:
-            parent.addChild(item)
+    def _item(self, node: SolutionNode) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([node.label])
+        item.setData(0, NODE_ROLE, node.key)
+        item.setData(0, SEARCH_ROLE, node.search_text)
+        item.setData(0, DEFAULT_EXPANDED_ROLE, node.expanded)
+        item.setToolTip(0, node.tooltip or node.label)
+        item.setIcon(0, self.icons.icon(node.icon or node.kind, node.muted))
+        if node.kind == "program":
+            font = item.font(0)
+            font.setBold(True)
+            item.setFont(0, font)
+        if node.muted:
+            item.setForeground(0, QColor("#929298"))
+        self._nodes[node.key] = item
+        for child in node.children:
+            item.addChild(self._item(child))
         return item
 
-    def select_node(self, kind: str, node_id: str) -> None:
+    def _expanded_state(self) -> dict[tuple[str, str], bool]:
+        return {key: item.isExpanded() for key, item in self._nodes.items()}
+
+    def _restore_expanded(self, state: dict[tuple[str, str], bool]) -> None:
+        for key, item in self._nodes.items():
+            item.setExpanded(state.get(key, bool(item.data(0, DEFAULT_EXPANDED_ROLE))))
+
+    def select_node(self, kind: str, node_id: str, *, reveal: bool = False) -> None:
+        item = self._nodes.get((kind, node_id))
+        if item is None:
+            return
+        if reveal:
+            self.search.clear()
+            self.tabs.setCurrentIndex(0)
         with QSignalBlocker(self.tree):
-            for item in walk_tree(self.tree):
-                if item.data(0, NODE_ROLE) == (kind, node_id):
-                    self.tree.setCurrentItem(item)
-                    self.tree.scrollToItem(item)
-                    return
+            visible = not item.isHidden()
+            ancestor = item.parent()
+            while ancestor is not None:
+                if reveal:
+                    ancestor.setExpanded(True)
+                visible = visible and ancestor.isExpanded() and not ancestor.isHidden()
+                ancestor = ancestor.parent()
+            self.tree.setCurrentItem(item)
+            if visible:
+                self.tree.scrollToItem(item)
+
+    def collapse_all(self) -> None:
+        self.search.clear()
+        with QSignalBlocker(self.tree):
+            self.tree.collapseAll()
+            for index in range(self.tree.topLevelItemCount()):
+                self.tree.topLevelItem(index).setExpanded(True)
 
     def filter_tree(self, text: str) -> None:
-        query = text.strip().casefold()
+        query = text.strip().replace("\\", "/").casefold()
+        if query and self._unfiltered_expanded is None:
+            self._unfiltered_expanded = self._expanded_state()
+        if self._unfiltered_expanded is not None:
+            self._restore_expanded(self._unfiltered_expanded)
+            if not query:
+                self._unfiltered_expanded = None
 
         def apply_filter(item: QTreeWidgetItem, parent_matches: bool = False) -> bool:
-            matches = parent_matches or not query or query in item.text(0).casefold()
+            matches = parent_matches or not query or query in item.data(0, SEARCH_ROLE)
             child_matches = [apply_filter(item.child(index), matches) for index in range(item.childCount())]
             visible = matches or any(child_matches)
             item.setHidden(not visible)
@@ -204,8 +353,8 @@ class ProjectPanel(QWidget):
                 item.setExpanded(True)
             return visible
 
-        for index in range(self.tree.topLevelItemCount()):
-            apply_filter(self.tree.topLevelItem(index))
+        visible_roots = [apply_filter(self.tree.topLevelItem(index)) for index in range(self.tree.topLevelItemCount())]
+        self.filter_hint.setVisible(bool(query) and not any(visible_roots))
 
 
 class PropertyPanel(QWidget):
@@ -251,24 +400,51 @@ class PropertyPanel(QWidget):
                                   ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
                                   ("版本", program.schema_version)])
             return
-        if kind in {"sources_root", "references_root", "cpp_root", "generated_root", "build_root"}:
+        if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config"}:
+            configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
             labels = {
-                "sources_root": ("代码文件", [("数量", len(program.code_files)), ("格式", "纯文本 .e"), ("编辑方式", "表格 / 源码")]),
+                "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .e"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
-                "cpp_root": ("C++ 嵌入", [("数量", sum(len(item.cpp_embeds) for item in program.code_files)), ("保存位置", ".e 文件源码区块")]),
-                "generated_root": ("生成文件", [("目录", "generated/cpp"), ("生成器", "EIDE C++ Generator")]),
-                "build_root": ("构建配置", [("配置", "Debug"), ("平台", "x64"), ("后端", "CMake")]),
+                "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "EIDE C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
+                "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("生成器", configuration.cmake_generator), ("模式", "dry-run" if configuration.dry_run else "实际构建")]),
             }
-            title, rows = labels[kind]
+            title, rows = labels[{"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)]
             self.display(title, rows)
             return
+        if kind == "source_folder":
+            folder = source_path(node_id)
+            files = [item for item in program.code_files if source_path(item.relative_path).is_relative_to(folder)]
+            self.display("源码目录", [("相对路径", folder.as_posix()), ("代码文件", len(files)), ("说明", "按工程清单归类，不扫描磁盘")])
+            return
+        if kind == "reference_group":
+            label = REFERENCE_CATEGORIES.get(node_id, (f"其他引用 · {node_id}", ""))[0]
+            references = [item for item in program.module_references if item.kind == node_id]
+            self.display(label, [("类型", node_id), ("数量", len(references)), ("已启用", sum(item.enabled for item in references))])
+            return
+        if kind in {"globals", "types", "subroutines"}:
+            assembly = next((item for item in program.assemblies if item.id == node_id), None)
+            if assembly is not None:
+                label, nodes = {
+                    "globals": ("全局变量", assembly.global_variables),
+                    "types": ("数据类型", assembly.type_definitions),
+                    "subroutines": ("子程序", assembly.subroutines),
+                }[kind]
+                self.display(label, [("程序集", assembly.name), ("数量", len(nodes))])
+                return
+        if kind in {"parameters", "variables"}:
+            found = program.find_subroutine(node_id)
+            if found is not None:
+                _, routine = found
+                label, nodes = ("参数", routine.parameters) if kind == "parameters" else ("局部变量", routine.variables)
+                self.display(label, [("子程序", routine.name), ("数量", len(nodes))])
+                return
         if kind == "code_file":
             code_file = program.find_code_file(node_id)
             if code_file is not None:
                 assemblies = [assembly.name for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
                 self.display("代码文件", [("名称", code_file.name), ("相对路径", code_file.relative_path),
                                            ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies)),
-                                           ("C++ 嵌入", len(code_file.cpp_embeds)), ("源码权威", ".e 纯文本")])
+                                           ("源码内嵌 C++", len(code_file.cpp_embeds)), ("源码权威", ".e 纯文本")])
                 return
         if kind == "module_reference":
             reference = next((item for item in program.module_references if item.id == node_id), None)
@@ -278,16 +454,6 @@ class PropertyPanel(QWidget):
                                            ("头文件目录", len(reference.include_dirs)), ("库目录", len(reference.library_dirs)),
                                            ("链接库", ", ".join(reference.libraries)), ("备注", reference.remark)])
                 return
-        if kind == "cpp_embed":
-            for code_file in program.code_files:
-                embed = next((item for item in code_file.cpp_embeds if item.id == node_id), None)
-                if embed is not None:
-                    self.display("C++ 嵌入", [("名称", embed.name), ("代码文件", code_file.name),
-                                               ("模式", "内嵌源码" if embed.mode == "inline" else "外部文件"),
-                                               ("路径", embed.path or "（内嵌）"), ("语言", embed.language),
-                                               ("编译参与", "是" if embed.enabled else "否"),
-                                               ("代码行数", len(embed.content.splitlines()))])
-                    return
         for assembly in program.assemblies:
             if node_id == assembly.id:
                 self.display("程序集", [("名称", assembly.name), ("子程序", len(assembly.subroutines)),
@@ -360,8 +526,14 @@ class OutputPanel(QWidget):
         self.output = self.tabs.widget(1)
         self.build_log = self.tabs.widget(2)
         self.conversion_report = self.tabs.widget(3)
+        self.call_stack = self.tabs.widget(4)
+        self.watch = self.tabs.widget(5)
+        self.variables = self.tabs.widget(6)
+        self.edit_history = self.tabs.widget(7)
         self.hints = self.tabs.widget(0)
-        self.hints.setPlainText("就绪。双击解决方案中的代码文件或子程序可打开编辑页。\nF5 检查项目，Ctrl+F5 生成 C++ 工程。")
+        self.output.setPlainText("就绪。Ctrl+F7 生成 C++，Ctrl+Shift+B 构建，Ctrl+Alt+F7 检查项目。\nF5 配置调试；Ctrl+F5 运行已有程序。原生调试器尚未接入。")
+        for table in (self.call_stack, self.watch, self.variables):
+            table.setToolTip("调试适配器尚未接入，无运行时数据；不会用 AST 声明值模拟调试结果")
         self.clear_button = QToolButton()
         self.clear_button.setText("清空")
         self.clear_button.setToolTip("清空当前面板记录（不修改项目代码）")
@@ -371,6 +543,12 @@ class OutputPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
         self.setMinimumHeight(110)
+
+    def show_tab(self, title: str) -> None:
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index) == title:
+                self.tabs.setCurrentIndex(index)
+                return
 
     def clear_current(self) -> None:
         page = self.tabs.currentWidget()

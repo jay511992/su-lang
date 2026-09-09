@@ -8,8 +8,12 @@ class SourceSerializer:
     """Serialize and parse the stable, human-readable e_ide source format."""
 
     VERSION_LINE = ".版本 2"
-    CPP_BEGIN = ".嵌入C++ 开始"
-    CPP_END = ".嵌入C++ 结束"
+    CPP_BEGIN = "#嵌入C开始"
+    CPP_END = "#嵌入C结束"
+    LEGACY_CPP_BEGIN = ".嵌入C++ 开始"
+    LEGACY_CPP_END = ".嵌入C++ 结束"
+    CPP_BEGIN_MARKERS = (CPP_BEGIN, LEGACY_CPP_BEGIN)
+    CPP_END_MARKERS = (CPP_END, LEGACY_CPP_END)
     STATEMENT_DIRECTIVE_PREFIXES = (
         ".如果", ".否则", ".判断", ".选择", ".计次循环", ".循环",
         ".变量循环", ".数组循环", ".返回", ".跳出循环", ".继续循环",
@@ -126,7 +130,7 @@ class SourceSerializer:
             preserved = raw_line.rstrip("\r\n")
             line = preserved.strip()
             if current_cpp is not None:
-                if line == self.CPP_END:
+                if line in self.CPP_END_MARKERS:
                     cpp_embeds.append(current_cpp)
                     if current_cpp_assembly_id:
                         cpp_embeds_by_assembly.setdefault(current_cpp_assembly_id, []).append(current_cpp)
@@ -141,8 +145,9 @@ class SourceSerializer:
                 continue
             if line == self.VERSION_LINE:
                 continue
-            if line.startswith(self.CPP_BEGIN):
-                name = line[len(self.CPP_BEGIN):].strip()
+            cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if line.startswith(marker)), None)
+            if cpp_begin is not None:
+                name = line[len(cpp_begin):].strip()
                 current_cpp = CppEmbed(name=name or "NativeCode")
                 current_cpp_assembly_id = current_assembly.id if current_assembly is not None else None
                 current_subroutine = None
@@ -216,7 +221,7 @@ class SourceSerializer:
             raise ValueError(f"不支持或位置错误的源码内容：{line}")
 
         if current_cpp is not None:
-            raise ValueError("C++ 嵌入区块缺少 .嵌入C++ 结束")
+            raise ValueError("C++ 嵌入区块缺少 #嵌入C结束")
         if not program.assemblies:
             program.assemblies.append(Assembly())
         program.metadata["cpp_embeds"] = [item.to_dict() for item in cpp_embeds]

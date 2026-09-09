@@ -10,9 +10,25 @@ QMenu::separator { height: 1px; background: #3c3c3c; margin: 4px; }
 QMenu::item:disabled { color: #727272; }
 QToolBar { background: #2d2d30; border: 0; border-bottom: 1px solid #3c3c3c; spacing: 3px; padding: 4px; }
 QToolBar::separator { background: #454545; width: 1px; margin: 4px 6px; }
+QToolBar#MainToolbar, QToolBar#DebugToolbar { spacing: 1px; padding: 2px 3px; }
+QToolBar#MainToolbar::separator, QToolBar#DebugToolbar::separator { margin: 3px 1px; }
+QToolBar#MainToolbar QToolButton, QToolBar#DebugToolbar QToolButton { padding: 2px 2px; }
+QToolBar#MainToolbar QToolButton[popupMode="1"], QToolBar#DebugToolbar QToolButton[popupMode="1"] { padding-right: 18px; }
+QToolBar#MainToolbar QToolButton::menu-button, QToolBar#DebugToolbar QToolButton::menu-button { subcontrol-origin: padding; subcontrol-position: top right; width: 14px; border-left: 1px solid #454549; }
+QToolBar#MainToolbar QToolButton::menu-button:hover, QToolBar#DebugToolbar QToolButton::menu-button:hover { background: #3a3d41; }
+QToolBar#MainToolbar QToolButton::menu-arrow, QToolBar#DebugToolbar QToolButton::menu-arrow { image: url("${UI_ASSETS}/chevron_down.svg"); width: 8px; height: 5px; }
+QToolBar#MainToolbar QComboBox { padding: 1px 4px; min-height: 18px; combobox-popup: 0; }
+QToolBar#MainToolbar QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border-left: 1px solid #454549; }
+QToolBar#MainToolbar QComboBox::down-arrow { image: url("${UI_ASSETS}/chevron_down.svg"); width: 8px; height: 5px; }
+QToolBar#MainToolbar QComboBox QAbstractItemView::item { padding: 3px 6px; }
 QToolButton { background: transparent; border: 1px solid transparent; border-radius: 2px; padding: 4px 7px; }
 QToolButton:hover, QToolButton:checked { background: #3a3d41; border-color: #53565b; }
 QToolButton:disabled { color: #707070; }
+QToolBar QComboBox { padding: 2px 6px; min-height: 20px; border-radius: 1px; }
+QToolBar QLabel { padding: 0 5px; }
+QDialog#BuildEnvironmentDialog { background: #252526; }
+QDialog#BuildEnvironmentDialog QPlainTextEdit { border: 1px solid #454549; }
+QDialog#BuildEnvironmentDialog QTabWidget::pane { border: 1px solid #3c3c3c; }
 QDockWidget { background: #252526; }
 QDockWidget::title { background: #2d2d30; padding: 6px 8px; border-bottom: 1px solid #3c3c3c; font-weight: 600; }
 QDockWidget::close-button, QDockWidget::float-button { padding: 3px; border: none; }
@@ -30,6 +46,10 @@ QTreeWidget, QTableWidget { background: #252526; alternate-background-color: #29
 QTreeWidget::item { height: 25px; padding-left: 2px; }
 QTreeWidget::item:hover { background: #2a2d2e; }
 QTreeWidget::item:selected { background: #094771; }
+QTreeWidget#SolutionTree::item { height: 24px; padding-left: 1px; padding-right: 4px; }
+QToolBar#SolutionToolbar { background: #252526; border: 0; padding: 0; spacing: 2px; }
+QToolBar#SolutionToolbar QToolButton { padding: 3px 5px; }
+QLineEdit#SolutionSearch { background: #2d2d30; }
 QHeaderView::section { background: #2d2d30; color: #a5a5aa; border: 0; border-right: 1px solid #3c3c3c; border-bottom: 1px solid #3c3c3c; padding: 6px; }
 QTableWidget { gridline-color: #363639; }
 QLineEdit, QComboBox { background: #313135; border: 1px solid #454549; border-radius: 2px; padding: 4px 6px; min-height: 18px; selection-background-color: #094771; }
