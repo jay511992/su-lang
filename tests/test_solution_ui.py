@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox
 
 from app import MainWindow
 from model import CppEmbed, ModuleReference
@@ -137,6 +139,46 @@ class SolutionUiTests(unittest.TestCase):
         self.assertIn("components", self.window.document.program.metadata["source_folders"])
         folder = self.node("source_folder", "components")
         self.assertEqual(folder.text(0), "components")
+
+    def test_context_new_code_file_uses_selected_folder_and_writes_source(self):
+        program = self.install_solution()
+        self.window.document.create_source_folder("src/components")
+        self.window.refresh_project_tree()
+        with tempfile.TemporaryDirectory() as directory:
+            project_path = Path(directory) / "工程.suproj"
+            self.window._save_to(project_path)
+            with patch("ui.main_window.NewCodeFileDialog") as dialog_type:
+                dialog = dialog_type.return_value
+                dialog.exec.return_value = QDialog.DialogCode.Accepted
+                dialog.target_path = Path(directory) / "src/components/网络.su"
+                self.window._on_project_node_action("new_code_file", "source_folder", "src/components")
+            created = self.window.document.program.code_files[-1]
+            self.assertEqual(created.relative_path, "src/components/网络.su")
+            self.assertTrue((Path(directory) / created.relative_path).exists())
+            self.assertEqual(self.window.current_page().code_file_id, created.id)
+
+    def test_context_new_code_file_rejects_existing_target(self):
+        program = self.install_solution()
+        with tempfile.TemporaryDirectory() as directory:
+            project_path = Path(directory) / "工程.suproj"
+            self.window._save_to(project_path)
+            existing = Path(directory) / "已存在.su"
+            existing.write_text("原文件", encoding="utf-8")
+            before = len(self.window.document.program.code_files)
+            with patch("ui.main_window.NewCodeFileDialog") as dialog_type, \
+                    patch("ui.main_window.QMessageBox.critical") as critical:
+                dialog = dialog_type.return_value
+                dialog.exec.return_value = QDialog.DialogCode.Accepted
+                dialog.target_path = existing
+                self.window._on_project_node_action("new_code_file", "sources_root", program.id)
+            self.assertEqual(len(self.window.document.program.code_files), before)
+            critical.assert_called_once()
+            self.assertEqual(existing.read_text(encoding="utf-8"), "原文件")
+
+    def test_modern_solution_tree_exposes_expected_roots(self):
+        self.install_solution()
+        labels = {item.text(0).split(" (")[0] for item in walk_tree(self.window.project_tree)}
+        self.assertTrue({"资源", "代码", "引用", "全局变量", "数据类型", "模块", "生成文件", "构建配置"}.issubset(labels))
 
     def test_context_remove_code_file_keeps_disk_scope_and_closes_tab(self):
         program = self.install_solution()
@@ -274,6 +316,38 @@ class SolutionUiTests(unittest.TestCase):
                 if item.data(0, NODE_ROLE)),
             0,
         )
+
+    def test_tree_activation_opens_symbol_code_page(self):
+        program = self.install_solution()
+        assembly = program.assemblies[0]
+        routine = assembly.subroutines[0]
+        variable = routine.variables[0]
+        global_variable = assembly.global_variables[0]
+        type_definition = assembly.type_definitions[0]
+        for kind, node_id, expected_file_id in (
+            ("global_variable", global_variable.id, program.code_files[0].id),
+            ("type_definition", type_definition.id, program.code_files[0].id),
+            ("variable", variable.id, program.code_files[0].id),
+        ):
+            with self.subTest(kind=kind):
+                self.window.project_panel.node_activated.emit(kind, node_id)
+                self.application.processEvents()
+                self.assertIsNotNone(self.window.current_page())
+                self.assertEqual(self.window.current_page().code_file_id, expected_file_id)
+
+        self.window.project_panel.node_activated.emit("globals", assembly.id)
+        self.application.processEvents()
+        self.assertEqual(self.window.current_page().code_file_id, program.code_files[0].id)
+
+    def test_tree_activation_opens_code_page_for_project_categories(self):
+        program = self.install_solution()
+        self.window._close_all_tabs_without_prompt()
+        for kind in ("resources_root", "modules_root", "references_root", "source_folder"):
+            node_id = program.id if kind != "source_folder" else "src"
+            self.window.project_panel.node_activated.emit(kind, node_id)
+            self.application.processEvents()
+            self.assertIsNotNone(self.window.current_page(), kind)
+            self.assertEqual(self.window.current_page().code_file_id, program.code_files[0].id)
 
     def test_semantic_icons_remain_distinct_at_high_dpi(self):
         self.install_solution()

@@ -452,27 +452,40 @@ class ProjectDocument:
         )
 
     def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
-        names = {item.name for item in self.program.code_files}
-        paths = {item.relative_path for item in self.program.code_files}
-        requested_path = Path(relative_path).with_suffix(SOURCE_SUFFIX) if relative_path else None
+        names = {item.name.casefold() for item in self.program.code_files}
+        paths = {item.relative_path.replace("\\", "/").casefold() for item in self.program.code_files}
+        requested_path = None
+        if relative_path is not None:
+            raw_path = str(relative_path).replace("\\", "/").strip()
+            parsed_path = PurePosixPath(raw_path)
+            if not raw_path or parsed_path.is_absolute() or ".." in parsed_path.parts or "." in parsed_path.parts:
+                raise ValueError(f"代码文件路径必须位于项目目录内：{relative_path}")
+            if any(not part or any(char in part for char in '<>:"|?*') for part in parsed_path.parts):
+                raise ValueError(f"代码文件名包含非法字符：{relative_path}")
+            requested_path = parsed_path.with_suffix(SOURCE_SUFFIX)
+            normalized_requested = requested_path.as_posix().casefold()
+            if normalized_requested in paths:
+                raise ValueError(f"代码文件已存在，不能覆盖：{requested_path.as_posix()}")
         base_name = (name or (requested_path.stem if requested_path else "代码文件")).strip()
         base_name = base_name or "代码文件"
         candidate_name = base_name
         suffix = 1 if not name and requested_path is None else 2
-        while candidate_name in names:
+        while candidate_name.casefold() in names:
             candidate_name = f"{base_name}{suffix}"
             suffix += 1
         name = candidate_name
         if requested_path is None:
             requested_path = Path(f"{name}{SOURCE_SUFFIX}")
-        elif not name == requested_path.stem:
+        elif name != requested_path.stem:
             requested_path = requested_path.with_name(f"{name}{SOURCE_SUFFIX}")
         directory = requested_path.parent
         candidate = requested_path.name
         stem = requested_path.stem
         candidate_path = str(directory / candidate) if str(directory) != "." else candidate
+        if candidate_path.replace("\\", "/").casefold() in paths:
+            raise ValueError(f"代码文件已存在，不能覆盖：{candidate_path}")
         path_suffix = 2
-        while candidate_path in paths:
+        while candidate_path.replace("\\", "/").casefold() in paths:
             candidate = f"{stem}{path_suffix}{SOURCE_SUFFIX}"
             path_suffix += 1
             candidate_path = str(directory / candidate) if str(directory) != "." else candidate

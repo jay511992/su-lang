@@ -271,7 +271,7 @@ class StartupWindow(QMainWindow):
 
     def _new_project(self) -> None:
         workspace = self._create_workspace()
-        if workspace.new_project_from_template():
+        if workspace.new_project_from_template(self):
             workspace.show()
             workspace.raise_()
             workspace.activateWindow()

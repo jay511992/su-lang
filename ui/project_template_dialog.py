@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QHBoxLayout, QVBoxLayout,
+    QWidget, QFrame,
 )
 from pathlib import Path
 
@@ -14,8 +16,9 @@ class ProjectTemplateDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("新建项目")
-        self.setMinimumSize(720, 560)
-        self.resize(760, 600)
+        self.setMinimumSize(760, 560)
+        self.resize(820, 600)
+        self.setFont(QFont("Microsoft YaHei UI", 9))
         self.name_edit = QLineEdit("未命名项目")
         self.name_edit.setPlaceholderText("项目名称")
         self.location_edit = QLineEdit(str(Path.cwd()))
@@ -28,6 +31,10 @@ class ProjectTemplateDialog(QDialog):
         self.template_list.setIconSize(QSize(24, 24))
         self.template_list.setSpacing(3)
         self.template_list.setUniformItemSizes(True)
+        self.template_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.template_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.template_list.setMinimumWidth(235)
+        self.template_list.setMaximumWidth(280)
         self.description = QLabel()
         self.description.setObjectName("PanelHint")
         self.description.setWordWrap(True)
@@ -35,22 +42,51 @@ class ProjectTemplateDialog(QDialog):
         self.error_label.setObjectName("ErrorLabel")
         self.error_label.setWordWrap(True)
         for template in PROJECT_TEMPLATES:
-            item = QListWidgetItem(f"{template.name}  ·  {template.description}")
+            item = QListWidgetItem(template.name)
             item.setData(Qt.ItemDataRole.UserRole, template.id)
             item.setToolTip(template.description)
             item.setSizeHint(QSize(0, 42))
             self.template_list.addItem(item)
         self.template_list.currentItemChanged.connect(self._selection_changed)
-        self.template_list.setCurrentRow(0)
         form = QFormLayout()
+        form.setVerticalSpacing(10)
         form.addRow("项目名称", self.name_edit)
         location = QHBoxLayout()
         location.setContentsMargins(0, 0, 0, 0)
         location.addWidget(self.location_edit, 1)
         location.addWidget(self.location_button)
         form.addRow("保存位置", location)
-        form.addRow("项目类型", self.template_list)
-        form.addRow("说明", self.description)
+        type_panel = QHBoxLayout()
+        type_panel.setContentsMargins(0, 0, 0, 0)
+        type_panel.setSpacing(10)
+        type_title = QLabel("选择项目类型")
+        type_title.setObjectName("ProjectTypeTitle")
+        type_box = QVBoxLayout()
+        type_box.setContentsMargins(0, 0, 0, 0)
+        type_box.setSpacing(5)
+        type_box.addWidget(type_title)
+        type_box.addWidget(self.template_list, 1)
+        type_panel.addLayout(type_box)
+
+        self.template_info = QFrame()
+        self.template_info.setObjectName("ProjectTemplateInfo")
+        info_layout = QVBoxLayout(self.template_info)
+        info_layout.setContentsMargins(18, 16, 18, 16)
+        info_layout.setSpacing(8)
+        self.template_info_title = QLabel()
+        self.template_info_title.setObjectName("ProjectTemplateInfoTitle")
+        self.template_info_kind = QLabel()
+        self.template_info_kind.setObjectName("ProjectTemplateInfoKind")
+        self.template_info_description = QLabel()
+        self.template_info_description.setObjectName("ProjectTemplateInfoDescription")
+        self.template_info_description.setWordWrap(True)
+        info_layout.addWidget(self.template_info_title)
+        info_layout.addWidget(self.template_info_kind)
+        info_layout.addWidget(self.template_info_description)
+        info_layout.addStretch(1)
+        type_panel.addWidget(self.template_info, 1)
+        form.addRow("项目类型", type_panel)
+        form.addRow("模板说明", self.description)
         form.addRow("", self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -58,11 +94,15 @@ class ProjectTemplateDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(buttons)
+        self.template_list.setCurrentRow(0)
 
     def _selection_changed(self, current, _previous) -> None:
         template_id = current.data(Qt.ItemDataRole.UserRole) if current else "console"
         template = next(item for item in PROJECT_TEMPLATES if item.id == template_id)
         self.description.setText(template.description)
+        self.template_info_title.setText(template.name)
+        self.template_info_kind.setText(f"目标类型：{template.target_kind}  ·  子系统：{template.subsystem}")
+        self.template_info_description.setText(template.description)
 
     def _browse_location(self) -> None:
         selected = QFileDialog.getExistingDirectory(self, "选择项目保存位置", self.location_edit.text() or str(Path.cwd()))

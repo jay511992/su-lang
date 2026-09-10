@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -44,7 +44,11 @@ class StartupPageTests(unittest.TestCase):
             [template.id for template in PROJECT_TEMPLATES],
         )
         self.assertEqual(dialog.template_list.currentItem().data(Qt.ItemDataRole.UserRole), "window")
-        self.assertTrue(dialog.template_list.item(0).text().startswith("窗口程序"))
+        self.assertEqual(dialog.template_list.item(0).text(), "窗口程序")
+        self.assertTrue(dialog.description.text())
+        self.assertEqual(dialog.template_info_title.text(), "窗口程序")
+        dialog.template_list.setCurrentRow(2)
+        self.assertEqual(dialog.template_info_title.text(), "动态库")
         dialog.close()
 
     def test_history_can_pin_remove_and_open_with_keyboard(self):
@@ -91,6 +95,18 @@ class StartupPageTests(unittest.TestCase):
             window._open_project("missing.suproj")
             self.assertTrue(window.isVisible())
             workspace.hide.assert_called_once()
+        window.close()
+
+    def test_startup_new_project_uses_launcher_as_dialog_parent(self):
+        window = StartupWindow()
+        workspace = MagicMock()
+        workspace.new_project_from_template.return_value = False
+        with patch.object(window, "_create_workspace", return_value=workspace), \
+             patch.object(window, "show"), patch.object(window, "raise_"), \
+             patch.object(window, "activateWindow"):
+            window._new_project()
+        workspace.new_project_from_template.assert_called_once_with(window)
+        workspace.hide.assert_called_once()
         window.close()
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from abc import ABC, abstractmethod
 from copy import deepcopy
 from typing import Any
 
@@ -23,7 +24,7 @@ DECLARATION_DIRECTIVES = {
 }
 
 
-class StructureEditor:
+class StructureEditor(ABC):
     """Qt-independent, validated commands addressing document nodes by stable ID."""
 
     def __init__(self, document: ProjectDocument, node_id: str):
@@ -33,7 +34,9 @@ class StructureEditor:
     def snapshot(self):
         return deepcopy(self._scope(self.document.program))
 
+    @abstractmethod
     def _scope(self, program: Program):
+        """Resolve the editable scope for the stable node id."""
         raise NotImplementedError
 
     def _rows(self, routine: Subroutine | Assembly, section: str) -> list:

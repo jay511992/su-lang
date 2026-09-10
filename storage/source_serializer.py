@@ -493,14 +493,31 @@ class SourceSerializer:
             return []
         result = []
         for item in value.split(","):
-            value = item.strip()
-            match = re.fullmatch(r"(?:(const)\s+)?(.+?)(&)??\s+([^\s\[\]]+)(\[\])?", value)
+            declaration = item.strip()
+            is_array = declaration.endswith("[]")
+            if is_array:
+                declaration = declaration[:-2].rstrip()
+            match = re.fullmatch(r"(.+?)\s+([^\s]+)", declaration)
             if not match:
-                raise ValueError(f"第 {line_number} 行：参数声明无效：{value}")
-            data_type = self._cpp_data_type(match.group(2).strip(), False)
-            result.append(Parameter(name=match.group(4), type=data_type,
-                                    is_by_ref=bool(match.group(3)), is_nullable=bool(match.group(1)),
-                                    is_array=bool(match.group(5))))
+                raise ValueError(f"第 {line_number} 行：参数声明无效：{item.strip()}")
+            type_part, name = match.groups()
+            is_by_ref = False
+            if name.startswith("&"):
+                is_by_ref = True
+                name = name[1:]
+            if type_part.rstrip().endswith("&"):
+                is_by_ref = True
+                type_part = type_part.rstrip()[:-1].rstrip()
+            is_nullable = False
+            if type_part.startswith("const "):
+                is_nullable = True
+                type_part = type_part[6:].strip()
+            if not name or not type_part:
+                raise ValueError(f"第 {line_number} 行：参数声明无效：{item.strip()}")
+            data_type = self._cpp_data_type(type_part, False)
+            result.append(Parameter(name=name, type=data_type,
+                                    is_by_ref=is_by_ref, is_nullable=is_nullable,
+                                    is_array=is_array))
         return result
 
     def _parse_cpp_variable_line(self, value: str, line_number: int) -> Variable | None:

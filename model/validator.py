@@ -63,7 +63,7 @@ class ModelValidator:
             file_ids.add(code_file.id)
             self._check_name(code_file.name, "代码文件", code_file.id, issues)
             self._check_unique(file_names, code_file.name, "代码文件", code_file.id, issues)
-            if not code_file.relative_path.strip():
+            if not isinstance(code_file.relative_path, str) or not code_file.relative_path.strip():
                 issues.append(ValidationIssue("error", "empty_path", "代码文件路径不能为空", code_file.id))
             elif Path(code_file.relative_path).is_absolute() or ".." in Path(code_file.relative_path).parts:
                 issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
@@ -90,6 +90,15 @@ class ModelValidator:
             check_id(reference.id, "模块引用")
             self._check_name(reference.name, "模块引用", reference.id, issues)
             self._check_unique(reference_names, reference.name, "模块引用", reference.id, issues)
+            for field_name in ("path", "remark"):
+                if not isinstance(getattr(reference, field_name), str):
+                    issues.append(ValidationIssue("error", "invalid_reference_field",
+                                                  f"模块引用字段 {field_name} 必须是文本", reference.id))
+            for field_name in ("include_dirs", "library_dirs", "libraries", "compile_definitions"):
+                values = getattr(reference, field_name)
+                if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+                    issues.append(ValidationIssue("error", "invalid_reference_field",
+                                                  f"模块引用字段 {field_name} 必须是字符串列表", reference.id))
             if reference.kind not in {"project", "static_library", "dynamic_library", "include_directory", "source_directory", "package"}:
                 issues.append(ValidationIssue("error", "invalid_reference_kind", f"不支持的模块引用类型：{reference.kind}", reference.id))
         assembly_names: set[str] = set()
@@ -156,12 +165,18 @@ class ModelValidator:
             self._check_unique(names, variable.name, label, variable.id, issues)
 
     def _check_name(self, name, label, node_id, issues):
+        if not isinstance(name, str):
+            issues.append(ValidationIssue("error", "invalid_name", f"{label}名称必须是文本：{name!r}", node_id))
+            return
         if not name.strip():
             issues.append(ValidationIssue("error", "empty_name", f"{label}名称不能为空", node_id))
         elif not _IDENTIFIER.match(name):
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称不符合标识符规则：{name}", node_id))
 
     def _check_unique(self, names, name, label, node_id, issues):
-        if name in names:
+        if not isinstance(name, str):
+            return
+        key = name.casefold()
+        if key in names:
             issues.append(ValidationIssue("error", "duplicate_name", f"{label}名称重复：{name}", node_id))
-        names.add(name)
+        names.add(key)

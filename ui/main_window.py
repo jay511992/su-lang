@@ -31,6 +31,7 @@ from ui.icons import SolutionIcons
 from ui.process_runner import ProcessRunner
 from ui.startup_page import StartupPage
 from ui.project_template_dialog import ProjectTemplateDialog
+from ui.new_code_file_dialog import NewCodeFileDialog
 from storage.recent_projects import RecentProjects
 from ui.toolbar_controls import ToolbarComboBox
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, is_source_path, project_path
@@ -91,18 +92,27 @@ class MainWindow(QMainWindow):
         self.code_tabs.setDocumentMode(True)
         self.code_tabs.setUsesScrollButtons(True)
         self.code_tabs.setElideMode(Qt.TextElideMode.ElideMiddle)
-        self.code_tabs.tabCloseRequested.connect(self.close_code_tab)
-        self.code_tabs.currentChanged.connect(self.on_code_tab_changed)
         self.empty_editor = self._make_empty_editor()
         self.editor_stack = QStackedWidget()
         self.editor_stack.setMinimumWidth(400)
-        self.editor_stack.addWidget(self.empty_editor)
         self.startup_page = StartupPage(self.recent_projects, self)
         self.startup_page.open_project_requested.connect(self.open_project_path)
         self.startup_page.new_project_requested.connect(self.new_project_from_template)
         self.startup_page.check_environment_requested.connect(self.detect_build_environment)
+        self.code_tabs.currentChanged.connect(self.on_code_tab_changed)
+        self.code_tabs.tabCloseRequested.connect(self.close_code_tab)
+        self.editor_stack.addWidget(self.empty_editor)
         self.editor_stack.addWidget(self.startup_page)
         self.editor_stack.addWidget(self.code_tabs)
+        self.home_tab_button = QToolButton(self.code_tabs)
+        self.home_tab_button.setObjectName("HomeTabButton")
+        self.home_tab_button.setAutoRaise(True)
+        self.home_tab_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirHomeIcon))
+        self.home_tab_button.setIconSize(QSize(16, 16))
+        self.home_tab_button.setToolTip("首页")
+        self.home_tab_button.setAccessibleName("首页")
+        self.home_tab_button.clicked.connect(self.show_startup_page)
+        self.code_tabs.setCornerWidget(self.home_tab_button, Qt.Corner.BottomLeftCorner)
         self.setCentralWidget(self.editor_stack)
 
         self.project_panel = ProjectPanel()
@@ -110,6 +120,7 @@ class MainWindow(QMainWindow):
         self.left_tabs = self.project_panel.tabs
         self.library_tree = self.project_panel.library_tree
         self.project_panel.node_selected.connect(self._on_node_selected)
+        self.project_panel.node_activated.connect(self._on_node_activated)
         self.project_panel.context_node_selected.connect(self._on_context_node_selected)
         self.project_panel.node_action_requested.connect(self._on_project_node_action)
         self.project_panel.locate_current_requested.connect(self.locate_current_code_file)
@@ -124,6 +135,7 @@ class MainWindow(QMainWindow):
         self.bottom_dock = self._make_dock("输出", "OutputDock", self.output_panel)
         self.output_dock = self.bottom_dock
         self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
+
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.refresh_project_tree()
 
@@ -252,7 +264,7 @@ class MainWindow(QMainWindow):
         self.show_errors_action = QAction("错误列表", self, triggered=lambda: self.show_output_tab("错误列表"))
         self.show_build_log_action = QAction("构建输出", self, triggered=lambda: self.show_output_tab("构建"))
         self.new_page_action = QAction("新建子程序", self, shortcut="Ctrl+Shift+N", triggered=self.new_subroutine)
-        self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=self.new_code_file)
+        self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=lambda: self.new_code_file())
         self.add_reference_action = QAction("添加模块引用", self, shortcut="Ctrl+Alt+R", triggered=self.add_module_reference)
         self.close_page_action = QAction("关闭代码页", self, shortcut="Ctrl+W", triggered=self.close_current_page)
         self.startup_action = QAction("启动页", self, shortcut="Ctrl+Alt+Home", triggered=self.show_startup_page)
@@ -315,8 +327,9 @@ class MainWindow(QMainWindow):
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
 
     def close_current_page(self) -> None:
-        if self.code_tabs.currentIndex() >= 0:
-            self.close_code_tab(self.code_tabs.currentIndex())
+        index = self.code_tabs.currentIndex()
+        if index >= 0:
+            self.close_code_tab(index)
 
     def cycle_page(self, direction: int) -> None:
         count = self.code_tabs.count()
@@ -720,8 +733,15 @@ class MainWindow(QMainWindow):
         self._update_window_title()
 
     def new_code_file_for_node(self, kind: str, node_id: str) -> None:
-        relative_directory = node_id if kind == "source_folder" else ""
-        self.new_code_file(relative_directory)
+        if kind == "program":
+            relative_directory = ""
+        elif kind == "sources_root":
+            relative_directory = ""
+        elif kind == "source_folder":
+            relative_directory = node_id
+        else:
+            return
+        self.new_code_file(relative_directory, use_name_dialog=True)
 
     def new_source_folder_for_node(self, kind: str, node_id: str) -> None:
         parent = node_id if kind == "source_folder" else ""
@@ -859,6 +879,60 @@ class MainWindow(QMainWindow):
                     break
         self._on_editor_selection(kind, node_id)
 
+    def _on_node_activated(self, kind: str, node_id: str) -> None:
+        """Open the editor or the relevant designer for an activated tree node."""
+        if kind in {"code_file", "assembly", "subroutine"}:
+            self.open_code_page(node_id)
+            return
+        if kind in {"global_variable", "type_definition", "type_member"}:
+            self.open_symbol_from_tree(kind, node_id)
+            return
+        if kind in {"parameter", "variable"}:
+            self._on_node_selected(kind, node_id)
+            return
+        if kind in {"globals", "types", "subroutines"}:
+            code_file = self.document.program.code_file_for_assembly(node_id)
+            if code_file is not None:
+                self.open_code_file(code_file.id)
+                page = self.current_page()
+                if page is not None:
+                    page.set_mode("table")
+            self._on_editor_selection(kind, node_id)
+            return
+        if kind in {"global_variables_root", "types_root"}:
+            selector = (lambda assembly: bool(assembly.global_variables)) if kind == "global_variables_root" else (lambda assembly: bool(assembly.type_definitions))
+            assembly = next((item for item in self.document.program.assemblies if selector(item)), None)
+            if assembly is not None:
+                code_file = self.document.program.code_file_for_assembly(assembly.id)
+                if code_file is not None:
+                    self.open_code_file(code_file.id)
+                    page = self.current_page()
+                    if page is not None:
+                        page.set_mode("table")
+            self._on_editor_selection(kind, node_id)
+            return
+        if kind == "module_reference":
+            self._open_default_code_page()
+            self._on_editor_selection(kind, node_id)
+            return
+        if kind in {"program", "sources_root", "source_folder", "references_root", "reference_group",
+                    "global_variables_root", "types_root", "modules_root", "module_group",
+                    "resources_root", "resource_files", "generated_root", "generated_cpp",
+                    "build_root", "build_config"}:
+            self._open_default_code_page()
+            self._on_editor_selection(kind, node_id)
+
+    def _open_default_code_page(self) -> CodePage | None:
+        """Open the current code page, or the first source page when none is open."""
+        page = self.current_page()
+        if page is not None:
+            return page
+        code_file = next(iter(self.document.program.code_files), None)
+        if code_file is None:
+            return None
+        self.open_code_file(code_file.id)
+        return self.current_page()
+
     def _on_editor_selection(self, kind: str, node_id: str) -> None:
         self.project_panel.select_node(kind, node_id)
         self.property_panel.show_node(self.document.program, kind, node_id)
@@ -936,6 +1010,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("已删除所有断点", 3000)
 
     def close_code_tab(self, index):
+        if index < 0:
+            return
         page = self.code_tabs.widget(index)
         if page is None:
             return
@@ -1096,20 +1172,33 @@ class MainWindow(QMainWindow):
         self._update_tab_titles()
         self._update_window_title()
 
-    def new_code_file(self, relative_directory: str = ""):
+    def new_code_file(self, relative_directory: str = "", *, use_name_dialog: bool = False):
         try:
             self.sync_all_pages()
+            root = self._project_root().resolve()
+            directory = (root / relative_directory).resolve()
+            if root not in directory.parents and directory != root:
+                raise ValueError("代码文件目录必须位于当前项目目录内")
+            if use_name_dialog:
+                dialog = NewCodeFileDialog(directory, self)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                target = dialog.target_path.resolve()
+                if target.exists():
+                    raise ValueError(f"代码文件已存在，不能覆盖：{target}")
+            else:
+                target = None
             default_name = f"代码文件{SOURCE_SUFFIX}"
             if relative_directory:
                 default_name = f"{relative_directory.rstrip('/\\')}/{default_name}"
-            selected, _ = QFileDialog.getSaveFileName(
-                self, "新建代码文件", str(self._project_root() / default_name),
-                f"SuLang 源码 (*{SOURCE_SUFFIX});;旧版源码 (*.e);;所有文件 (*.*)",
-            )
-            if not selected:
-                return
-            target = Path(selected).resolve()
-            root = self._project_root().resolve()
+            if target is None:
+                selected, _ = QFileDialog.getSaveFileName(
+                    self, "新建代码文件", str(root / default_name),
+                    f"SuLang 源码 (*{SOURCE_SUFFIX});;旧版源码 (*.e);;所有文件 (*.*)",
+                )
+                if not selected:
+                    return
+                target = Path(selected).resolve()
             if target.suffix.casefold() not in {SOURCE_SUFFIX, ".e"}:
                 target = target.with_suffix(SOURCE_SUFFIX)
             if not target.is_relative_to(root):
@@ -1118,6 +1207,8 @@ class MainWindow(QMainWindow):
                 raise ValueError(f"代码文件已存在，不能覆盖：{target}")
             relative_path = target.relative_to(root).as_posix()
             code_file_id = self.document.create_code_file(relative_path=relative_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.document.save_code_file_source(code_file_id, target)
             self.refresh_project_tree()
             self.open_code_file(code_file_id)
             self.output_message(f"已新建代码文件：{self.document.get_code_file(code_file_id).name}")
@@ -1140,10 +1231,10 @@ class MainWindow(QMainWindow):
     def new_project(self):
         self.new_project_from_template()
 
-    def new_project_from_template(self) -> bool:
+    def new_project_from_template(self, dialog_parent=None) -> bool:
         if self.process_runner.active:
             return False
-        dialog = ProjectTemplateDialog(self)
+        dialog = ProjectTemplateDialog(dialog_parent or self)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return False
@@ -1235,10 +1326,11 @@ class MainWindow(QMainWindow):
 
     def _close_all_tabs_without_prompt(self):
         while self.code_tabs.count():
-            page = self.code_tabs.widget(0)
+            index = 0
+            page = self.code_tabs.widget(index)
             if page:
                 page.shutdown()
-            self.code_tabs.removeTab(0)
+            self.code_tabs.removeTab(index)
             if page:
                 page.deleteLater()
 

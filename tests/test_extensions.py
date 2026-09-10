@@ -38,6 +38,22 @@ class ExtensionLayerTests(unittest.TestCase):
         self.assertEqual(assembly.type_definitions[0].members[0].type.name, "小数型")
         self.assertTrue(assembly.subroutines[0].parameters[0].is_by_ref)
 
+    def test_cpp_parameter_parser_accepts_reference_and_array_spacing(self):
+        serializer = ProjectDocument.create_default().serializer
+        source = """// SuLang source v1
+namespace Core {
+int f(const int& value, double & other, int values[]) {
+    return 0;
+}
+}
+"""
+        routine = serializer.deserialize_cpp(source).assemblies[0].subroutines[0]
+        self.assertEqual([item.name for item in routine.parameters], ["value", "other", "values"])
+        self.assertTrue(routine.parameters[0].is_nullable)
+        self.assertTrue(routine.parameters[0].is_by_ref)
+        self.assertTrue(routine.parameters[1].is_by_ref)
+        self.assertTrue(routine.parameters[2].is_array)
+
     def test_sulang_project_paths_are_canonical(self):
         self.assertEqual(project_path("示例" ).suffix, PROJECT_SUFFIX)
         self.assertEqual(project_path("示例.su").suffix, PROJECT_SUFFIX)
@@ -62,6 +78,24 @@ class ExtensionLayerTests(unittest.TestCase):
         result = SourceConverter().convert(Program.create_default())
         self.assertTrue(result.success)
         self.assertIsNotNone(result.project)
+
+    def test_converter_returns_structured_diagnostics_for_invalid_inputs(self):
+        converter = SourceConverter()
+        invalid_source = converter.parse(None)
+        self.assertFalse(invalid_source.success)
+        self.assertEqual(invalid_source.diagnostics[0].code, "invalid_source")
+        invalid_program = converter.convert(None)
+        self.assertFalse(invalid_program.success)
+        self.assertEqual(invalid_program.diagnostics[0].code, "invalid_program")
+
+    def test_converter_reports_generation_failures(self):
+        class BrokenGenerator:
+            def generate(self, *args, **kwargs):
+                raise OSError("输出目录不可用")
+
+        result = SourceConverter(generator=BrokenGenerator()).convert(Program.create_default())
+        self.assertFalse(result.success)
+        self.assertEqual(result.diagnostics[-1].code, "generation_failed")
 
     def test_connector_validates_and_dry_runs_without_compiler(self):
         with tempfile.TemporaryDirectory() as directory:

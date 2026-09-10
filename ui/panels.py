@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from time import monotonic
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor
@@ -55,6 +56,7 @@ def walk_tree(tree: QTreeWidget) -> Iterable[QTreeWidgetItem]:
 
 class ProjectPanel(QWidget):
     node_selected = Signal(str, str)
+    node_activated = Signal(str, str)
     context_node_selected = Signal(str, str)
     node_action_requested = Signal(str, str, str)
     locate_current_requested = Signal()
@@ -67,6 +69,7 @@ class ProjectPanel(QWidget):
         self._configuration = BuildConfiguration()
         self._program_id: str | None = None
         self._nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
+        self._last_activation: tuple[str, str, float] | None = None
         self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.TabPosition.South)
@@ -84,7 +87,8 @@ class ProjectPanel(QWidget):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.setAccessibleName("解决方案资源管理器")
         self.tree.currentItemChanged.connect(self._select_node)
-        self.tree.itemActivated.connect(lambda item, column: self._select_node(item, None))
+        self.tree.itemActivated.connect(self._activate_node)
+        self.tree.itemDoubleClicked.connect(self._activate_node)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.search = QLineEdit()
         self.search.setObjectName("SolutionSearch")
@@ -155,6 +159,17 @@ class ProjectPanel(QWidget):
             data = item.data(0, NODE_ROLE)
             if data:
                 self.node_selected.emit(*data)
+
+    def _activate_node(self, item: QTreeWidgetItem, _column: int) -> None:
+        data = item.data(0, NODE_ROLE)
+        if data:
+            now = monotonic()
+            if self._last_activation is not None:
+                last_kind, last_id, last_time = self._last_activation
+                if (last_kind, last_id) == data and now - last_time < 0.2:
+                    return
+            self._last_activation = (*data, now)
+            self.node_activated.emit(*data)
 
     def _show_context_menu(self, position) -> None:
         item = self.tree.itemAt(position)
@@ -401,13 +416,19 @@ class PropertyPanel(QWidget):
                                   ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
                                   ("版本", program.schema_version)])
             return
-        if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config"}:
+        if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config",
+                    "resources_root", "resource_files", "global_variables_root", "types_root", "modules_root"}:
             configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
             labels = {
                 "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
                 "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
                 "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("生成器", configuration.cmake_generator), ("模式", "dry-run" if configuration.dry_run else "实际构建")]),
+                "resources_root": ("资源", [("数量", 0), ("类型", "图标、图片和其他工程资源"), ("状态", "资源设计器尚未配置")]),
+                "resource_files": ("资源文件", [("数量", 0), ("状态", "当前项目暂无资源文件")]),
+                "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
+                "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
+                "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
             }
             title, rows = labels[{"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)]
             self.display(title, rows)

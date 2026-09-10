@@ -38,17 +38,27 @@ class SourceConverter:
         self.generator = generator or CppGenerator()
 
     def parse(self, source: str) -> ConversionResult:
+        if not isinstance(source, str):
+            return ConversionResult(False, diagnostics=[ConversionDiagnostic(
+                "error", "invalid_source", "源码必须是字符串")])
         try:
             program = self.serializer.deserialize(source)
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, UnicodeError) as error:
             return ConversionResult(False, diagnostics=[ConversionDiagnostic("error", "parse_failed", str(error))])
         return self.convert(program)
 
     def convert(self, program: Program, project_root: str | Path | None = None, generated_root: str | Path | None = None) -> ConversionResult:
+        if not isinstance(program, Program):
+            return ConversionResult(False, diagnostics=[ConversionDiagnostic(
+                "error", "invalid_program", "转换输入必须是 Program 模型")])
         issues = ModelValidator().validate(program)
         diagnostics = [ConversionDiagnostic(item.level, item.code, item.message, item.node_id) for item in issues]
         if any(item.level == "error" for item in diagnostics):
             return ConversionResult(False, program, diagnostics=diagnostics)
-        project = self.generator.generate(program, project_root, generated_root)
+        try:
+            project = self.generator.generate(program, project_root, generated_root)
+        except (ValueError, TypeError, OSError) as error:
+            diagnostics.append(ConversionDiagnostic("error", "generation_failed", str(error)))
+            return ConversionResult(False, program, diagnostics=diagnostics)
         diagnostics.extend(ConversionDiagnostic("warning", "generator", item) for item in project.diagnostics)
         return ConversionResult(True, program, project, diagnostics)

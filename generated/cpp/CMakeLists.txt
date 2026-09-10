@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EideProject_program_0cf6db9e73d3459dbfcd50e905f4c86f LANGUAGES CXX)
+project(EideProject_program_20e004679cf7488e95b543c0bc1390d8 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -9,3 +9,5 @@ endif()
 add_executable(${PROJECT_NAME}
     程序集1.cpp
 )
+target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
