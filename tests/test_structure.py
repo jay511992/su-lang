@@ -157,7 +157,6 @@ class StructuredCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             target = self.document.save(Path(directory) / "表格测试.eproj")
             self.assertEqual(before, ProjectDocument.load(target).snapshot().to_dict())
-            self.assertTrue(target.with_suffix(".eindex.sqlite").exists())
             self.assertIn(".参数 数量, 整数型, 参考, 可空, 数组", target.with_suffix(".e").read_text(encoding="utf-8"))
 
     def test_batch_source_write_is_atomic_and_retains_custom_type(self):

@@ -75,7 +75,7 @@ int legacy_value = 1;
         self.assertIn("#嵌入C结束", normalized)
         self.assertNotIn(".嵌入C++ 开始", normalized)
 
-    def test_manifest_and_sqlite_preserve_project_extensions(self):
+    def test_manifest_preserves_project_extensions(self):
         document = ProjectDocument.create_default()
         code_file_id = document.program.code_files[0].id
         document.add_module_reference("图形库", "dynamic_library", "third_party/graphics")
@@ -86,7 +86,6 @@ int legacy_value = 1;
             restored = ProjectDocument.load(project_path)
             self.assertEqual(restored.program.module_references[0].name, "图形库")
             self.assertEqual(restored.program.code_files[0].cpp_embeds[0].name, "NativeWindow")
-            self.assertTrue((project_path.with_suffix(".eindex.sqlite")).exists())
 
     def test_cpp_generator_emits_sources_cmake_and_embedded_code(self):
         document = ProjectDocument.create_default()
@@ -207,9 +206,9 @@ int legacy_value = 1;
             root = Path(directory).resolve()
             self.assertTrue(result.success)
             self.assertTrue(result.dry_run)
-            self.assertEqual(result.command[:2], ["cmake", "--build"])
+            self.assertIn("-std=c++20", result.command)
             self.assertTrue(all(root in path.resolve().parents for path in result.generated))
-            self.assertTrue((root / "generated" / "cpp" / "CMakeLists.txt").exists())
+            self.assertFalse((root / "generated" / "cpp" / "CMakeLists.txt").exists())
 
     def test_validator_rejects_invalid_embed_mode(self):
         program = Program.create_default()

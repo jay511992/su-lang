@@ -13,6 +13,7 @@ from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
 from state.history import History
 from storage.project_store import ProjectStore
+from storage.source_file_store import SourceFileStore
 from storage.source_serializer import SourceSerializer
 from project_formats import (
     PROJECT_SUFFIX,
@@ -34,6 +35,7 @@ class ProjectDocument:
         self.path: Path | None = None
         self.history = History(limit=50)
         self.store = ProjectStore()
+        self.source_store = SourceFileStore()
         self.serializer = SourceSerializer()
         self.validator = ModelValidator()
         self.dirty = False
@@ -67,6 +69,44 @@ class ProjectDocument:
 
     def snapshot(self) -> Program:
         return Program.from_dict(self.program.to_dict())
+
+    def autosave_path(self) -> Path | None:
+        """Return a sidecar used for crash recovery, when the project has a path."""
+        if not self.path:
+            return None
+        return self.path.with_name(f".{self.path.name}.autosave")
+
+    def autosave(self) -> Path | None:
+        """Persist a recovery copy without changing the document's clean state."""
+        target = self.autosave_path()
+        if target is None or not self.dirty:
+            return None
+        temporary = target.with_name(f".{target.name}.tmp")
+        payload = {"format": self.store.FORMAT, "version": self.store.MANIFEST_VERSION,
+                   "program": self.program.to_dict()}
+        temporary.write_text(__import__("json").dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
+        return target
+
+    def clear_autosave(self) -> None:
+        target = self.autosave_path()
+        if target and target.exists():
+            target.unlink()
+
+    def has_autosave(self) -> bool:
+        target = self.autosave_path()
+        return bool(target and target.is_file())
+
+    def load_autosave(self) -> bool:
+        target = self.autosave_path()
+        if not target or not target.is_file():
+            return False
+        restored, _ = self.store.load_manifest(target)
+        self.program = restored
+        self.program.ensure_code_files()
+        self.dirty = True
+        self.history.clear()
+        return True
 
     def commit(self, description: str, operation: Callable[[Program], None]) -> bool:
         self._migrate_debug_breakpoints()
@@ -313,6 +353,9 @@ class ProjectDocument:
         self.path = target
         self._apply_source_format(target, self.program)
         self.dirty = False
+        autosave = self.autosave_path()
+        if autosave and autosave.exists():
+            autosave.unlink()
         return target
 
     def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
@@ -332,7 +375,6 @@ class ProjectDocument:
                     self.serializer.serialize(stored_program),
                 )
             self.store.save_manifest(stored_program, temporary_project)
-            self.store.rebuild_index(stored_program, temporary_project)
             staged_files = [path for path in temporary_root.rglob("*") if path.is_file()]
             backup_root = temporary_root / "__backup__"
             backups: dict[Path, Path] = {}
@@ -368,7 +410,7 @@ class ProjectDocument:
         target = Path(path)
         if target.suffix.casefold() not in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
             target = target.with_suffix(SOURCE_SUFFIX)
-        self._atomic_write(target, self.read_source())
+        self.source_store.write(target, self.read_source())
         return target
 
     def read_code_file_source(self, code_file_id: str) -> str:
@@ -528,7 +570,7 @@ class ProjectDocument:
         target = Path(path)
         if target.suffix.casefold() not in {SOURCE_SUFFIX, ".e"}:
             target = target.with_suffix(SOURCE_SUFFIX)
-        self._atomic_write(target, self.read_code_file_source(code_file_id))
+        self.source_store.write(target, self.read_code_file_source(code_file_id))
         return target
 
     def get_code_file(self, code_file_id: str) -> CodeFile:

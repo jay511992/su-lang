@@ -9,7 +9,7 @@ from compiler import BuildConfiguration, CompilerConnector, ConnectorRequest, CP
 from converter import SourceConverter
 from model import Assembly, DataType, Parameter, Program, Subroutine, TypeDefinition, Variable
 from modules import ModuleLoader
-from project_formats import INDEX_SUFFIX, MODULE_SUFFIX, PROJECT_SUFFIX, SOURCE_SUFFIX, index_path, is_module_path, project_path
+from project_formats import MODULE_SUFFIX, PROJECT_SUFFIX, SOURCE_SUFFIX, is_module_path, project_path
 from storage.recent_projects import RecentProjects
 from state.document import ProjectDocument
 
@@ -57,17 +57,15 @@ int f(const int& value, double & other, int values[]) {
     def test_sulang_project_paths_are_canonical(self):
         self.assertEqual(project_path("示例" ).suffix, PROJECT_SUFFIX)
         self.assertEqual(project_path("示例.su").suffix, PROJECT_SUFFIX)
-        self.assertEqual(index_path("示例.suproj").name, f"示例{INDEX_SUFFIX}")
         self.assertTrue(is_module_path(f"图形库{MODULE_SUFFIX}"))
 
-    def test_new_sulang_project_writes_suproj_su_and_index(self):
+    def test_new_sulang_project_writes_suproj_and_su(self):
         with tempfile.TemporaryDirectory() as directory:
             document = ProjectDocument.create_default()
             project = document.save(Path(directory) / "速语言项目.suproj")
             self.assertEqual(project.suffix, PROJECT_SUFFIX)
             self.assertTrue(project.exists())
             self.assertTrue((Path(directory) / "速语言项目.su").exists())
-            self.assertTrue((Path(directory) / "速语言项目.suindex.sqlite").exists())
             self.assertTrue(all(item.relative_path.endswith(SOURCE_SUFFIX) for item in document.program.code_files))
             loaded = ProjectDocument.load(project)
             self.assertEqual(loaded.read_source(), document.read_source())

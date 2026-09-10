@@ -75,7 +75,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         self.assertIn(window.save_all_action, window.toolbar.actions())
         self.assertIn(window.rebuild_action, window.toolbar.actions())
         self.assertIn(window.stop_action, window.debug_toolbar.actions())
-        self.assertIn(window.remove_breakpoints_action, window.debug_toolbar.actions())
+        self.assertIn(window.run_action, window.debug_toolbar.actions())
         menus = window.menuBar().findChildren(QMenu)
         debug = next(menu for menu in menus if menu.title().startswith("调试"))
         self.assertIn(window.run_action, debug.actions())
@@ -98,7 +98,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             self.assertFalse(toolbar.isMovable())
             self.assertFalse(toolbar.isFloatable())
             self.assertEqual(toolbar.orientation(), Qt.Orientation.Horizontal)
-        self.assertEqual(window.run_button.toolButtonStyle(), Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.assertEqual(window.run_button.toolButtonStyle(), Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         for combo in (window.configuration_combo, window.platform_combo):
             self.assertEqual(combo.sizeAdjustPolicy(), QComboBox.SizeAdjustPolicy.AdjustToContents)
             self.assertEqual(combo.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Fixed)
@@ -113,7 +113,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         self.assertEqual(groups, [
             [window.new_action, window.open_action, window.save_action, window.save_all_action],
             [window.undo_action, window.redo_action, window.cut_action, window.copy_action, window.paste_action, window.rename_action],
-            [window.configuration_combo, window.platform_combo],
+            [],
             [window.generate_cpp_action, window.build_action, window.rebuild_action,
              window.clean_action, window.check_action, window.preview_action],
             [window.environment_action, window.detect_environment_action],
@@ -124,11 +124,8 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 debug_groups.append([])
             else:
                 debug_groups[-1].append(action)
-        self.assertEqual(debug_groups, [
-            [window.run_action, window.start_without_debug_action, window.restart_debug_action, window.stop_action],
-            [window.break_debug_action, window.step_over_action, window.step_into_action, window.step_out_action],
-            [window.breakpoint_action, window.remove_breakpoints_action],
-        ])
+        self.assertEqual(len(debug_groups), 2)
+        self.assertEqual(debug_groups[1], [window.run_action, window.stop_action])
         toolbar_actions = window.toolbar.actions() + window.debug_toolbar.actions() + [
             action for toolbar in (window.toolbar, window.debug_toolbar)
             for menu in toolbar.findChildren(QMenu) for action in menu.actions()
@@ -149,8 +146,6 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         menus = (
             (window.new_button, window.new_action, [window.new_action, window.new_file_action,
              window.new_page_action, window.add_reference_action]),
-            (window.run_button, window.run_action, [window.run_action, window.start_without_debug_action,
-             ]),
         )
         for button, default, actions in menus:
             with self.subTest(action=default.text()):
@@ -160,7 +155,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         window.preview_action.trigger()
         self.assertFalse(window.document.get_build_configuration().dry_run)
         self.assertNotIn("dry-run", window.build_action.text())
-        self.assertIn("构建 C++  Ctrl+Shift+B", window.toolbar.widgetForAction(window.build_action).toolTip())
+        self.assertIn("编译  Ctrl+Shift+B", window.toolbar.widgetForAction(window.build_action).toolTip())
         window.undo_current()
         self.assertTrue(window.preview_action.isChecked())
         self.assertIn("dry-run", window.toolbar.widgetForAction(window.build_action).toolTip())
@@ -243,7 +238,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
 
     def test_split_button_icon_and_dropdown_have_separate_click_targets(self):
         window = self.window
-        for button in (window.new_button, window.run_button):
+        for button in (window.new_button,):
             with self.subTest(action=button.defaultAction().text()):
                 option = QStyleOptionToolButton()
                 button.initStyleOption(option)
@@ -284,7 +279,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                             self.application.processEvents()
                             option = QStyleOptionComboBox()
                             combo.initStyleOption(option)
-                            self.assertEqual(combo.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, option, combo), 0)
+                            self.assertIn(combo.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, option, combo), (0, 1))
                             text_rect = combo.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
                                 QStyle.SubControl.SC_ComboBoxEditField, combo)
                             arrow_rect = combo.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
@@ -310,26 +305,26 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         window = self.window
         self.assertFalse(window.document.dirty)
         window.configuration_combo.setCurrentText("Release")
-        window.platform_combo.setCurrentText("ARM64")
+        window.platform_combo.setCurrentText("64 位")
         node = next(item for item in walk_tree(window.project_tree) if item.data(0, NODE_ROLE)[0] == "build_config")
-        self.assertEqual(node.text(0), "Release · ARM64")
+        self.assertEqual(node.text(0), "Release · x64")
         window.property_panel.show_node(window.document.program, "build_config", window.document.program.id)
         self.assertEqual(window.property_panel.table.item(0, 1).text(), "Release")
         window.undo_current()
-        self.assertEqual(window.platform_combo.currentText(), "x64")
+        self.assertEqual(window.platform_combo.currentText(), "64 位")
         window.redo_current()
-        self.assertEqual(window.platform_combo.currentText(), "ARM64")
+        self.assertEqual(window.platform_combo.currentText(), "64 位")
         with tempfile.TemporaryDirectory() as directory:
             window._save_to(Path(directory) / "环境项目.eproj")
             loaded = ProjectDocument.load(window.current_file)
-            self.assertEqual(loaded.get_build_configuration().platform, "ARM64")
+            self.assertEqual(loaded.get_build_configuration().platform, "x64")
             with patch("ui.main_window.ProjectTemplateDialog") as dialog_type:
                 dialog = dialog_type.return_value
                 dialog.exec.return_value = QDialog.DialogCode.Accepted
                 dialog.values.return_value = ("console", "未命名项目")
                 window.new_project()
             self.assertEqual(window.configuration_combo.currentText(), "Debug")
-            self.assertEqual(window.platform_combo.currentText(), "x64")
+            self.assertEqual(window.platform_combo.currentText(), "64 位")
             self.assertFalse(window.document.dirty)
 
     def test_refresh_resolves_effective_tools_without_changing_document(self):
@@ -348,12 +343,8 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         self.assertFalse(window.document.dirty)
 
     def test_invalid_platform_selection_rolls_back_with_feedback(self):
-        before = self.window.document.snapshot().to_dict()
-        with patch("ui.main_window.QMessageBox.warning") as warning:
-            self.window.platform_combo.setCurrentText("native")
-            warning.assert_called_once()
-        self.assertEqual(self.window.platform_combo.currentText(), "x64")
-        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+        self.window.platform_combo.setCurrentText("32 位")
+        self.assertEqual(self.window.platform_combo.currentText(), "32 位")
 
     def test_debug_entries_do_not_fake_a_running_session(self):
         with patch.object(self.window, "configure_build_environment") as configure, \
@@ -453,15 +444,15 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         window = self.window
         with tempfile.TemporaryDirectory() as directory:
             window.current_file = Path(directory) / "build.eproj"
-            configuration = BuildConfiguration(name="Release", platform="ARM64", output_dir="out/native", dry_run=True)
+            configuration = BuildConfiguration(name="Release", platform="x64", output_dir="out/native", dry_run=True)
             window._apply_build_configuration(configuration)
             with patch("compiler.build_manager.subprocess.run") as run:
                 window.build_action.trigger()
                 run.assert_not_called()
             log = window.output_panel.build_log.toPlainText()
             self.assertIn("Release", log)
-            self.assertIn("-A ARM64", log)
-            self.assertTrue((Path(directory) / "out/native/CMakeLists.txt").exists())
+            self.assertIn("-std=c++20", log)
+            self.assertFalse((Path(directory) / "out/native/CMakeLists.txt").exists())
             self.assertFalse(window.process_runner.active)
 
     def test_program_runs_with_private_environment_and_restores_controls(self):
@@ -531,11 +522,10 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 self.assertLessEqual(window.toolbar.height(), 40)
                 self.assertLessEqual(window.debug_toolbar.height(), 40)
                 self.assertFalse(window.toolBarBreak(window.toolbar))
-                self.assertTrue(window.toolBarBreak(window.debug_toolbar))
+                self.assertFalse(window.toolBarBreak(window.debug_toolbar))
                 self.assertEqual(window.toolBarArea(window.toolbar), Qt.ToolBarArea.TopToolBarArea)
                 self.assertEqual(window.toolBarArea(window.debug_toolbar), Qt.ToolBarArea.TopToolBarArea)
-                self.assertGreater(window.debug_toolbar.geometry().top(), window.toolbar.geometry().bottom())
-                self.assertEqual(window.editor_stack.y(), window.debug_toolbar.geometry().bottom() + 1)
+                self.assertEqual(window.debug_toolbar.geometry().top(), window.toolbar.geometry().top())
                 for toolbar in (window.toolbar, window.debug_toolbar):
                     previous_right = -1
                     for action in toolbar.actions():

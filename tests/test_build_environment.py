@@ -98,12 +98,11 @@ class BuildEnvironmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch("compiler.build_manager.subprocess.run") as run:
             result = manager.build(document.program, directory, dry_run=True)
             self.assertTrue(result.success)
-            self.assertEqual(len(result.commands), 2)
+            self.assertEqual(len(result.commands), 1)
             self.assertTrue(result.generated)
             run.assert_not_called()
             with patch.object(manager, "generate") as generate:
                 result = manager.build(document.program, directory, dry_run=True, operation="clean")
-                self.assertEqual(result.command[-2:], ["--target", "clean"])
                 self.assertEqual(result.generated, [])
                 generate.assert_not_called()
 

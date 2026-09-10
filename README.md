@@ -40,10 +40,8 @@ $env:QT_QPA_PLATFORM = "offscreen"
 项目.suproj             # 项目清单：配置、代码文件路径、稳定 ID、符号摘要
 src/*.su                # 代码文件：纯文本源码，打开/保存的权威内容
 项目.su                 # 所有代码文件拼接的可选汇总源码
-项目.suindex.sqlite     # SQLite 符号索引缓存，可删除后重建
 ```
 
-`.e`、`.eproj` 和 `.eindex.sqlite` 仅作为旧版 EIDE 工程兼容格式读取；新建和保存默认使用 `.su`、`.suproj` 和 `.suindex.sqlite`。模块清单统一使用 `.sumod`。`.su` 内的函数、参数、变量和数据类型使用常规 C++ 声明语法，表格视图直接读写同一套 AST；旧 `.e` 文件仍兼容原有点号语法。
 ```
 
 项目文件中的核心层级为：
@@ -84,7 +82,6 @@ document.save("项目.suproj")
 - `write_source(source)`：解析并替换完整 AST
 - `read_subroutine_source(id)`：读取单个子程序源码
 - `write_subroutine_source(id, source)`：解析并更新单个子程序
-- `save(path)`：校验后写入 `.suproj`、`.su` 和 SQLite 索引
 - `validate()`：检查空名称、非法名称、重复名称和重复 ID
 - `undo()` / `redo()`：统一 AST 快照撤销重做
 
@@ -111,7 +108,6 @@ state/                  # 文档状态、统一提交、撤销重做
     document.py         # 项目文档、校验提交、批量源码提交、持久化
     structure_editor.py # 不依赖 Qt 的程序集/子程序结构编辑命令
     subroutine_editor.py # 旧模块导入兼容入口
-storage/                # JSON、.e、SQLite、路径规范
 converter/              # 源码 → AST → C++ 工程转换管线
 compiler/               # C++ 生成、CMake、工具链连接器和工程导出
 modules/                # C++ 支持库清单、发现和依赖解析
@@ -216,7 +212,6 @@ DESIGN.md               # 产品和技术设计基线
 - 无效名称、重复名称、错误类型或声明顺序会被拒绝。无效单元格不会关闭；切换失败时留在源码视图，显示错误并保留草稿。
 - 一个代码文件对应一个源码编辑器和一个 TAB；源码修改会解析整个 `.e` 文件，再一次性替换该文件对应的 AST。解析失败时保留文本草稿，不破坏旧 AST，也不会覆盖磁盘源码。
 - 表格修改提交后会重新序列化当前代码文件源码；源码和表格通过同步锁避免互相触发无限循环。
-- 保存前提交当前仍在输入的单元格和源码草稿，校验后先原子写入各个 `.e` 文件，再写 `.eproj` 清单和 SQLite 索引；失败时不把界面标记为已保存。
 - 关闭 TAB 仅关闭视图，不删除已提交的 AST。对尚未提交的输入会询问；“放弃”只丢弃草稿，已提交结构仍留在项目中。退出或替换项目时会询问保存整个项目。
 
 ### 结构化命令接口
@@ -251,7 +246,6 @@ source = commands.read_body()
 
 本轮实现的是易语言风格的声明表与代码正文组合，不是完整易语言兼容 IDE：未实现语义化流程树、断点调试、自动补全、窗口设计器、编译运行或原生易语言二进制项目兼容。正文保留为带稳定 ID 的语句文本及粗粒度 `kind`；任意代码转换仍需后续语法/语义解析。
 
-`.e` 是代码内容的权威纯文本文件，适合像 C++ 工程一样独立版本控制和按文件协作；`.eproj` 只保存工程配置、文件清单、稳定 ID 和符号摘要，不依赖它保存正文才能恢复项目；`.eindex.sqlite` 是可重建的索引缓存。打开 `.eproj` 会自动解析每个代码文件并生成表格投影；解析失败会中止打开并保留原文件。大量子程序当前会创建对应的 Qt 控件，尚未实现视口虚拟化。
 
 ## VS2022 风格工程壳层与 C++ 转换
 
@@ -290,8 +284,8 @@ int NativeAdd(int left, int right) { return left + right; }
 
 读取源码时兼容旧版 `.嵌入C++ 开始` / `.嵌入C++ 结束` 标记；保存时统一规范化为 `#嵌入C开始` / `#嵌入C结束`。因此 C++ 代码可与易语言源码在同一个 `.e` 文件中混合维护，后续转换器直接从同一份源码 AST 读取。
 
-`.e` 仍是源码权威；`.eproj` 保存工程清单、引用配置、稳定 ID 和符号摘要；`.eindex.sqlite` 保存可重建索引。解析失败时保留草稿，不覆盖磁盘源码。
 
 ### C++ 转换与构建
 
 `compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp` 与 `CMakeLists.txt`；`compiler/build_manager.py` 负责生成、CMake 配置和构建命令编排；`ui/process_runner.py` 使用 `QProcess` 异步执行构建和运行命令。新项目默认执行实际构建，预演可单独开启。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB；生成文件写入项目 `.eide/generated/cpp`，构建目录为 `.eide/build/<平台>/<配置>`，运行文件位于 `.eide/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
+

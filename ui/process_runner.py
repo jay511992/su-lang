@@ -15,6 +15,7 @@ class ProcessRunner(QObject):
     command_started = Signal(str)
     active_changed = Signal(bool)
     finished = Signal(bool, bool)
+    diagnostic = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,6 +32,7 @@ class ProcessRunner(QObject):
         self._cancelled = False
         self._commands: list[list[str]] = []
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.last_error = ""
 
     def start(self, commands: list[list[str]], working_directory: str | Path, environment: dict[str, str]) -> None:
         if self.active:
@@ -46,6 +48,7 @@ class ProcessRunner(QObject):
         self.process.setProcessEnvironment(process_environment)
         self.process.setWorkingDirectory(str(directory))
         self._commands = [list(command) for command in commands]
+        self.last_error = ""
         self._cancelled = False
         self.active = True
         self.active_changed.emit(True)
@@ -66,6 +69,8 @@ class ProcessRunner(QObject):
         if not self.active:
             return
         self.output.emit(f"\n[进程错误] {self.process.errorString()}\n")
+        self.last_error = self.process.errorString()
+        self.diagnostic.emit("process_error", self.last_error)
         if error == QProcess.ProcessError.FailedToStart:
             self._finish(False)
 

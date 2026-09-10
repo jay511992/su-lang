@@ -44,7 +44,7 @@ class BuildManager:
             if source.is_relative_to(source_dir):
                 raise ValueError("生成目录不能包含项目源码")
         project = self.generator.generate(program, root, source_dir)
-        generated = project.write_to(source_dir)
+        generated = project.write_to(source_dir, include_cmake=False)
         return project, generated
 
     def executable_path(self, program: Program, project_root: str | Path,
@@ -123,20 +123,52 @@ class BuildManager:
               dry_run: bool = True, operation: str = "build") -> BuildResult:
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
-        plan = self.plan(root, config, operation)
-        generated = self.generate(program, root, config)[1] if operation != "clean" else []
+        if operation == "clean":
+            _source_dir, build_dir = config.resolve_directories(root)
+            if build_dir.exists():
+                import shutil
+                shutil.rmtree(build_dir)
+            return BuildResult(True, dry_run, [], "已清理直接编译输出目录。", [], [])
+        project, generated = self.generate(program, root, config)
+        source_dir, build_dir = config.resolve_directories(root)
+        compiler = resolve_executable(config.compiler or "c++", root, tool_environment(root, process_environment(config.environment)))
+        target_kind = str(program.metadata.get("target_kind", "executable"))
+        target_name = self.generator._target_name(program)
+        suffix = ".exe" if os.name == "nt" and target_kind == "executable" else ""
+        if target_kind == "static":
+            output = build_dir / "lib" / f"lib{target_name}.a"
+        elif target_kind in {"shared", "module"}:
+            output = build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
+        else:
+            output = build_dir / "bin" / f"{target_name}{suffix}"
+        sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
+        commands: list[list[str]] = []
+        if compiler:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if target_kind == "static":
+                commands.append([compiler, "-std=c++20", "-c", *map(str, sources), "-o", str(output.with_suffix(".o"))])
+            else:
+                command = [compiler, "-std=c++20", *map(str, sources), "-o", str(output)]
+                if target_kind in {"shared", "module"}:
+                    command.insert(1, "-shared")
+                commands.append(command)
+        else:
+            commands.append([config.compiler or "c++"])
         if dry_run:
-            return BuildResult(True, True, plan.commands[-1], "dry-run 未执行 CMake 配置、编译或清理。", generated, plan.commands)
-        cmake = resolve_executable(config.cmake_path, root, plan.environment)
-        if not cmake:
-            return BuildResult(False, False, plan.commands[-1], "找不到 cmake，请检查构建环境。", generated, plan.commands)
-        if operation == "clean" and not (plan.build_dir / "CMakeCache.txt").is_file():
-            return BuildResult(False, False, plan.commands[-1], "构建目录尚未配置，无需清理。", generated, plan.commands)
-        connector_result = self.connector.execute(
-            ConnectorRequest(root, config, operation, dry_run=False, cmake_executable=cmake, validated=True,
-                             runner=subprocess.run), plan.commands
-        )
+            return BuildResult(True, True, commands[-1], "dry-run 未执行直接编译器。", generated, commands)
+        if not compiler:
+            return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands)
+        environment = tool_environment(root, process_environment(config.environment))
+        try:
+            completed = subprocess.run(commands[0], cwd=root, env=environment, capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout)
+        except subprocess.TimeoutExpired:
+            return BuildResult(False, False, commands[0], f"直接编译超过 {config.process_timeout} 秒。", generated, commands)
+        except OSError as error:
+            return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands)
+        connector_result = type("Result", (), {"success": completed.returncode == 0,
+            "output": (completed.stdout + "\n" + completed.stderr).strip(), "diagnostics": []})()
         output = connector_result.output
         if connector_result.diagnostics:
             output += "\n" + "\n".join(item.message for item in connector_result.diagnostics)
-        return BuildResult(connector_result.success, False, plan.commands[-1], output, generated, plan.commands)
+        return BuildResult(connector_result.success, False, commands[-1], output, generated, commands)

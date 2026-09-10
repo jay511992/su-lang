@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,11 +82,6 @@ class CodeFileModelTests(unittest.TestCase):
             self.assertTrue((Path(directory) / "主程序集.e").exists())
             self.assertTrue((Path(directory) / "配置程序集.e").exists())
             self.assertTrue((Path(directory) / "多文件工程.e").exists())
-            index_path = Path(directory) / "多文件工程.eindex.sqlite"
-            with sqlite3.connect(index_path) as connection:
-                self.assertEqual(connection.execute("SELECT COUNT(*) FROM code_files").fetchone()[0], 2)
-                self.assertEqual(connection.execute("SELECT COUNT(*) FROM code_file_assemblies").fetchone()[0], 2)
-            connection.close()
             loaded = ProjectDocument.load(saved)
             self.assertEqual(
                 [(item.id, item.name, item.relative_path, item.assembly_ids) for item in loaded.program.code_files],

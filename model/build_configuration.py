@@ -38,6 +38,8 @@ class BuildConfiguration:
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
     working_directory: str = ""
+    process_timeout: int = 300
+    autosave_interval: int = 60
 
     @classmethod
     def ide_root(cls, project_root: str | Path) -> Path:
@@ -84,7 +86,7 @@ class BuildConfiguration:
     def validate(self) -> None:
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name not in {"environment", "arguments", "auto_toolchain", "dry_run"}:
+            if item.name not in {"environment", "arguments", "auto_toolchain", "dry_run", "process_timeout", "autosave_interval"}:
                 if not isinstance(value, str) or any(character in value for character in "\0\r\n"):
                     raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
         if self.name not in self.CONFIGURATIONS:
@@ -97,6 +99,10 @@ class BuildConfiguration:
             raise ValueError("CMake 路径不能为空")
         if not isinstance(self.dry_run, bool):
             raise ValueError("构建预演选项必须为布尔值")
+        if not isinstance(self.process_timeout, int) or isinstance(self.process_timeout, bool) or not 5 <= self.process_timeout <= 86400:
+            raise ValueError("进程超时必须是 5 到 86400 秒之间的整数")
+        if not isinstance(self.autosave_interval, int) or isinstance(self.autosave_interval, bool) or not 10 <= self.autosave_interval <= 3600:
+            raise ValueError("自动保存间隔必须是 10 到 3600 秒之间的整数")
         if not isinstance(self.auto_toolchain, bool):
             raise ValueError("自动工具链选项必须为布尔值")
         if self.cmake_generator.startswith("Visual Studio"):

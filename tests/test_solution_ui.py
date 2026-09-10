@@ -376,7 +376,7 @@ class SolutionUiTests(unittest.TestCase):
         self.assertEqual(self.window.generate_cpp_action.shortcut().toString(), "Ctrl+F7")
         self.assertEqual(self.window.build_action.shortcut().toString(), "Ctrl+Shift+B")
         self.assertIn("C++", self.window.generate_cpp_action.text())
-        self.assertEqual("构建 C++", self.window.build_action.text())
+        self.assertEqual("编译", self.window.build_action.text())
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ class DebugMixin:
         self.remove_breakpoints_action.setEnabled(project_open and not self.process_runner.active and (not debug_active or stopped))
         if hasattr(self, "configuration_combo"):
             self.configuration_combo.setEnabled(project_open and not active)
-            self.platform_combo.setEnabled(project_open and not active and not self.build_configuration.auto_toolchain)
+            self.platform_combo.setEnabled(project_open and not active)
         if hasattr(self, "debug_status"):
             self.debug_status.setText("未打开项目" if not project_open else "调试已暂停" if stopped else "调试运行中" if debug_active
                                       else "程序运行中（未调试）" if active and self._process_kind == "run"

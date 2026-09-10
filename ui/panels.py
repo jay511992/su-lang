@@ -267,7 +267,7 @@ class ProjectPanel(QWidget):
             request("generate_cpp", "生成 C++ 工程", "generated_root")
         if kind in {"build_root", "build_config"}:
             request("generate_cpp", "生成 C++ 工程", "generated_root")
-            request("build_cpp", "构建 C++（dry-run）" if self._configuration.dry_run else "构建 C++", "build_root")
+            request("build_cpp", "编译（预演）" if self._configuration.dry_run else "编译", "build_root")
             request("configure_environment", "项目环境…", "settings")
 
         if item.childCount():
@@ -565,6 +565,18 @@ class PropertyPanel(QWidget):
         self.notice.setVisible(pending)
 
 
+class DiagnosticTextEdit(QPlainTextEdit):
+    location_activated = Signal(str, int)
+
+    def mouseDoubleClickEvent(self, event):
+        cursor = self.cursorForPosition(event.position().toPoint())
+        import re
+        match = re.search(r"([^\s:]+\.(?:cpp|cc|cxx|h|hpp|su)):(\d+)", cursor.block().text())
+        if match:
+            self.location_activated.emit(match.group(1), int(match.group(2)))
+        super().mouseDoubleClickEvent(event)
+
+
 class OutputPanel(QWidget):
     def __init__(self):
         super().__init__()
@@ -577,7 +589,7 @@ class OutputPanel(QWidget):
                 page = QTableWidget()
                 configure_table(page, ["名称", "值", "备注"])
             else:
-                page = QPlainTextEdit()
+                page = DiagnosticTextEdit()
                 page.setReadOnly(True)
                 page.setMaximumBlockCount(5000)
                 page.setPlaceholderText("暂无记录")

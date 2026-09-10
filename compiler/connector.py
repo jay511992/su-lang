@@ -26,6 +26,8 @@ class ConnectorDiagnostic:
     code: str
     message: str
     command: tuple[str, ...] = ()
+    file: str = ""
+    line: int | None = None
 
 
 @dataclass(slots=True)
@@ -45,6 +47,13 @@ class ConnectorResult:
     commands: list[list[str]] = field(default_factory=list)
     output: str = ""
     diagnostics: list[ConnectorDiagnostic] = field(default_factory=list)
+
+    @property
+    def has_errors(self) -> bool:
+        return any(item.level == "error" for item in self.diagnostics)
+
+    def summary(self) -> str:
+        return "\n".join(item.message for item in self.diagnostics)
 
 
 class CompilerConnector:
@@ -109,11 +118,22 @@ class CompilerConnector:
             actual = [cmake, *command[1:]]
             try:
                 completed = runner(actual, cwd=request.project_root, env=environment, capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace")
+                                   text=True, encoding="utf-8", errors="replace",
+                                   timeout=configuration.process_timeout)
+            except subprocess.TimeoutExpired:
+                diagnostic = ConnectorDiagnostic("error", "process_timeout",
+                                                 f"命令执行超过 {configuration.process_timeout} 秒", tuple(actual))
+                return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
             except OSError as error:
                 diagnostic = ConnectorDiagnostic("error", "process_start_failed", str(error), tuple(actual))
                 return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
-            output.append((completed.stdout + "\n" + completed.stderr).strip())
+            text = (completed.stdout + "\n" + completed.stderr).strip()
+            output.append(text)
+            for line in text.splitlines():
+                match = re.search(r"(?P<file>[^\s:]+\.(?:cpp|cc|cxx|h|hpp)):(?P<line>\d+)(?::\d+)?", line)
+                if match and ("error" in line.casefold() or "warning" in line.casefold()):
+                    diagnostics.append(ConnectorDiagnostic("error" if "error" in line.casefold() else "warning",
+                        "compiler_location", line, tuple(actual), match.group("file"), int(match.group("line"))))
             if completed.returncode:
                 diagnostic = ConnectorDiagnostic("error", "build_failed", f"命令退出码：{completed.returncode}", tuple(actual))
                 return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])

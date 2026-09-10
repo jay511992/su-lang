@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sulang-ide"
+version = "0.1.0"
+description = "SuLang desktop IDE"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-qt>=4.4", "coverage>=7", "ruff>=0.6", "mypy>=1.10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["slow: long running tests", "ui: Qt tests", "integration: cross-module tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [".venv", "generated", "test_output.txt"]
+
+[tool.coverage.run]
+branch = true
+source = ["model", "state", "storage", "converter", "compiler", "debug", "modules"]

@@ -3,6 +3,8 @@ from ui.startup_page import StartupWindow
 
 
 def main():
+    from logging_config import configure_logging
+    configure_logging()
     from PySide6.QtWidgets import QApplication
     import sys
     app = QApplication(sys.argv)

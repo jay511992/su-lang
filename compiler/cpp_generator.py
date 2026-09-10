@@ -27,7 +27,7 @@ class CppProject:
     cmake: str = ""
     diagnostics: list[str] = field(default_factory=list)
 
-    def write_to(self, output_dir: str | Path) -> list[Path]:
+    def write_to(self, output_dir: str | Path, include_cmake: bool = True) -> list[Path]:
         root = Path(output_dir).resolve()
         root.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
@@ -38,9 +38,10 @@ class CppProject:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(generated.content, encoding="utf-8")
             written.append(target)
-        cmake_path = root / "CMakeLists.txt"
-        cmake_path.write_text(self.cmake, encoding="utf-8")
-        written.append(cmake_path)
+        if include_cmake:
+            cmake_path = root / "CMakeLists.txt"
+            cmake_path.write_text(self.cmake, encoding="utf-8")
+            written.append(cmake_path)
         return written
 
 

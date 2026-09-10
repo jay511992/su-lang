@@ -14,3 +14,7 @@ __all__ = [
     "MODULE_SUFFIX",
     "is_module_path",
 ]
+from storage.manifest_store import ManifestStore
+from storage.source_file_store import SourceFileStore
+
+__all__ = ["ManifestStore", "SourceFileStore"]

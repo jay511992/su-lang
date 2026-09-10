@@ -33,7 +33,7 @@ class BuildMixin:
         try:
             for combo, value in (
                 (self.configuration_combo, self.build_configuration.name),
-                (self.platform_combo, self.build_configuration.platform),
+                (self.platform_combo, "32 位" if self.build_configuration.platform == "Win32" else "64 位"),
             ):
                 if combo.findText(value) < 0:
                     combo.addItem(value)
@@ -42,7 +42,7 @@ class BuildMixin:
             self._updating_build_controls = False
         with QSignalBlocker(self.preview_action):
             self.preview_action.setChecked(self.build_configuration.dry_run)
-        self.build_action.setText("构建 C++（dry-run）" if self.build_configuration.dry_run else "构建 C++")
+        self.build_action.setText("编译（预演）" if self.build_configuration.dry_run else "编译")
         self.build_action.setToolTip(f"{self.build_action.text()}  Ctrl+Shift+B\n"
                                      f"{self.build_configuration.name} · {self.build_configuration.platform}\n"
                                      "使用工具栏独立按钮重新构建、清理、检查项目和切换预演")
@@ -59,7 +59,10 @@ class BuildMixin:
         if self._updating_build_controls or not value:
             return
         configuration = self.document.get_build_configuration()
-        configuration.platform = value
+        if value == "32 位":
+            configuration.platform = "Win32"
+        else:
+            configuration.platform = "native" if configuration.cmake_generator.startswith("Ninja") else "x64"
         self._apply_build_configuration(configuration)
 
     def _apply_build_configuration(self, configuration: BuildConfiguration) -> bool:

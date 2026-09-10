@@ -40,12 +40,14 @@ from ui.toolbar_controls import ToolbarComboBox
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, is_source_path, project_path
 from ui.build_mixin import BuildMixin
 from ui.debug_mixin import DebugMixin
+from services.project_service import ProjectService
 
 
 class MainWindow(QMainWindow, BuildMixin, DebugMixin):
     def __init__(self):
         super().__init__()
         self._startup_document = ProjectDocument(Program(name=""))
+        self.project_service = ProjectService()
         self.document = self._startup_document
         self.build_manager = BuildManager()
         self.build_configuration = BuildConfiguration.from_dict(
@@ -67,10 +69,15 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.debug_poll_timer = QTimer(self)
         self.debug_poll_timer.setInterval(80)
         self.debug_poll_timer.timeout.connect(self._poll_debug_events)
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(self.build_configuration.autosave_interval * 1000)
+        self.autosave_timer.timeout.connect(self._autosave_document)
+        self.autosave_timer.start()
         self.recent_projects = RecentProjects()
         self.process_runner.active_changed.connect(lambda _active: self._update_debug_actions())
         self.process_runner.command_started.connect(self._on_process_command)
         self.process_runner.output.connect(self._on_process_output)
+        self.process_runner.diagnostic.connect(lambda code, message: self.output_message(f"[{code}] {message}"))
         self.process_runner.finished.connect(self._on_process_finished)
         self._updating_build_controls = False
         self.setObjectName("MainWindow")
@@ -89,6 +96,17 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.show_startup_page()
         self._update_window_title()
         self.statusBar().showMessage("就绪", 3000)
+
+    def _autosave_document(self) -> None:
+        if not self.has_open_project or not self.document.dirty:
+            return
+        try:
+            self.document.autosave()
+        except OSError as error:
+            self.statusBar().showMessage(f"自动保存失败：{error}", 5000)
+
+    def _apply_runtime_configuration(self) -> None:
+        self.autosave_timer.setInterval(self.build_configuration.autosave_interval * 1000)
 
     @property
     def has_open_project(self) -> bool:
@@ -141,6 +159,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
+        for page in (self.output_panel.errors, self.output_panel.build_log, self.output_panel.conversion_report):
+            page.location_activated.connect(self._open_diagnostic_location)
         self.output_panel.breakpoints.breakpoint_activated.connect(self._navigate_to_breakpoint)
         self.bottom_tabs = self.output_panel.tabs
         self.output = self.output_panel.output
@@ -258,14 +278,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.check_action = QAction("检查项目", self, shortcut="Ctrl+Alt+F7", triggered=self.check_project)
         self.generate_cpp_action = QAction("生成 C++ 工程", self, shortcut="Ctrl+F7", triggered=self.generate_cpp_project)
         self.export_cpp_action = QAction("导出 C++ 项目…", self, triggered=self.export_cpp_project)
-        self.build_action = QAction("构建 C++（dry-run）", self, shortcut="Ctrl+Shift+B", triggered=self.build_cpp_project)
+        self.build_action = QAction("编译", self, shortcut="Ctrl+Shift+B", triggered=self.build_cpp_project)
         self.rebuild_action = QAction("重新构建", self, triggered=lambda: self.build_cpp_project("rebuild"))
         self.clean_action = QAction("清理构建", self, triggered=lambda: self.build_cpp_project("clean"))
         self.preview_action = QAction("仅构建预演（dry-run）", self, checkable=True)
         self.preview_action.toggled.connect(self._preview_changed)
         self.restart_debug_action = QAction("重新启动（不调试）", self, shortcut="Ctrl+Shift+F5", triggered=self.restart_debug)
         self.break_debug_action = QAction("中断调试", self, triggered=self.break_debug)
-        self.stop_action = QAction("停止运行 / 取消构建", self, shortcut="Shift+F5", triggered=self.stop_project)
+        self.stop_action = QAction("停止", self, shortcut="Shift+F5", triggered=self.stop_project)
         self.stop_action.setEnabled(False)
         self.step_over_action = QAction("单步跳过", self, shortcut="F10", triggered=lambda: self.debug_step("单步跳过"))
         self.step_into_action = QAction("单步执行", self, shortcut="F11", triggered=lambda: self.debug_step("单步执行"))
@@ -341,6 +361,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             action.setIcon(icons.icon(icon))
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
         self.run_action.setToolTip("F5 · 使用当前配置启动调试，进度和错误显示在输出日志")
+        self.stop_action.setToolTip("Shift+F5 · 停止当前调试、运行或构建")
         for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
                        self.step_out_action):
             action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
@@ -465,19 +486,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.configuration_combo.setToolTip("选择当前构建和调试配置")
         self.configuration_combo.setAccessibleName("活动构建配置")
         self.configuration_combo.currentTextChanged.connect(self._configuration_changed)
-        self.toolbar.addWidget(self.configuration_combo)
+        self.configuration_combo.setToolTip("调试/发布模式")
         self.platform_combo = ToolbarComboBox()
         self.platform_combo.setObjectName("BuildPlatformCombo")
-        self.platform_combo.addItems(BuildConfiguration.PLATFORMS)
+        self.platform_combo.addItems(("32 位", "64 位"))
         self.platform_combo.setToolTip("选择目标平台")
         self.platform_combo.setAccessibleName("目标平台")
         self.platform_combo.currentTextChanged.connect(self._platform_changed)
-        self.toolbar.addWidget(self.platform_combo)
+        self.platform_combo.setToolTip("目标系统位数")
         self.toolbar.addSeparator()
 
         for action in (self.generate_cpp_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.check_action, self.preview_action):
             self.toolbar.addAction(action)
+        for action in (self.build_action,):
+            widget = self.toolbar.widgetForAction(action)
+            if widget is not None:
+                widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toolbar.addSeparator()
         for action in (self.environment_action, self.detect_environment_action):
             self.toolbar.addAction(action)
@@ -491,18 +516,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.debug_toolbar.setOrientation(Qt.Orientation.Horizontal)
         self.debug_toolbar.setIconSize(QSize(16, 16))
         self.debug_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.run_button = self._add_toolbar_menu(self.debug_toolbar, self.run_action, (
-            self.run_action, self.start_without_debug_action,
-        ))
-        for action in (self.start_without_debug_action, self.restart_debug_action, self.stop_action):
-            self.debug_toolbar.addAction(action)
+        self.debug_toolbar.addWidget(self.configuration_combo)
+        self.debug_toolbar.addWidget(self.platform_combo)
         self.debug_toolbar.addSeparator()
-        for action in (self.break_debug_action, self.step_over_action, self.step_into_action, self.step_out_action):
-            self.debug_toolbar.addAction(action)
-        self.debug_toolbar.addSeparator()
-        for action in (self.breakpoint_action, self.remove_breakpoints_action):
-            self.debug_toolbar.addAction(action)
-        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        self.debug_toolbar.addAction(self.run_action)
+        self.debug_toolbar.addAction(self.stop_action)
+        self.run_button = self.debug_toolbar.widgetForAction(self.run_action)
+        for action in (self.run_action, self.stop_action):
+            widget = self.debug_toolbar.widgetForAction(action)
+            if widget is not None:
+                widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.debug_toolbar)
         self._sync_build_controls()
         self._update_debug_actions()
@@ -524,7 +547,20 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
                 document = ProjectDocument(SourceSerializer().deserialize(source))
                 document.path = project_path(path)
             else:
-                document = ProjectDocument.load(path)
+                document = self.project_service.open(path)
+            if document.has_autosave():
+                answer = QMessageBox.question(
+                    self,
+                    "发现自动保存草稿",
+                    f"检测到项目存在自动保存草稿，是否恢复？\n{document.autosave_path()}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.project_service.recover(document)
+                    self.statusBar().showMessage("已恢复自动保存草稿，请保存项目", 5000)
+                else:
+                    self.project_service.discard_recovery(document)
             self._launch_debug_after_config = False
             self._clear_pending_debug()
             self.document = document
@@ -601,7 +637,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.remove_breakpoints_action.setEnabled(project_open and not self.process_runner.active and (not debug_active or stopped))
         if hasattr(self, "configuration_combo"):
             self.configuration_combo.setEnabled(project_open and not active)
-            self.platform_combo.setEnabled(project_open and not active and not self.build_configuration.auto_toolchain)
+            self.platform_combo.setEnabled(project_open and not active)
         if hasattr(self, "debug_status"):
             self.debug_status.setText("未打开项目" if not project_open else "调试已暂停" if stopped else "调试运行中" if debug_active
                                       else "程序运行中（未调试）" if active and self._process_kind == "run"
@@ -977,6 +1013,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             self.on_code_tab_changed(index)
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "打开代码页失败", str(error))
+
+    def _open_diagnostic_location(self, file_name: str, line: int) -> None:
+        candidate = Path(file_name)
+        for code_file in self.document.program.code_files:
+            source = Path(code_file.relative_path)
+            if source.name != candidate.name and source.as_posix() != candidate.as_posix():
+                continue
+            self.open_code_file(code_file.id)
+            page = self.current_page()
+            editor = getattr(page, "source_editor", None) if page else None
+            if editor is not None:
+                cursor = editor.textCursor()
+                cursor.movePosition(cursor.MoveOperation.Start)
+                cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, max(0, line - 1))
+                editor.setTextCursor(cursor)
+                editor.ensureCursorVisible()
+            return
 
     def open_code_page(self, node_id: str):
         code_file = self.document.code_file_for_node(node_id)

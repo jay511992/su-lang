@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -109,19 +108,14 @@ class AstStorageTests(unittest.TestCase):
         self.assertTrue(subroutine.variables[0].is_static)
         self.assertEqual(len(subroutine.statements), 3)
 
-    def test_json_and_sqlite_files_are_written(self):
+    def test_text_project_files_are_written(self):
         program = self.make_program()
         store = ProjectStore()
         with tempfile.TemporaryDirectory() as directory:
             project_path = Path(directory) / "测试项目.eproj"
             store.save_json(program, project_path)
             self.assertEqual(store.load_json(project_path).to_dict(), program.to_dict())
-            index_path = store.rebuild_index(program, project_path)
-            with sqlite3.connect(index_path) as connection:
-                self.assertEqual(connection.execute("SELECT COUNT(*) FROM subroutines").fetchone()[0], 1)
-                self.assertEqual(connection.execute("SELECT COUNT(*) FROM parameters").fetchone()[0], 2)
-                self.assertEqual(connection.execute("SELECT COUNT(*) FROM variables").fetchone()[0], 1)
-            connection.close()
+            self.assertTrue(project_path.exists())
 
     def test_document_source_api_and_history(self):
         document = ProjectDocument(self.make_program())

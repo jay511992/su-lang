@@ -6,11 +6,9 @@ from pathlib import Path
 SOURCE_SUFFIX = ".su"
 PROJECT_SUFFIX = ".suproj"
 MODULE_SUFFIX = ".sumod"
-INDEX_SUFFIX = ".suindex.sqlite"
 
 LEGACY_SOURCE_SUFFIX = ".e"
 LEGACY_PROJECT_SUFFIX = ".eproj"
-LEGACY_INDEX_SUFFIX = ".eindex.sqlite"
 
 SOURCE_SUFFIXES = {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}
 PROJECT_SUFFIXES = {PROJECT_SUFFIX, LEGACY_PROJECT_SUFFIX}
@@ -53,7 +51,3 @@ def source_path(path: str | Path, suffix: str | None = None) -> Path:
     return value.with_suffix(suffix or SOURCE_SUFFIX)
 
 
-def index_path(path: str | Path) -> Path:
-    project = project_path(path)
-    suffix = LEGACY_INDEX_SUFFIX if is_legacy_project_path(project) else INDEX_SUFFIX
-    return project.with_suffix(suffix)
