@@ -130,24 +130,24 @@ class BuildMixin:
         try:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
-            self.output_panel.conversion_report.clear()
+            self.output.clear()
             if errors:
-                self.output_panel.conversion_report.appendPlainText("转换前校验失败：")
+                self.output.appendPlainText("转换前校验失败：")
                 for issue in errors:
-                    self.output_panel.conversion_report.appendPlainText(f"[错误] {issue.code}: {issue.message}")
+                    self.output.appendPlainText(f"[错误] {issue.code}: {issue.message}")
                 self.statusBar().showMessage("C++ 转换未执行", 5000)
                 return
             project, generated = self.build_manager.generate(self.document.program, self._project_root(), self.build_configuration)
-            self.output_panel.conversion_report.appendPlainText(f"项目：{project.name}")
+            self.output.appendPlainText(f"项目：{project.name}")
             for diagnostic in project.diagnostics:
-                self.output_panel.conversion_report.appendPlainText(f"[警告] {diagnostic}")
+                self.output.appendPlainText(f"[警告] {diagnostic}")
             for target in generated:
-                self.output_panel.conversion_report.appendPlainText(f"[生成] {target}")
-            self.output_panel.conversion_report.appendPlainText("[完成] C++ 工程已生成，可使用 CMake 构建。")
+                self.output.appendPlainText(f"[生成] {target}")
+            self.output.appendPlainText("[完成] C++ 工程已生成，可使用 CMake 构建。")
             self.refresh_project_tree()
             self.statusBar().showMessage("C++ 工程生成完成", 5000)
         except (OSError, KeyError, ValueError) as error:
-            self.output_panel.conversion_report.appendPlainText(f"[错误] {error}")
+            self.output.appendPlainText(f"[错误] {error}")
             self._report_execution_error(f"生成 C++ 工程失败：{error}", tab="转换报告")
 
     def export_cpp_project(self) -> None:
@@ -164,9 +164,9 @@ class BuildMixin:
                 return
             result = CProjectExporter().export(self.document.program, ExportProjectOptions(Path(directory)))
             self.show_output_tab("转换报告")
-            self.output_panel.conversion_report.clear()
-            self.output_panel.conversion_report.appendPlainText("\n".join(result.report))
-            self.output_panel.conversion_report.appendPlainText(f"[完成] C++ 项目已导出：{result.output_dir}")
+            self.output.clear()
+            self.output.appendPlainText("\n".join(result.report))
+            self.output.appendPlainText(f"[完成] C++ 项目已导出：{result.output_dir}")
             self.statusBar().showMessage("C++ 项目导出完成", 5000)
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"导出 C++ 项目失败：{error}", tab="转换报告")
@@ -186,13 +186,13 @@ class BuildMixin:
             if not self._ensure_managed_tool_directory(configuration, require_debugger=False):
                 return
             root = self._project_root()
-            self.output_panel.build_log.clear()
+            self.output.clear()
             label = {"build": "编译", "rebuild": "重新编译", "clean": "清理编译产物"}[operation]
-            self.output_panel.build_log.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
+            self.output.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:
                 raise ValueError("请先保存项目，再执行实际构建")
             result = self.build_manager.build(self.document.program, root, configuration, dry_run=False, operation=operation)
-            self.output_panel.build_log.appendPlainText(str(result.output or ""))
+            self.output.appendPlainText(str(result.output or ""))
             self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"C++ 构建失败：{error}", tab="构建")
@@ -231,3 +231,4 @@ class BuildMixin:
         if self.current_file is not None:
             return self.current_file.parent.resolve()
         return Path.cwd().resolve()
+

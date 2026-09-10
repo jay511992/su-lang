@@ -159,7 +159,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
-        for page in (self.output_panel.errors, self.output_panel.build_log, self.output_panel.conversion_report):
+        for page in (self.output_panel.errors, self.output_panel.output):
             page.location_activated.connect(self._open_diagnostic_location)
         self.output_panel.breakpoints.breakpoint_activated.connect(self._navigate_to_breakpoint)
         self.bottom_tabs = self.output_panel.tabs
@@ -302,7 +302,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.evaluate_action = QAction("求值表达式…", self, triggered=self.evaluate_debug_expression)
         self.set_value_action = QAction("修改变量值…", self, triggered=self.set_debug_value)
         self.show_errors_action = QAction("错误列表", self, triggered=lambda: self.show_output_tab("错误列表"))
-        self.show_build_log_action = QAction("构建输出", self, triggered=lambda: self.show_output_tab("构建"))
         self.new_page_action = QAction("新建子程序", self, shortcut="Ctrl+Shift+N", triggered=self.new_subroutine)
         self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=lambda: self.new_code_file())
         self.add_reference_action = QAction("添加模块引用", self, shortcut="Ctrl+Alt+R", triggered=self.add_module_reference)
@@ -396,7 +395,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         for action in (self.project_panel_action, self.property_panel_action, self.bottom_panel_action):
             view_menu.addAction(action)
         view_menu.addAction(self.show_errors_action)
-        view_menu.addAction(self.show_build_log_action)
         view_menu.addAction(self.startup_action)
         self.toolbars_menu = view_menu.addMenu("工具栏")
         self.toolbars_menu.addAction(self.toolbar.toggleViewAction())
@@ -1505,3 +1503,4 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         theme_path = Path(__file__).with_name("theme.qss")
         stylesheet = theme_path.read_text(encoding="utf-8-sig")
         self.setStyleSheet(stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix()))
+
