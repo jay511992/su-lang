@@ -10,4 +10,8 @@ __pycache__/
 *.su
 *.vs
 .trae/
-debug/
+/debug/*
+!/debug/*.py
+.eide/
+/tools/*
+!/tools/README.md

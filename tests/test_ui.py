@@ -256,15 +256,24 @@ class LayoutTests(unittest.TestCase):
         self.install_fixture()
         before_files = len(self.window.document.program.code_files)
         before_tabs = self.window.code_tabs.count()
-        with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(Path.cwd() / "代码文件.e"), "")):
-            self.window.new_file_action.trigger()
-        self.application.processEvents()
-        self.assertEqual(len(self.window.document.program.code_files), before_files + 1)
-        self.assertEqual(self.window.code_tabs.count(), before_tabs + 1)
-        created = self.window.document.program.code_files[-1]
-        self.assertEqual(self.window.current_page().code_file_id, created.id)
         with tempfile.TemporaryDirectory() as directory:
             project_path = Path(directory) / "界面多文件.eproj"
+            self.window.current_file = project_path
+            # The command still uses QFileDialog; select a fresh target in an
+            # isolated project so an existing checkout file cannot open the
+            # overwrite-protection error dialog and hang headless tests.
+            source_path = Path(directory) / "新建代码文件.e"
+            with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(source_path), "")) as choose, \
+                 patch("ui.main_window.QMessageBox.critical") as critical:
+                self.window.new_file_action.trigger()
+            choose.assert_called_once()
+            critical.assert_not_called()
+            self.application.processEvents()
+            self.assertEqual(len(self.window.document.program.code_files), before_files + 1)
+            self.assertEqual(self.window.code_tabs.count(), before_tabs + 1)
+            created = self.window.document.program.code_files[-1]
+            self.assertEqual(self.window.current_page().code_file_id, created.id)
+            self.assertTrue(source_path.exists())
             self.window._save_to(project_path)
             self.assertTrue((Path(directory) / created.relative_path).exists())
             loaded = ProjectDocument.load(project_path)

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from compiler import BuildConfiguration, BuildManager
-from compiler.environment import environment_report, process_environment, resolve_executable
+from compiler.environment import environment_report, process_environment, resolve_executable, detect_toolchain
 from model.validator import ModelValidator
 from state.document import ProjectDocument
 
@@ -47,7 +47,7 @@ class BuildEnvironmentTests(unittest.TestCase):
                     BuildConfiguration(build_dir=build, output_dir=output).resolve_directories(directory)
             output, build = BuildConfiguration().resolve_directories(directory)
             self.assertTrue(output.is_relative_to(Path(directory).resolve()))
-            self.assertEqual(build.relative_to(Path(directory).resolve()).as_posix(), "build/x64/Debug")
+            self.assertEqual(build.relative_to(Path(directory).resolve()).as_posix(), ".eide/build/x64/Debug")
 
     def test_project_settings_persist_undo_and_survive_source_replacement(self):
         document = ProjectDocument.create_default()
@@ -80,11 +80,11 @@ class BuildEnvironmentTests(unittest.TestCase):
     def test_build_plan_applies_generator_platform_config_and_compiler(self):
         manager = BuildManager()
         with tempfile.TemporaryDirectory() as directory:
-            configuration = BuildConfiguration(name="Release", platform="ARM64", output_dir="output/cpp")
+            configuration = BuildConfiguration(auto_toolchain=False, name="Release", platform="ARM64", output_dir="output/cpp")
             plan = manager.plan(directory, configuration)
             self.assertEqual(plan.commands[0][-4:], ["-G", "Visual Studio 17 2022", "-A", "ARM64"])
             self.assertEqual(plan.commands[-1][-2:], ["--config", "Release"])
-            self.assertEqual(plan.build_dir, Path(directory).resolve() / "build/ARM64/Release")
+            self.assertEqual(plan.build_dir, Path(directory).resolve() / ".eide/build/ARM64/Release")
             configuration = replace(configuration, cmake_generator="Ninja", platform="native", compiler="clang++")
             plan = manager.plan(directory, configuration, "rebuild")
             self.assertIn("-DCMAKE_BUILD_TYPE=Release", plan.commands[0])
@@ -124,7 +124,7 @@ class BuildEnvironmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fake = Path(directory) / "tool.exe"
             fake.write_bytes(b"not executed")
-            configuration = BuildConfiguration(cmake_path=str(fake), environment={"EIDE_TEST_VALUE": "abc"})
+            configuration = BuildConfiguration(auto_toolchain=False, cmake_path=str(fake), environment={"EIDE_TEST_VALUE": "abc"})
             environment = process_environment(configuration.environment)
             self.assertEqual(environment["EIDE_TEST_VALUE"], "abc")
             self.assertEqual(resolve_executable(str(fake), directory, environment), str(fake.resolve()))
@@ -134,6 +134,15 @@ class BuildEnvironmentTests(unittest.TestCase):
                 self.assertIn(str(fake.resolve()), report)
                 run.assert_not_called()
         self.assertEqual(dict(os.environ), before)
+
+    def test_detect_toolchain_uses_path_candidates(self):
+        configuration = BuildConfiguration(cmake_path="missing-cmake", compiler="", debugger="")
+        with patch("compiler.environment.resolve_executable", side_effect=lambda command, root, env:
+                   {"cmake": "C:/bin/cmake.exe", "g++": "C:/bin/g++.exe", "gdb": "C:/bin/gdb.exe"}.get(command, "")):
+            detected = detect_toolchain(".", configuration)
+        self.assertEqual(detected["cmake_path"], "C:/bin/cmake.exe")
+        self.assertEqual(detected["compiler"], "C:/bin/g++.exe")
+        self.assertEqual(detected["debugger"], "C:/bin/gdb.exe")
 
 
 if __name__ == "__main__":

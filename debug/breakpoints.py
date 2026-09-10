@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict
+from typing import Iterable
+from uuid import uuid4
+
+
+@dataclass(slots=True)
+class Breakpoint:
+    file_id: str
+    line: int
+    statement_id: str = ""
+    enabled: bool = True
+    condition: str = ""
+    hit_count: int = 0
+    id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.id:
+            self.id = f"bp_{uuid4().hex}"
+        if not isinstance(self.file_id, str) or not self.file_id.strip():
+            raise ValueError("断点必须关联有效的源文件")
+        if self.line < 1:
+            raise ValueError("断点行号必须大于零")
+        if self.hit_count < 0:
+            raise ValueError("断点命中次数不能为负数")
+        if not isinstance(self.condition, str):
+            raise ValueError("断点条件必须是字符串")
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "Breakpoint":
+        return cls(file_id=str(data.get("file_id", "")), line=int(data.get("line", 0)),
+                   statement_id=str(data.get("statement_id", "")), enabled=bool(data.get("enabled", True)),
+                   condition=str(data.get("condition", "")), hit_count=int(data.get("hit_count", 0)),
+                   id=str(data.get("id", "")))
+
+
+class BreakpointManager:
+    """Project-independent breakpoint collection keyed by source file and line."""
+
+    def __init__(self, breakpoints: Iterable[Breakpoint] = ()):
+        self._items: dict[tuple[str, int], Breakpoint] = {(item.file_id, item.line): item for item in breakpoints}
+
+    def all(self) -> list[Breakpoint]:
+        return list(self._items.values())
+
+    def for_file(self, file_id: str) -> list[Breakpoint]:
+        return sorted((item for item in self._items.values() if item.file_id == file_id), key=lambda item: item.line)
+
+    def get(self, file_id: str, line: int) -> Breakpoint | None:
+        return self._items.get((file_id, line))
+
+    def toggle(self, file_id: str, line: int, statement_id: str = "") -> Breakpoint | None:
+        key = (file_id, line)
+        if key in self._items:
+            del self._items[key]
+            return None
+        breakpoint = Breakpoint(file_id, line, statement_id)
+        self._items[key] = breakpoint
+        return breakpoint
+
+    def set_enabled(self, file_id: str, line: int, enabled: bool) -> Breakpoint:
+        breakpoint = self._items.get((file_id, line))
+        if breakpoint is None:
+            raise KeyError("找不到断点")
+        breakpoint.enabled = bool(enabled)
+        return breakpoint
+
+    def remove(self, file_id: str, line: int) -> bool:
+        return self._items.pop((file_id, line), None) is not None
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def bind_statement(self, file_id: str, line: int, statement_id: str) -> Breakpoint | None:
+        breakpoint = self.get(file_id, line)
+        if breakpoint is not None:
+            breakpoint.statement_id = statement_id
+        return breakpoint
+
+    def to_list(self) -> list[dict[str, object]]:
+        return [item.to_dict() for item in self.all()]
+
+    @classmethod
+    def from_list(cls, data: object) -> "BreakpointManager":
+        if not isinstance(data, list):
+            return cls()
+        items = []
+        for item in data:
+            if isinstance(item, dict):
+                try:
+                    items.append(Breakpoint.from_dict(item))
+                except (TypeError, ValueError):
+                    continue
+        return cls(items)

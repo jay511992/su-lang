@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import queue
+import re
+import subprocess
+import threading
+from pathlib import Path
+import os
+
+
+class DebugState(str, Enum):
+    IDLE = "idle"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPED = "stopped"
+    EXITED = "exited"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class DebugEvent:
+    kind: str
+    payload: dict[str, str] = field(default_factory=dict)
+
+
+class DebugSession:
+    """Debugger protocol boundary used by UI; implementations must not own AST state."""
+
+    def start(self, executable: str | Path, arguments: list[str], working_directory: str | Path,
+              environment: dict[str, str], breakpoints: list[tuple[str, int]] = ()) -> None:
+        raise NotImplementedError
+
+    def continue_execution(self) -> None:
+        raise NotImplementedError
+
+    def pause(self) -> None:
+        raise NotImplementedError
+
+    def step_over(self) -> None:
+        raise NotImplementedError
+
+    def step_into(self) -> None:
+        raise NotImplementedError
+
+    def step_out(self) -> None:
+        raise NotImplementedError
+
+    def evaluate(self, expression: str) -> str:
+        raise NotImplementedError
+
+    def set_value(self, expression: str, value: str) -> None:
+        raise NotImplementedError
+
+    def list_variables(self) -> list[tuple[str, str]]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def poll_events(self) -> list[DebugEvent]:
+        return []
+
+
+class MiDebuggerSession(DebugSession):
+    """Minimal GDB/LLDB MI session with real break/step/evaluate/set-value commands."""
+
+    def __init__(self, debugger: str = "gdb"):
+        self.debugger = debugger
+        self.process: subprocess.Popen[str] | None = None
+        self.state = DebugState.IDLE
+        self._token = 0
+        self._events: queue.Queue[str] = queue.Queue()
+        self._reader: threading.Thread | None = None
+
+    def start(self, executable, arguments, working_directory, environment, breakpoints=()) -> None:
+        if self.process is not None:
+            raise ValueError("调试会话已经启动")
+        self.state = DebugState.STARTING
+        try:
+            self.process = subprocess.Popen([self.debugger, "--interpreter=mi2"], cwd=Path(working_directory), env=environment,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, encoding="utf-8", errors="replace", bufsize=1)
+        except OSError as error:
+            self.process = None
+            self.state = DebugState.FAILED
+            raise ValueError(f"无法启动调试器：{error}") from error
+        self._reader = threading.Thread(target=self._read_output, daemon=True)
+        self._reader.start()
+        executable_path = self._debugger_path(executable, working_directory)
+        self._command(f"-file-exec-and-symbols {self._quote(executable_path)}")
+        for source_file, line in breakpoints:
+            # MI expects the entire filename:line location as one quoted
+            # argument. Source paths are DWARF identities rather than cwd paths.
+            self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+        self._command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
+        self._command("-exec-run")
+        self.state = DebugState.RUNNING
+
+    def _read_output(self) -> None:
+        assert self.process and self.process.stdout
+        for line in self.process.stdout:
+            self._events.put(line.rstrip("\r\n"))
+
+    def _command(self, command: str, wait: bool = True) -> list[str]:
+        if self.process is None or self.process.stdin is None:
+            raise ValueError("调试会话未启动")
+        self._token += 1
+        token = self._token
+        try:
+            self.process.stdin.write(f"{token}{command}\n")
+            self.process.stdin.flush()
+        except (OSError, BrokenPipeError) as error:
+            self.state = DebugState.FAILED
+            raise ValueError("调试器进程已断开") from error
+        if not wait:
+            return []
+        response: list[str] = []
+        while True:
+            try:
+                line = self._events.get(timeout=10)
+            except queue.Empty as error:
+                raise TimeoutError("调试器响应超时") from error
+            response.append(line)
+            if line.startswith(f"{token}^"):
+                if "^error" in line:
+                    raise ValueError(self._mi_field(line, "msg") or line)
+                return response
+
+    def _async(self, command: str) -> None:
+        self._command(command, wait=False)
+
+    def continue_execution(self) -> None:
+        self._async("-exec-continue")
+        self.state = DebugState.RUNNING
+
+    def poll_events(self) -> list[DebugEvent]:
+        events: list[DebugEvent] = []
+        while True:
+            try:
+                line = self._events.get_nowait()
+            except queue.Empty:
+                break
+            if "*stopped" in line or "=thread-group-exited" in line:
+                if "*stopped" in line:
+                    self.state = DebugState.STOPPED
+                    payload = {}
+                    for key in ("reason", "thread-id", "frame", "fullname", "line", "func"):
+                        value = self._mi_field(line, key)
+                        if value:
+                            payload[key] = value
+                    events.append(DebugEvent("stopped", payload))
+                else:
+                    self.state = DebugState.EXITED
+                    events.append(DebugEvent("exited"))
+            elif "*running" in line:
+                self.state = DebugState.RUNNING
+                events.append(DebugEvent("running"))
+            elif line.startswith("~\""):
+                events.append(DebugEvent("console", {"text": self._mi_field(line, "text")}))
+        return events
+
+    def pause(self) -> None:
+        self._async("-exec-interrupt")
+        self.state = DebugState.STOPPED
+
+    def step_over(self) -> None:
+        self._async("-exec-next")
+        self.state = DebugState.RUNNING
+
+    def step_into(self) -> None:
+        self._async("-exec-step")
+        self.state = DebugState.RUNNING
+
+    def step_out(self) -> None:
+        self._async("-exec-finish")
+        self.state = DebugState.RUNNING
+
+    def evaluate(self, expression: str) -> str:
+        response = self._command(f"-data-evaluate-expression {self._quote(expression)}")
+        return self._mi_field(next((line for line in response if "^done" in line), ""), "value")
+
+    def set_value(self, expression: str, value: str) -> None:
+        self._command(f"-gdb-set var {expression}={value}")
+
+    def list_variables(self) -> list[tuple[str, str]]:
+        response = self._command("-stack-list-variables --all-values")
+        values: list[tuple[str, str]] = []
+        for line in response:
+            for match in re.finditer(r'name="((?:\\.|[^"\\])*)",value="((?:\\.|[^"\\])*)"', line):
+                name = self._decode_mi_string(match.group(1))
+                value = self._decode_mi_string(match.group(2))
+                values.append((name, value))
+        return values
+
+    def close(self) -> None:
+        if self.process is None:
+            return
+        try:
+            if self.process.stdin:
+                self._command("-gdb-exit")
+        except (OSError, TimeoutError, ValueError):
+            self.process.terminate()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=2)
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self.process = None
+        self.state = DebugState.EXITED
+
+    @staticmethod
+    def _quote(value: str) -> str:
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    @staticmethod
+    def _debugger_path(value: str | Path, working_directory: str | Path) -> str:
+        """Prefer an ASCII relative path for MinGW GDB's MI parser.
+
+        GDB for MinGW 17.x can reject UTF-8 absolute Windows paths in MI
+        commands even though the same path works from the CLI. A relative path
+        from the debugger cwd avoids that conversion while retaining Unicode
+        support for source locations when no ASCII spelling exists.
+        """
+        path = Path(value)
+        cwd = Path(working_directory).resolve()
+        try:
+            relative = os.path.relpath(path.resolve(), cwd)
+            if relative.isascii():
+                return relative.replace("\\", "/")
+        except (OSError, ValueError):
+            pass
+        return str(value)
+
+    @staticmethod
+    def _mi_field(line: str, name: str) -> str:
+        match = re.search(rf'{name}="((?:\\.|[^"\\])*)"', line)
+        if not match:
+            return ""
+        return MiDebuggerSession._decode_mi_string(match.group(1))
+
+    @staticmethod
+    def _decode_mi_string(value: str) -> str:
+        """Decode MI C strings without corrupting literal or octal UTF-8 text."""
+        output = bytearray()
+        index = 0
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "a": "\a",
+                   '"': '"', "\\": "\\"}
+        while index < len(value):
+            character = value[index]
+            if character != "\\" or index + 1 == len(value):
+                output.extend(character.encode("utf-8"))
+                index += 1
+                continue
+            index += 1
+            character = value[index]
+            if character in "01234567":
+                end = index + 1
+                while end < min(index + 3, len(value)) and value[end] in "01234567":
+                    end += 1
+                output.append(int(value[index:end], 8) & 0xFF)
+                index = end
+            else:
+                output.extend(escapes.get(character, character).encode("utf-8"))
+                index += 1
+        return output.decode("utf-8", errors="replace")

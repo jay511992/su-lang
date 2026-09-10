@@ -20,6 +20,8 @@ class _ActionCard(QFrame):
         super().__init__(parent)
         self.setObjectName("StartupActionCard")
         self.setProperty("primary", primary)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(72)
         button = QPushButton(title)
@@ -31,11 +33,28 @@ class _ActionCard(QFrame):
         hint = QLabel(description)
         hint.setObjectName("StartupActionHint")
         hint.setWordWrap(True)
+        # The card itself is the action target.  Let clicks on the descriptive
+        # text reach QFrame.mousePressEvent instead of being consumed by QLabel.
+        hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(3)
         layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(hint)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class StartupPage(QWidget):
@@ -88,7 +107,9 @@ class StartupPage(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(10)
         new_card = _ActionCard("新建项目", "窗口、控制台、动态库、静态库或模块", True, self)
+        new_card.setObjectName("StartupNewProjectCard")
         open_card = _ActionCard("打开项目", "打开 .suproj、.su 或兼容的旧版项目", False, self)
+        open_card.setObjectName("StartupOpenProjectCard")
         new_card.clicked.connect(self.new_project_requested)
         open_card.clicked.connect(self._open_from_dialog)
         actions.addWidget(new_card)

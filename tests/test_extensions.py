@@ -99,7 +99,7 @@ int f(const int& value, double & other, int values[]) {
 
     def test_connector_validates_and_dry_runs_without_compiler(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = BuildConfiguration(cmake_path="missing-cmake", dry_run=True)
+            config = BuildConfiguration(auto_toolchain=False, cmake_path="missing-cmake", dry_run=True)
             request = ConnectorRequest(Path(directory), config)
             diagnostics = CompilerConnector().validate(request)
             self.assertTrue(any(item.code == "cmake_not_found" for item in diagnostics))

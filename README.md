@@ -273,7 +273,7 @@ source = commands.read_body()
 - 左上角提供“定位当前代码文件”和“全部折叠”。定位会清除筛选并展开目标路径；全部折叠只保留项目根节点。普通代码页切换不强制展开符号详情。
 - 右键菜单按节点类型提供打开代码页、打开源码、添加代码文件/子程序/声明、配置或启停模块引用、生成/构建等操作；不提供独立的 C++ 嵌入菜单或删除入口，C++ 代码直接在源码编辑器中维护。右键只改变树选择和属性预览，不会意外打开代码页。文件“从项目移除”不会删除磁盘上的 `.e` 源码，所有删除和结构修改都可通过撤销恢复。
 - 分类节点只更新属性预览，不打开额外 TAB；文件与符号仍通过稳定 `(kind, node_id)` 导航。展开、筛选等视图状态仅保留在当前面板会话中，不写入源码、项目清单或索引。
-- “生成文件”是生成目标位置的提示，不表示文件已经生成；构建配置来自 `BuildConfiguration`，当前界面仍执行 dry-run。
+- “生成文件”是生成目标位置的提示，不表示文件已经生成；构建配置来自 `BuildConfiguration`，新项目默认实际构建，预演模式可单独开启。
 
 ### 模块引用与 C++ 嵌入
 
@@ -294,4 +294,4 @@ int NativeAdd(int left, int right) { return left + right; }
 
 ### C++ 转换与构建
 
-`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp` 与 `CMakeLists.txt`；`compiler/build_manager.py` 负责生成、CMake 配置和构建命令编排；`ui/process_runner.py` 使用 `QProcess` 异步执行构建和运行命令。UI 默认使用 dry-run，确认关闭预演后才执行 CMake；生成文件写入项目内的 `generated/cpp`，实际构建目录按平台和配置隔离。
+`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp` 与 `CMakeLists.txt`；`compiler/build_manager.py` 负责生成、CMake 配置和构建命令编排；`ui/process_runner.py` 使用 `QProcess` 异步执行构建和运行命令。新项目默认执行实际构建，预演可单独开启。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB；生成文件写入项目 `.eide/generated/cpp`，构建目录为 `.eide/build/<平台>/<配置>`，运行文件位于 `.eide/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。

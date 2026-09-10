@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QLabel
 
 from storage.recent_projects import RecentProjects
 from model.project_templates import PROJECT_TEMPLATES
@@ -33,6 +33,26 @@ class StartupPageTests(unittest.TestCase):
             self.assertFalse(page.pin_button.isEnabled())
             self.assertFalse(page.remove_button.isEnabled())
             self.assertTrue(page.new_project_requested)
+            page.close()
+
+    def test_action_cards_activate_when_clicking_card_surface(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page = StartupPage(RecentProjects(Path(directory) / "recent.json"))
+            page.show()
+            self.application.processEvents()
+            created = QSignalSpy(page.new_project_requested)
+            opened = QSignalSpy(page.open_project_requested)
+            from PySide6.QtWidgets import QFrame
+            new_card = page.findChild(QFrame, "StartupNewProjectCard")
+            open_card = page.findChild(QFrame, "StartupOpenProjectCard")
+            self.assertIsNotNone(new_card)
+            self.assertIsNotNone(open_card)
+            QTest.mouseClick(new_card, Qt.MouseButton.LeftButton)
+            self.assertEqual(created.count(), 1)
+            hint = new_card.findChild(QLabel, "StartupActionHint")
+            self.assertIsNotNone(hint)
+            QTest.mouseClick(hint, Qt.MouseButton.LeftButton)
+            self.assertEqual(created.count(), 2)
             page.close()
 
     def test_new_project_dialog_displays_all_project_types(self):

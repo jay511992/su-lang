@@ -38,6 +38,14 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                     QFontDatabase.addApplicationFont(str(font_path))
 
     def setUp(self):
+        # Toolbar behavior is independent of which portable tools happen to be
+        # installed on this machine. Exercise bundle resolution separately.
+        resolver = patch("ui.main_window.resolve_toolchain_configuration", side_effect=lambda config, _root: config)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+        build_resolver = patch("compiler.build_manager.resolve_toolchain_configuration", side_effect=lambda config, _root: config)
+        build_resolver.start()
+        self.addCleanup(build_resolver.stop)
         self.window = MainWindow()
         self.window.show()
         self.application.processEvents()
@@ -134,6 +142,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
 
     def test_toolbar_dropdowns_keep_shared_actions_and_preview_state(self):
         window = self.window
+        window._apply_build_configuration(replace(window.document.get_build_configuration(), dry_run=True))
         menus = (
             (window.new_button, window.new_action, [window.new_action, window.new_file_action,
              window.new_page_action, window.add_reference_action]),
@@ -259,6 +268,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
 
     def test_combobox_opens_below_control_without_moving_text(self):
         window = self.window
+        window._apply_build_configuration(replace(window.document.get_build_configuration(), auto_toolchain=False))
         before = window.document.snapshot().to_dict()
         for combo in (window.configuration_combo, window.platform_combo):
             original_index = combo.currentIndex()
@@ -319,6 +329,21 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             self.assertEqual(window.platform_combo.currentText(), "x64")
             self.assertFalse(window.document.dirty)
 
+    def test_refresh_resolves_effective_tools_without_changing_document(self):
+        window = self.window
+        configuration = window.document.get_build_configuration()
+        before = window.document.snapshot().to_dict()
+        history = list(window.document.history.past)
+        effective = replace(configuration, cmake_path="C:/tools/cmake.exe", cmake_generator="Ninja",
+                            platform="native", compiler="C:/tools/g++.exe", debugger="C:/tools/gdb.exe")
+        with patch("ui.main_window.resolve_toolchain_configuration", return_value=effective):
+            window.refresh_project_tree()
+        self.assertEqual(window.build_configuration, effective)
+        self.assertEqual(window.document.get_build_configuration(), configuration)
+        self.assertEqual(window.document.snapshot().to_dict(), before)
+        self.assertEqual(window.document.history.past, history)
+        self.assertFalse(window.document.dirty)
+
     def test_invalid_platform_selection_rolls_back_with_feedback(self):
         before = self.window.document.snapshot().to_dict()
         with patch("ui.main_window.QMessageBox.warning") as warning:
@@ -331,18 +356,61 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         with patch.object(self.window, "configure_build_environment") as configure:
             self.window.run_action.trigger()
             configure.assert_called_once_with(tab="run")
+        # F5 now opens the launch profile first; the actual adapter check is
+        # performed when the profile is accepted and the debug session starts.
+        # Exercise that path directly to ensure missing adapters never fake a
+        # running process or debug state.
+        with patch("ui.main_window.resolve_executable", return_value=""):
+            self.window._start_debug_session()
         self.assertFalse(self.window.process_runner.active)
         self.assertFalse(self.window.stop_action.isEnabled())
         for action in (self.window.step_over_action, self.window.step_into_action,
                        self.window.breakpoint_action, self.window.break_debug_action):
             self.assertFalse(action.isEnabled())
             self.assertIn("适配器", action.toolTip())
-        self.assertIn("未模拟", self.window.output.toPlainText())
+        self.assertIn("未检测到 GDB/LLDB", self.window.output.toPlainText())
         self.window.bottom_dock.hide()
         self.window.show_watch_action.trigger()
         self.assertTrue(self.window.bottom_dock.isVisible())
         self.assertIs(self.window.bottom_tabs.currentWidget(), self.window.output_panel.watch)
         self.assertEqual(self.window.output_panel.watch.rowCount(), 0)
+
+    def test_f5_opens_debug_profile_dialog_before_starting(self):
+        with patch.object(self.window, "configure_build_environment") as configure, \
+             patch.object(self.window, "_start_debug_session") as start:
+            self.window.run_action.trigger()
+        configure.assert_called_once_with(tab="run")
+        start.assert_not_called()
+
+    def test_toolchain_detection_failure_preserves_project(self):
+        before = self.window.document.snapshot().to_dict()
+        with patch("ui.main_window.resolve_toolchain_configuration", side_effect=ValueError("invalid environment")):
+            self.window.refresh_project_tree()
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+
+    def test_debug_profile_cancel_clears_pending_launch(self):
+        with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Rejected), \
+             patch.object(self.window, "_start_debug_session") as start:
+            self.window.run_action.trigger()
+        start.assert_not_called()
+        self.assertFalse(self.window._launch_debug_after_config)
+
+    def test_debug_profile_accept_starts_session(self):
+        configuration = self.window.document.get_build_configuration()
+        with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Accepted), \
+             patch("ui.main_window.BuildConfigurationDialog.values", return_value=configuration), \
+             patch.object(self.window, "_start_debug_session") as start:
+            self.window.run_action.trigger()
+        start.assert_called_once_with()
+        self.assertFalse(self.window._launch_debug_after_config)
+
+    def test_debug_profile_apply_failure_does_not_launch(self):
+        with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Accepted), \
+             patch.object(self.window, "_apply_build_configuration", return_value=False), \
+             patch.object(self.window, "_start_debug_session") as start:
+            self.window.run_action.trigger()
+        start.assert_not_called()
+        self.assertFalse(self.window._launch_debug_after_config)
 
     def test_environment_dialog_rejects_bad_input_and_preserves_values(self):
         configuration = BuildConfiguration(arguments=["arg with spaces", ""], environment={"NAME": " value=tail "})
@@ -377,7 +445,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         window = self.window
         with tempfile.TemporaryDirectory() as directory:
             window.current_file = Path(directory) / "build.eproj"
-            configuration = BuildConfiguration(name="Release", platform="ARM64", output_dir="out/native")
+            configuration = BuildConfiguration(name="Release", platform="ARM64", output_dir="out/native", dry_run=True)
             window._apply_build_configuration(configuration)
             with patch("compiler.build_manager.subprocess.run") as run:
                 window.build_action.trigger()

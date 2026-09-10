@@ -12,21 +12,55 @@ class BuildConfiguration:
     CONFIGURATIONS: ClassVar[tuple[str, ...]] = ("Debug", "Release", "RelWithDebInfo", "MinSizeRel")
     PLATFORMS: ClassVar[tuple[str, ...]] = ("x64", "Win32", "ARM64", "native")
     CMAKE_GENERATORS: ClassVar[tuple[str, ...]] = ("Visual Studio 17 2022", "Ninja", "Ninja Multi-Config")
+    # All files produced by the IDE live below one project-local directory.
+    # Keeping these paths together makes a project portable and means users do
+    # not have to choose build/generated locations before the first build.
+    IDE_DIRECTORY: ClassVar[str] = ".eide"
+    DEFAULT_BUILD_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/build"
+    DEFAULT_OUTPUT_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/generated/cpp"
+    DEFAULT_DEBUG_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/debug"
 
     name: str = "Debug"
     generator: str = "cmake"
     compiler: str = ""
     platform: str = "x64"
-    build_dir: str = "build"
-    output_dir: str = "generated/cpp"
+    build_dir: str = DEFAULT_BUILD_DIR
+    output_dir: str = DEFAULT_OUTPUT_DIR
+    # Default working directory for launched programs, kept separate from
+    # generated source files and CMake's build cache.
+    debug_dir: str = DEFAULT_DEBUG_DIR
     environment: dict[str, str] = field(default_factory=dict)
     cmake_path: str = "cmake"
     cmake_generator: str = "Visual Studio 17 2022"
-    dry_run: bool = True
+    auto_toolchain: bool = True
+    dry_run: bool = False
     debugger: str = ""
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
     working_directory: str = ""
+
+    @classmethod
+    def ide_root(cls, project_root: str | Path) -> Path:
+        """Return the project-local directory reserved for IDE artifacts."""
+        return Path(project_root).resolve() / cls.IDE_DIRECTORY
+
+    @classmethod
+    def default_debug_dir(cls, project_root: str | Path) -> Path:
+        return cls.ide_root(project_root) / "debug"
+
+    def resolve_debug_directory(self, project_root: str | Path) -> Path:
+        root = Path(project_root).resolve()
+        # Include resolved overlap checks: a junction or symlink inside the
+        # project can otherwise make the run directory point at generated files.
+        self.resolve_directories(root)
+        return (root / self.debug_dir).resolve()
+
+    def resolve_working_directory(self, project_root: str | Path) -> Path:
+        """Use the IDE run directory unless the project chose a working directory."""
+        self.validate()
+        if not self.working_directory:
+            return self.resolve_debug_directory(project_root)
+        return (Path(project_root).resolve() / self.working_directory).resolve()
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -39,6 +73,10 @@ class BuildConfiguration:
             raise ValueError("构建环境必须是配置对象")
         defaults = cls()
         values = {item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)}
+        if "auto_toolchain" not in data and any(name in data for name in ("cmake_generator", "compiler", "cmake_path")):
+            # Legacy profiles did not record whether tools were selected
+            # automatically. Preserve their saved selections until opted in.
+            values["auto_toolchain"] = False
         configuration = cls(**values)
         configuration.validate()
         return cls(**configuration.to_dict())
@@ -46,7 +84,7 @@ class BuildConfiguration:
     def validate(self) -> None:
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name not in {"environment", "arguments", "dry_run"}:
+            if item.name not in {"environment", "arguments", "auto_toolchain", "dry_run"}:
                 if not isinstance(value, str) or any(character in value for character in "\0\r\n"):
                     raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
         if self.name not in self.CONFIGURATIONS:
@@ -59,6 +97,8 @@ class BuildConfiguration:
             raise ValueError("CMake 路径不能为空")
         if not isinstance(self.dry_run, bool):
             raise ValueError("构建预演选项必须为布尔值")
+        if not isinstance(self.auto_toolchain, bool):
+            raise ValueError("自动工具链选项必须为布尔值")
         if self.cmake_generator.startswith("Visual Studio"):
             if self.platform == "native":
                 raise ValueError("Visual Studio 生成器需要明确的 x64、Win32 或 ARM64 平台")
@@ -81,29 +121,44 @@ class BuildConfiguration:
             if name.casefold() in names:
                 raise ValueError(f"环境变量名称重复：{name}")
             names.add(name.casefold())
-        for label, value in (("构建目录", self.build_dir), ("生成目录", self.output_dir)):
+        for label, value in (("构建目录", self.build_dir), ("生成目录", self.output_dir), ("调试目录", self.debug_dir)):
             path = PureWindowsPath(value)
             if not value.strip() or path.anchor or ".." in path.parts or not path.parts:
                 raise ValueError(f"{label}必须是项目内的非空相对目录")
+            if len(path.parts) == 1 and path.parts[0].casefold() == self.IDE_DIRECTORY:
+                raise ValueError(f"{label}必须使用 {self.IDE_DIRECTORY} 下的独立子目录")
             reserved = {"con", "prn", "aux", "nul", *(f"com{number}" for number in range(1, 10)),
                         *(f"lpt{number}" for number in range(1, 10))}
-            if any(part.startswith(".") or part.endswith((".", " "))
+            # Only the first component may name the reserved IDE root.  Hidden
+            # source-control/virtual-environment directories remain protected.
+            if any((part.startswith(".") and not (index == 0 and part.casefold() == self.IDE_DIRECTORY))
+                   or part.endswith((".", " "))
                    or part.split(".")[0].casefold() in reserved
-                   or any(character in part for character in ':*?"<>|') for part in path.parts):
+                   or any(character in part for character in ':*?"<>|') for index, part in enumerate(path.parts)):
                 raise ValueError(f"{label}不能指向隐藏目录或特殊路径")
         build = PureWindowsPath(self.build_dir)
         output = PureWindowsPath(self.output_dir)
+        debug = PureWindowsPath(self.debug_dir)
         if build == output or build in output.parents or output in build.parents:
             raise ValueError("构建目录和生成目录不能相同或互相包含")
+        if debug == output or debug in output.parents or output in debug.parents:
+            raise ValueError("调试目录和生成目录不能相同或互相包含")
+        if debug == build or debug in build.parents or build in debug.parents:
+            raise ValueError("调试目录和构建目录不能相同或互相包含")
 
     def resolve_directories(self, project_root: str | Path) -> tuple[Path, Path]:
         self.validate()
         root = Path(project_root).resolve()
         output = (root / self.output_dir).resolve()
         build = (root / self.build_dir / self.platform / self.name).resolve()
-        for target in (output, build):
+        debug = (root / self.debug_dir).resolve()
+        for target in (output, build, debug):
             if target == root or not target.is_relative_to(root):
-                raise ValueError("构建或生成目录解析后超出项目目录")
+                raise ValueError("构建、生成或调试目录解析后超出项目目录")
         if output == build or output in build.parents or build in output.parents:
             raise ValueError("构建与生成目录解析后发生重叠")
+        if debug == output or debug in output.parents or output in debug.parents:
+            raise ValueError("调试与生成目录解析后发生重叠")
+        if debug == build or debug in build.parents or build in debug.parents:
+            raise ValueError("调试与构建目录解析后发生重叠")
         return output, build

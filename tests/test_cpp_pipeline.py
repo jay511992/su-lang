@@ -201,7 +201,7 @@ int legacy_value = 1;
             result = BuildManager().build(
                 document.program,
                 directory,
-                BuildConfiguration(output_dir="generated/cpp", build_dir="build"),
+                BuildConfiguration(auto_toolchain=False, output_dir="generated/cpp", build_dir="build"),
                 dry_run=True,
             )
             root = Path(directory).resolve()

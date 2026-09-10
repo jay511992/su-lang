@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import hashlib
 from pathlib import Path
 import re
 from typing import Iterable
@@ -15,6 +16,7 @@ class GeneratedCppFile:
     relative_path: str
     content: str
     source_id: str = ""
+    source_path: str = ""
 
 
 @dataclass(slots=True)
@@ -146,12 +148,13 @@ class CppGenerator:
             if not assemblies:
                 diagnostics.append(f"代码文件没有对应程序集：{code_file.name}")
                 continue
-            relative = Path(code_file.relative_path).with_suffix(".cpp").as_posix()
+            relative = self._safe_generated_path(code_file)
             self._current_source_file_id = code_file.id
             files.append(GeneratedCppFile(
                 relative,
                 self._render_code_file(program, code_file, assemblies, root, output_root),
                 code_file.id,
+                code_file.relative_path,
             ))
         has_embedded_main = self._has_embedded_main(program, root)
         startup = self._find_startup(program)
@@ -164,6 +167,38 @@ class CppGenerator:
             target_file.content = target_file.content.rstrip() + "\n\n" + self._render_main(assembly, subroutine)
         cmake = self._render_cmake(program, files, root, output_root)
         return CppProject(program.name, files, cmake, diagnostics)
+
+    @staticmethod
+    def _safe_generated_path(code_file: CodeFile) -> str:
+        """Return a debugger-safe generated path while preserving ASCII paths.
+
+        MinGW GDB bundled with the IDE can abort while reading breakpoints for
+        DWARF entries whose source filename contains non-ASCII characters. The
+        generated source remains mapped to its AST ``source_id``; only the
+        physical output filename is normalized. Existing ASCII project paths
+        remain byte-for-byte compatible.
+        """
+        original = Path(code_file.relative_path)
+        parts = list(original.parts)
+        safe_parts: list[str] = []
+        for part in parts[:-1]:
+            if re.fullmatch(r"[A-Za-z0-9_-]+", part):
+                safe_parts.append(part)
+            else:
+                digest = hashlib.sha1(part.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+                safe_parts.append(f"dir_{digest}")
+        filename = parts[-1] if parts else "source"
+        stem = Path(filename).stem
+        suffix = ".cpp"
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", stem):
+            safe_name = f"{stem}{suffix}"
+        else:
+            identifier = re.sub(r"[^A-Za-z0-9_]", "_", code_file.id)
+            if not identifier or identifier != code_file.id:
+                identifier += "_" + hashlib.sha1(code_file.id.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+            safe_name = f"file_{identifier}{suffix}"
+        safe_parts.append(safe_name)
+        return Path(*safe_parts).as_posix()
 
     def _render_code_file(
         self,

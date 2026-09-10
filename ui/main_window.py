@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from compiler import BuildConfiguration, BuildManager, CProjectExporter, ExportProjectOptions
-from compiler.environment import environment_report, process_environment, resolve_executable
+from compiler.environment import environment_report, process_environment, resolve_executable, tool_environment, resolve_toolchain_configuration
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState, MiDebuggerSession
 from debug.source_map import SourceMap
@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self.process_runner = ProcessRunner(self)
         self._process_kind = ""
         self._restart_requested = False
+        self._launch_debug_after_config = False
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()
         self.debug_session: MiDebuggerSession | None = None
@@ -171,7 +172,7 @@ class MainWindow(QMainWindow):
         return dock
 
     def _create_status_widgets(self) -> None:
-        self.debug_status = QLabel("调试器未接入")
+        self.debug_status = QLabel("调试就绪")
         self.debug_status.setObjectName("RuntimeLabel")
         self.debug_status.setToolTip("不调试运行可用；断点和单步需要原生调试适配器")
         self.document_status = QLabel("未保存到文件")
@@ -198,9 +199,7 @@ class MainWindow(QMainWindow):
         self.debug_toolbar.show()
 
     def refresh_project_tree(self):
-        self.build_configuration = BuildConfiguration.from_dict(
-            self.document.program.metadata.get("build_configuration")
-        )
+        self.build_configuration = self._effective_build_configuration()
         self.project_panel.refresh(self.document.program, self.build_configuration)
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
         for index in range(self.code_tabs.count()):
@@ -209,6 +208,13 @@ class MainWindow(QMainWindow):
                 page.refresh_navigation()
         self._refresh_properties()
         self._sync_build_controls()
+
+    def _effective_build_configuration(self) -> BuildConfiguration:
+        configuration = self.document.get_build_configuration()
+        try:
+            return resolve_toolchain_configuration(configuration, self._project_root())
+        except (OSError, ValueError):
+            return configuration
 
     def _refresh_properties(self) -> None:
         selection = self.property_panel.selection
@@ -317,7 +323,7 @@ class MainWindow(QMainWindow):
         ):
             action.setIcon(icons.icon(icon))
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
-        self.run_action.setToolTip("F5 · 设置原生 C++ 调试；调试适配器尚未接入，不会模拟执行")
+        self.run_action.setToolTip("F5 · 确认调试配置后，使用 IDE 调试器启动当前构建目标")
         for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
                        self.step_out_action):
             action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
@@ -485,12 +491,20 @@ class MainWindow(QMainWindow):
         self.editor_stack.setCurrentWidget(self.startup_page)
         self.startup_page.refresh()
 
+    def _debug_session_active(self) -> bool:
+        return (self.debug_session is not None and
+                self.debug_session.state not in {DebugState.IDLE, DebugState.EXITED, DebugState.FAILED})
+
+    def _execution_active(self) -> bool:
+        """Build/run and native debugging share the same project and tools."""
+        return self.process_runner.active or self._debug_session_active()
+
     def open_project_path(self, file_name: str) -> bool:
         path = Path(file_name)
         if not path.exists():
             QMessageBox.warning(self, "项目不存在", f"找不到项目文件：{path}")
             return False
-        if self.process_runner.active or not self._confirm_discard_or_save():
+        if self._execution_active() or not self._confirm_discard_or_save():
             return False
         try:
             if is_source_path(path):
@@ -499,6 +513,7 @@ class MainWindow(QMainWindow):
                 document.path = project_path(path)
             else:
                 document = ProjectDocument.load(path)
+            self._launch_debug_after_config = False
             self.document = document
             self.current_file = document.path
             self._close_all_tabs_without_prompt()
@@ -556,20 +571,20 @@ class MainWindow(QMainWindow):
     def _configuration_changed(self, value: str) -> None:
         if self._updating_build_controls or not value:
             return
-        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration = self.document.get_build_configuration()
         configuration.name = value
         self._apply_build_configuration(configuration)
 
     def _platform_changed(self, value: str) -> None:
         if self._updating_build_controls or not value:
             return
-        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration = self.document.get_build_configuration()
         configuration.platform = value
         self._apply_build_configuration(configuration)
 
-    def _apply_build_configuration(self, configuration: BuildConfiguration) -> None:
+    def _apply_build_configuration(self, configuration: BuildConfiguration) -> bool:
         try:
-            if self.process_runner.active:
+            if self._execution_active():
                 raise ValueError("请先停止当前构建或程序，再修改环境")
             configuration.resolve_directories(self._project_root())
             changed = self.document.set_build_configuration(configuration)
@@ -577,36 +592,50 @@ class MainWindow(QMainWindow):
             self._update_window_title()
             if changed:
                 self.output_message(f"[配置] 当前环境：{configuration.name} · {configuration.platform}")
+            return True
         except ValueError as error:
             self._sync_build_controls()
             QMessageBox.warning(self, "环境配置无效", str(error))
+            return False
 
     def _preview_changed(self, checked: bool) -> None:
-        configuration = BuildConfiguration.from_dict(self.build_configuration.to_dict())
+        configuration = self.document.get_build_configuration()
         configuration.dry_run = checked
         self._apply_build_configuration(configuration)
 
     def configure_build_environment(self, _checked: bool = False, *, tab: str = "build") -> None:
-        if self.process_runner.active:
+        if self._execution_active():
+            self._launch_debug_after_config = False
             return
-        dialog = BuildConfigurationDialog(self.build_configuration, self, self._project_root(), tab)
+        dialog = BuildConfigurationDialog(self.document.get_build_configuration(), self, self._project_root(), tab)
         try:
+            dialog.auto_detect_tools()
             if dialog.exec() == dialog.DialogCode.Accepted:
-                self._apply_build_configuration(dialog.values())
+                applied = self._apply_build_configuration(dialog.values())
+                if self._launch_debug_after_config:
+                    self._launch_debug_after_config = False
+                    if applied:
+                        self._start_debug_session()
+            else:
+                self._launch_debug_after_config = False
+        except (OSError, ValueError, TypeError) as error:
+            self._launch_debug_after_config = False
+            QMessageBox.warning(self, "环境配置无效", str(error))
         finally:
+            self._launch_debug_after_config = False
             dialog.deleteLater()
 
     def _update_debug_actions(self) -> None:
         if not hasattr(self, "run_action"):
             return
-        active = self.process_runner.active
+        debug_active = self._debug_session_active()
+        active = self._execution_active()
         self.stop_action.setEnabled(active)
-        self.restart_debug_action.setEnabled((not active or self._process_kind == "run") and bool(self.build_configuration.executable))
+        self.restart_debug_action.setEnabled((not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
                        self.preview_action, self.new_action, self.open_action):
             action.setEnabled(not active)
-        debug_active = self.debug_session is not None and self.debug_session.state not in {DebugState.IDLE, DebugState.EXITED, DebugState.FAILED}
         stopped = debug_active and self.debug_session.state == DebugState.STOPPED
         self.break_debug_action.setEnabled(debug_active and not stopped)
         for action in (self.step_over_action, self.step_into_action, self.step_out_action):
@@ -614,18 +643,25 @@ class MainWindow(QMainWindow):
             if not debug_active:
                 action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
         current_page = self.current_page()
-        self.breakpoint_action.setEnabled(not active and current_page is not None and current_page.mode == "source")
+        # Breakpoints can be inspected/edited while a debugger is paused,
+        # matching Visual Studio's behavior; while the target is running the
+        # source model remains locked.
+        breakpoint_editable = (not self.process_runner.active and
+                               current_page is not None and current_page.mode == "source" and
+                               (not debug_active or stopped))
+        self.breakpoint_action.setEnabled(breakpoint_editable)
         if not self.breakpoint_action.isEnabled():
             self.breakpoint_action.setToolTip("F9：需要配置调试适配器（GDB/LLDB），并切换到源码视图")
         else:
             self.breakpoint_action.setToolTip("F9 · 在当前源码行设置或删除断点")
-        self.remove_breakpoints_action.setEnabled(not active)
+        self.remove_breakpoints_action.setEnabled(not self.process_runner.active and (not debug_active or stopped))
         if hasattr(self, "configuration_combo"):
             self.configuration_combo.setEnabled(not active)
-            self.platform_combo.setEnabled(not active)
+            self.platform_combo.setEnabled(not active and not self.build_configuration.auto_toolchain)
         if hasattr(self, "debug_status"):
-            self.debug_status.setText("程序运行中（未调试）" if active and self._process_kind == "run"
-                                      else "构建执行中" if active else "调试器未接入")
+            self.debug_status.setText("调试已暂停" if stopped else "调试运行中" if debug_active
+                                      else "程序运行中（未调试）" if active and self._process_kind == "run"
+                                      else "构建执行中" if active else "调试就绪")
 
     def on_tree_item_clicked(self, item, _column):
         data = item.data(0, NODE_ROLE)
@@ -1232,7 +1268,7 @@ class MainWindow(QMainWindow):
         self.new_project_from_template()
 
     def new_project_from_template(self, dialog_parent=None) -> bool:
-        if self.process_runner.active:
+        if self._execution_active():
             return False
         dialog = ProjectTemplateDialog(dialog_parent or self)
         try:
@@ -1244,7 +1280,7 @@ class MainWindow(QMainWindow):
             program = create_project(template_id, name)
             program.metadata["source_format"] = "cpp"
             document = ProjectDocument(program)
-            if self.process_runner.active or not self._confirm_discard_or_save():
+            if self._execution_active() or not self._confirm_discard_or_save():
                 return False
             project_path = None
             if location is not None:
@@ -1252,6 +1288,7 @@ class MainWindow(QMainWindow):
                 if project_path.exists():
                     QMessageBox.warning(self, "新建项目", f"项目已存在，未覆盖：{project_path}")
                     return False
+            self._launch_debug_after_config = False
             self.document = document
             self.current_file = None
             self._close_all_tabs_without_prompt()
@@ -1274,7 +1311,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def open_project(self):
-        if self.process_runner.active:
+        if self._execution_active():
             return
         if not self._confirm_discard_or_save():
             return
@@ -1349,19 +1386,39 @@ class MainWindow(QMainWindow):
         return True
 
     def run_project(self):
-        configuration = self.document.get_build_configuration()
-        if not configuration.debugger:
-            self.show_output_tab("输出")
-            self.output_message("[调试] 尚未配置调试适配器；未启动进程，也未模拟断点、单步或变量值。")
+        if self._execution_active():
+            self._launch_debug_after_config = False
+            return
+        # Match the Visual Studio workflow: F5 first presents the active
+        # launch profile, then starts debugging after the user confirms it.
+        self._launch_debug_after_config = True
+        try:
             self.configure_build_environment(tab="run")
+        finally:
+            self._launch_debug_after_config = False
+
+    def _start_debug_session(self):
+        self._launch_debug_after_config = False
+        if self._execution_active():
             return
         try:
-            environment = process_environment(configuration.environment)
+            configuration = self._effective_build_configuration()
+            environment = tool_environment(self._project_root(), process_environment(configuration.environment))
             debugger = resolve_executable(configuration.debugger, self._project_root(), environment)
-            executable = resolve_executable(configuration.executable, self._project_root(), environment)
-            if not debugger or not executable:
-                raise ValueError("请配置有效的调试器和可执行程序")
-            directory = (self._project_root() / configuration.working_directory).resolve() if configuration.working_directory else self._project_root()
+            executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
+            if not debugger:
+                self._launch_debug_after_config = False
+                self.show_output_tab("输出")
+                self.output_message("[调试] 未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
+                return
+            if not executable:
+                self._launch_debug_after_config = False
+                self.show_output_tab("输出")
+                self.output_message("[调试] 当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
+                return
+            directory = configuration.resolve_working_directory(self._project_root())
+            if not configuration.working_directory:
+                directory.mkdir(parents=True, exist_ok=True)
             if not directory.is_dir():
                 raise ValueError(f"调试工作目录不存在：{directory}")
             self.sync_all_pages()
@@ -1393,9 +1450,8 @@ class MainWindow(QMainWindow):
             self.output_message(f"[调试] 已启动：{debugger}")
             self._update_debug_actions()
         except (OSError, ValueError, TimeoutError) as error:
-            if self.debug_session:
-                self.debug_session.close()
-                self.debug_session = None
+            self._close_debug_session()
+            self._launch_debug_after_config = False
             QMessageBox.warning(self, "无法启动调试器", str(error))
 
     def check_project(self) -> bool:
@@ -1419,13 +1475,19 @@ class MainWindow(QMainWindow):
 
     def stop_project(self):
         self._restart_requested = False
-        if self.debug_session:
-            self.debug_session.close()
-            self.debug_session = None
-            self.debug_poll_timer.stop()
-            self._process_kind = ""
-            self._update_debug_actions()
+        self._launch_debug_after_config = False
+        self._close_debug_session()
         self.process_runner.stop()
+
+    def _close_debug_session(self) -> None:
+        """Stop polling and release the native debugger process safely."""
+        self.debug_poll_timer.stop()
+        session, self.debug_session = self.debug_session, None
+        if session is not None:
+            session.close()
+        if self._process_kind == "debug":
+            self._process_kind = ""
+        self._update_debug_actions()
 
     def break_debug(self) -> None:
         if self.debug_session:
@@ -1489,13 +1551,14 @@ class MainWindow(QMainWindow):
             self._locate_debug_frame(event.payload)
         elif event.kind == "exited":
             self.output_message("[调试] 进程已退出")
-            self.debug_poll_timer.stop()
-            self.debug_session.close()
-            self.debug_session = None
+            self._close_debug_session()
 
     def _locate_debug_frame(self, payload: dict[str, str]) -> None:
         file_name = payload.get("fullname", "")
-        line = int(payload.get("line", "0") or 0)
+        try:
+            line = int(payload.get("line", "0") or 0)
+        except (TypeError, ValueError):
+            return
         if not file_name or not line:
             return
         generated = Path(file_name).resolve()
@@ -1521,7 +1584,7 @@ class MainWindow(QMainWindow):
         if self.process_runner.active and self._process_kind == "run":
             self._restart_requested = True
             self.process_runner.stop()
-        elif not self.process_runner.active:
+        elif not self._execution_active():
             self.start_without_debug()
 
     def _restart_last_run(self) -> None:
@@ -1537,18 +1600,17 @@ class MainWindow(QMainWindow):
             self._process_kind = ""
 
     def start_without_debug(self) -> None:
-        if self.process_runner.active:
+        if self._execution_active():
             return
-        configuration = self.document.get_build_configuration()
-        if not configuration.executable:
-            self.configure_build_environment(tab="run")
-            return
+        configuration = self._effective_build_configuration()
         try:
-            environment = process_environment(configuration.environment)
-            executable = resolve_executable(configuration.executable, self._project_root(), environment)
+            environment = tool_environment(self._project_root(), process_environment(configuration.environment))
+            executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
             if not executable:
-                raise ValueError("启动程序不存在，请先构建并在项目环境中选择可执行程序")
-            directory = (self._project_root() / configuration.working_directory).resolve()
+                raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标")
+            directory = configuration.resolve_working_directory(self._project_root())
+            if not configuration.working_directory:
+                directory.mkdir(parents=True, exist_ok=True)
             if not directory.is_dir():
                 raise ValueError(f"工作目录不存在：{directory}")
             if any(self.code_tabs.widget(index).has_pending for index in range(self.code_tabs.count())) or self.document.dirty:
@@ -1626,7 +1688,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "模块引用失败", str(error))
 
     def generate_cpp_project(self) -> None:
-        if self.process_runner.active:
+        if self._execution_active():
             return
         self.bottom_dock.show()
         self.bottom_tabs.setCurrentWidget(self.output_panel.conversion_report)
@@ -1654,7 +1716,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "生成 C++ 工程失败", str(error))
 
     def export_cpp_project(self) -> None:
-        if self.process_runner.active:
+        if self._execution_active():
             return
         try:
             self.sync_all_pages()
@@ -1675,7 +1737,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "导出 C++ 项目失败", str(error))
 
     def build_cpp_project(self, operation: str = "build") -> None:
-        if self.process_runner.active:
+        if self._execution_active():
             return
         if isinstance(operation, bool):
             operation = "build"
@@ -1686,7 +1748,7 @@ class MainWindow(QMainWindow):
             errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
-            configuration = self.document.get_build_configuration()
+            configuration = self._effective_build_configuration()
             root = self._project_root()
             plan = self.build_manager.plan(root, configuration, operation)
             self.output_panel.build_log.clear()
@@ -1753,7 +1815,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "关于", "SuLang（速语言）IDE\nPython 3.14 + PySide6\nAST 驱动项目编辑器")
 
     def closeEvent(self, event):
-        if self.process_runner.active:
+        if self._execution_active():
             answer = QMessageBox.question(self, "退出 IDE", "仍有构建或程序运行，停止并退出？",
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                           QMessageBox.StandardButton.No)
@@ -1762,6 +1824,8 @@ class MainWindow(QMainWindow):
                 return
         if self._confirm_discard_or_save():
             self._restart_requested = False
+            self._launch_debug_after_config = False
+            self._close_debug_session()
             self.process_runner.shutdown()
             for index in range(self.code_tabs.count()):
                 self.code_tabs.widget(index).shutdown()
