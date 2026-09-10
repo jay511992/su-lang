@@ -18,7 +18,7 @@ class BuildService:
         self.manager = manager or BuildManager()
         self.task: BuildTask | None = None
     def build(self, program: Program, root: str | Path, configuration: BuildConfiguration | None = None,
-              dry_run: bool = True, operation: str = "build") -> BuildResult:
+              dry_run: bool = False, operation: str = "build") -> BuildResult:
         started = monotonic()
         self.task = BuildTask("running", started, 0.0)
         try:

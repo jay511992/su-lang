@@ -56,10 +56,12 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     name = validate_project_name(name)
     routines = []
     if template.has_startup:
+        welcome = '欢迎使用 **SuLang（速语言）**'
+        default_statement = f'打印输出（“{welcome}”）' if template.subsystem == "console" else f'信息框（“{welcome}”）'
         routines.append(Subroutine(
             name="启动",
             return_type=DataType("无返回值"),
-            statements=[Statement(kind="raw", text='调试输出（“程序启动”）')],
+            statements=[Statement(kind="raw", text=default_statement)],
         ))
     if not template.has_startup:
         routines.append(Subroutine(
@@ -86,5 +88,5 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     if template.id == "window":
         program.code_files[0].cpp_embeds.append(CppEmbed(name="NativeWindow", content=WINDOW_SOURCE))
         embed = CppEmbed(name="CreateWindow", content="EideRunWindow();")
-        routines[0].statements = [Statement(kind="cpp_embed", metadata={"cpp_embed": embed.to_dict()})]
+        routines[0].statements.append(Statement(kind="cpp_embed", metadata={"cpp_embed": embed.to_dict()}))
     return program

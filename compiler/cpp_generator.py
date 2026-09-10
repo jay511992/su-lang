@@ -219,6 +219,7 @@ class CppGenerator:
             "#include <chrono>",
             "#include <cstdint>",
             "#include <functional>",
+            "#include <iostream>",
             "#include <string>",
             "#include <vector>",
             "",
@@ -507,12 +508,28 @@ class CppGenerator:
             return "return;" if not value else f"return {self._expression(value)};"
         if stripped.startswith("//") or stripped.startswith("#"):
             return stripped
+        for prefix, function in (("打印输出", "std::cout"), ("打印", "std::cout"), ("调试输出", "std::cout")):
+            if stripped.startswith(prefix):
+                value = self._unwrap_parentheses(stripped[len(prefix):].strip())
+                return f"{function} << {self._expression(value)} << std::endl;"
+        if stripped.startswith("信息框"):
+            value = self._unwrap_parentheses(stripped[len("信息框"):].strip())
+            expression = self._expression(value)
+            if expression.startswith('"') and expression.endswith('"'):
+                expression = 'L' + expression
+            return f'MessageBoxW(nullptr, {expression}, L"SuLang", MB_OK);'
         if "＝" in stripped or "=" in stripped:
             value = stripped.replace("＝", "=")
             return f"{self._expression(value)};"
         return f"// E: {text}"
 
     def _expression(self, value: str) -> str:
+        # SuLang string literals may use Chinese quotation marks. Normalize
+        # only the delimiters so user text such as the welcome message keeps
+        # its full-width punctuation and Markdown emphasis unchanged.
+        stripped = value.strip()
+        if len(stripped) >= 2 and stripped.startswith("“") and stripped.endswith("”"):
+            return '"' + stripped[1:-1].replace('"', '\\"') + '"'
         converted = (
             value.replace("＝", "=")
             .replace("×", "*")

@@ -56,7 +56,7 @@ def inspect_bundled_toolchain(root: str | Path | None = None) -> dict[str, objec
 
 
 def ide_tool_directories(project_root: str | Path = ".") -> tuple[Path, ...]:
-    roots = (ide_tools_root(), Path(project_root).resolve() / ".eide" / "tools")
+    roots = (ide_tools_root(), Path(project_root).resolve() / ".sulang" / "tools")
     result: list[Path] = []
     for root in roots:
         # Retain complete distributions: GCC needs headers/libraries/DLLs,
@@ -155,18 +155,16 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
         return config
     # Bundle GCC and GDB together; do not pair a MSVC build with GDB merely
     # because the debugger is found on PATH.
-    for root in (ide_tools_root(), Path(project_root).resolve() / ".eide/tools"):
+    for root in (ide_tools_root(), Path(project_root).resolve() / ".sulang/tools"):
         bundled = bundled_tool_paths(root)
-        if os.name == "nt" and all(path.is_file() for path in bundled.values()):
-            return replace(config, cmake_generator="Ninja", platform="native",
-                           cmake_path=str(bundled["cmake_path"]), compiler=str(bundled["compiler"]),
-                           debugger=str(bundled["debugger"]))
+        if os.name == "nt" and bundled["compiler"].is_file():
+            return replace(config, platform="x64",
+                           compiler=str(bundled["compiler"]),
+                           debugger=str(bundled["debugger"]) if bundled["debugger"].is_file() else config.debugger)
     detected = detect_toolchain(project_root, config)
-    if detected.get("cmake_path"):
-        config.cmake_path = detected["cmake_path"]
-    if not config.debugger and config.cmake_generator.startswith("Ninja"):
+    if not config.debugger:
         config.debugger = detected.get("debugger", "")
-    if config.cmake_generator.startswith("Ninja") and not config.compiler:
+    if not config.compiler:
         config.compiler = detected.get("compiler", "")
     return config
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLabel, QLineEdit,
@@ -21,7 +21,10 @@ class ProjectTemplateDialog(QDialog):
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.name_edit = QLineEdit("未命名项目")
         self.name_edit.setPlaceholderText("项目名称")
-        self.location_edit = QLineEdit(str(Path.cwd()))
+        self.settings = QSettings("SuLang", "SuLangIDE")
+        remembered = str(self.settings.value("new_project/location", "") or "")
+        default_location = Path(remembered).expanduser() if remembered else Path.cwd()
+        self.location_edit = QLineEdit(str(default_location))
         self.location_edit.setPlaceholderText("项目保存目录")
         self.location_button = QPushButton("浏览…")
         self.location_button.clicked.connect(self._browse_location)
@@ -122,10 +125,12 @@ class ProjectTemplateDialog(QDialog):
 
     def accept(self) -> None:
         try:
-            self.values()
+            _template, _name, location = self.values()
         except ValueError as error:
             self.error_label.setText(str(error))
             self.name_edit.setFocus()
             return
         self.error_label.clear()
+        self.settings.setValue("new_project/location", location)
+        self.settings.sync()
         super().accept()

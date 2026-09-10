@@ -361,7 +361,7 @@ class ProjectDocument:
     def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
         root = target.parent.resolve()
         root.mkdir(parents=True, exist_ok=True)
-        temporary_root = root / f".{target.stem}.eide-save-{self.program.id}"
+        temporary_root = root / f".{target.stem}.sulang-save-{self.program.id}"
         if temporary_root.exists():
             self._remove_tree(temporary_root)
         temporary_root.mkdir(parents=True)

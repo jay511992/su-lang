@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import subprocess
+import shutil
 
 from compiler.cpp_generator import CppGenerator, CppProject
 from compiler.connector import CompilerConnector, ConnectorRequest
@@ -58,7 +59,7 @@ class BuildManager:
         if program.metadata.get("target_kind", "executable") != "executable":
             return None
         _source_dir, build_dir = config.resolve_directories(project_root)
-        suffix = ".exe" if os.name == "nt" or config.cmake_generator.startswith("Visual Studio") else ""
+        suffix = ".exe" if os.name == "nt" else ""
         target_name = self.generator._target_name(program)
         return build_dir / "bin" / f"{target_name}{suffix}"
 
@@ -94,9 +95,8 @@ class BuildManager:
         source_dir, build_dir = config.resolve_directories(project_root)
         environment = tool_environment(project_root, process_environment(config.environment))
         runtime_dir = (build_dir / "bin").as_posix()
-        # Keep the user-facing command token stable (usually ``cmake``) while
-        # resolving the actual executable only when executing the plan. This
-        # preserves readable dry-runs and keeps project files portable.
+        # Retain this legacy plan API for integrations; normal builds use the
+        # direct compiler path below and do not invoke CMake.
         cmake_command = requested.cmake_path
         configure = [cmake_command, "-S", str(source_dir), "-B", str(build_dir),
                      f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={runtime_dir}",
@@ -120,14 +120,18 @@ class BuildManager:
         return BuildPlan(commands, source_dir, build_dir, environment)
 
     def build(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
-              dry_run: bool = True, operation: str = "build") -> BuildResult:
+              dry_run: bool = False, operation: str = "build") -> BuildResult:
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
         if operation == "clean":
             _source_dir, build_dir = config.resolve_directories(root)
             if build_dir.exists():
-                import shutil
                 shutil.rmtree(build_dir)
+            if config.name != "Debug":
+                bitness = "32" if config.platform.casefold() == "win32" else "64"
+                cache_dir = root / config.IDE_DIRECTORY / "build" / bitness / config.name
+                if cache_dir.exists():
+                    shutil.rmtree(cache_dir)
             return BuildResult(True, dry_run, [], "已清理直接编译输出目录。", [], [])
         project, generated = self.generate(program, root, config)
         source_dir, build_dir = config.resolve_directories(root)
@@ -142,33 +146,57 @@ class BuildManager:
         else:
             output = build_dir / "bin" / f"{target_name}{suffix}"
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
+        # MinGW's linker can fail when the final output path contains non-ASCII
+        # characters. Compile in an ASCII temporary workspace and publish the
+        # result to the configured Debug/Release directory only after success.
+        # Release compilation uses a hidden project-local cache; only the
+        # final target is published to build/<bitness>.
+        if config.name == "Debug":
+            compile_root = build_dir / ".compile"
+        else:
+            bitness = "32" if config.platform.casefold() == "win32" else "64"
+            compile_root = root / config.IDE_DIRECTORY / "build" / bitness / config.name / ".compile"
+        if compile_root.exists():
+            shutil.rmtree(compile_root, ignore_errors=True)
+        compile_root.mkdir(parents=True, exist_ok=True)
+        compile_sources: list[Path] = []
+        for source in sources:
+            target = compile_root / source.name
+            shutil.copy2(source, target)
+            compile_sources.append(target)
+        compile_output = compile_root / output.name
         commands: list[list[str]] = []
         if compiler:
             output.parent.mkdir(parents=True, exist_ok=True)
             if target_kind == "static":
-                commands.append([compiler, "-std=c++20", "-c", *map(str, sources), "-o", str(output.with_suffix(".o"))])
+                compile_output = compile_root / output.with_suffix(".o").name
+                commands.append([compiler, "-std=c++20", "-c", *[path.name for path in compile_sources], "-o", compile_output.name])
             else:
-                command = [compiler, "-std=c++20", *map(str, sources), "-o", str(output)]
+                command = [compiler, "-std=c++20", *[path.name for path in compile_sources], "-o", compile_output.name]
                 if target_kind in {"shared", "module"}:
                     command.insert(1, "-shared")
                 commands.append(command)
         else:
             commands.append([config.compiler or "c++"])
-        if dry_run:
-            return BuildResult(True, True, commands[-1], "dry-run 未执行直接编译器。", generated, commands)
         if not compiler:
             return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands)
         environment = tool_environment(root, process_environment(config.environment))
         try:
-            completed = subprocess.run(commands[0], cwd=root, env=environment, capture_output=True,
+            completed = subprocess.run(commands[0], cwd=compile_root, env=environment, capture_output=True,
                                        text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout)
         except subprocess.TimeoutExpired:
+            shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[0], f"直接编译超过 {config.process_timeout} 秒。", generated, commands)
         except OSError as error:
+            shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands)
         connector_result = type("Result", (), {"success": completed.returncode == 0,
             "output": (completed.stdout + "\n" + completed.stderr).strip(), "diagnostics": []})()
         output = connector_result.output
+        if completed.returncode == 0 and compile_output.exists():
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(compile_output, output)
+        shutil.rmtree(compile_root, ignore_errors=True)
         if connector_result.diagnostics:
             output += "\n" + "\n".join(item.message for item in connector_result.diagnostics)
         return BuildResult(connector_result.success, False, commands[-1], output, generated, commands)

@@ -96,9 +96,6 @@ class CompilerConnector:
             diagnostics.append(ConnectorDiagnostic("error", "invalid_operation", f"不支持的操作：{request.operation}"))
         configuration = resolve_toolchain_configuration(request.configuration, request.project_root)
         environment = tool_environment(request.project_root, process_environment(configuration.environment))
-        cmake = resolve_executable(configuration.cmake_path, request.project_root, environment)
-        if not cmake:
-            diagnostics.append(ConnectorDiagnostic("error", "cmake_not_found", "未找到 CMake，请检查项目环境"))
         if configuration.compiler and not resolve_executable(configuration.compiler, request.project_root, environment):
             diagnostics.append(ConnectorDiagnostic("error", "compiler_not_found", "未找到配置的 C++ 编译器"))
         return diagnostics
@@ -107,8 +104,6 @@ class CompilerConnector:
         diagnostics = [] if request.validated else self.validate(request)
         if diagnostics:
             return ConnectorResult(False, commands, diagnostics=diagnostics)
-        if request.dry_run:
-            return ConnectorResult(True, commands, "dry-run：未执行外部编译器。")
         configuration = resolve_toolchain_configuration(request.configuration, request.project_root)
         environment = tool_environment(request.project_root, process_environment(configuration.environment))
         output: list[str] = []

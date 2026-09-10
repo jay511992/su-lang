@@ -28,7 +28,8 @@ class DebugMixin:
 
     def _execution_active(self) -> bool:
         """Build/run and native debugging share the same project and tools."""
-        return self.process_runner.active or self._debug_session_active()
+        return (self.process_runner.active or self._debug_session_active() or
+                bool(getattr(self, "_build_worker", None) and self._build_worker.isRunning()))
 
     def _update_debug_actions(self) -> None:
         if not hasattr(self, "run_action"):
@@ -188,18 +189,18 @@ class DebugMixin:
         if not self.has_open_project or self._execution_active():
             return
         self._clear_pending_debug()
-        self.show_output_tab("构建")
+        self.show_output_tab("输出")
         self.output.clear()
         try:
             self.sync_all_pages()
             errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="构建")
+                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="输出")
                 return
             if self.current_file is not None and self.document.dirty:
                 self._save_to(self.current_file)
                 if self.document.dirty:
-                    self._report_execution_error("项目保存失败，已取消调试构建。", tab="构建")
+                    self._report_execution_error("项目保存失败，已取消调试构建。", tab="输出")
                     return
             elif self.current_file is None:
                 self.output.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
@@ -209,12 +210,12 @@ class DebugMixin:
             root = self._project_root()
             executable = self.build_manager.launch_executable(self.document.program, root, configuration)
             if not executable:
-                result = self.build_manager.build(self.document.program, root, configuration, dry_run=False)
-                self.output.appendPlainText(str(result.output or ""))
-                if result.success is not True:
-                    self._report_execution_error("调试前自动编译失败。", tab="构建")
-                    return
-                executable = self.build_manager.launch_executable(self.document.program, root, configuration)
+                self.output.appendPlainText("[调试] 未找到当前目标，正在后台编译…")
+                self._start_build_worker(
+                    self.document.program, root, configuration, "build",
+                    self._finish_debug_build,
+                )
+                return
             if executable:
                 generated_project, _generated = self.build_manager.generate(self.document.program, root, configuration)
                 source_positions = {}
@@ -228,7 +229,19 @@ class DebugMixin:
             self._start_debug_session()
         except (OSError, KeyError, ValueError) as error:
             self._clear_pending_debug()
-            self._report_execution_error(f"调试启动失败：{error}", tab="构建")
+            self._report_execution_error(f"调试启动失败：{error}", tab="输出")
+
+    def _finish_debug_build(self, result) -> None:
+        self._build_worker = None
+        self.output.appendPlainText(str(result.output or ""))
+        if not result.success:
+            self._report_execution_error("调试前自动编译失败。", tab="输出")
+            self._update_debug_actions()
+            return
+        # Re-enter the normal launch path after the worker has released the
+        # build lock; the executable is now discoverable without blocking UI.
+        self._update_debug_actions()
+        QTimer.singleShot(0, self.run_project)
 
     def _clear_pending_debug(self) -> None:
         self._pending_debug_configuration = None

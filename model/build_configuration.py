@@ -15,8 +15,10 @@ class BuildConfiguration:
     # All files produced by the IDE live below one project-local directory.
     # Keeping these paths together makes a project portable and means users do
     # not have to choose build/generated locations before the first build.
-    IDE_DIRECTORY: ClassVar[str] = ".eide"
-    DEFAULT_BUILD_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/build"
+    IDE_DIRECTORY: ClassVar[str] = ".sulang"
+    # Build products are intentionally kept at the project root and separated
+    # by target bitness.  IDE metadata/generated sources remain in .sulang.
+    DEFAULT_BUILD_DIR: ClassVar[str] = "build"
     DEFAULT_OUTPUT_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/generated/cpp"
     DEFAULT_DEBUG_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/debug"
 
@@ -76,6 +78,13 @@ class BuildConfiguration:
             raise ValueError("已移除预演模式配置，请使用直接编译")
         defaults = cls()
         values = {item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)}
+        # Migrate persisted profiles from the pre-SuLang layout in memory.
+        # The next save writes only the new project-local paths.
+        for key, replacement in (("build_dir", "build"), ("output_dir", ".sulang/generated/cpp"),
+                                 ("debug_dir", ".sulang/debug")):
+            value = str(values.get(key, ""))
+            if value.casefold().startswith(".eide/") or value.casefold().startswith(".eide\\"):
+                values[key] = replacement
         if "auto_toolchain" not in data and any(name in data for name in ("cmake_generator", "compiler", "cmake_path")):
             # Legacy profiles did not record whether tools were selected
             # automatically. Preserve their saved selections until opted in.
@@ -92,25 +101,18 @@ class BuildConfiguration:
                     raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
         if self.name not in self.CONFIGURATIONS:
             raise ValueError(f"不支持的构建配置：{self.name}")
+        if self.platform == "native":
+            self.platform = "x64"
         if self.platform not in self.PLATFORMS:
             raise ValueError(f"不支持的目标平台：{self.platform}")
-        if self.generator != "cmake" or self.cmake_generator not in self.CMAKE_GENERATORS:
-            raise ValueError("请选择受支持的 CMake 生成器")
-        if not self.cmake_path.strip():
-            raise ValueError("CMake 路径不能为空")
+        # CMake fields are retained only for loading old project profiles.
+        # Normal builds use the configured native C++ compiler directly.
         if not isinstance(self.process_timeout, int) or isinstance(self.process_timeout, bool) or not 5 <= self.process_timeout <= 86400:
             raise ValueError("进程超时必须是 5 到 86400 秒之间的整数")
         if not isinstance(self.autosave_interval, int) or isinstance(self.autosave_interval, bool) or not 10 <= self.autosave_interval <= 3600:
             raise ValueError("自动保存间隔必须是 10 到 3600 秒之间的整数")
         if not isinstance(self.auto_toolchain, bool):
             raise ValueError("自动工具链选项必须为布尔值")
-        if self.cmake_generator.startswith("Visual Studio"):
-            if self.platform == "native":
-                raise ValueError("Visual Studio 生成器需要明确的 x64、Win32 或 ARM64 平台")
-            if self.compiler:
-                raise ValueError("Visual Studio 生成器使用其 MSVC 工具链；自定义编译器请选择 Ninja")
-        elif self.platform != "native":
-            raise ValueError("Ninja 使用当前编译器环境的架构，请选择 native 平台")
         if not isinstance(self.arguments, list) or any(
             not isinstance(argument, str) or "\0" in argument for argument in self.arguments
         ):
@@ -155,7 +157,13 @@ class BuildConfiguration:
         self.validate()
         root = Path(project_root).resolve()
         output = (root / self.output_dir).resolve()
-        build = (root / self.build_dir / self.platform / self.name).resolve()
+        bitness = "32" if self.platform.casefold() == "win32" else "64"
+        # Debug is an IDE cache under .sulang. Release-like configurations
+        # publish their target beneath the project-level build/bitness root.
+        if self.name == "Debug":
+            build = (root / self.IDE_DIRECTORY / "build" / bitness / self.name).resolve()
+        else:
+            build = (root / self.build_dir / bitness).resolve()
         debug = (root / self.debug_dir).resolve()
         for target in (output, build, debug):
             if target == root or not target.is_relative_to(root):
@@ -167,3 +175,4 @@ class BuildConfiguration:
         if debug == build or debug in build.parents or build in debug.parents:
             raise ValueError("调试与构建目录解析后发生重叠")
         return output, build
+

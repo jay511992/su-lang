@@ -63,7 +63,7 @@ class BuildConfigurationDialog(QDialog):
         self.managed_toolchain_check.setChecked(configuration.auto_toolchain)
         self._visual_studio_platform = configuration.platform if configuration.platform != "native" else "x64"
         self.build_dir_edit = QLineEdit(configuration.build_dir)
-        self.build_dir_edit.setToolTip("IDE 会在项目目录内按 平台/配置 自动隔离构建缓存")
+        self.build_dir_edit.setToolTip("发布产物位于项目根目录 build/32 或 build/64；Debug 缓存位于 .sulang")
         self.output_dir_edit = QLineEdit(configuration.output_dir)
         self.output_dir_edit.setToolTip("C++ 生成源码固定保存在项目目录内，便于 IDE 管理")
         self.restore_directories_button = QPushButton("恢复 IDE 默认目录")
@@ -79,7 +79,7 @@ class BuildConfigurationDialog(QDialog):
                               ("生成源码目录", self.output_dir_edit)):
             build_form.addRow(label, editor)
         build_form.addRow(self.restore_directories_button)
-        build_hint = QLabel(f"IDE 自动创建项目内的 {BuildConfiguration.IDE_DIRECTORY} 目录，集中保存构建和调试产物。构建缓存按 平台/配置 隔离；Ninja 架构由编译器环境决定。")
+        build_hint = QLabel(f"Debug 编译缓存保存在 {BuildConfiguration.IDE_DIRECTORY}；发布配置将目标产物输出到项目根目录 build/32 或 build/64。")
         build_hint.setWordWrap(True)
         build_hint.setObjectName("PanelHint")
         build_form.addRow(build_hint)

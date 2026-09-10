@@ -9,11 +9,34 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker
+from copy import deepcopy
+from PySide6.QtCore import QSignalBlocker, QThread, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
 from ui import main_window as _mw
+
+
+class _BuildWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, manager, program, root, configuration, operation):
+        super().__init__()
+        self.manager = manager
+        self.program = deepcopy(program)
+        self.root = Path(root)
+        self.configuration = type(configuration).from_dict(configuration.to_dict())
+        self.operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self.manager.build(self.program, self.root, self.configuration,
+                                        dry_run=False, operation=self.operation)
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(result)
 
 
 class BuildMixin:
@@ -43,7 +66,7 @@ class BuildMixin:
         self.build_action.setText("编译")
         self.build_action.setToolTip(f"{self.build_action.text()}  Ctrl+Shift+B\n"
                                      f"{self.build_configuration.name} · {self.build_configuration.platform}\n"
-                                     "使用工具栏独立按钮重新构建、清理、检查项目和切换预演")
+                                     "使用工具栏独立按钮重新编译、清理和检查项目")
         self._update_debug_actions()
 
     def _configuration_changed(self, value: str) -> None:
@@ -60,7 +83,7 @@ class BuildMixin:
         if value == "32 位":
             configuration.platform = "Win32"
         else:
-            configuration.platform = "native" if configuration.cmake_generator.startswith("Ninja") else "x64"
+            configuration.platform = "x64"
         self._apply_build_configuration(configuration)
 
     def _apply_build_configuration(self, configuration: BuildConfiguration) -> bool:
@@ -126,7 +149,7 @@ class BuildMixin:
     def generate_cpp_project(self) -> None:
         if not self.has_open_project or self._execution_active():
             return
-        self.show_output_tab("转换报告")
+        self.show_output_tab("输出")
         try:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
@@ -143,12 +166,12 @@ class BuildMixin:
                 self.output.appendPlainText(f"[警告] {diagnostic}")
             for target in generated:
                 self.output.appendPlainText(f"[生成] {target}")
-            self.output.appendPlainText("[完成] C++ 工程已生成，可使用 CMake 构建。")
+            self.output.appendPlainText("[完成] C++ 源码已生成，可直接编译。")
             self.refresh_project_tree()
             self.statusBar().showMessage("C++ 工程生成完成", 5000)
         except (OSError, KeyError, ValueError) as error:
             self.output.appendPlainText(f"[错误] {error}")
-            self._report_execution_error(f"生成 C++ 工程失败：{error}", tab="转换报告")
+            self._report_execution_error(f"生成 C++ 工程失败：{error}", tab="输出")
 
     def export_cpp_project(self) -> None:
         if not self.has_open_project or self._execution_active():
@@ -157,26 +180,26 @@ class BuildMixin:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors), tab="转换报告")
+                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors), tab="输出")
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
             if not directory:
                 return
             result = CProjectExporter().export(self.document.program, ExportProjectOptions(Path(directory)))
-            self.show_output_tab("转换报告")
+            self.show_output_tab("输出")
             self.output.clear()
             self.output.appendPlainText("\n".join(result.report))
             self.output.appendPlainText(f"[完成] C++ 项目已导出：{result.output_dir}")
             self.statusBar().showMessage("C++ 项目导出完成", 5000)
         except (OSError, KeyError, ValueError) as error:
-            self._report_execution_error(f"导出 C++ 项目失败：{error}", tab="转换报告")
+            self._report_execution_error(f"导出 C++ 项目失败：{error}", tab="输出")
 
     def build_cpp_project(self, operation: str = "build") -> None:
         if not self.has_open_project or self._execution_active():
             return
         if isinstance(operation, bool):
             operation = "build"
-        self.show_output_tab("构建")
+        self.show_output_tab("输出")
         try:
             self.sync_all_pages()
             errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
@@ -191,11 +214,30 @@ class BuildMixin:
             self.output.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:
                 raise ValueError("请先保存项目，再执行实际构建")
-            result = self.build_manager.build(self.document.program, root, configuration, dry_run=False, operation=operation)
-            self.output.appendPlainText(str(result.output or ""))
-            self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
+            self._start_build_worker(self.document.program, root, configuration, operation,
+                                     lambda result: self._finish_build(result, operation))
         except (OSError, KeyError, ValueError) as error:
-            self._report_execution_error(f"C++ 构建失败：{error}", tab="构建")
+            self._report_execution_error(f"C++ 构建失败：{error}", tab="输出")
+
+    def _start_build_worker(self, program, root, configuration, operation, callback) -> None:
+        worker = _BuildWorker(self.build_manager, program, root, configuration, operation)
+        self._build_worker = worker
+        worker.completed.connect(callback)
+        worker.failed.connect(lambda message: self._finish_build_error(message, operation))
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_build_worker", None))
+        self._update_debug_actions()
+        self.statusBar().showMessage("正在编译…", 0)
+        worker.start()
+
+    def _finish_build(self, result, operation: str) -> None:
+        self.output.appendPlainText(str(result.output or ""))
+        self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
+        self._update_debug_actions()
+
+    def _finish_build_error(self, message: str, operation: str) -> None:
+        self._report_execution_error(f"C++ 构建失败：{message}", tab="输出")
+        self._update_debug_actions()
 
     def _ensure_managed_tool_directory(self, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:
         """确保自动托管模式下共享 IDE 工具目录可用。
@@ -212,7 +254,7 @@ class BuildMixin:
                        "请在“项目环境 → 环境变量”中安装或指定该目录后重试。")
             self._report_execution_error(message, tab="输出" if require_debugger else "构建")
             return False
-        required = ["cmake_path", "compiler", "ninja_path"]
+        required = ["compiler"]
         if require_debugger:
             required.append("debugger")
         missing = [name for name in required if name in bundle["missing"]]
