@@ -92,6 +92,228 @@ class InlineTableTests(unittest.TestCase):
         self.assertFalse(bottom.body.horizontalScrollBar().isVisible())
         self.assertFalse(self.window.document.dirty)
 
+    def test_breakpoint_markers_sync_to_inline_table_bodies(self):
+        """Breakpoints loaded from the project must be rendered in table mode bodies."""
+        body = self.block(self.third).body
+        self.assertNotIn(1, body._breakpoint_lines)
+        source_lines = self.page.read_source().splitlines()
+        source_line = next(index for index, text in enumerate(source_lines, 1) if "信息框" in text)
+        self.page.set_breakpoint_lines({source_line})
+        self.assertEqual(body._breakpoint_lines, {body.display_line_number(0)})
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+        self.page.set_breakpoint_lines(set())
+        self.assertEqual(body._breakpoint_lines, set())
+        self.assertEqual(self.page.editor._breakpoint_lines, set())
+
+    def test_inline_table_body_breakpoint_request_reaches_main_window(self):
+        """Clicking an inline table body gutter toggles the project's breakpoint."""
+        body = self.block(self.third).body
+        source_lines = self.page.read_source().splitlines()
+        source_line = next(index for index, text in enumerate(source_lines, 1) if "信息框" in text)
+        body.breakpoint_requested.emit(body.display_line_number(0))
+        self.assertIsNotNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertTrue(self.page.set_mode("source"))
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        self.assertIsNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertFalse(body._breakpoint_lines)
+
+    def test_inline_gutter_mouse_click_sets_only_target_routine_breakpoint(self):
+        """A real gutter click targets the focused routine's statement, even when text repeats."""
+        def repeat_body(program):
+            routines = program.assemblies[0].subroutines
+            routines[1].statements = [Statement(text=routines[2].statements[0].text)]
+
+        self.window.document.commit_validated("复制正文", repeat_body)
+        self.window._on_document_changed()
+        self.page.select_subroutine(self.third.id)
+        body = self.block(self.third).body
+        self.page.structured.ensureWidgetVisible(body)
+        self.application.processEvents()
+        block = body.firstVisibleBlock()
+        top = body.blockBoundingGeometry(block).translated(body.contentOffset()).top()
+        point = body.line_number_area.rect().center()
+        point.setY(int(top + body.blockBoundingRect(block).height() / 2))
+        QTest.mouseClick(body.line_number_area, Qt.MouseButton.LeftButton, pos=point)
+        self.application.processEvents()
+        source_lines = [index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                        if "信息框" in text]
+        self.assertEqual(len(source_lines), 2)
+        source_line = source_lines[1]
+        breakpoint = self.window.breakpoints.get(self.page.code_file_id, source_line)
+        self.assertIsNotNone(breakpoint)
+        self.assertEqual(breakpoint.statement_id,
+                         self.window.document.get_subroutine(self.third.id).statements[0].id)
+        self.assertIsNone(self.window.breakpoints.get(self.page.code_file_id, source_lines[0]))
+        self.assertEqual(body._breakpoint_lines, {body.display_line_number(0)})
+        self.assertFalse(self.block(self.second).body._breakpoint_lines)
+        image = body.line_number_area.grab().toImage()
+        scale = image.devicePixelRatio()
+        self.assertEqual(image.pixelColor(int(10 * scale), int((top + 9) * scale)), QColor("#e51400"))
+        QTest.mouseClick(body.line_number_area, Qt.MouseButton.LeftButton, pos=point)
+        self.application.processEvents()
+        self.assertFalse(body._breakpoint_lines)
+        self.assertFalse(self.window.breakpoints.for_file(self.page.code_file_id))
+
+    def test_f9_in_table_mode_uses_body_source_line(self):
+        self.page.select_subroutine(self.third.id)
+        body = self.block(self.third).body
+        body.setFocus()
+        body.moveCursor(QTextCursor.MoveOperation.Start)
+        body.moveCursor(QTextCursor.MoveOperation.Down)
+        self.application.processEvents()
+        source_lines = self.page.read_source().splitlines()
+        source_line = next(index for index, text in enumerate(source_lines, 1) if "返回（“”）" in text)
+        self.window.toggle_current_breakpoint()
+        self.assertIsNotNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+        self.assertEqual(body._breakpoint_lines, {body.display_line_number(1)})
+
+    def test_breakpoint_follows_statement_when_declarations_add_source_lines(self):
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        before = self.window.breakpoints.get(self.page.code_file_id, source_line)
+        self.assertIsNotNone(before)
+        statement_id = self.window.document.get_subroutine(self.third.id).statements[0].id
+        self.assertEqual(before.statement_id, statement_id)
+        self.page.select_subroutine(self.third.id)
+        self.page.add_row("variables")
+        moved_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                          if "信息框" in text)
+        self.assertEqual(moved_line, source_line + 1)
+        moved = self.window.breakpoints.get(self.page.code_file_id, moved_line)
+        self.assertIsNotNone(moved)
+        self.assertEqual(moved.statement_id, statement_id)
+        self.assertIsNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertIn(moved_line, self.page.editor._breakpoint_lines)
+        self.assertTrue(self.block(self.third).body._breakpoint_lines)
+
+    def test_breakpoint_follows_source_statement_insert_and_undo(self):
+        self.assertTrue(self.page.set_mode("source"))
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        statement_id = self.window.document.get_subroutine(self.third.id).statements[0].id
+        cursor = self.page.editor.textCursor()
+        cursor.setPosition(self.page.editor.document().findBlockByNumber(source_line - 1).position())
+        self.page.editor.setTextCursor(cursor)
+        self.page.editor.insertPlainText("调试输出（1）\n")
+        self.page.sync()
+        moved_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                          if "信息框" in text)
+        self.assertEqual(moved_line, source_line + 1)
+        moved = self.window.breakpoints.get(self.page.code_file_id, moved_line)
+        self.assertIsNotNone(moved)
+        self.assertEqual(moved.statement_id, statement_id)
+        self.window.undo_current()
+        restored = self.window.breakpoints.get(self.page.code_file_id, source_line)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.statement_id, statement_id)
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+
+    def test_source_draft_breakpoint_marker_tracks_insert_and_delete_before_sync(self):
+        self.assertTrue(self.page.set_mode("source"))
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        before = self.window.document.snapshot().to_dict()
+        cursor = self.page.editor.textCursor()
+        cursor.setPosition(self.page.editor.document().findBlockByNumber(source_line - 1).position())
+        self.page.editor.setTextCursor(cursor)
+        self.page.editor.insertPlainText("调试输出（1）\n")
+        self.assertEqual(self.page.editor._breakpoint_lines, {source_line + 1})
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+        self.page.editor.undo()
+        self.assertEqual(self.page.editor._breakpoint_lines, {source_line})
+        cursor = self.page.editor.textCursor()
+        cursor.setPosition(self.page.editor.document().findBlockByNumber(source_line - 1).position())
+        cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self.assertEqual(self.page.editor._breakpoint_lines, set())
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+
+    def test_table_body_draft_breakpoint_marker_tracks_insert_without_committing(self):
+        body = self.block(self.third).body
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        before = self.window.document.snapshot().to_dict()
+        body.moveCursor(QTextCursor.MoveOperation.Start)
+        body.insertPlainText("调试输出（1）\n")
+        body.timer.stop()
+        self.assertEqual(body._breakpoint_lines, {body.display_line_number(1)})
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+        body.undo()
+        body.timer.stop()
+        self.assertEqual(body._breakpoint_lines, {body.display_line_number(0)})
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
+
+    def test_source_gutter_uses_clicked_line_after_draft_normalization(self):
+        self.assertTrue(self.page.set_mode("source"))
+        self.page.editor.moveCursor(QTextCursor.MoveOperation.Start)
+        self.page.editor.insertPlainText("\n\n")
+        draft_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                          if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(draft_line)
+        canonical_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                              if "信息框" in text)
+        self.assertLess(canonical_line, draft_line)
+        breakpoint = self.window.breakpoints.get(self.page.code_file_id, canonical_line)
+        self.assertIsNotNone(breakpoint)
+        self.assertEqual(breakpoint.statement_id,
+                         self.window.document.get_subroutine(self.third.id).statements[0].id)
+        self.assertEqual(self.page.editor._breakpoint_lines, {canonical_line})
+
+    def test_undo_redo_breakpoint_updates_both_views(self):
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        self.assertTrue(self.block(self.third).body._breakpoint_lines)
+        self.window.undo_current()
+        self.assertIsNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertFalse(self.page.editor._breakpoint_lines)
+        self.assertFalse(self.block(self.third).body._breakpoint_lines)
+        self.window.redo_current()
+        self.assertIsNotNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+        self.assertTrue(self.block(self.third).body._breakpoint_lines)
+
+    def test_breakpoint_markers_restore_when_code_page_reopened(self):
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        self.window._close_all_tabs_without_prompt()
+        self.window.open_code_page(self.third.id)
+        self.page = self.window.current_page()
+        self.assertIsNotNone(self.window.breakpoints.get(self.page.code_file_id, source_line))
+        self.assertIn(source_line, self.page.editor._breakpoint_lines)
+        self.assertTrue(self.block(self.third).body._breakpoint_lines)
+
+    def test_breakpoint_moves_with_routine_and_is_removed_with_statement(self):
+        source_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                           if "信息框" in text)
+        self.page.editor.breakpoint_requested.emit(source_line)
+        statement_id = self.window.document.get_subroutine(self.third.id).statements[0].id
+
+        def move_routine(program):
+            routines = program.assemblies[0].subroutines
+            routines.insert(0, routines.pop())
+
+        self.window.document.commit_validated("移动子程序", move_routine)
+        self.window._on_document_changed()
+        moved_line = next(index for index, text in enumerate(self.page.read_source().splitlines(), 1)
+                          if "信息框" in text)
+        self.assertLess(moved_line, source_line)
+        moved = self.window.breakpoints.get(self.page.code_file_id, moved_line)
+        self.assertIsNotNone(moved)
+        self.assertEqual(moved.statement_id, statement_id)
+        self.block(self.third).commands.delete_rows("statements", [statement_id])
+        self.window._on_document_changed()
+        self.assertFalse(self.window.breakpoints.for_file(self.page.code_file_id))
+        self.assertFalse(self.page.editor._breakpoint_lines)
+        self.assertFalse(self.block(self.third).body._breakpoint_lines)
+
     def test_declaration_tables_have_spacing_without_empty_table_gaps(self):
         self.page.select_subroutine(self.third.id)
         block = self.block()

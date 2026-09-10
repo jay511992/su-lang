@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from model.build_configuration import BuildConfiguration
 from model.ast import Program
+from ui.breakpoint_panel import BreakpointPanel
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
 
@@ -139,6 +140,25 @@ class ProjectPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
         self.setMinimumWidth(210)
+        self.clear_project()
+
+    def clear_project(self) -> None:
+        """Reset project-specific state while keeping command reference content."""
+        self._program = None
+        self._program_id = None
+        self._configuration = BuildConfiguration()
+        self._last_activation = None
+        self._unfiltered_expanded = None
+        with QSignalBlocker(self.tree), QSignalBlocker(self.search):
+            self._nodes.clear()
+            self.tree.clear()
+            self.search.clear()
+        self.filter_hint.hide()
+        self.tree.setEnabled(False)
+        self.search.setEnabled(False)
+        self.toolbar.setEnabled(False)
+        self.locate_action.setEnabled(False)
+        self.collapse_action.setEnabled(False)
 
     def _build_library(self) -> None:
         for title, commands in (
@@ -279,6 +299,10 @@ class ProjectPanel(QWidget):
     def refresh(self, program: Program, configuration: BuildConfiguration | None = None) -> None:
         self._program = program
         self._configuration = configuration or BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+        self.tree.setEnabled(True)
+        self.search.setEnabled(True)
+        self.toolbar.setEnabled(True)
+        self.collapse_action.setEnabled(True)
         same_project = self._program_id == program.id
         expanded = self._expanded_state() if same_project else {}
         if not same_project:
@@ -352,6 +376,9 @@ class ProjectPanel(QWidget):
                 self.tree.topLevelItem(index).setExpanded(True)
 
     def filter_tree(self, text: str) -> None:
+        if self._program is None:
+            self.filter_hint.hide()
+            return
         query = text.strip().replace("\\", "/").casefold()
         if query and self._unfiltered_expanded is None:
             self._unfiltered_expanded = self._expanded_state()
@@ -411,6 +438,17 @@ class PropertyPanel(QWidget):
     def show_node(self, program: Program, kind: str, node_id: str) -> None:
         self.selection = (kind, node_id)
         self.set_pending(False)
+        if kind == "fixed_file":
+            category = node_id.rsplit(":", 1)[-1]
+            labels = {
+                "resources": ("资源.su", "项目固定资源文件入口"),
+                "global_variables": ("全局变量.su", "项目固定全局变量文件入口"),
+                "types": ("数据类型.su", "项目固定数据类型文件入口"),
+            }
+            title, description = labels.get(category, ("项目文件", "项目固定文件入口"))
+            self.display(title, [("项目", program.name), ("用途", description),
+                                 ("编辑", "双击树节点跳转到代码块")])
+            return
         if kind == "program":
             self.display("项目", [("名称", program.name), ("代码文件", len(program.code_files)),
                                   ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
@@ -552,6 +590,8 @@ class OutputPanel(QWidget):
         self.watch = self.tabs.widget(5)
         self.variables = self.tabs.widget(6)
         self.edit_history = self.tabs.widget(7)
+        self.breakpoints = BreakpointPanel()
+        self.tabs.addTab(self.breakpoints, "断点")
         self.hints = self.tabs.widget(0)
         self.output.setPlainText("就绪。Ctrl+F7 生成 C++，Ctrl+Shift+B 构建，Ctrl+Alt+F7 检查项目。\nF5 配置调试；Ctrl+F5 运行已有程序。原生调试器尚未接入。")
         for table in (self.call_stack, self.watch, self.variables):
@@ -561,6 +601,7 @@ class OutputPanel(QWidget):
         self.clear_button.setToolTip("清空当前面板记录（不修改项目代码）")
         self.clear_button.clicked.connect(self.clear_current)
         self.tabs.setCornerWidget(self.clear_button, Qt.Corner.TopRightCorner)
+        self.tabs.currentChanged.connect(self._update_clear_button)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
@@ -586,7 +627,15 @@ class OutputPanel(QWidget):
 
     def clear_current(self) -> None:
         page = self.tabs.currentWidget()
+        if page is self.breakpoints:
+            return
         if isinstance(page, QPlainTextEdit):
             page.clear()
         elif isinstance(page, QTableWidget):
             page.setRowCount(0)
+
+    def _update_clear_button(self, _index: int) -> None:
+        is_breakpoints = self.tabs.currentWidget() is self.breakpoints
+        self.clear_button.setEnabled(not is_breakpoints)
+        self.clear_button.setToolTip("请通过“调试 → 删除所有断点”清除断点" if is_breakpoints
+                                    else "清空当前面板记录（不修改项目代码）")

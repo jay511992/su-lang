@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
@@ -13,11 +14,13 @@ from PySide6.QtWidgets import (
 )
 
 from compiler import BuildConfiguration, BuildManager, CProjectExporter, ExportProjectOptions
-from compiler.environment import environment_report, process_environment, resolve_executable, tool_environment, resolve_toolchain_configuration
+from compiler.environment import (environment_report, process_environment, resolve_executable,
+                                  tool_environment, resolve_toolchain_configuration,
+                                  detect_toolchain, ide_tools_root, inspect_bundled_toolchain)
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState, MiDebuggerSession
 from debug.source_map import SourceMap
-from model.ast import Assembly, CodeFile, DataType, Statement, Subroutine
+from model.ast import Assembly, CodeFile, DataType, Program, Statement, Subroutine
 from model.project_templates import create_project, template_by_id
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor
@@ -40,7 +43,8 @@ from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, is_source_path, proje
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.document = ProjectDocument.create_default()
+        self._startup_document = ProjectDocument(Program(name=""))
+        self.document = self._startup_document
         self.build_manager = BuildManager()
         self.build_configuration = BuildConfiguration.from_dict(
             self.document.program.metadata.get("build_configuration")
@@ -51,6 +55,8 @@ class MainWindow(QMainWindow):
         self._process_kind = ""
         self._restart_requested = False
         self._launch_debug_after_config = False
+        self._pending_debug_configuration = None
+        self._pending_debug_source_map = None
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()
         self.debug_session: MiDebuggerSession | None = None
@@ -66,7 +72,7 @@ class MainWindow(QMainWindow):
         self._updating_build_controls = False
         self.setObjectName("MainWindow")
         self.setFont(QFont("Microsoft YaHei UI", 9))
-        self.setWindowTitle("SuLang IDE · 速语言转 C++ - 未命名项目")
+        self.setWindowTitle("SuLang IDE · 速语言转 C++ - 未打开项目")
         self.resize(1400, 900)
         self.setMinimumSize(920, 580)
         self.setStatusBar(QStatusBar())
@@ -77,12 +83,13 @@ class MainWindow(QMainWindow):
         self._create_menus()
         self._apply_style()
         self.reset_layout()
-        first_file = next(iter(self.document.program.code_files), None)
-        if first_file:
-            self.open_code_file(first_file.id)
         self.show_startup_page()
         self._update_window_title()
         self.statusBar().showMessage("就绪", 3000)
+
+    @property
+    def has_open_project(self) -> bool:
+        return self.document is not self._startup_document
 
     def _create_workspace(self):
         self.code_tabs = QTabWidget()
@@ -131,6 +138,7 @@ class MainWindow(QMainWindow):
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
+        self.output_panel.breakpoints.breakpoint_activated.connect(self._navigate_to_breakpoint)
         self.bottom_tabs = self.output_panel.tabs
         self.output = self.output_panel.output
         self.bottom_dock = self._make_dock("输出", "OutputDock", self.output_panel)
@@ -176,7 +184,7 @@ class MainWindow(QMainWindow):
         self.debug_status.setObjectName("RuntimeLabel")
         self.debug_status.setToolTip("不调试运行可用；断点和单步需要原生调试适配器")
         self.document_status = QLabel("未保存到文件")
-        self.cursor_status = QLabel("行 1，列 1")
+        self.cursor_status = QLabel("未打开代码页")
         self.encoding_status = QLabel("UTF-8")
         self.runtime_status = QLabel(f"Python {sys.version_info.major}.{sys.version_info.minor}")
         for label in (self.debug_status, self.document_status, self.cursor_status, self.encoding_status, self.runtime_status):
@@ -200,12 +208,16 @@ class MainWindow(QMainWindow):
 
     def refresh_project_tree(self):
         self.build_configuration = self._effective_build_configuration()
-        self.project_panel.refresh(self.document.program, self.build_configuration)
+        if self.has_open_project:
+            self.project_panel.refresh(self.document.program, self.build_configuration)
+        else:
+            self.project_panel.clear_project()
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, CodePage) and page.document is self.document:
                 page.refresh_navigation()
+        self._refresh_breakpoint_markers()
         self._refresh_properties()
         self._sync_build_controls()
 
@@ -217,6 +229,11 @@ class MainWindow(QMainWindow):
             return configuration
 
     def _refresh_properties(self) -> None:
+        if not self.has_open_project:
+            self.property_panel.selection = None
+            self.property_panel.display("未打开项目", [])
+            self.property_panel.set_pending(False)
+            return
         selection = self.property_panel.selection
         if selection:
             self.property_panel.show_node(self.document.program, *selection)
@@ -239,7 +256,7 @@ class MainWindow(QMainWindow):
         self.cut_action = QAction("剪切", self, shortcut=QKeySequence.Cut, triggered=self.cut_current)
         self.copy_action = QAction("复制", self, shortcut=QKeySequence.Copy, triggered=self.copy_current)
         self.paste_action = QAction("粘贴", self, shortcut=QKeySequence.Paste, triggered=self.paste_current)
-        self.run_action = QAction("启动调试…", self, shortcut="F5", triggered=self.run_project)
+        self.run_action = QAction("启动调试", self, shortcut="F5", triggered=self.run_project)
         self.start_without_debug_action = QAction("开始执行（不调试）", self, shortcut="Ctrl+F5", triggered=self.start_without_debug)
         self.check_action = QAction("检查项目", self, shortcut="Ctrl+Alt+F7", triggered=self.check_project)
         self.generate_cpp_action = QAction("生成 C++ 工程", self, shortcut="Ctrl+F7", triggered=self.generate_cpp_project)
@@ -265,6 +282,8 @@ class MainWindow(QMainWindow):
         self.show_call_stack_action = QAction("调用堆栈", self, triggered=lambda: self.show_output_tab("调用表"))
         self.show_watch_action = QAction("监视", self, triggered=lambda: self.show_output_tab("监视表"))
         self.show_variables_action = QAction("局部变量", self, triggered=lambda: self.show_output_tab("变量表"))
+        self.show_breakpoints_action = QAction("断点", self, shortcut="Ctrl+Alt+B",
+                                               triggered=lambda: self.show_output_tab("断点"))
         self.evaluate_action = QAction("求值表达式…", self, triggered=self.evaluate_debug_expression)
         self.set_value_action = QAction("修改变量值…", self, triggered=self.set_debug_value)
         self.show_errors_action = QAction("错误列表", self, triggered=lambda: self.show_output_tab("错误列表"))
@@ -315,6 +334,7 @@ class MainWindow(QMainWindow):
             (self.restart_debug_action, "restart"), (self.break_debug_action, "pause"),
             (self.step_over_action, "step_over"), (self.step_into_action, "step_into"), (self.step_out_action, "step_out"),
             (self.breakpoint_action, "breakpoint"), (self.remove_breakpoints_action, "breakpoint"),
+            (self.show_breakpoints_action, "breakpoint"),
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
             (self.preview_action, "preview"),
@@ -323,11 +343,11 @@ class MainWindow(QMainWindow):
         ):
             action.setIcon(icons.icon(icon))
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
-        self.run_action.setToolTip("F5 · 确认调试配置后，使用 IDE 调试器启动当前构建目标")
+        self.run_action.setToolTip("F5 · 使用当前配置启动调试，进度和错误显示在输出日志")
         for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
                        self.step_out_action):
             action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
-        self.breakpoint_action.setToolTip("F9 · 在当前源码行设置或删除断点")
+        self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
         self.remove_breakpoints_action.setToolTip("删除当前工程全部断点")
         self.preview_action.setToolTip("预演生成 C++ 并显示命令，不运行 CMake 或程序")
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
@@ -401,6 +421,7 @@ class MainWindow(QMainWindow):
         debug_menu.addAction(self.breakpoint_action)
         debug_menu.addAction(self.remove_breakpoints_action)
         debug_windows_menu = debug_menu.addMenu("窗口")
+        debug_windows_menu.addAction(self.show_breakpoints_action)
         debug_windows_menu.addAction(self.show_call_stack_action)
         debug_windows_menu.addAction(self.show_watch_action)
         debug_windows_menu.addAction(self.show_variables_action)
@@ -514,6 +535,7 @@ class MainWindow(QMainWindow):
             else:
                 document = ProjectDocument.load(path)
             self._launch_debug_after_config = False
+            self._clear_pending_debug()
             self.document = document
             self.current_file = document.path
             self._close_all_tabs_without_prompt()
@@ -521,6 +543,8 @@ class MainWindow(QMainWindow):
             first_file = next(iter(self.document.program.code_files), None)
             if first_file:
                 self.open_code_file(first_file.id)
+            else:
+                self.on_code_tab_changed(-1)
             self.recent_projects.add(path)
             self.startup_page.refresh()
             self._update_window_title()
@@ -583,6 +607,8 @@ class MainWindow(QMainWindow):
         self._apply_build_configuration(configuration)
 
     def _apply_build_configuration(self, configuration: BuildConfiguration) -> bool:
+        if not self.has_open_project:
+            return False
         try:
             if self._execution_active():
                 raise ValueError("请先停止当前构建或程序，再修改环境")
@@ -604,22 +630,15 @@ class MainWindow(QMainWindow):
         self._apply_build_configuration(configuration)
 
     def configure_build_environment(self, _checked: bool = False, *, tab: str = "build") -> None:
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             self._launch_debug_after_config = False
             return
         dialog = BuildConfigurationDialog(self.document.get_build_configuration(), self, self._project_root(), tab)
         try:
             dialog.auto_detect_tools()
             if dialog.exec() == dialog.DialogCode.Accepted:
-                applied = self._apply_build_configuration(dialog.values())
-                if self._launch_debug_after_config:
-                    self._launch_debug_after_config = False
-                    if applied:
-                        self._start_debug_session()
-            else:
-                self._launch_debug_after_config = False
+                self._apply_build_configuration(dialog.values())
         except (OSError, ValueError, TypeError) as error:
-            self._launch_debug_after_config = False
             QMessageBox.warning(self, "环境配置无效", str(error))
         finally:
             self._launch_debug_after_config = False
@@ -630,11 +649,16 @@ class MainWindow(QMainWindow):
             return
         debug_active = self._debug_session_active()
         active = self._execution_active()
+        project_open = self.has_open_project
         self.stop_action.setEnabled(active)
-        self.restart_debug_action.setEnabled((not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
+        self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
-                       self.preview_action, self.new_action, self.open_action):
+                       self.preview_action, self.export_cpp_action, self.save_action, self.save_all_action,
+                       self.save_as_action, self.save_source_action, self.new_file_action, self.new_page_action,
+                       self.add_reference_action, self.undo_action, self.redo_action):
+            action.setEnabled(project_open and not active)
+        for action in (self.new_action, self.open_action):
             action.setEnabled(not active)
         stopped = debug_active and self.debug_session.state == DebugState.STOPPED
         self.break_debug_action.setEnabled(debug_active and not stopped)
@@ -643,23 +667,26 @@ class MainWindow(QMainWindow):
             if not debug_active:
                 action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
         current_page = self.current_page()
+        for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
+                       self.cut_action, self.copy_action, self.paste_action):
+            action.setEnabled(project_open and current_page is not None)
         # Breakpoints can be inspected/edited while a debugger is paused,
         # matching Visual Studio's behavior; while the target is running the
         # source model remains locked.
         breakpoint_editable = (not self.process_runner.active and
-                               current_page is not None and current_page.mode == "source" and
+                               current_page is not None and current_page.current_editor() is not None and
                                (not debug_active or stopped))
         self.breakpoint_action.setEnabled(breakpoint_editable)
         if not self.breakpoint_action.isEnabled():
-            self.breakpoint_action.setToolTip("F9：需要配置调试适配器（GDB/LLDB），并切换到源码视图")
+            self.breakpoint_action.setToolTip("F9：请打开代码页，并在程序停止或暂停时设置断点")
         else:
-            self.breakpoint_action.setToolTip("F9 · 在当前源码行设置或删除断点")
-        self.remove_breakpoints_action.setEnabled(not self.process_runner.active and (not debug_active or stopped))
+            self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
+        self.remove_breakpoints_action.setEnabled(project_open and not self.process_runner.active and (not debug_active or stopped))
         if hasattr(self, "configuration_combo"):
-            self.configuration_combo.setEnabled(not active)
-            self.platform_combo.setEnabled(not active and not self.build_configuration.auto_toolchain)
+            self.configuration_combo.setEnabled(project_open and not active)
+            self.platform_combo.setEnabled(project_open and not active and not self.build_configuration.auto_toolchain)
         if hasattr(self, "debug_status"):
-            self.debug_status.setText("调试已暂停" if stopped else "调试运行中" if debug_active
+            self.debug_status.setText("未打开项目" if not project_open else "调试已暂停" if stopped else "调试运行中" if debug_active
                                       else "程序运行中（未调试）" if active and self._process_kind == "run"
                                       else "构建执行中" if active else "调试就绪")
 
@@ -684,6 +711,8 @@ class MainWindow(QMainWindow):
         self.property_panel.set_pending(bool(page and page.has_pending))
 
     def _on_project_node_action(self, command: str, kind: str, node_id: str) -> None:
+        if not self.has_open_project:
+            return
         try:
             if command == "open_code_file":
                 self.open_code_file(node_id)
@@ -894,6 +923,8 @@ class MainWindow(QMainWindow):
     def _on_node_selected(self, kind: str, node_id: str) -> None:
         if kind == "code_file":
             self.open_code_file(node_id)
+        elif kind == "fixed_file":
+            self._open_fixed_file(node_id)
         elif kind in {"assembly", "subroutine"}:
             self.open_code_page(node_id)
         elif kind == "module_reference":
@@ -919,6 +950,9 @@ class MainWindow(QMainWindow):
         """Open the editor or the relevant designer for an activated tree node."""
         if kind in {"code_file", "assembly", "subroutine"}:
             self.open_code_page(node_id)
+            return
+        if kind == "fixed_file":
+            self._open_fixed_file(node_id)
             return
         if kind in {"global_variable", "type_definition", "type_member"}:
             self.open_symbol_from_tree(kind, node_id)
@@ -957,6 +991,40 @@ class MainWindow(QMainWindow):
                     "build_root", "build_config"}:
             self._open_default_code_page()
             self._on_editor_selection(kind, node_id)
+
+    def _open_fixed_file(self, node_id: str) -> None:
+        """Open the source block represented by a project fixed-file node.
+
+        Fixed files are stable project entry points, not duplicate AST storage.
+        Route them to the first suitable owning code file and select the matching
+        declaration section when one exists.
+        """
+        category = node_id.rsplit(":", 1)[-1]
+        assemblies = self.document.program.assemblies
+        if category == "global_variables":
+            assembly = next((item for item in assemblies if item.global_variables), None)
+            section = "global_variables_root"
+        elif category == "types":
+            assembly = next((item for item in assemblies if item.type_definitions), None)
+            section = "types_root"
+        else:
+            assembly = next(iter(assemblies), None)
+            section = "resources_root"
+        if assembly is None:
+            self._on_editor_selection("fixed_file", node_id)
+            return
+        code_file = self.document.program.code_file_for_assembly(assembly.id)
+        if code_file is not None:
+            self.open_code_file(code_file.id)
+            page = self.current_page()
+            if page is not None:
+                page.set_mode("table" if category == "global_variables" else "source")
+                if category == "global_variables":
+                    table = page.structured.tables.get("global_variables")
+                    if table is not None and table.model().rowCount():
+                        table.setCurrentIndex(table.model().index(0, 0))
+                        page.structured.ensureWidgetVisible(table)
+        self._on_editor_selection("fixed_file", node_id)
 
     def _open_default_code_page(self) -> CodePage | None:
         """Open the current code page, or the first source page when none is open."""
@@ -1022,27 +1090,89 @@ class MainWindow(QMainWindow):
         return page
 
     def _on_breakpoint_requested(self, file_id: str, line: int) -> None:
-        breakpoint = self.breakpoints.toggle(file_id, line)
+        try:
+            ranges = self.document.get_statement_line_ranges(file_id)
+        except (KeyError, ValueError):
+            return
+        statement_id = next((node_id for node_id, (start, end) in ranges.items() if start <= line <= end), "")
+        if not statement_id:
+            self.statusBar().showMessage("请在子程序代码行设置断点", 3000)
+            return
+        line = ranges[statement_id][0]
+        self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
+        breakpoint = self.breakpoints.toggle(file_id, line, statement_id)
         self.document.set_debug_breakpoints(self.breakpoints.to_list())
-        page = self.current_page()
-        if page and page.code_file_id == file_id:
-            page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(file_id) if item.enabled])
+        self._refresh_breakpoint_markers()
+        self._update_window_title()
         self.statusBar().showMessage(f"断点{'已设置' if breakpoint else '已删除'}：第 {line} 行", 3000)
+
+    def _refresh_breakpoint_markers(self) -> None:
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            if (isinstance(page, CodePage) and page.document is self.document
+                    and self.document.program.find_code_file(page.code_file_id) is not None):
+                page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
+        self._refresh_breakpoint_list()
+
+    def _refresh_breakpoint_list(self) -> None:
+        statements = {
+            statement.id: (f"{assembly.name}.{routine.name}", statement)
+            for assembly in self.document.program.assemblies
+            for routine in assembly.subroutines for statement in routine.statements
+        }
+        rows = []
+        for breakpoint in self.breakpoints.all():
+            code_file = self.document.program.find_code_file(breakpoint.file_id)
+            if code_file is None:
+                continue
+            routine_name, statement = statements.get(breakpoint.statement_id, ("", None))
+            code = self.document.serializer.statement_source(statement) if statement else ""
+            if statement is None:
+                source_lines = self.document.read_code_file_source(code_file.id).splitlines()
+                if 1 <= breakpoint.line <= len(source_lines):
+                    code = source_lines[breakpoint.line - 1]
+            rows.append({"id": breakpoint.id, "file_id": breakpoint.file_id, "line": breakpoint.line,
+                         "enabled": breakpoint.enabled, "file_path": code_file.relative_path,
+                         "routine_name": routine_name, "code": " ".join(code.splitlines()).strip()})
+        self.output_panel.breakpoints.set_breakpoints(rows)
+
+    def _navigate_to_breakpoint(self, file_id: str, line: int) -> None:
+        breakpoint = self.breakpoints.get(file_id, line)
+        if breakpoint is None or self.document.program.find_code_file(file_id) is None:
+            return
+        self.open_code_file(file_id)
+        page = self.current_page()
+        if page is None or page.code_file_id != file_id:
+            return
+        try:
+            self.sync_page_to_document(page)
+            if not page.set_mode("source"):
+                return
+            # Synchronizing a draft may move or delete the selected statement.
+            current = next((item for item in self.breakpoints.all() if item.id == breakpoint.id), None)
+            if current is None:
+                return
+            block = page.source_editor.document().findBlockByNumber(current.line - 1)
+            if block.isValid():
+                cursor = QTextCursor(block)
+                page.source_editor.setTextCursor(cursor)
+                page.source_editor.centerCursor()
+                page.source_editor.setFocus()
+        except (KeyError, ValueError) as error:
+            page.show_error(str(error))
 
     def toggle_current_breakpoint(self) -> None:
         page = self.current_page()
-        editor = self.current_editor()
-        if page is None or editor is None:
-            return
-        self._on_breakpoint_requested(page.code_file_id, editor.textCursor().blockNumber() + 1)
+        if page is not None:
+            page.request_current_breakpoint()
 
     def remove_all_breakpoints(self) -> None:
+        if not self.has_open_project:
+            return
         self.breakpoints.clear()
         self.document.set_debug_breakpoints([])
-        for index in range(self.code_tabs.count()):
-            page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
-                page.set_breakpoint_lines([])
+        self._refresh_breakpoint_markers()
+        self._update_window_title()
         self.statusBar().showMessage("已删除所有断点", 3000)
 
     def close_code_tab(self, index):
@@ -1071,7 +1201,8 @@ class MainWindow(QMainWindow):
 
     def on_code_tab_changed(self, _index):
         page = self.current_page()
-        self.editor_stack.setCurrentWidget(self.code_tabs if page else self.empty_editor)
+        self.editor_stack.setCurrentWidget(self.code_tabs if page else
+                                          self.empty_editor if self.has_open_project else self.startup_page)
         self.project_panel.locate_action.setEnabled(page is not None and page.document is self.document)
         if page and page.document is self.document:
             page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
@@ -1081,7 +1212,7 @@ class MainWindow(QMainWindow):
             self.property_panel.show_node(self.document.program, kind, node_id)
             self.property_panel.set_pending(page.has_pending)
         else:
-            self.property_panel.show_node(self.document.program, "program", self.document.program.id)
+            self._refresh_properties()
         if hasattr(self, "close_page_action"):
             for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
                            self.cut_action, self.copy_action, self.paste_action):
@@ -1093,6 +1224,7 @@ class MainWindow(QMainWindow):
             return
         page = self.current_page()
         self.cursor_status.setText(page.cursor_text() if page else "未打开代码页")
+        self._update_debug_actions()
 
     def on_page_modified(self, page: CodePage, changed: bool):
         if self._syncing_page:
@@ -1171,6 +1303,8 @@ class MainWindow(QMainWindow):
         return False
 
     def undo_current(self):
+        if not self.has_open_project:
+            return
         if self._local_history(False):
             return
         try:
@@ -1183,6 +1317,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(str(error), 7000)
 
     def redo_current(self):
+        if not self.has_open_project:
+            return
         if self._local_history(True):
             return
         try:
@@ -1205,10 +1341,13 @@ class MainWindow(QMainWindow):
                     page.deleteLater()
                 else:
                     page.refresh_from_document()
+        self._refresh_breakpoint_markers()
         self._update_tab_titles()
         self._update_window_title()
 
     def new_code_file(self, relative_directory: str = "", *, use_name_dialog: bool = False):
+        if not self.has_open_project:
+            return
         try:
             self.sync_all_pages()
             root = self._project_root().resolve()
@@ -1252,6 +1391,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "新建代码文件失败", str(error))
 
     def new_subroutine(self):
+        if not self.has_open_project:
+            return
         page = self.current_page()
         if page:
             page.add_subroutine()
@@ -1288,23 +1429,25 @@ class MainWindow(QMainWindow):
                 if project_path.exists():
                     QMessageBox.warning(self, "新建项目", f"项目已存在，未覆盖：{project_path}")
                     return False
+                document.save(project_path)
             self._launch_debug_after_config = False
+            self._clear_pending_debug()
             self.document = document
-            self.current_file = None
+            self.current_file = document.path
             self._close_all_tabs_without_prompt()
             self.refresh_project_tree()
             first_file = next(iter(self.document.program.code_files), None)
             if first_file:
                 self.open_code_file(first_file.id)
+            else:
+                self.on_code_tab_changed(-1)
             if project_path is not None:
-                self.document.save(project_path)
-                self.current_file = project_path
                 self.recent_projects.add(project_path)
                 self.startup_page.refresh()
             self._update_window_title()
             self.output_message(f"已新建项目：{name}（{template_by_id(template_id).name}）")
             return True
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             QMessageBox.warning(self, "新建项目失败", str(error))
             return False
         finally:
@@ -1321,17 +1464,23 @@ class MainWindow(QMainWindow):
         self.open_project_path(file_name)
 
     def save_project(self):
+        if not self.has_open_project:
+            return
         if self.current_file is None:
             self.save_as_project()
             return
         self._save_to(self.current_file)
 
     def save_as_project(self):
+        if not self.has_open_project:
+            return
         file_name, _ = QFileDialog.getSaveFileName(self, "保存项目", f"项目{PROJECT_SUFFIX}", "SuLang 项目 (*.suproj);;旧版项目 (*.eproj);;所有文件 (*.*)")
         if file_name:
             self._save_to(project_path(file_name))
 
     def _save_to(self, path: Path):
+        if not self.has_open_project:
+            return
         try:
             self.sync_all_pages()
             saved = self.document.save(path)
@@ -1348,6 +1497,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "保存失败", str(error))
 
     def save_source_file(self):
+        if not self.has_open_project:
+            return
         try:
             self.sync_all_pages()
         except (KeyError, ValueError) as error:
@@ -1372,6 +1523,8 @@ class MainWindow(QMainWindow):
                 page.deleteLater()
 
     def _confirm_discard_or_save(self) -> bool:
+        if not self.has_open_project:
+            return True
         if not self.document.dirty and not any(
             isinstance(self.code_tabs.widget(index), CodePage) and self.code_tabs.widget(index).has_pending
             for index in range(self.code_tabs.count())
@@ -1386,55 +1539,83 @@ class MainWindow(QMainWindow):
         return True
 
     def run_project(self):
-        if self._execution_active():
-            self._launch_debug_after_config = False
+        if not self.has_open_project or self._execution_active():
             return
-        # Match the Visual Studio workflow: F5 first presents the active
-        # launch profile, then starts debugging after the user confirms it.
-        self._launch_debug_after_config = True
+        self._clear_pending_debug()
+        self.show_output_tab("构建")
+        self.output_panel.build_log.clear()
         try:
-            self.configure_build_environment(tab="run")
-        finally:
-            self._launch_debug_after_config = False
+            self.sync_all_pages()
+            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            if errors:
+                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="构建")
+                return
+            if self.current_file is not None and self.document.dirty:
+                self._save_to(self.current_file)
+                if self.document.dirty:
+                    self._report_execution_error("项目保存失败，已取消调试构建。", tab="构建")
+                    return
+            elif self.current_file is None:
+                self.output_panel.build_log.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
+            configuration = replace(self._effective_build_configuration(), dry_run=False)
+            if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
+                return
+            root = self._project_root()
+            generated_project, _generated = self.build_manager.generate(self.document.program, root, configuration)
+            source_positions = {}
+            for code_file in self.document.program.code_files:
+                for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
+                    source_positions[statement_id] = (code_file.id, line)
+            self._pending_debug_source_map = SourceMap.from_generated(generated_project.files, source_positions)
+            plan = self.build_manager.plan(root, configuration, "build")
+            cmake = resolve_executable(configuration.cmake_path, root, plan.environment)
+            if not cmake:
+                raise ValueError("未找到 CMake，请检查项目环境")
+            # Ensure a concrete launch target will be available after build;
+            # this avoids entering the debugger with a stale or unrelated binary.
+            expected = self.build_manager.executable_path(self.document.program, root, configuration)
+            if expected is None:
+                raise ValueError("当前项目没有可调试的可执行目标")
+            self._pending_debug_configuration = configuration
+            self.output_panel.build_log.appendPlainText(f"[配置] {configuration.name} · {configuration.platform} · {configuration.cmake_generator}")
+            self.output_panel.build_log.appendPlainText(f"[开始] 调试前构建\n[工具] {cmake}\n[目录] {plan.build_dir}")
+            self._process_kind = "debug_build"
+            self.process_runner.start([[cmake, *command[1:]] for command in plan.commands], root, plan.environment)
+        except (OSError, KeyError, ValueError) as error:
+            self._clear_pending_debug()
+            self._report_execution_error(f"调试前构建失败：{error}", tab="构建")
+
+    def _clear_pending_debug(self) -> None:
+        self._pending_debug_configuration = None
+        self._pending_debug_source_map = None
 
     def _start_debug_session(self):
-        self._launch_debug_after_config = False
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             return
+        self.show_output_tab("输出")
+        self.output_message(f"[调试] 正在启动：{self.document.program.name}")
         try:
-            configuration = self._effective_build_configuration()
+            configuration = self._pending_debug_configuration or self._effective_build_configuration()
+            if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
+                self._clear_pending_debug()
+                return
             environment = tool_environment(self._project_root(), process_environment(configuration.environment))
             debugger = resolve_executable(configuration.debugger, self._project_root(), environment)
             executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
             if not debugger:
-                self._launch_debug_after_config = False
-                self.show_output_tab("输出")
-                self.output_message("[调试] 未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
+                self._clear_pending_debug()
+                self._report_execution_error("未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
                 return
             if not executable:
-                self._launch_debug_after_config = False
-                self.show_output_tab("输出")
-                self.output_message("[调试] 当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
+                self._clear_pending_debug()
+                self._report_execution_error("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
                 return
             directory = configuration.resolve_working_directory(self._project_root())
             if not configuration.working_directory:
                 directory.mkdir(parents=True, exist_ok=True)
             if not directory.is_dir():
                 raise ValueError(f"调试工作目录不存在：{directory}")
-            self.sync_all_pages()
-            generated_project, _generated = self.build_manager.generate(
-                self.document.program, self._project_root(), configuration
-            )
-            source_positions = {}
-            for code_file in self.document.program.code_files:
-                for assembly_id in code_file.assembly_ids:
-                    assembly = next((item for item in self.document.program.assemblies if item.id == assembly_id), None)
-                    if assembly:
-                        for routine in assembly.subroutines:
-                            for statement in routine.statements:
-                                if statement.source_position:
-                                    source_positions[statement.id] = (code_file.id, statement.source_position.line)
-            self.debug_source_map = SourceMap.from_generated(generated_project.files, source_positions)
+            self.debug_source_map = self._pending_debug_source_map or SourceMap()
             self.debug_session = MiDebuggerSession(debugger)
             pairs = []
             for item in self.breakpoints.all():
@@ -1446,17 +1627,18 @@ class MainWindow(QMainWindow):
             self.debug_session.start(executable, configuration.arguments, directory, environment, pairs)
             self.debug_poll_timer.start()
             self._process_kind = "debug"
-            self.show_output_tab("输出")
             self.output_message(f"[调试] 已启动：{debugger}")
             self._update_debug_actions()
-        except (OSError, ValueError, TimeoutError) as error:
+            self._clear_pending_debug()
+        except (OSError, KeyError, ValueError, TimeoutError) as error:
             self._close_debug_session()
-            self._launch_debug_after_config = False
-            QMessageBox.warning(self, "无法启动调试器", str(error))
+            self._clear_pending_debug()
+            self._report_execution_error(f"无法启动调试器：{error}")
 
     def check_project(self) -> bool:
-        self.bottom_dock.show()
-        self.bottom_tabs.setCurrentIndex(1)
+        if not self.has_open_project:
+            return False
+        self.show_output_tab("输出")
         try:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
@@ -1470,12 +1652,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("文档检查通过", 5000)
             return True
         except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "文档检查失败", str(error))
+            self._report_execution_error(f"文档检查失败：{error}")
             return False
 
     def stop_project(self):
         self._restart_requested = False
         self._launch_debug_after_config = False
+        self._clear_pending_debug()
         self._close_debug_session()
         self.process_runner.stop()
 
@@ -1561,9 +1744,22 @@ class MainWindow(QMainWindow):
             return
         if not file_name or not line:
             return
-        generated = Path(file_name).resolve()
-        relative = generated.relative_to(self._project_root() / self.build_configuration.output_dir).as_posix() if generated.is_relative_to(self._project_root() / self.build_configuration.output_dir) else generated.name
+        # GDB may return a Windows path, a POSIX path, or a path relative to
+        # the generated output directory.  SourceMap stores POSIX relative
+        # paths, so normalize all forms before looking up the frame.  The
+        # basename fallback also handles adapters that strip the directory.
+        generated = Path(file_name)
+        output_root = (self._project_root() / self.build_configuration.output_dir).resolve()
+        try:
+            relative = generated.resolve().relative_to(output_root).as_posix()
+        except (OSError, ValueError):
+            relative = str(file_name).replace("\\", "/").lstrip("./")
         entry = self.debug_source_map.by_generated(relative, line)
+        if entry is None:
+            basename = Path(relative).name
+            entry = next((item for item in self.debug_source_map.entries
+                          if Path(item.generated_file).name == basename
+                          and item.generated_line == line), None)
         if entry is None:
             return
         code_file = self.document.get_code_file(entry.source_file_id)
@@ -1574,10 +1770,21 @@ class MainWindow(QMainWindow):
         if page is None:
             page = self._create_code_page(code_file.id)
         self.code_tabs.setCurrentWidget(page)
-        page.set_mode("source")
+        if not page.set_mode("source"):
+            return
         cursor = page.source_editor.textCursor()
-        cursor.setPosition(page.source_editor.document().findBlockByLineNumber(entry.source_line - 1).position())
+        block = page.source_editor.document().findBlockByLineNumber(entry.source_line - 1)
+        if not block.isValid():
+            return
+        cursor.setPosition(block.position())
         page.source_editor.setTextCursor(cursor)
+        page.source_editor.centerCursor()
+        page.source_editor.ensureCursorVisible()
+        # setCurrentWidget/set_mode can synchronously rebuild the page.  Queue
+        # one final focus pass so the editor remains focused after a stop event
+        # even when the debugger poll timer and tab-change signal overlap.
+        page.source_editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        QTimer.singleShot(0, lambda editor=page.source_editor: editor.setFocus(Qt.FocusReason.OtherFocusReason))
         self.output_message(f"[调试] 已定位源码第 {entry.source_line} 行")
 
     def restart_debug(self) -> None:
@@ -1600,10 +1807,12 @@ class MainWindow(QMainWindow):
             self._process_kind = ""
 
     def start_without_debug(self) -> None:
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             return
-        configuration = self._effective_build_configuration()
+        self.show_output_tab("输出")
+        self.output_message(f"[运行] 正在启动：{self.document.program.name}")
         try:
+            configuration = self._effective_build_configuration()
             environment = tool_environment(self._project_root(), process_environment(configuration.environment))
             executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
             if not executable:
@@ -1614,25 +1823,31 @@ class MainWindow(QMainWindow):
             if not directory.is_dir():
                 raise ValueError(f"工作目录不存在：{directory}")
             if any(self.code_tabs.widget(index).has_pending for index in range(self.code_tabs.count())) or self.document.dirty:
-                message = "项目有未保存修改。将运行已有程序，不自动保存或重新构建；是否继续？"
-            else:
-                message = "将启动以下已有程序（不调试，不自动构建），是否继续？"
-            answer = QMessageBox.question(self, "运行程序", f"{message}\n{executable}",
-                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                          QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            self.show_output_tab("输出")
+                self.output_message("[警告] 项目有未保存修改，本次运行已有程序，未自动保存或重新构建。")
+            self.output_message(f"[运行] {executable}")
             self._restart_requested = False
             self._last_run_request = ([[executable, *configuration.arguments]], directory, environment)
             self._process_kind = "run"
             self.process_runner.start(*self._last_run_request)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "无法启动程序", str(error))
+            self._process_kind = ""
+            self._update_debug_actions()
+            self._report_execution_error(f"无法启动程序：{error}")
 
     def show_output_tab(self, title: str) -> None:
+        if title == "断点":
+            self._refresh_breakpoint_list()
         self.bottom_dock.show()
         self.output_panel.show_tab(title)
+
+    def _report_execution_error(self, message: str, *, tab: str = "输出") -> None:
+        self.show_output_tab(tab)
+        target = {"输出": self.output, "构建": self.output_panel.build_log,
+                  "转换报告": self.output_panel.conversion_report}[tab]
+        text = f"[错误] {message}"
+        target.appendPlainText(text)
+        self.output_panel.errors.appendPlainText(text)
+        self.statusBar().showMessage(message.splitlines()[0], 7000)
 
     def detect_build_environment(self) -> None:
         self.show_output_tab("输出")
@@ -1653,12 +1868,19 @@ class MainWindow(QMainWindow):
         target.ensureCursorVisible()
 
     def _on_process_finished(self, successful: bool, cancelled: bool) -> None:
+        process_kind = self._process_kind
         state = "已取消" if cancelled else "成功" if successful else "失败"
         target = self.output if self._process_kind == "run" else self.output_panel.build_log
         target.appendPlainText(f"[完成] {state}")
         self.statusBar().showMessage(f"进程{state}", 5000)
         self._process_kind = ""
         self._update_debug_actions()
+        if process_kind == "debug_build":
+            if successful and not cancelled:
+                QTimer.singleShot(0, self._start_debug_session)
+            else:
+                self._clear_pending_debug()
+            return
         if self._restart_requested:
             QTimer.singleShot(0, self._restart_last_run)
 
@@ -1668,6 +1890,8 @@ class MainWindow(QMainWindow):
         return Path.cwd().resolve()
 
     def add_module_reference(self) -> None:
+        if not self.has_open_project:
+            return
         from model.ast import ModuleReference
 
         try:
@@ -1688,10 +1912,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "模块引用失败", str(error))
 
     def generate_cpp_project(self) -> None:
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             return
-        self.bottom_dock.show()
-        self.bottom_tabs.setCurrentWidget(self.output_panel.conversion_report)
+        self.show_output_tab("转换报告")
         try:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
@@ -1713,16 +1936,16 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("C++ 工程生成完成", 5000)
         except (OSError, KeyError, ValueError) as error:
             self.output_panel.conversion_report.appendPlainText(f"[错误] {error}")
-            QMessageBox.critical(self, "生成 C++ 工程失败", str(error))
+            self._report_execution_error(f"生成 C++ 工程失败：{error}", tab="转换报告")
 
     def export_cpp_project(self) -> None:
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             return
         try:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                QMessageBox.warning(self, "导出前检查失败", "\n".join(issue.message for issue in errors))
+                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors), tab="转换报告")
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
             if not directory:
@@ -1734,21 +1957,22 @@ class MainWindow(QMainWindow):
             self.output_panel.conversion_report.appendPlainText(f"[完成] C++ 项目已导出：{result.output_dir}")
             self.statusBar().showMessage("C++ 项目导出完成", 5000)
         except (OSError, KeyError, ValueError) as error:
-            QMessageBox.critical(self, "导出 C++ 项目失败", str(error))
+            self._report_execution_error(f"导出 C++ 项目失败：{error}", tab="转换报告")
 
     def build_cpp_project(self, operation: str = "build") -> None:
-        if self._execution_active():
+        if not self.has_open_project or self._execution_active():
             return
         if isinstance(operation, bool):
             operation = "build"
-        self.bottom_dock.show()
-        self.bottom_tabs.setCurrentWidget(self.output_panel.build_log)
+        self.show_output_tab("构建")
         try:
             self.sync_all_pages()
             errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
             configuration = self._effective_build_configuration()
+            if not self._ensure_managed_tool_directory(configuration, require_debugger=False):
+                return
             root = self._project_root()
             plan = self.build_manager.plan(root, configuration, operation)
             self.output_panel.build_log.clear()
@@ -1770,18 +1994,47 @@ class MainWindow(QMainWindow):
             if configuration.compiler and not resolve_executable(configuration.compiler, root, plan.environment):
                 raise ValueError("未找到配置的 C++ 编译器")
             label = {"build": "构建", "rebuild": "重新构建", "clean": "清理构建产物"}[operation]
-            answer = QMessageBox.question(self, "执行外部构建", f"确认{label}？\n{cmake}\n构建目录：{plan.build_dir}\n不修改系统环境，不删除项目源码。",
-                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                          QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+            self.output_panel.build_log.appendPlainText(f"[开始] {label}\n[工具] {cmake}\n[目录] {plan.build_dir}")
             if operation != "clean":
                 self.build_manager.generate(self.document.program, root, configuration)
             self._process_kind = "build"
             self.process_runner.start([[cmake, *command[1:]] for command in plan.commands], root, plan.environment)
         except (OSError, KeyError, ValueError) as error:
-            self.output_panel.build_log.appendPlainText(f"[错误] {error}")
-            QMessageBox.critical(self, "C++ 构建失败", str(error))
+            self._report_execution_error(f"C++ 构建失败：{error}", tab="构建")
+
+    def _ensure_managed_tool_directory(self, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:
+        """Ensure auto-managed builds/debugging have the shared IDE tools.
+
+        A missing portable bundle is surfaced before CMake/GDB is launched,
+        with a direct path to the environment dialog where it can be installed.
+        Manual profiles retain their existing PATH/custom-tool behavior.
+        """
+        if not configuration.auto_toolchain:
+            return True
+        tools_root = ide_tools_root().resolve()
+        bundle = inspect_bundled_toolchain(tools_root)
+        if not bundle["exists"]:
+            message = (f"未找到 IDE 公共构建/调试环境目录：{tools_root}\n"
+                       "请在“项目环境 → 环境变量”中安装或指定该目录后重试。")
+            self._report_execution_error(message, tab="输出" if require_debugger else "构建")
+            return False
+        # Auto-managed mode is deliberately tied to the single portable
+        # bundle.  Do not silently fall back to PATH: that defeats the goal of
+        # a project that opens and builds without machine-specific setup.
+        required = ["cmake_path", "compiler", "ninja_path"]
+        if require_debugger:
+            required.append("debugger")
+        missing = [name for name in required if name in bundle["missing"]]
+        if missing:
+            labels = {"cmake_path": "CMake", "compiler": "C++ 编译器", "ninja_path": "Ninja", "debugger": "GDB/lldb-mi"}
+            names = "、".join(labels.get(item, item) for item in missing)
+            self._report_execution_error(
+                f"IDE 公共工具目录缺少：{names}\n目录：{tools_root}\n"
+                "请打开项目环境安装或修复工具后重试。",
+                tab="输出" if require_debugger else "构建",
+            )
+            return False
+        return True
 
     def output_message(self, message: str):
         self.output.appendPlainText(message)
@@ -1804,12 +2057,13 @@ class MainWindow(QMainWindow):
             page.clipboard_action("paste")
 
     def _update_window_title(self):
-        name = self.current_file.name if self.current_file else self.document.program.name
+        name = (self.current_file.name if self.current_file else self.document.program.name) if self.has_open_project else "未打开项目"
         marker = " *" if self.document.dirty else ""
         self.setWindowTitle(f"SuLang IDE · 速语言转 C++ - {name}{marker}")
         if hasattr(self, "document_status"):
-            self.document_status.setText("未保存修改" if self.document.dirty else ("已保存" if self.current_file else "未保存到文件"))
-            self.document_status.setToolTip(str(self.current_file) if self.current_file else "项目尚未保存到文件")
+            self.document_status.setText("未打开项目" if not self.has_open_project else "未保存修改" if self.document.dirty else ("已保存" if self.current_file else "未保存到文件"))
+            self.document_status.setToolTip("未打开项目" if not self.has_open_project else str(self.current_file) if self.current_file else "项目尚未保存到文件")
+        self._update_debug_actions()
 
     def show_about(self):
         QMessageBox.about(self, "关于", "SuLang（速语言）IDE\nPython 3.14 + PySide6\nAST 驱动项目编辑器")

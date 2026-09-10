@@ -15,7 +15,7 @@ from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QFontDatabase
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QMenu, QMessageBox, QSizePolicy,
+    QApplication, QComboBox, QDialog, QMenu, QSizePolicy,
     QStyle, QStyleOptionComboBox, QStyleOptionToolButton, QToolBar, QToolButton,
 )
 
@@ -47,6 +47,9 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         build_resolver.start()
         self.addCleanup(build_resolver.stop)
         self.window = MainWindow()
+        self.window.document = ProjectDocument.create_default()
+        self.window.refresh_project_tree()
+        self.window.open_code_file(self.window.document.program.code_files[0].id)
         self.window.show()
         self.application.processEvents()
 
@@ -353,19 +356,16 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         self.assertEqual(self.window.document.snapshot().to_dict(), before)
 
     def test_debug_entries_do_not_fake_a_running_session(self):
-        with patch.object(self.window, "configure_build_environment") as configure:
+        with patch.object(self.window, "configure_build_environment") as configure, \
+             patch("ui.main_window.resolve_executable", return_value=""), \
+             patch("ui.main_window.QMessageBox.warning") as warning:
             self.window.run_action.trigger()
-            configure.assert_called_once_with(tab="run")
-        # F5 now opens the launch profile first; the actual adapter check is
-        # performed when the profile is accepted and the debug session starts.
-        # Exercise that path directly to ensure missing adapters never fake a
-        # running process or debug state.
-        with patch("ui.main_window.resolve_executable", return_value=""):
-            self.window._start_debug_session()
+            configure.assert_not_called()
+            warning.assert_not_called()
         self.assertFalse(self.window.process_runner.active)
         self.assertFalse(self.window.stop_action.isEnabled())
         for action in (self.window.step_over_action, self.window.step_into_action,
-                       self.window.breakpoint_action, self.window.break_debug_action):
+                       self.window.break_debug_action):
             self.assertFalse(action.isEnabled())
             self.assertIn("适配器", action.toolTip())
         self.assertIn("未检测到 GDB/LLDB", self.window.output.toPlainText())
@@ -375,12 +375,14 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         self.assertIs(self.window.bottom_tabs.currentWidget(), self.window.output_panel.watch)
         self.assertEqual(self.window.output_panel.watch.rowCount(), 0)
 
-    def test_f5_opens_debug_profile_dialog_before_starting(self):
+    def test_f5_starts_debugging_without_opening_profile_dialog(self):
         with patch.object(self.window, "configure_build_environment") as configure, \
+             patch("ui.main_window.BuildConfigurationDialog") as dialog_type, \
              patch.object(self.window, "_start_debug_session") as start:
             self.window.run_action.trigger()
-        configure.assert_called_once_with(tab="run")
-        start.assert_not_called()
+        configure.assert_not_called()
+        dialog_type.assert_not_called()
+        start.assert_called_once_with()
 
     def test_toolchain_detection_failure_preserves_project(self):
         before = self.window.document.snapshot().to_dict()
@@ -388,28 +390,34 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             self.window.refresh_project_tree()
         self.assertEqual(self.window.document.snapshot().to_dict(), before)
 
-    def test_debug_profile_cancel_clears_pending_launch(self):
+    def test_explicit_debug_profile_cancel_does_not_launch_or_change_configuration(self):
+        before = self.window.document.snapshot().to_dict()
         with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Rejected), \
              patch.object(self.window, "_start_debug_session") as start:
-            self.window.run_action.trigger()
+            self.window.configure_build_environment(tab="run")
         start.assert_not_called()
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
         self.assertFalse(self.window._launch_debug_after_config)
 
-    def test_debug_profile_accept_starts_session(self):
-        configuration = self.window.document.get_build_configuration()
+    def test_explicit_debug_profile_accept_only_saves_configuration(self):
+        configuration = replace(self.window.document.get_build_configuration(), arguments=["launch-argument"])
         with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Accepted), \
              patch("ui.main_window.BuildConfigurationDialog.values", return_value=configuration), \
              patch.object(self.window, "_start_debug_session") as start:
-            self.window.run_action.trigger()
-        start.assert_called_once_with()
+            self.window.configure_build_environment(tab="run")
+        start.assert_not_called()
+        self.assertEqual(self.window.document.get_build_configuration(), configuration)
         self.assertFalse(self.window._launch_debug_after_config)
 
-    def test_debug_profile_apply_failure_does_not_launch(self):
+    def test_explicit_debug_profile_apply_failure_does_not_launch(self):
+        before = self.window.document.snapshot().to_dict()
         with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Accepted), \
-             patch.object(self.window, "_apply_build_configuration", return_value=False), \
+             patch.object(self.window, "_apply_build_configuration", return_value=False) as apply_configuration, \
              patch.object(self.window, "_start_debug_session") as start:
-            self.window.run_action.trigger()
+            self.window.configure_build_environment(tab="run")
+        apply_configuration.assert_called_once()
         start.assert_not_called()
+        self.assertEqual(self.window.document.snapshot().to_dict(), before)
         self.assertFalse(self.window._launch_debug_after_config)
 
     def test_environment_dialog_rejects_bad_input_and_preserves_values(self):
@@ -463,8 +471,9 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 arguments=["-u", "-c", "import os,sys,time; print(os.environ['EIDE_UI_TEST']); print(sys.argv[1]); time.sleep(0.05)", "hello world"],
                 environment={"EIDE_UI_TEST": "private"}, working_directory=directory)
             window._apply_build_configuration(configuration)
-            with patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            with patch("ui.main_window.QMessageBox.question") as confirm:
                 window.start_without_debug_action.trigger()
+                confirm.assert_not_called()
             self.assertTrue(window.process_runner.active)
             self.assertTrue(window.stop_action.isEnabled())
             self.assertFalse(window.configuration_combo.isEnabled())
@@ -479,8 +488,9 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         configuration = BuildConfiguration(executable=sys.executable,
             arguments=["-u", "-c", "import time; print('READY'); time.sleep(30)"])
         window._apply_build_configuration(configuration)
-        with patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+        with patch("ui.main_window.QMessageBox.question") as confirm:
             window.start_without_debug_action.trigger()
+            confirm.assert_not_called()
         self.wait_until(lambda: "\nREADY\n" in window.output.toPlainText())
         self.assertTrue(window.restart_debug_action.isEnabled())
         window.restart_debug_action.trigger()

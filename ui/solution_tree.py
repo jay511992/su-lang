@@ -56,6 +56,16 @@ def _variable_node(variable: Parameter | Variable, kind: str) -> SolutionNode:
                         tooltip=f"{variable.name} : {variable.type.name}{modifiers}\n{variable.remark}")
 
 
+def _fixed_file_node(program: Program, category: str, label: str, tooltip: str) -> SolutionNode:
+    """Return the stable virtual file used by the three project-wide editors.
+
+    Declarations remain in the AST and in their owning source file for backward
+    compatibility.  The node is a single, stable entry point so a project never
+    grows one globals/types file per assembly.
+    """
+    return SolutionNode(label, "fixed_file", f"{program.id}:{category}", tooltip=tooltip, icon="code_file")
+
+
 def _assembly_node(assembly: Assembly) -> SolutionNode:
     node = SolutionNode(assembly.name, "assembly", assembly.id,
                         tooltip=f"程序集：{assembly.name}\n{assembly.remark}")
@@ -182,8 +192,8 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
     resources = SolutionNode(
         "资源 (0)", "resources_root", program.id, expanded=True,
         tooltip="窗口、图标和其他工程资源；资源设计器接入后将在此显示。",
-        children=[SolutionNode("资源文件 (0)", "resource_files", program.id,
-                               tooltip="当前项目暂无资源文件。")],
+        children=[_fixed_file_node(program, "resources", "资源.su",
+                                   "项目固定资源文件入口；双击跳转到代码编辑区。")],
     )
     references.label = f"引用 ({len(program.module_references)})"
     def declaration_root(label: str, kind: str, item_kind: str) -> SolutionNode:
@@ -211,7 +221,11 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
                             tooltip=f"工程级{label}声明，按程序集归类。")
 
     globals_root = declaration_root("全局变量", "global_variables_root", "global_variable")
+    globals_root.children.insert(0, _fixed_file_node(
+        program, "global_variables", "全局变量.su", "项目固定全局变量文件入口；双击跳转到代码编辑区。"))
     types_root = declaration_root("数据类型", "types_root", "type_definition")
+    types_root.children.insert(0, _fixed_file_node(
+        program, "types", "数据类型.su", "项目固定数据类型文件入口；双击跳转到代码编辑区。"))
     module_items = [item for item in program.module_references
                     if item.kind in {"static_library", "dynamic_library", "package"}]
     modules = SolutionNode(f"模块 ({len(module_items)})", "modules_root", program.id,

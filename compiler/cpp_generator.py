@@ -9,6 +9,7 @@ from typing import Iterable
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
+from storage.source_serializer import SourceSerializer
 
 
 @dataclass(slots=True)
@@ -72,6 +73,7 @@ class CppGenerator:
         self._current_expression_symbols: dict[str, str] = {}
         self._shared_header_name = ""
         self._current_source_file_id = ""
+        self._current_source_lines: dict[str, tuple[int, int]] = {}
         self._target_kind = "executable"
         self._subsystem = "console"
         self._api_macro = ""
@@ -150,6 +152,7 @@ class CppGenerator:
                 continue
             relative = self._safe_generated_path(code_file)
             self._current_source_file_id = code_file.id
+            self._current_source_lines = SourceSerializer().statement_line_ranges(program, code_file.id)
             files.append(GeneratedCppFile(
                 relative,
                 self._render_code_file(program, code_file, assemblies, root, output_root),
@@ -344,8 +347,9 @@ class CppGenerator:
         if subroutine.variables and subroutine.statements:
             lines.append("")
         for statement in subroutine.statements:
-            if statement.source_position:
-                lines.append(f"    // EIDE_SOURCE {self._current_source_file_id} {statement.source_position.line} {statement.id}")
+            source_line = (statement.source_position.line if statement.source_position else
+                           self._current_source_lines[statement.id][0])
+            lines.append(f"    // EIDE_SOURCE {self._current_source_file_id} {source_line} {statement.id}")
             rendered = self._render_statement(statement)
             lines.extend(f"    {line}" for line in rendered.splitlines() or [""])
         if not subroutine.statements and self._data_type(subroutine.return_type) != "void":

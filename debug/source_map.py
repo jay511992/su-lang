@@ -41,7 +41,9 @@ class SourceMap:
                 if source_positions and node_id in source_positions:
                     source = source_positions[node_id]
                 if source:
-                    result.add(SourceMapEntry(generated.relative_path, line_number, source[0], source[1], node_id))
+                    # Standalone markers describe the following generated code
+                    # line. GDB reports the executable line, not its comment.
+                    result.add(SourceMapEntry(generated.relative_path, line_number + 1, source[0], source[1], node_id))
         return result
 
     def generated_for_source(self, file_id: str, line: int) -> list[SourceMapEntry]:

@@ -9,10 +9,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from debug.session import DebugState
 from model.build_configuration import BuildConfiguration
+from state.document import ProjectDocument
 from ui.main_window import MainWindow
 
 
@@ -30,10 +31,12 @@ class ManagedLaunchUiTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve()
         self.window = MainWindow()
+        self.window.document = ProjectDocument.create_default()
         self.window.current_file = self.root / "project.suproj"
         self.configuration = BuildConfiguration(auto_toolchain=False, cmake_generator="Ninja", platform="native", debugger="gdb")
         self.window.document.set_build_configuration(self.configuration)
         self.window.refresh_project_tree()
+        self.window.open_code_file(self.window.document.program.code_files[0].id)
         self.window.document.dirty = False
 
     def tearDown(self):
@@ -73,9 +76,10 @@ class ManagedLaunchUiTests(unittest.TestCase):
 
     def test_run_uses_exact_active_target_and_default_working_directory(self):
         target = self.built_target()
-        with patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+        with patch("ui.main_window.QMessageBox.question") as confirm, \
              patch.object(self.window.process_runner, "start") as start:
             self.window.start_without_debug()
+        confirm.assert_not_called()
         commands, directory, environment = start.call_args.args
         self.assertEqual(commands, [[str(target.resolve())]])
         self.assertEqual(directory, self.root / BuildConfiguration.DEFAULT_DEBUG_DIR)
@@ -88,9 +92,10 @@ class ManagedLaunchUiTests(unittest.TestCase):
         self.configuration = replace(self.configuration, working_directory="assets")
         self.window.document.set_build_configuration(self.configuration)
         self.built_target()
-        with patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+        with patch("ui.main_window.QMessageBox.question") as confirm, \
              patch.object(self.window.process_runner, "start") as start:
             self.window.start_without_debug()
+        confirm.assert_not_called()
         self.assertEqual(start.call_args.args[1], directory)
         self.window._process_kind = ""
         with patch("ui.main_window.resolve_executable", return_value="managed/gdb.exe"), \
@@ -111,17 +116,22 @@ class ManagedLaunchUiTests(unittest.TestCase):
             self.window.start_without_debug()
         session_type.assert_not_called()
         start.assert_not_called()
-        warning.assert_called_once()
+        warning.assert_not_called()
         self.assertIn("当前活动配置尚未生成可执行程序", self.window.output.toPlainText())
         self.assertFalse((self.root / BuildConfiguration.DEFAULT_DEBUG_DIR).exists())
 
-    def test_f5_cancel_does_not_change_configuration_or_create_runtime_files(self):
+    def test_f5_with_missing_target_logs_failure_without_changing_configuration(self):
         before = self.window.document.snapshot().to_dict()
         history = list(self.window.document.history.past)
-        with patch("ui.main_window.BuildConfigurationDialog.exec", return_value=QDialog.DialogCode.Rejected), \
-             patch.object(self.window, "_start_debug_session") as start:
+        with patch("ui.main_window.BuildConfigurationDialog") as dialog_type, \
+             patch("ui.main_window.QMessageBox.warning") as warning, \
+             patch("ui.main_window.resolve_executable", return_value="managed/gdb.exe"), \
+             patch("ui.main_window.MiDebuggerSession") as session_type:
             self.window.run_action.trigger()
-        start.assert_not_called()
+        dialog_type.assert_not_called()
+        warning.assert_not_called()
+        session_type.assert_not_called()
+        self.assertIn("当前活动配置尚未生成可执行程序", self.window.output.toPlainText())
         self.assertEqual(self.window.document.snapshot().to_dict(), before)
         self.assertEqual(self.window.document.history.past, history)
         self.assertFalse(self.window.document.dirty)

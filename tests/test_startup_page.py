@@ -9,8 +9,9 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QLabel
+from PySide6.QtWidgets import QApplication, QMessageBox, QLabel, QPushButton
 
 from storage.recent_projects import RecentProjects
 from model.project_templates import PROJECT_TEMPLATES
@@ -23,6 +24,60 @@ class StartupPageTests(unittest.TestCase):
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
         cls.application.setStyle("Fusion")
+        if not QFontDatabase.families():
+            for filename in ("msyh.ttc", "msyhbd.ttc", "consola.ttf"):
+                font_path = Path("C:/Windows/Fonts") / filename
+                if font_path.exists():
+                    QFontDatabase.addApplicationFont(str(font_path))
+
+    def test_narrow_startup_keeps_actions_and_recent_projects_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page = StartupPage(RecentProjects(Path(directory) / "recent.json"))
+            self.addCleanup(page.close)
+            page.setFont(QFont("Microsoft YaHei UI", 9))
+            theme = Path(__file__).resolve().parents[1] / "ui" / "theme.qss"
+            page.setStyleSheet(theme.read_text(encoding="utf-8-sig").replace(
+                "${UI_ASSETS}", (theme.parent / "assets").as_posix()))
+            page.resize(462, 345)
+            page.show()
+            self.application.processEvents()
+            for width in (462, 400):
+                with self.subTest(width=width):
+                    page.resize(width, 345)
+                    self.application.processEvents()
+                    self.assertEqual(page.width(), width)
+                    self.assertEqual(page.height(), 345)
+                    self.assertTrue(page.brand.isHidden())
+                    self.assertTrue(page.shortcut_hint.isHidden())
+                    new_card, open_card = page.action_cards
+                    self.assertGreater(open_card.y(), new_card.geometry().bottom())
+                    self.assertGreaterEqual(page.projects.height(), 60)
+                    self.assertGreaterEqual(page.projects.width(), width - 32)
+                    heading = page.findChild(QLabel, "StartupHeading")
+                    text_rect = heading.fontMetrics().boundingRect(
+                        heading.contentsRect(), Qt.TextFlag.TextWordWrap, heading.text())
+                    self.assertLessEqual(text_rect.width(), heading.contentsRect().width())
+                    self.assertLessEqual(text_rect.height(), heading.contentsRect().height())
+                    for card in page.action_cards:
+                        button = card.findChild(QPushButton, "StartupActionButton")
+                        self.assertTrue(button.isVisible())
+                        self.assertGreaterEqual(button.width(), button.fontMetrics().horizontalAdvance(button.text()))
+                        self.assertGreaterEqual(button.height(), button.fontMetrics().height())
+            created = QSignalSpy(page.new_project_requested)
+            opened = QSignalSpy(page.open_project_requested)
+            QTest.mouseClick(page.action_cards[0], Qt.MouseButton.LeftButton)
+            with patch("ui.startup_page.QFileDialog.getOpenFileName", return_value=("project.suproj", "")):
+                QTest.mouseClick(page.action_cards[1], Qt.MouseButton.LeftButton)
+            self.assertEqual(created.count(), 1)
+            self.assertEqual(opened.count(), 1)
+            self.assertEqual(opened.at(0)[0], "project.suproj")
+            page.resize(1100, 620)
+            self.application.processEvents()
+            self.assertFalse(page.brand.isHidden())
+            self.assertFalse(page.shortcut_hint.isHidden())
+            self.assertEqual(page.action_cards[0].y(), page.action_cards[1].y())
+            for card in page.action_cards:
+                self.assertTrue(card.hint.isVisible())
 
     def test_empty_history_has_actionable_start_page(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -7,7 +7,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFrame, QFileDialog, QListWidget, QListWidgetItem, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QWidget, QMainWindow, QMessageBox, QMenu,
-    QSizePolicy, QStyle,
+    QBoxLayout, QSizePolicy, QStyle,
 )
 
 from storage.recent_projects import RecentProjects
@@ -30,7 +30,7 @@ class _ActionCard(QFrame):
         button.setToolTip(description)
         button.setAccessibleName(title)
         button.clicked.connect(self.clicked)
-        hint = QLabel(description)
+        hint = self.hint = QLabel(description)
         hint.setObjectName("StartupActionHint")
         hint.setWordWrap(True)
         # The card itself is the action target.  Let clicks on the descriptive
@@ -41,6 +41,11 @@ class _ActionCard(QFrame):
         layout.setSpacing(3)
         layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(hint)
+
+    def set_compact(self, compact: bool) -> None:
+        self.hint.setVisible(not compact)
+        self.setMinimumHeight(44 if compact else 72)
+        self.layout().setContentsMargins(14, 8 if compact else 10, 14, 8 if compact else 10)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -66,7 +71,7 @@ class StartupPage(QWidget):
         super().__init__(parent)
         self.history = history or RecentProjects()
         self.setObjectName("StartupPage")
-        brand = QWidget()
+        brand = self.brand = QWidget()
         brand.setObjectName("StartupBrandPanel")
         brand_layout = QVBoxLayout(brand)
         brand_layout.setContentsMargins(30, 34, 28, 30)
@@ -94,17 +99,19 @@ class StartupPage(QWidget):
 
         content = QWidget()
         content.setObjectName("StartupContentPanel")
-        content_layout = QVBoxLayout(content)
+        content_layout = self.content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(36, 32, 42, 30)
         content_layout.setSpacing(10)
         heading = QLabel("欢迎使用 SuLang IDE")
         heading.setObjectName("StartupHeading")
+        heading.setWordWrap(True)
         content_layout.addWidget(heading)
-        welcome = QLabel("开始一个项目，或继续处理最近使用的项目。")
+        welcome = self.welcome = QLabel("开始一个项目，或继续处理最近使用的项目。")
         welcome.setObjectName("MutedLabel")
+        welcome.setWordWrap(True)
         content_layout.addWidget(welcome)
 
-        actions = QHBoxLayout()
+        actions = self.actions_layout = QHBoxLayout()
         actions.setSpacing(10)
         new_card = _ActionCard("新建项目", "窗口、控制台、动态库、静态库或模块", True, self)
         new_card.setObjectName("StartupNewProjectCard")
@@ -114,6 +121,7 @@ class StartupPage(QWidget):
         open_card.clicked.connect(self._open_from_dialog)
         actions.addWidget(new_card)
         actions.addWidget(open_card)
+        self.action_cards = (new_card, open_card)
         content_layout.addLayout(actions)
 
         self.projects = QListWidget()
@@ -146,7 +154,8 @@ class StartupPage(QWidget):
         environment_button.clicked.connect(self.check_environment_requested)
         footer.addWidget(environment_button)
         footer.addStretch(1)
-        footer.addWidget(QLabel("双击项目打开 · Enter 打开 · Ctrl+N 新建"))
+        self.shortcut_hint = QLabel("双击项目打开 · Enter 打开 · Ctrl+N 新建")
+        footer.addWidget(self.shortcut_hint)
         content_layout.addWidget(self.projects, 1)
         content_layout.addLayout(footer)
 
@@ -155,7 +164,24 @@ class StartupPage(QWidget):
         layout.setSpacing(0)
         layout.addWidget(brand)
         layout.addWidget(content, 1)
+        self._update_compact_layout()
         self.refresh()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_compact_layout()
+
+    def _update_compact_layout(self) -> None:
+        compact = self.width() < 760
+        stacked = self.width() < 600
+        self.brand.setVisible(not compact)
+        self.shortcut_hint.setVisible(not compact)
+        self.welcome.setVisible(not stacked)
+        self.content_layout.setContentsMargins(*(16, 16, 16, 12) if compact else (36, 32, 42, 30))
+        self.content_layout.setSpacing(8 if compact else 10)
+        self.actions_layout.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
+        for card in self.action_cards:
+            card.set_compact(stacked)
 
     def refresh(self) -> None:
         selected_path = self.selected_path()

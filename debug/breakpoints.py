@@ -20,10 +20,14 @@ class Breakpoint:
             self.id = f"bp_{uuid4().hex}"
         if not isinstance(self.file_id, str) or not self.file_id.strip():
             raise ValueError("断点必须关联有效的源文件")
-        if self.line < 1:
+        if isinstance(self.line, bool) or not isinstance(self.line, int) or self.line < 1:
             raise ValueError("断点行号必须大于零")
-        if self.hit_count < 0:
+        if isinstance(self.hit_count, bool) or not isinstance(self.hit_count, int) or self.hit_count < 0:
             raise ValueError("断点命中次数不能为负数")
+        if not isinstance(self.statement_id, str):
+            raise ValueError("断点语句标识必须是字符串")
+        if not isinstance(self.enabled, bool):
+            raise ValueError("断点启用状态必须是布尔值")
         if not isinstance(self.condition, str):
             raise ValueError("断点条件必须是字符串")
 
@@ -32,20 +36,24 @@ class Breakpoint:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "Breakpoint":
-        return cls(file_id=str(data.get("file_id", "")), line=int(data.get("line", 0)),
-                   statement_id=str(data.get("statement_id", "")), enabled=bool(data.get("enabled", True)),
-                   condition=str(data.get("condition", "")), hit_count=int(data.get("hit_count", 0)),
-                   id=str(data.get("id", "")))
+        return cls(file_id=data.get("file_id", ""), line=data.get("line", 0),
+                   statement_id=data.get("statement_id", ""), enabled=data.get("enabled", True),
+                   condition=data.get("condition", ""), hit_count=data.get("hit_count", 0),
+                   id=data.get("id", ""))
 
 
 class BreakpointManager:
     """Project-independent breakpoint collection keyed by source file and line."""
 
     def __init__(self, breakpoints: Iterable[Breakpoint] = ()):
-        self._items: dict[tuple[str, int], Breakpoint] = {(item.file_id, item.line): item for item in breakpoints}
+        self._items: dict[tuple[str, int], Breakpoint] = {}
+        for item in breakpoints:
+            if not isinstance(item, Breakpoint):
+                continue
+            self._items[(item.file_id, item.line)] = item
 
     def all(self) -> list[Breakpoint]:
-        return list(self._items.values())
+        return sorted(self._items.values(), key=lambda item: (item.file_id, item.line))
 
     def for_file(self, file_id: str) -> list[Breakpoint]:
         return sorted((item for item in self._items.values() if item.file_id == file_id), key=lambda item: item.line)
@@ -53,7 +61,16 @@ class BreakpointManager:
     def get(self, file_id: str, line: int) -> Breakpoint | None:
         return self._items.get((file_id, line))
 
+    def for_statement(self, file_id: str, statement_id: str) -> Breakpoint | None:
+        return next((item for item in self._items.values()
+                     if item.file_id == file_id and item.statement_id == statement_id), None)
+
     def toggle(self, file_id: str, line: int, statement_id: str = "") -> Breakpoint | None:
+        if statement_id:
+            existing = self.for_statement(file_id, statement_id)
+            if existing is not None:
+                self.remove(existing.file_id, existing.line)
+                return None
         key = (file_id, line)
         if key in self._items:
             del self._items[key]

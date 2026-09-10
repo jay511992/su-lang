@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from difflib import SequenceMatcher
+
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMenu, QMessageBox,
@@ -9,7 +11,7 @@ from PySide6.QtWidgets import (
 from model.ast import Subroutine
 from state.document import ProjectDocument
 from ui.code_editor import CodeEditor
-from ui.structured_editor import StructuredCodeEditor
+from ui.structured_editor import StructuredCodeEditor, remap_line_numbers
 from ui.table_view import StructureTableView
 
 
@@ -48,6 +50,7 @@ class CodePage(QWidget):
         self.source_editor.setAccessibleName("当前代码文件源码")
         self.source_baseline = document.read_code_file_source(self.code_file_id)
         self._loading_source = False
+        self._breakpoint_lines: set[int] = set()
         self._saved_assembly = assembly.to_dict()
         self._saved_source = self.source_baseline
         self.mode = "table"
@@ -131,13 +134,78 @@ class CodePage(QWidget):
         self.structured.cursor_changed.connect(self.cursor_changed)
         self.structured.active_changed.connect(self._active_changed)
         self.structured.history_requested.connect(self.history_requested)
+        self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
         self.refresh_navigation()
 
     def _breakpoint_requested(self, line: int) -> None:
-        self.breakpoint_requested.emit(self.code_file_id, line)
+        source_lines = self.source_editor.toPlainText().splitlines()
+        if not 1 <= line <= len(source_lines) or not source_lines[line - 1].strip():
+            return
+        try:
+            self.sync()
+        except (KeyError, ValueError) as error:
+            self.show_error(str(error))
+            return
+        # Serializing a source draft can normalize blank lines and indentation.
+        # Follow the clicked line through that normalization before converting
+        # the canonical source location to a stable statement breakpoint.
+        canonical = self.source_editor.toPlainText().splitlines()
+        matcher = SequenceMatcher(None, [value.strip() for value in source_lines],
+                                  [value.strip() for value in canonical], autojunk=False)
+        for block in matcher.get_matching_blocks():
+            if block.a <= line - 1 < block.a + block.size:
+                self.breakpoint_requested.emit(self.code_file_id, block.b + line - block.a)
+                return
 
     def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
-        self.source_editor.set_breakpoint_lines(lines)
+        self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
+        self._refresh_source_breakpoint_markers()
+        ranges = self.document.get_statement_line_ranges(self.code_file_id)
+        offsets = {
+            statement_id: {line - start for line in self._breakpoint_lines if start <= line <= end}
+            for statement_id, (start, end) in ranges.items()
+        }
+        self.structured.set_statement_breakpoints(offsets)
+
+    def _refresh_source_breakpoint_markers(self) -> None:
+        self.source_editor.set_breakpoint_lines(remap_line_numbers(
+            self.document.read_code_file_source(self.code_file_id), self.source_editor.toPlainText(),
+            self._breakpoint_lines,
+        ))
+
+    def _body_breakpoint_requested(self, subroutine_id: str, local_line: int) -> None:
+        if local_line < 1:
+            return
+        try:
+            # The editor's pending body must be committed before statement IDs
+            # and canonical file line ranges can be used for a breakpoint.
+            self.sync()
+            routine = self.document.get_subroutine(subroutine_id)
+            ranges = self.document.get_statement_line_ranges(self.code_file_id)
+            first_line = 1
+            for statement in routine.statements:
+                count = max(1, len(self.document.serializer.statement_source(statement).split("\n")))
+                if first_line <= local_line < first_line + count:
+                    source_range = ranges.get(statement.id)
+                    if source_range is not None:
+                        line = min(source_range[0] + local_line - first_line, source_range[1])
+                        self.breakpoint_requested.emit(self.code_file_id, line)
+                    return
+                first_line += count
+        except (KeyError, ValueError) as error:
+            self.show_error(str(error))
+
+    def request_current_breakpoint(self) -> None:
+        if self.mode == "source":
+            self._breakpoint_requested(self.source_editor.textCursor().blockNumber() + 1)
+            return
+        # Declaration tables do not have an executable source location.
+        if self.active_table() is not None:
+            return
+        editor = self.current_editor()
+        if editor is not None:
+            self._body_breakpoint_requested(self.subroutine_id, editor.textCursor().blockNumber() + 1)
+
     @staticmethod
     def _button(text: str, callback) -> QToolButton:
         button = QToolButton()
@@ -159,6 +227,7 @@ class CodePage(QWidget):
 
     def _source_draft_changed(self) -> None:
         if not self._loading_source:
+            self._refresh_source_breakpoint_markers()
             self.draft_changed.emit()
             self.cursor_changed.emit()
 
@@ -262,6 +331,7 @@ class CodePage(QWidget):
             self.source_button.setChecked(self.mode == "source")
             return False
         self._show_mode(mode)
+        self.set_breakpoint_lines(self._breakpoint_lines)
         self.clear_error()
         return True
 
@@ -338,6 +408,7 @@ class CodePage(QWidget):
         if self.mode == "source":
             self.source_stack.setCurrentWidget(self.source_editor)
         self.refresh_navigation()
+        self.set_breakpoint_lines(self._breakpoint_lines)
 
     def add_subroutine(self) -> None:
         try:

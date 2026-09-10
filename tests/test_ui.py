@@ -64,10 +64,13 @@ class LayoutTests(unittest.TestCase):
 
     def test_compatibility_entry_and_four_regions(self):
         self.assertIs(self.window.editor_stack.currentWidget(), self.window.startup_page)
-        self.assertIsInstance(self.window.current_page(), CodePage)
-        self.assertIsInstance(self.window.current_editor(), CodeEditor)
+        self.assertFalse(self.window.has_open_project)
+        self.assertIsNone(self.window.current_page())
+        self.assertIsNone(self.window.current_editor())
+        self.assertEqual(self.window.project_tree.topLevelItemCount(), 0)
+        self.assertEqual(self.window.code_tabs.count(), 0)
         self.assertEqual(self.window.left_tabs.count(), 2)
-        self.assertEqual(self.window.bottom_tabs.count(), 8)
+        self.assertEqual(self.window.bottom_tabs.count(), 9)
         self.assertEqual(self.window.code_tabs.tabPosition(), QTabWidget.TabPosition.South)
         for dock, area in (
             (self.window.project_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
@@ -158,6 +161,7 @@ class LayoutTests(unittest.TestCase):
         self.assertFalse(refreshed.isExpanded())
 
     def test_closing_last_page_shows_empty_state_and_reopen(self):
+        self.install_fixture()
         node_id = self.window.current_page().subroutine_id
         self.window.close_current_page()
         self.assertEqual(self.window.code_tabs.count(), 0)
@@ -170,6 +174,7 @@ class LayoutTests(unittest.TestCase):
         self.assertTrue(self.window.close_page_action.isEnabled())
 
     def test_closing_dirty_page_cancel_or_save_cancel_retains_draft(self):
+        self.install_fixture()
         page = self.window.current_page()
         page.editor.insertPlainText("编辑草稿")
         draft = page.read_source()
@@ -206,6 +211,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(self.window.document_status.text(), "已保存")
 
     def test_shortcuts_are_unique_and_output_check_is_honest(self):
+        self.install_fixture()
         self.assertEqual(self.window.new_action.shortcut().toString(), "Ctrl+N")
         self.assertEqual(self.window.new_page_action.shortcut().toString(), "Ctrl+Shift+N")
         self.assertFalse(self.window.stop_action.isEnabled())
@@ -217,6 +223,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.window.output.toPlainText(), "")
 
     def test_small_window_and_status_are_usable(self):
+        self.install_fixture()
         self.window.resize(1000, 650)
         self.application.processEvents()
         self.assertGreaterEqual(self.window.editor_stack.width(), 400)

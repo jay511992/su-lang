@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 from math import ceil
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
@@ -14,6 +15,25 @@ from ui.table_view import StructureTableView
 
 
 DECLARATION_TABLE_SPACING = 6
+
+
+def remap_line_numbers(original: str, current: str, lines: set[int]) -> set[int]:
+    """Project stored line markers onto a draft without changing project state."""
+    if original == current:
+        return set(lines)
+    before = [value.strip() for value in original.split("\n")]
+    after = [value.strip() for value in current.split("\n")]
+    mapped: set[int] = set()
+    for kind, old_start, old_end, new_start, new_end in SequenceMatcher(
+            None, before, after, autojunk=False).get_opcodes():
+        if kind not in {"equal", "replace"}:
+            continue
+        for line in lines:
+            if old_start <= line - 1 < old_end:
+                destination = new_start + line - old_start
+                if destination <= new_end:
+                    mapped.add(destination)
+    return mapped
 
 
 class InlineBodyEditor(CodeEditor):
@@ -93,12 +113,19 @@ class InlineBodyEditor(CodeEditor):
         painter.setPen(QColor("#39393c"))
         painter.drawLine(width - 5, event.rect().top(), width - 5, event.rect().bottom())
         block = self.firstVisibleBlock()
+        block_number = block.blockNumber()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         while block.isValid() and top <= event.rect().bottom():
             painter.setPen(QColor("#707074"))
+            if self.display_line_number(block_number) in self._breakpoint_lines:
+                painter.setBrush(QColor("#e51400"))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(5, top + 4, 10, 10)
+                painter.setPen(QColor("#707074"))
             painter.drawText(0, top, width - 10, self.fontMetrics().height(), Qt.AlignmentFlag.AlignRight, str(self.display_line_number(block.blockNumber())))
             top += round(self.blockBoundingRect(block).height())
             block = block.next()
+            block_number += 1
 
     def sync(self) -> bool:
         self.timer.stop()
@@ -170,8 +197,14 @@ class RoutineBlock(QWidget):
         self.body = InlineBodyEditor(self.commands)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
         self.body.history_requested.connect(owner.history_requested)
+        self.body.breakpoint_requested.connect(
+            lambda line: owner.breakpoint_requested.emit(
+                subroutine_id, line - self.body.display_line_number(0) + 1
+            )
+        )
         self.body.cursorPositionChanged.connect(lambda: owner.body_cursor_changed(self.body))
         self.body.blockCountChanged.connect(owner.refresh_line_numbers)
+        self.body.draft_changed.connect(owner._refresh_breakpoint_markers)
         self.body.draft_changed.connect(owner.draft_changed)
         self.body.committed.connect(owner.document_changed)
         self.body.validation_failed.connect(owner.validation_failed)
@@ -215,6 +248,7 @@ class StructuredCodeEditor(QScrollArea):
     node_selected = Signal(str, str)
     cursor_changed = Signal()
     history_requested = Signal(bool)
+    breakpoint_requested = Signal(str, int)
 
     def __init__(self, document: ProjectDocument, assembly_id: str, parent=None):
         super().__init__(parent)
@@ -224,6 +258,7 @@ class StructuredCodeEditor(QScrollArea):
         self.active_id = ""
         self.last_table = None
         self.blocks: dict[str, RoutineBlock] = {}
+        self._statement_breakpoint_offsets: dict[str, set[int]] = {}
         self.setObjectName("StructuredCodeEditor")
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -315,7 +350,29 @@ class StructuredCodeEditor(QScrollArea):
             block.body.set_line_number_origin(first_line, gutter_width)
             block.declarations_layout.setContentsMargins(gutter_width, 0, 0, 0)
             first_line += block.body.blockCount()
+        self._refresh_breakpoint_markers()
         self.cursor_changed.emit()
+
+    def set_statement_breakpoints(self, offsets: dict[str, set[int]]) -> None:
+        self._statement_breakpoint_offsets = offsets
+        self._refresh_breakpoint_markers()
+
+    def _refresh_breakpoint_markers(self) -> None:
+        for block in self.blocks.values():
+            lines: set[int] = set()
+            local_line = 1
+            try:
+                statements = self.document.get_subroutine(block.subroutine_id).statements
+            except KeyError:
+                statements = []
+            for statement in statements:
+                count = max(1, len(self.document.serializer.statement_source(statement).split("\n")))
+                for offset in self._statement_breakpoint_offsets.get(statement.id, ()):
+                    if offset < count:
+                        lines.add(local_line + offset)
+                local_line += count
+            draft_lines = remap_line_numbers(block.commands.read_body(), block.body.toPlainText(), lines)
+            block.body.set_breakpoint_lines({block.body.display_line_number(line - 1) for line in draft_lines})
 
     def sync_bodies(self) -> None:
         for block in self.blocks.values():

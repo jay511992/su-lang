@@ -9,10 +9,50 @@ import sys
 from model.build_configuration import BuildConfiguration
 
 
+# The IDE ships one shared tool directory for all projects.  Keep the
+# canonical relative locations in one place so detection, diagnostics and the
+# installer cannot silently drift apart.
+_BUNDLED_TOOL_RELATIVE_PATHS = {
+    "cmake_path": ("cmake", "bin", "cmake.exe"),
+    "compiler": ("mingw64", "bin", "g++.exe"),
+    "debugger": ("mingw64", "bin", "gdb.exe"),
+    "ninja_path": ("ninja", "ninja.exe"),
+}
+
+
 def ide_tools_root() -> Path:
     """Portable tools live beside the application, independent of project/CWD."""
     application = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
     return application / "tools"
+
+
+def bundled_tool_paths(root: str | Path | None = None) -> dict[str, Path]:
+    """Return the canonical shared IDE tool paths.
+
+    ``root`` is injectable for diagnostics and tests; by default tools beside
+    the IDE executable/source tree are used.  A single mapping is shared by
+    the resolver, UI and installer to keep the layout predictable.
+    """
+    base = Path(root).resolve() if root is not None else ide_tools_root().resolve()
+    return {name: base.joinpath(*parts) for name, parts in _BUNDLED_TOOL_RELATIVE_PATHS.items()}
+
+
+def inspect_bundled_toolchain(root: str | Path | None = None) -> dict[str, object]:
+    """Inspect the designated shared IDE tool directory without executing tools.
+
+    The result is intentionally serialisable so callers can display a concise
+    prompt when the directory or one of its required programs is missing.
+    """
+    base = Path(root).resolve() if root is not None else ide_tools_root().resolve()
+    paths = bundled_tool_paths(base)
+    missing = tuple(name for name, path in paths.items() if not path.is_file())
+    return {
+        "root": base,
+        "exists": base.is_dir(),
+        "ready": not missing,
+        "missing": missing,
+        "paths": paths,
+    }
 
 
 def ide_tool_directories(project_root: str | Path = ".") -> tuple[Path, ...]:
@@ -86,6 +126,27 @@ def detect_toolchain(project_root: str | Path = ".", configuration: BuildConfigu
     }
 
 
+def managed_toolchain_status(project_root: str | Path = ".", configuration: BuildConfiguration | None = None) -> dict[str, object]:
+    """Describe the shared IDE tool directory and the tools it currently provides.
+
+    The status is intentionally read-only.  Callers use it before build/debug
+    to give a useful setup message instead of allowing a process to fail later
+    with an opaque "executable not found" error.
+    """
+    config = configuration or BuildConfiguration()
+    root = ide_tools_root().resolve()
+    detected = detect_toolchain(project_root, config)
+    # Auto-managed mode is intentionally strict: readiness reflects the
+    # canonical shared directory, never an unrelated executable on PATH.
+    # This keeps builds reproducible on machines with multiple toolchains.
+    bundle = inspect_bundled_toolchain(root)
+    # Manual profiles are allowed to use user supplied paths; shared bundle
+    # readiness is therefore informational and must not mark them unusable.
+    missing = tuple(bundle["missing"]) if config.auto_toolchain else ()
+    return {"root": root, "exists": root.is_dir(), "ready": not missing,
+            "detected": detected, "missing": missing}
+
+
 def resolve_toolchain_configuration(configuration: BuildConfiguration, project_root: str | Path = ".") -> BuildConfiguration:
     """Resolve machine paths without writing them to project metadata/history."""
     config = replace(configuration, environment=dict(configuration.environment), arguments=list(configuration.arguments))
@@ -95,8 +156,7 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
     # Bundle GCC and GDB together; do not pair a MSVC build with GDB merely
     # because the debugger is found on PATH.
     for root in (ide_tools_root(), Path(project_root).resolve() / ".eide/tools"):
-        bundled = {"cmake_path": root / "cmake/bin/cmake.exe", "compiler": root / "mingw64/bin/g++.exe",
-                   "debugger": root / "mingw64/bin/gdb.exe", "ninja_path": root / "ninja/ninja.exe"}
+        bundled = bundled_tool_paths(root)
         if os.name == "nt" and all(path.is_file() for path in bundled.values()):
             return replace(config, cmake_generator="Ninja", platform="native",
                            cmake_path=str(bundled["cmake_path"]), compiler=str(bundled["compiler"]),
@@ -117,7 +177,19 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
     detected = {key: resolve_executable(getattr(config, key), project_root, environment)
                 for key in ("cmake_path", "compiler", "debugger")}
     source, build = config.resolve_directories(project_root)
-    return [f"IDE 工具目录：{ide_tools_root()}",
+    status = managed_toolchain_status(project_root, config)
+    tools_root = status["root"]
+    if not config.auto_toolchain:
+        tools_status = "手动配置（共享目录仅供 IDE 自动工具链使用）"
+    elif status["ready"]:
+        tools_status = "已找到完整工具链"
+    elif not status["exists"]:
+        tools_status = "目录不存在，请使用“安装 IDE 构建与调试环境”或将完整工具包放入该目录"
+    else:
+        labels = {"cmake_path": "CMake", "compiler": "C++ 编译器", "debugger": "调试器", "ninja_path": "Ninja"}
+        missing = "、".join(labels.get(item, item) for item in status["missing"])
+        tools_status = f"缺少 {missing}，请使用“安装 IDE 构建与调试环境”"
+    return [f"IDE 工具目录：{tools_root}（{tools_status}）",
             f"工具链模式：{'IDE 自动管理' if config.auto_toolchain else '项目自定义'}",
             f"CMake：{detected['cmake_path'] or '未找到'}", f"生成器：{config.cmake_generator}",
             f"目标：{config.name} · {config.platform}",

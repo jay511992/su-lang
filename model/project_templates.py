@@ -73,6 +73,14 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
         "project_template": template.id,
         "target_kind": template.target_kind,
         "subsystem": template.subsystem,
+        # These are stable, project-level editor entry points.  They intentionally
+        # remain virtual: declarations still live in their owning assembly/source
+        # file, while the solution tree always exposes one place for each category.
+        "fixed_files": {
+            "resources": "资源.su",
+            "global_variables": "全局变量.su",
+            "types": "数据类型.su",
+        },
     })
     program.ensure_code_files()
     if template.id == "window":

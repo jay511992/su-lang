@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from copy import copy
 
 from model.ast import Assembly, CppEmbed, DataType, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
@@ -74,6 +75,41 @@ class SourceSerializer:
             lines.append("")
             lines.extend(self._serialize_cpp_embeds(code_file.cpp_embeds))
         return "\n".join(lines) + "\n"
+
+    def statement_line_ranges(self, program: Program, code_file_id: str) -> dict[str, tuple[int, int]]:
+        """Return serialized source line ranges for statements in one code file.
+
+        The mapping is calculated from the same serializer output used for the
+        editor/build pipeline, so it stays correct after table edits and does
+        not depend on stale ``Statement.source_position`` metadata.
+        """
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        assembly_ids = set(code_file.assembly_ids)
+        cpp = program.metadata.get("source_format") == "cpp"
+        assembly_lines = self._serialize_cpp_assembly_lines if cpp else self._serialize_assembly_lines
+        routine_lines = self._serialize_cpp_subroutine_lines if cpp else self.serialize_subroutine_lines
+        ranges: dict[str, tuple[int, int]] = {}
+        next_line = 3  # Both code-file formats start with two project header lines.
+        for assembly in program.assemblies:
+            if assembly.id not in assembly_ids:
+                continue
+            header = copy(assembly)
+            header.subroutines = []
+            next_line += len(assembly_lines(header)) - int(cpp)
+            for routine in assembly.subroutines:
+                next_line += 1  # Blank separator before each routine.
+                declaration = copy(routine)
+                declaration.statements = []
+                next_line += len(routine_lines(declaration)) - int(cpp)
+                for statement in routine.statements:
+                    count = self.statement_source(statement).count("\n") + 1
+                    ranges[statement.id] = (next_line, next_line + count - 1)
+                    next_line += count
+                next_line += int(cpp)  # Closing routine brace.
+            next_line += int(cpp)  # Closing namespace brace.
+        return ranges
 
     def serialize_cpp(self, program: Program) -> str:
         lines = [self.CPP_HEADER, f"// project: {program.name}"]

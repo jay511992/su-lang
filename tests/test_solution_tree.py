@@ -109,6 +109,14 @@ class SolutionTreeTests(unittest.TestCase):
         self.assertEqual(root.children[-2].children[0].label, "out/cpp")
         self.assertEqual(root.children[-1].children[0].label, "Release · ARM64")
 
+    def test_fixed_project_files_are_stable_navigation_entries(self):
+        root = __import__("ui.solution_tree", fromlist=["build_modern_solution_tree"]).build_modern_solution_tree(self.program)
+        nodes = nodes_in(root)
+        fixed = {(node.kind, node.label) for node in nodes if node.kind == "fixed_file"}
+        self.assertEqual({label for _kind, label in fixed}, {"资源.su", "全局变量.su", "数据类型.su"})
+        self.assertEqual(len(fixed), 3)
+        self.assertTrue(all(node.node_id.startswith(self.program.id + ":") for node in nodes if node.kind == "fixed_file"))
+
 
 if __name__ == "__main__":
     unittest.main()

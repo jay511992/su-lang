@@ -9,8 +9,10 @@ from unittest.mock import patch
 
 from compiler import environment as tool_environment_module
 from compiler.environment import (
+    bundled_tool_paths,
     detect_toolchain,
     ide_tools_root,
+    inspect_bundled_toolchain,
     resolve_toolchain_configuration,
     tool_environment,
 )
@@ -42,6 +44,19 @@ class ManagedToolEnvironmentTests(unittest.TestCase):
                 self.assertEqual(ide_tools_root(), expected)
             finally:
                 os.chdir(previous)
+
+    def test_shared_toolchain_inspection_uses_one_canonical_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "tools"
+            status = inspect_bundled_toolchain(root)
+            self.assertFalse(status["exists"])
+            self.assertFalse(status["ready"])
+            self.assertEqual(set(status["missing"]), set(bundled_tool_paths(root)))
+            self.make_bundle(root)
+            status = inspect_bundled_toolchain(root)
+            self.assertTrue(status["exists"])
+            self.assertTrue(status["ready"])
+            self.assertEqual(status["missing"], ())
 
     def test_frozen_application_uses_tools_beside_executable(self):
         with tempfile.TemporaryDirectory() as directory:

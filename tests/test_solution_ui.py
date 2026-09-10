@@ -27,6 +27,9 @@ class SolutionUiTests(unittest.TestCase):
 
     def setUp(self):
         self.window = MainWindow()
+        self.window.document = ProjectDocument.create_default()
+        self.window.refresh_project_tree()
+        self.window.open_code_file(self.window.document.program.code_files[0].id)
         self.window.show()
         self.application.processEvents()
 
