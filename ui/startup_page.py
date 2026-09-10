@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal, QEvent, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFrame, QFileDialog, QListWidget, QListWidgetItem, QLabel, QPushButton,
@@ -93,7 +94,7 @@ class StartupPage(QWidget):
         description.setWordWrap(True)
         brand_layout.addWidget(description)
         brand_layout.addStretch(1)
-        version = QLabel("SuLang IDE · Python 3.14")
+        version = QLabel(f"SuLang IDE · Python {sys.version_info.major}.{sys.version_info.minor}")
         version.setObjectName("StartupVersion")
         brand_layout.addWidget(version)
 
@@ -314,7 +315,22 @@ class StartupWindow(QMainWindow):
         if self.workspace is None:
             from ui.main_window import MainWindow
             self.workspace = MainWindow()
+            self.workspace.installEventFilter(self)
         return self.workspace
+
+    def eventFilter(self, obj, event):
+        """当工作区窗口关闭时，恢复启动器显示。"""
+        if obj is self.workspace and event.type() == QEvent.Type.Close:
+            QTimer.singleShot(0, self._show_launcher)
+        return super().eventFilter(obj, event)
+
+    def _show_launcher(self) -> None:
+        """在工作区关闭后重新显示启动器并刷新最近项目。"""
+        if self.workspace is not None and not self.workspace.isVisible():
+            self.page.refresh()
+            self.show()
+            self.raise_()
+            self.activateWindow()
 
     def _new_project(self) -> None:
         workspace = self._create_workspace()
@@ -345,7 +361,7 @@ class StartupWindow(QMainWindow):
     def _check_environment(self) -> None:
         from compiler.environment import environment_report
         from model.build_configuration import BuildConfiguration
-        lines = environment_report(BuildConfiguration(), Path.cwd())
+        lines = environment_report(BuildConfiguration(), Path.home())
         QMessageBox.information(self, "开发环境", "\n".join(lines))
 
     def closeEvent(self, event) -> None:

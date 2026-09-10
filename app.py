@@ -8,7 +8,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("SuLang IDE")
     app.setStyle("Fusion")
-    window = MainWindow()
+    window = StartupWindow()
     window.show()
     return app.exec()
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Iterable
 
-from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
 from storage.source_serializer import SourceSerializer
 

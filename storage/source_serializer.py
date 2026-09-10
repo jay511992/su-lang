@@ -408,7 +408,6 @@ class SourceSerializer:
         current_type: TypeDefinition | None = None
         current_subroutine: Subroutine | None = None
         current_cpp: CppEmbed | None = None
-        current_cpp_assembly: Assembly | None = None
         current_cpp_subroutine: Subroutine | None = None
         body_started = False
         brace_depth = 0
@@ -428,7 +427,6 @@ class SourceSerializer:
                     else:
                         program.metadata.setdefault("cpp_embeds", []).append(current_cpp.to_dict())
                     current_cpp = None
-                    current_cpp_assembly = None
                     current_cpp_subroutine = None
                 else:
                     current_cpp.content += ("\n" if current_cpp.content else "") + preserved
@@ -443,7 +441,6 @@ class SourceSerializer:
             cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if stripped.startswith(marker)), None)
             if cpp_begin is not None:
                 current_cpp = CppEmbed(name=stripped[len(cpp_begin):].strip() or "NativeCode")
-                current_cpp_assembly = current_assembly
                 current_cpp_subroutine = current_subroutine
                 continue
             if current_subroutine is not None:

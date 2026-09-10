@@ -146,6 +146,7 @@ class ModuleReference:
     library_dirs: list[str] = field(default_factory=list)
     libraries: list[str] = field(default_factory=list)
     compile_definitions: list[str] = field(default_factory=list)
+    headers: list[str] = field(default_factory=list)
     enabled: bool = True
     remark: str = ""
 
@@ -159,6 +160,7 @@ class ModuleReference:
             "library_dirs": list(self.library_dirs),
             "libraries": list(self.libraries),
             "compile_definitions": list(self.compile_definitions),
+            "headers": list(self.headers),
             "enabled": self.enabled,
             "remark": self.remark,
         }
@@ -178,6 +180,7 @@ class ModuleReference:
             library_dirs=values("library_dirs"),
             libraries=values("libraries"),
             compile_definitions=values("compile_definitions"),
+            headers=values("headers"),
             enabled=bool(data.get("enabled", True)),
             remark=str(data.get("remark", "")),
         )

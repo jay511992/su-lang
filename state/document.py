@@ -6,7 +6,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Callable, Iterable
 
-from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
+from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Program, Statement, Subroutine
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
 from model.project_templates import PROJECT_METADATA_KEYS
@@ -680,7 +680,7 @@ class ProjectDocument:
             reference = next((item for item in program.module_references if item.id == reference_id), None)
             if reference is None:
                 raise KeyError(f"找不到模块引用：{reference_id}")
-            for field_name in ("name", "kind", "path", "include_dirs", "library_dirs", "libraries", "compile_definitions"):
+            for field_name in ("name", "kind", "path", "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers"):
                 if field_name in values:
                     setattr(reference, field_name, values[field_name])
 

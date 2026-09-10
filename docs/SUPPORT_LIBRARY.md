@@ -35,6 +35,51 @@ my-library/
 
 `ModuleLoader.discover()` 扫描模块目录并读取清单，`ModuleRegistry` 检查重复 ID、解析依赖拓扑并保留诊断。工程引用仍通过 `Program.module_references` 保存；不要把清单对象序列化进 AST。
 
+## 头文件符号解析
+
+支持库可在清单的 `headers` 字段中列出头文件，IDE 会自动解析其中的函数与类型声明，提取的符号将出现在代码补全列表中。
+
+### 元数据注释
+
+在函数声明上方使用 `// @` 前缀的注释为声明附加元数据：
+
+```c
+// @name 创建窗口
+// @description 创建一个新的图形窗口并返回句柄
+// @param title 窗口标题文本
+// @param width 窗口宽度（像素）
+// @param height 窗口高度（像素）
+// @return 窗口句柄，失败返回 -1
+int create_window(const char* title, int width, int height);
+```
+
+支持的元数据键：
+
+| 键 | 说明 |
+|----|------|
+| `@name` | 函数显示名称（可使用中文，覆盖原始函数名） |
+| `@description` | 函数说明 |
+| `@param 参数名 说明` | 参数说明 |
+| `@return` | 返回值说明 |
+| `@remark` | 备注 |
+
+### 提取的符号
+
+- **函数**：返回类型、名称、参数列表（含类型与引用/数组标记）
+- **类型**：`typedef` 别名、`struct`、`enum` 名称
+
+### 在清单中声明头文件
+
+```json
+{
+  "id": "graphics",
+  "name": "图形库",
+  "headers": ["include/graphics.h"]
+}
+```
+
+在工程的"配置模块引用"对话框中也可直接添加头文件并点击"解析符号"预览提取结果。
+
 ## C++ 对接建议
 
 - 头文件提供明确的 C/C++ ABI 和初始化/释放接口。

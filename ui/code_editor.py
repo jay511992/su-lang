@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRegularExpression, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat
-from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
+import re
+
+from PySide6.QtCore import QRegularExpression, QRect, QSize, Qt, QStringListModel, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import QCompleter, QPlainTextEdit, QTextEdit, QWidget
 
 
 KEYWORDS = [
@@ -111,6 +113,17 @@ class CodeEditor(QPlainTextEdit):
         self.cursorPositionChanged.connect(self.highlight_current_line)
         self.update_line_number_width(0)
         self.highlight_current_line()
+        self._completion_model = QStringListModel(self)
+        self._completer = QCompleter(self._completion_model, self)
+        self._completer.setWidget(self)
+        self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+        self._completer.activated.connect(self._insert_completion)
+        self.textChanged.connect(self._update_completion)
+
+    def set_completion_words(self, words: list[str] | set[str]) -> None:
+        """设置代码补全候选词列表。"""
+        self._completion_model.setStringList(sorted(set(words)))
 
     def display_line_number(self, block_number: int) -> int:
         return self._first_line_number + block_number
@@ -201,22 +214,110 @@ class CodeEditor(QPlainTextEdit):
         selection.cursor.clearSelection()
         self.setExtraSelections([selection])
 
+    def _word_under_cursor(self) -> tuple[str, int]:
+        """返回光标所在位置的单词及其起始光标位置。"""
+        cursor = self.textCursor()
+        text = cursor.block().text()
+        pos = cursor.positionInBlock()
+        match = None
+        for candidate in re.finditer(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*", text):
+            if candidate.start() <= pos <= candidate.end():
+                match = candidate
+                break
+        if match is None:
+            return "", cursor.position()
+        word = match.group(0)
+        start = cursor.block().position() + match.start()
+        return word, start
+
+    def _update_completion(self) -> None:
+        """根据当前光标位置的单词更新补全弹出。"""
+        word, _ = self._word_under_cursor()
+        if not word:
+            self._completer.popup().hide()
+            return
+        self._completer.setCompletionPrefix(word)
+        if self._completer.completionCount() == 0:
+            self._completer.popup().hide()
+            return
+        popup = self._completer.popup()
+        popup.setCurrentIndex(self._completer.completionModel().index(0, 0))
+        rect = self.cursorRect()
+        rect.setWidth(popup.sizeHintForColumn(0) + popup.verticalScrollBar().sizeHint().width())
+        self._completer.complete(rect)
+
+    def _insert_completion(self, text: str) -> None:
+        """将选中的补全文本插入到光标位置，替换原有单词。"""
+        if not text:
+            return
+        cursor = self.textCursor()
+        word, start = self._word_under_cursor()
+        if word:
+            cursor.setPosition(start)
+            cursor.movePosition(QTextCursor.MoveOperation.Right,
+                                QTextCursor.MoveMode.KeepAnchor, len(word))
+            cursor.beginEditBlock()
+            cursor.removeSelectedText()
+            cursor.insertText(text)
+            cursor.endEditBlock()
+        else:
+            cursor.insertText(text)
+        self.setTextCursor(cursor)
+
+    def word_at_cursor(self) -> str:
+        """返回光标处的单词，供重命名等外部操作使用。"""
+        return self._word_under_cursor()[0]
+
+    def rename_word(self, old: str, new: str) -> int:
+        """在当前源码中替换 old 为 new，返回替换次数。"""
+        if not old or old == new:
+            return 0
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        cursor.beginEditBlock()
+        count = 0
+        text = self.toPlainText()
+        # 按标识符边界匹配，避免子串误替换
+        pattern = re.compile(rf"(?<![\w\u4e00-\u9fff]){re.escape(old)}(?![\w\u4e00-\u9fff])")
+        result = pattern.sub(lambda _m: new, text)
+        if result != text:
+            count = len(pattern.findall(text))
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(result)
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
+        return count
+
     def keyPressEvent(self, event):
-        if self.delegate_history and event.matches(QKeySequence.StandardKey.Undo):
+        popup = self._completer.popup()
+        if popup.isVisible():
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                self._completer.insertCurrentCompletion()
+                return
+            if event.key() == Qt.Key.Key_Escape:
+                popup.hide()
+                return
+            if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                event.ignore()
+                return
+        if event.matches(QKeySequence.StandardKey.Undo) and self.delegate_history:
             self.history_requested.emit(False)
             return
-        if self.delegate_history and event.matches(QKeySequence.StandardKey.Redo):
+        if event.matches(QKeySequence.StandardKey.Redo) and self.delegate_history:
             self.history_requested.emit(True)
             return
-        if event.key() == Qt.Key.Key_Tab:
+        if event.key() == Qt.Key.Key_Tab and not popup.isVisible():
             self.insertPlainText("    ")
             return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not popup.isVisible():
             cursor = self.textCursor()
             current_line = cursor.block().text()
             indent = current_line[: len(current_line) - len(current_line.lstrip())]
             super().keyPressEvent(event)
             self.insertPlainText(indent)
+            return
+        if event.key() == Qt.Key.Key_Space and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._update_completion()
             return
         super().keyPressEvent(event)
 

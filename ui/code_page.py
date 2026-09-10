@@ -2,15 +2,14 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QLabel, QMenu, QMessageBox,
+    QApplication, QComboBox, QHBoxLayout, QInputDialog, QLabel, QMenu, QMessageBox,
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from model.ast import Subroutine
 from state.document import ProjectDocument
-from ui.code_editor import CodeEditor
+from ui.code_editor import KEYWORDS, CodeEditor
 from ui.structured_editor import StructuredCodeEditor, remap_line_numbers
 from ui.table_view import StructureTableView
 
@@ -136,6 +135,40 @@ class CodePage(QWidget):
         self.structured.history_requested.connect(self.history_requested)
         self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
         self.refresh_navigation()
+        self._refresh_completion_words()
+
+    def _refresh_completion_words(self) -> None:
+        """从文档收集补全候选词（关键字、类型、子程序、变量、支持库符号）。"""
+        words = set(KEYWORDS)
+        words.update({"整数型", "小数型", "文本型", "逻辑型", "无返回值", "通用型"})
+        for assembly in self.document.program.assemblies:
+            words.add(assembly.name)
+            for variable in assembly.global_variables:
+                words.add(variable.name)
+            for subroutine in assembly.subroutines:
+                words.add(subroutine.name)
+                if subroutine.id == self.subroutine_id:
+                    for parameter in subroutine.parameters:
+                        words.add(parameter.name)
+                    for variable in subroutine.variables:
+                        words.add(variable.name)
+        # 支持库符号：从模块引用的头文件解析
+        for reference in self.document.program.module_references:
+            if not reference.enabled or not reference.headers:
+                continue
+            from modules.header_parser import HeaderParser
+            parser = HeaderParser()
+            for header in reference.headers:
+                from pathlib import Path
+                header_path = Path(header)
+                if header_path.is_file():
+                    try:
+                        symbols = parser.parse_file(header_path)
+                        words.update(symbols.all_names())
+                    except (OSError, ValueError):
+                        pass
+        words.discard("")
+        self.source_editor.set_completion_words(words)
 
     def _breakpoint_requested(self, line: int) -> None:
         source_lines = self.source_editor.toPlainText().splitlines()
@@ -281,6 +314,7 @@ class CodePage(QWidget):
                 self.object_combo.setToolTip(assembly.name)
                 self.member_combo.setToolTip(self.member_combo.currentText())
         self.source_button.setEnabled(bool(self.code_file_id))
+        self._refresh_completion_words()
 
     def _navigate_assembly(self, index: int) -> None:
         node_id = self.object_combo.itemData(index)
@@ -470,6 +504,21 @@ class CodePage(QWidget):
         target = table or self.current_editor()
         if target:
             getattr(target, action)()
+
+    def rename_at_cursor(self) -> None:
+        """重命名光标处的标识符，替换源码中所有出现。"""
+        editor = self.current_editor()
+        if editor is None:
+            return
+        old = editor.word_at_cursor()
+        if not old:
+            return
+        new, accepted = QInputDialog.getText(self, "重命名标识符", f"将“{old}”重命名为：", text=old)
+        if not accepted or not new or new == old:
+            return
+        count = editor.rename_word(old, new)
+        if count:
+            self.show_error(f"已替换 {count} 处“{old}”为“{new}”")
 
     def cursor_text(self) -> str:
         table = self.active_table()

@@ -15,3 +15,5 @@ __pycache__/
 .eide/
 /tools/*
 !/tools/README.md
+/generated/
+test_output.txt

@@ -5,7 +5,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QHBoxLayout, QVBoxLayout,
-    QWidget, QFrame,
+    QFrame,
 )
 from pathlib import Path
 

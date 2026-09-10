@@ -1,15 +1,22 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QVBoxLayout
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QPushButton, QTextEdit, QVBoxLayout,
+)
 
 from model.ast import ModuleReference
+from modules.header_parser import HeaderParser
 
 
 class ModuleReferenceDialog(QDialog):
     def __init__(self, reference: ModuleReference, parent=None):
         super().__init__(parent)
         self.setWindowTitle("配置模块引用")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(520)
+        self.reference = reference
         self.name_edit = QLineEdit(reference.name)
         self.kind_edit = QComboBox()
         self.kind_edit.addItems(["project", "static_library", "dynamic_library", "include_directory", "source_directory", "package"])
@@ -27,15 +34,76 @@ class ModuleReferenceDialog(QDialog):
         form.addRow("库目录", self.library_dirs_edit)
         form.addRow("链接库", self.libraries_edit)
         form.addRow("编译定义", self.definitions_edit)
+
+        # 头文件导入区
+        header_label = QLabel("头文件（导入后可解析符号用于补全）")
+        self.header_list = QListWidget()
+        self.header_list.addItems(getattr(reference, "headers", []))
+        header_buttons = QHBoxLayout()
+        add_header_btn = QPushButton("添加头文件…")
+        add_header_btn.clicked.connect(self._add_header)
+        remove_header_btn = QPushButton("移除")
+        remove_header_btn.clicked.connect(self._remove_header)
+        parse_btn = QPushButton("解析符号")
+        parse_btn.clicked.connect(self._parse_symbols)
+        header_buttons.addWidget(add_header_btn)
+        header_buttons.addWidget(remove_header_btn)
+        header_buttons.addWidget(parse_btn)
+        header_buttons.addStretch(1)
+
+        self.symbol_preview = QTextEdit()
+        self.symbol_preview.setReadOnly(True)
+        self.symbol_preview.setPlaceholderText("点击“解析符号”查看从选中头文件提取的函数与类型…")
+        self.symbol_preview.setMaximumHeight(140)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(header_label)
+        layout.addWidget(self.header_list)
+        layout.addLayout(header_buttons)
+        layout.addWidget(self.symbol_preview)
         layout.addWidget(buttons)
+
+    def _add_header(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择头文件", "", "C/C++ 头文件 (*.h *.hpp);;所有文件 (*)")
+        for path in paths:
+            if path:
+                self.header_list.addItem(path)
+
+    def _remove_header(self) -> None:
+        for item in self.header_list.selectedItems():
+            self.header_list.takeItem(self.header_list.row(item))
+
+    def _parse_symbols(self) -> None:
+        parser = HeaderParser()
+        lines: list[str] = []
+        for index in range(self.header_list.count()):
+            header_path = Path(self.header_list.item(index).text())
+            if not header_path.is_file():
+                lines.append(f"[跳过] 头文件不存在：{header_path}")
+                continue
+            symbols = parser.parse_file(header_path)
+            lines.append(f"=== {header_path.name} ===")
+            if symbols.functions:
+                lines.append(f"函数（{len(symbols.functions)}）：")
+                for func in symbols.functions:
+                    desc = f" — {func.description}" if func.description else ""
+                    lines.append(f"  {func.signature}{desc}")
+            if symbols.types:
+                lines.append(f"类型（{len(symbols.types)}）：")
+                for typ in symbols.types:
+                    lines.append(f"  {typ.kind} {typ.name}")
+            if not symbols.functions and not symbols.types:
+                lines.append("  （未提取到符号）")
+            lines.append("")
+        self.symbol_preview.setPlainText("\n".join(lines))
 
     def values(self) -> dict[str, object]:
         split = lambda text: [item.strip() for item in text.split(";") if item.strip()]
+        headers = [self.header_list.item(i).text() for i in range(self.header_list.count())]
         return {
             "name": self.name_edit.text().strip(),
             "kind": self.kind_edit.currentText(),
@@ -44,4 +112,5 @@ class ModuleReferenceDialog(QDialog):
             "library_dirs": split(self.library_dirs_edit.text()),
             "libraries": split(self.libraries_edit.text()),
             "compile_definitions": split(self.definitions_edit.text()),
+            "headers": headers,
         }

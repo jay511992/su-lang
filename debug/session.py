@@ -47,6 +47,9 @@ class DebugSession:
     def step_out(self) -> None:
         raise NotImplementedError
 
+    def restart(self) -> None:
+        raise NotImplementedError
+
     def evaluate(self, expression: str) -> str:
         raise NotImplementedError
 
@@ -73,6 +76,7 @@ class MiDebuggerSession(DebugSession):
         self._token = 0
         self._events: queue.Queue[str] = queue.Queue()
         self._reader: threading.Thread | None = None
+        self._breakpoint_numbers: dict[tuple[str, int], str] = {}
 
     def start(self, executable, arguments, working_directory, environment, breakpoints=()) -> None:
         if self.process is not None:
@@ -88,12 +92,28 @@ class MiDebuggerSession(DebugSession):
             raise ValueError(f"无法启动调试器：{error}") from error
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
+        # 尽早关闭交互确认、分页和在线符号拉取，避免 GDB 在启动阶段阻塞。
+        for setup in ("-gdb-set confirm off", "-gdb-set pagination off",
+                      "-gdb-set debuginfod enabled off"):
+            try:
+                self._command(setup)
+            except (ValueError, TimeoutError):
+                pass
         executable_path = self._debugger_path(executable, working_directory)
         self._command(f"-file-exec-and-symbols {self._quote(executable_path)}")
+        self._breakpoint_numbers.clear()
         for source_file, line in breakpoints:
             # MI expects the entire filename:line location as one quoted
             # argument. Source paths are DWARF identities rather than cwd paths.
-            self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+            try:
+                response = self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+                for line_text in response:
+                    number = self._mi_field(line_text, "number")
+                    if number:
+                        self._breakpoint_numbers[(source_file, line)] = number
+                        break
+            except (ValueError, TimeoutError):
+                pass
         self._command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
         self._command("-exec-run")
         self.state = DebugState.RUNNING
@@ -146,19 +166,29 @@ class MiDebuggerSession(DebugSession):
                 if "*stopped" in line:
                     self.state = DebugState.STOPPED
                     payload = {}
-                    for key in ("reason", "thread-id", "frame", "fullname", "line", "func"):
+                    for key in ("reason", "thread-id", "frame", "fullname", "line", "func", "signal-name"):
                         value = self._mi_field(line, key)
                         if value:
                             payload[key] = value
                     events.append(DebugEvent("stopped", payload))
                 else:
                     self.state = DebugState.EXITED
-                    events.append(DebugEvent("exited"))
+                    payload = {}
+                    exit_code = self._mi_field(line, "exit-code")
+                    if exit_code:
+                        payload["exit-code"] = exit_code
+                    events.append(DebugEvent("exited", payload))
             elif "*running" in line:
                 self.state = DebugState.RUNNING
                 events.append(DebugEvent("running"))
             elif line.startswith("~\""):
                 events.append(DebugEvent("console", {"text": self._mi_field(line, "text")}))
+            elif line.startswith("@\""):
+                events.append(DebugEvent("output", {"text": self._mi_field(line, "text")}))
+            elif "^error" in line and not line.startswith(("*", "=", "~", "@")):
+                msg = self._mi_field(line, "msg")
+                if msg:
+                    events.append(DebugEvent("error", {"message": msg}))
         return events
 
     def pause(self) -> None:
@@ -193,6 +223,64 @@ class MiDebuggerSession(DebugSession):
                 value = self._decode_mi_string(match.group(2))
                 values.append((name, value))
         return values
+
+    def add_breakpoint(self, source_file: str, line: int) -> str:
+        """向运行中的调试器插入断点，返回 GDB 分配的断点编号。"""
+        response = self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+        for line_text in response:
+            number = self._mi_field(line_text, "number")
+            if number:
+                return number
+        return ""
+
+    def remove_breakpoint(self, breakpoint_number: str) -> None:
+        """按 GDB 断点编号删除断点。"""
+        self._command(f"-break-delete {breakpoint_number}")
+
+    def enable_breakpoint(self, breakpoint_number: str) -> None:
+        """启用指定编号的断点。"""
+        self._command(f"-break-enable {breakpoint_number}")
+
+    def disable_breakpoint(self, breakpoint_number: str) -> None:
+        """禁用指定编号的断点。"""
+        self._command(f"-break-disable {breakpoint_number}")
+
+    def list_frames(self) -> list[dict[str, str]]:
+        """获取当前线程的调用栈，返回帧列表（level/func/file/line）。"""
+        response = self._command("-stack-list-frames")
+        frames: list[dict[str, str]] = []
+        for line_text in response:
+            for match in re.finditer(r'frame=\{(.*?)\}', line_text):
+                frame_text = match.group(1)
+                frame: dict[str, str] = {}
+                for key in ("level", "func", "file", "fullname", "line"):
+                    value = self._mi_field(frame_text, key)
+                    if value:
+                        frame[key] = value
+                if frame:
+                    frames.append(frame)
+        return frames
+
+    def select_frame(self, level: int) -> None:
+        """选择调用栈中指定层级的帧。"""
+        self._command(f"-stack-select-frame {level}")
+
+    def list_threads(self) -> list[dict[str, str]]:
+        """获取所有线程列表，返回线程信息（id/frame）。"""
+        response = self._command("-thread-list-ids")
+        threads: list[dict[str, str]] = []
+        for line_text in response:
+            for match in re.finditer(r'id="(\d+)"', line_text):
+                thread_id = match.group(1)
+                threads.append({"id": thread_id})
+        return threads
+
+    def restart(self) -> None:
+        """重新运行程序，保留已设置的断点。"""
+        if self.state == DebugState.RUNNING:
+            self._async("-exec-interrupt")
+        self._command("-exec-run")
+        self.state = DebugState.RUNNING
 
     def close(self) -> None:
         if self.process is None:

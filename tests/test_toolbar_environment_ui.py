@@ -112,7 +112,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 groups[-1].append(widget if isinstance(widget, type(window.configuration_combo)) else action)
         self.assertEqual(groups, [
             [window.new_action, window.open_action, window.save_action, window.save_all_action],
-            [window.undo_action, window.redo_action, window.cut_action, window.copy_action, window.paste_action],
+            [window.undo_action, window.redo_action, window.cut_action, window.copy_action, window.paste_action, window.rename_action],
             [window.configuration_combo, window.platform_combo],
             [window.generate_cpp_action, window.build_action, window.rebuild_action,
              window.clean_action, window.check_action, window.preview_action],

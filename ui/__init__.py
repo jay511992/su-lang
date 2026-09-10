@@ -1,3 +1,3 @@
-from .main_window import CodeEditor, CodePage, MainWindow, main
+from .main_window import CodeEditor, CodePage, MainWindow
 
-__all__ = ["CodeEditor", "CodePage", "MainWindow", "main"]
+__all__ = ["CodeEditor", "CodePage", "MainWindow"]
