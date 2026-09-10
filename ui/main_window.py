@@ -8,7 +8,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QDialog, QDockWidget, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
     QInputDialog, QPushButton, QStackedWidget, QStatusBar, QStyle, QTabWidget,
-    QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QToolBar, QToolButton, QVBoxLayout, QWidget, QSizePolicy,
 )
 
 from compiler import BuildConfiguration, BuildManager, CProjectExporter
@@ -295,7 +295,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.environment_action = QAction("项目环境…", self, shortcut="Alt+Enter", triggered=self.configure_build_environment)
         self.detect_environment_action = QAction("检测开发环境", self, triggered=self.detect_build_environment)
         self.show_call_stack_action = QAction("调用堆栈", self, triggered=lambda: self.show_output_tab("调用表"))
-        self.show_watch_action = QAction("监视", self, triggered=lambda: self.show_output_tab("监视表"))
         self.show_variables_action = QAction("局部变量", self, triggered=lambda: self.show_output_tab("变量表"))
         self.show_breakpoints_action = QAction("断点", self, shortcut="Ctrl+Alt+B",
                                                triggered=lambda: self.show_output_tab("断点"))
@@ -352,7 +351,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
-            (self.show_call_stack_action, "assembly"), (self.show_watch_action, "watch"), (self.show_variables_action, "variable"),
+            (self.show_call_stack_action, "assembly"), (self.show_variables_action, "variable"),
         ):
             action.setIcon(icons.icon(icon))
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
@@ -436,7 +435,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         debug_windows_menu = debug_menu.addMenu("窗口")
         debug_windows_menu.addAction(self.show_breakpoints_action)
         debug_windows_menu.addAction(self.show_call_stack_action)
-        debug_windows_menu.addAction(self.show_watch_action)
         debug_windows_menu.addAction(self.show_variables_action)
         debug_windows_menu.addAction(self.evaluate_action)
         debug_windows_menu.addAction(self.set_value_action)

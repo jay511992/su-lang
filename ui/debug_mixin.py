@@ -330,7 +330,7 @@ class DebugMixin:
             return
         try:
             value = self.debug_session.evaluate(expression.strip())
-            self.output_panel.set_watch_rows([(expression.strip(), value, "当前暂停帧")])
+            self.output_panel.set_variable_rows([(expression.strip(), value, "当前暂停帧")])
             self.show_output_tab("监视表")
         except (ValueError, TimeoutError) as error:
             QMessageBox.warning(self, "求值失败", str(error))
