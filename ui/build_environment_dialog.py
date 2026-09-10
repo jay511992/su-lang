@@ -69,8 +69,6 @@ class BuildConfigurationDialog(QDialog):
         self.restore_directories_button = QPushButton("恢复 IDE 默认目录")
         self.restore_directories_button.setToolTip("恢复构建、生成源码和运行/调试目录，清除自定义工作目录")
         self.restore_directories_button.clicked.connect(self.restore_default_directories)
-        self.preview_check = QCheckBox("仅构建预演（dry-run，不启动编译器）")
-        self.preview_check.setChecked(configuration.dry_run)
         build_page = QWidget()
         build_form = QFormLayout(build_page)
         build_form.setSpacing(12)
@@ -80,7 +78,6 @@ class BuildConfigurationDialog(QDialog):
                               ("C++ 编译器", self.compiler_field), ("构建目录", self.build_dir_edit),
                               ("生成源码目录", self.output_dir_edit)):
             build_form.addRow(label, editor)
-        build_form.addRow(self.preview_check)
         build_form.addRow(self.restore_directories_button)
         build_hint = QLabel(f"IDE 自动创建项目内的 {BuildConfiguration.IDE_DIRECTORY} 目录，集中保存构建和调试产物。构建缓存按 平台/配置 隔离；Ninja 架构由编译器环境决定。")
         build_hint.setWordWrap(True)
@@ -256,7 +253,7 @@ class BuildConfigurationDialog(QDialog):
             output_dir=self.output_dir_edit.text().strip(), debug_dir=self.debug_dir_edit.text().strip(),
             environment=environment,
             auto_toolchain=self.managed_toolchain_check.isChecked(),
-            dry_run=self.preview_check.isChecked(), debugger=self.debugger_edit.text().strip(),
+            debugger=self.debugger_edit.text().strip(),
             executable=self.executable_edit.text().strip(),
             working_directory=self.working_directory_edit.text().strip(),
             arguments=arguments.split("\n") if arguments else [],

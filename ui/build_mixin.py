@@ -40,9 +40,7 @@ class BuildMixin:
                 combo.setCurrentText(value)
         finally:
             self._updating_build_controls = False
-        with QSignalBlocker(self.preview_action):
-            self.preview_action.setChecked(self.build_configuration.dry_run)
-        self.build_action.setText("编译（预演）" if self.build_configuration.dry_run else "编译")
+        self.build_action.setText("编译")
         self.build_action.setToolTip(f"{self.build_action.text()}  Ctrl+Shift+B\n"
                                      f"{self.build_configuration.name} · {self.build_configuration.platform}\n"
                                      "使用工具栏独立按钮重新构建、清理、检查项目和切换预演")
@@ -83,10 +81,6 @@ class BuildMixin:
             QMessageBox.warning(self, "环境配置无效", str(error))
             return False
 
-    def _preview_changed(self, checked: bool) -> None:
-        configuration = self.document.get_build_configuration()
-        configuration.dry_run = checked
-        self._apply_build_configuration(configuration)
 
     def configure_build_environment(self, _checked: bool = False, *, tab: str = "build") -> None:
         if not self.has_open_project or self._execution_active():
@@ -192,31 +186,14 @@ class BuildMixin:
             if not self._ensure_managed_tool_directory(configuration, require_debugger=False):
                 return
             root = self._project_root()
-            plan = self.build_manager.plan(root, configuration, operation)
             self.output_panel.build_log.clear()
-            self.output_panel.build_log.appendPlainText(f"[配置] {configuration.name} · {configuration.platform} · {configuration.cmake_generator}")
-            if configuration.dry_run:
-                result = self.build_manager.build(self.document.program, root, configuration, dry_run=True, operation=operation)
-                for command in result.commands:
-                    self.output_panel.build_log.appendPlainText("[预演命令] " + subprocess.list2cmdline(command))
-                self.output_panel.build_log.appendPlainText(result.output)
-                self.statusBar().showMessage("C++ 构建预演完成，未执行编译器", 5000)
-                return
+            label = {"build": "编译", "rebuild": "重新编译", "clean": "清理编译产物"}[operation]
+            self.output_panel.build_log.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:
                 raise ValueError("请先保存项目，再执行实际构建")
-            cmake = _mw.resolve_executable(configuration.cmake_path, root, plan.environment)
-            if not cmake:
-                raise ValueError("未找到 CMake，请检查项目环境")
-            if operation == "clean" and not (plan.build_dir / "CMakeCache.txt").is_file():
-                raise ValueError("当前配置尚未生成构建缓存，无需清理")
-            if configuration.compiler and not _mw.resolve_executable(configuration.compiler, root, plan.environment):
-                raise ValueError("未找到配置的 C++ 编译器")
-            label = {"build": "构建", "rebuild": "重新构建", "clean": "清理构建产物"}[operation]
-            self.output_panel.build_log.appendPlainText(f"[开始] {label}\n[工具] {cmake}\n[目录] {plan.build_dir}")
-            if operation != "clean":
-                self.build_manager.generate(self.document.program, root, configuration)
-            self._process_kind = "build"
-            self.process_runner.start([[cmake, *command[1:]] for command in plan.commands], root, plan.environment)
+            result = self.build_manager.build(self.document.program, root, configuration, dry_run=False, operation=operation)
+            self.output_panel.build_log.appendPlainText(str(result.output or ""))
+            self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"C++ 构建失败：{error}", tab="构建")
 

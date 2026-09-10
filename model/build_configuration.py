@@ -33,7 +33,6 @@ class BuildConfiguration:
     cmake_path: str = "cmake"
     cmake_generator: str = "Visual Studio 17 2022"
     auto_toolchain: bool = True
-    dry_run: bool = False
     debugger: str = ""
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
@@ -73,6 +72,8 @@ class BuildConfiguration:
             return cls()
         if not isinstance(data, dict):
             raise ValueError("构建环境必须是配置对象")
+        if "dry_run" in data:
+            raise ValueError("已移除预演模式配置，请使用直接编译")
         defaults = cls()
         values = {item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)}
         if "auto_toolchain" not in data and any(name in data for name in ("cmake_generator", "compiler", "cmake_path")):
@@ -86,7 +87,7 @@ class BuildConfiguration:
     def validate(self) -> None:
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name not in {"environment", "arguments", "auto_toolchain", "dry_run", "process_timeout", "autosave_interval"}:
+            if item.name not in {"environment", "arguments", "auto_toolchain", "process_timeout", "autosave_interval"}:
                 if not isinstance(value, str) or any(character in value for character in "\0\r\n"):
                     raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
         if self.name not in self.CONFIGURATIONS:
@@ -97,8 +98,6 @@ class BuildConfiguration:
             raise ValueError("请选择受支持的 CMake 生成器")
         if not self.cmake_path.strip():
             raise ValueError("CMake 路径不能为空")
-        if not isinstance(self.dry_run, bool):
-            raise ValueError("构建预演选项必须为布尔值")
         if not isinstance(self.process_timeout, int) or isinstance(self.process_timeout, bool) or not 5 <= self.process_timeout <= 86400:
             raise ValueError("进程超时必须是 5 到 86400 秒之间的整数")
         if not isinstance(self.autosave_interval, int) or isinstance(self.autosave_interval, bool) or not 10 <= self.autosave_interval <= 3600:

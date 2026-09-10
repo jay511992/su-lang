@@ -173,7 +173,7 @@ def build_solution_tree(program: Program, configuration: BuildConfiguration | No
     ]))
     root.children.append(SolutionNode("构建配置", "build_root", program.id, children=[
         SolutionNode(f"{config.name} · {config.platform}", "build_config", program.id,
-                     tooltip=f"{config.cmake_generator} · 当前活动配置\n" + ("构建预演，不执行外部编译器。" if config.dry_run else "实际构建前需要确认。")),
+                     tooltip=f"{config.name} · {config.platform} · 直接编译"),
     ]))
     return root
 

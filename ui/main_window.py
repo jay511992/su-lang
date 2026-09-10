@@ -281,8 +281,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.build_action = QAction("编译", self, shortcut="Ctrl+Shift+B", triggered=self.build_cpp_project)
         self.rebuild_action = QAction("重新构建", self, triggered=lambda: self.build_cpp_project("rebuild"))
         self.clean_action = QAction("清理构建", self, triggered=lambda: self.build_cpp_project("clean"))
-        self.preview_action = QAction("仅构建预演（dry-run）", self, checkable=True)
-        self.preview_action.toggled.connect(self._preview_changed)
         self.restart_debug_action = QAction("重新启动（不调试）", self, shortcut="Ctrl+Shift+F5", triggered=self.restart_debug)
         self.break_debug_action = QAction("中断调试", self, triggered=self.break_debug)
         self.stop_action = QAction("停止", self, shortcut="Shift+F5", triggered=self.stop_project)
@@ -354,7 +352,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             (self.show_breakpoints_action, "breakpoint"),
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
-            (self.preview_action, "preview"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
             (self.show_call_stack_action, "assembly"), (self.show_watch_action, "watch"), (self.show_variables_action, "variable"),
         ):
@@ -367,7 +364,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
         self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
         self.remove_breakpoints_action.setToolTip("删除当前工程全部断点")
-        self.preview_action.setToolTip("预演生成 C++ 并显示命令，不运行 CMake 或程序")
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
 
     def close_current_page(self) -> None:
@@ -424,7 +420,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         build_menu.addAction(self.stop_action)
         build_menu.addSeparator()
         build_menu.addAction(self.check_action)
-        build_menu.addAction(self.preview_action)
         build_menu.addAction(self.environment_action)
 
         debug_menu = self.menuBar().addMenu("调试(&D)")
@@ -497,12 +492,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.toolbar.addSeparator()
 
         for action in (self.generate_cpp_action, self.build_action, self.rebuild_action,
-                       self.clean_action, self.check_action, self.preview_action):
+                       self.clean_action, self.check_action):
             self.toolbar.addAction(action)
-        for action in (self.build_action,):
-            widget = self.toolbar.widgetForAction(action)
-            if widget is not None:
-                widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toolbar.addSeparator()
         for action in (self.environment_action, self.detect_environment_action):
             self.toolbar.addAction(action)
@@ -521,8 +512,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.debug_toolbar.addSeparator()
         self.debug_toolbar.addAction(self.run_action)
         self.debug_toolbar.addAction(self.stop_action)
+        self.debug_toolbar.addAction(self.build_action)
         self.run_button = self.debug_toolbar.widgetForAction(self.run_action)
-        for action in (self.run_action, self.stop_action):
+        for action in (self.run_action, self.stop_action, self.build_action):
             widget = self.debug_toolbar.widgetForAction(action)
             if widget is not None:
                 widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -607,7 +599,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
-                       self.preview_action, self.export_cpp_action, self.save_action, self.save_all_action,
+                       self.export_cpp_action, self.save_action, self.save_all_action,
                        self.save_as_action, self.save_source_action, self.new_file_action, self.new_page_action,
                        self.add_reference_action, self.undo_action, self.redo_action):
             action.setEnabled(project_open and not active)

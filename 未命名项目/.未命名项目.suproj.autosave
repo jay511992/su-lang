@@ -1,0 +1,35 @@
+{
+  "format": "sulang-project",
+  "version": 4,
+  "program": {
+    "schema_version": 4,
+    "id": "program_1118cb4877c44395a24106c576bb3e14",
+    "name": "未命名项目",
+    "description": "",
+    "assemblies": [],
+    "metadata": {
+      "build_configuration": {
+        "name": "Release",
+        "generator": "cmake",
+        "compiler": "",
+        "platform": "Win32",
+        "build_dir": ".eide/build",
+        "output_dir": ".eide/generated/cpp",
+        "debug_dir": ".eide/debug",
+        "environment": {},
+        "cmake_path": "cmake",
+        "cmake_generator": "Visual Studio 17 2022",
+        "auto_toolchain": true,
+        "dry_run": false,
+        "debugger": "",
+        "executable": "",
+        "arguments": [],
+        "working_directory": "",
+        "process_timeout": 300,
+        "autosave_interval": 60
+      }
+    },
+    "code_files": [],
+    "module_references": []
+  }
+}

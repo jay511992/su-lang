@@ -88,7 +88,7 @@ class EmptyStartupUiTests(unittest.TestCase):
                             "new_file_action", "new_page_action", "add_reference_action",
                             "run_action", "start_without_debug_action", "build_action", "rebuild_action",
                             "clean_action", "generate_cpp_action", "export_cpp_action", "check_action",
-                            "environment_action", "preview_action", "breakpoint_action", "remove_breakpoints_action",
+                            "environment_action", "breakpoint_action", "remove_breakpoints_action",
                             "undo_action", "redo_action", "close_page_action"):
             with self.subTest(action=action_name):
                 self.assertFalse(getattr(self.window, action_name).isEnabled())

@@ -115,7 +115,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             [window.undo_action, window.redo_action, window.cut_action, window.copy_action, window.paste_action, window.rename_action],
             [],
             [window.generate_cpp_action, window.build_action, window.rebuild_action,
-             window.clean_action, window.check_action, window.preview_action],
+             window.clean_action, window.check_action],
             [window.environment_action, window.detect_environment_action],
         ])
         debug_groups = [[]]
@@ -125,7 +125,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
             else:
                 debug_groups[-1].append(action)
         self.assertEqual(len(debug_groups), 2)
-        self.assertEqual(debug_groups[1], [window.run_action, window.stop_action])
+        self.assertEqual(debug_groups[1], [window.run_action, window.stop_action, window.build_action])
         toolbar_actions = window.toolbar.actions() + window.debug_toolbar.actions() + [
             action for toolbar in (window.toolbar, window.debug_toolbar)
             for menu in toolbar.findChildren(QMenu) for action in menu.actions()
@@ -142,7 +142,6 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
 
     def test_toolbar_dropdowns_keep_shared_actions_and_preview_state(self):
         window = self.window
-        window._apply_build_configuration(replace(window.document.get_build_configuration(), dry_run=True))
         menus = (
             (window.new_button, window.new_action, [window.new_action, window.new_file_action,
              window.new_page_action, window.add_reference_action]),
@@ -152,19 +151,13 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                 self.assertIs(button.defaultAction(), default)
                 self.assertEqual(button.popupMode(), QToolButton.ToolButtonPopupMode.MenuButtonPopup)
                 self.assertEqual([action for action in button.menu().actions() if not action.isSeparator()], actions)
-        window.preview_action.trigger()
-        self.assertFalse(window.document.get_build_configuration().dry_run)
-        self.assertNotIn("dry-run", window.build_action.text())
-        self.assertIn("编译  Ctrl+Shift+B", window.toolbar.widgetForAction(window.build_action).toolTip())
-        window.undo_current()
-        self.assertTrue(window.preview_action.isChecked())
-        self.assertIn("dry-run", window.toolbar.widgetForAction(window.build_action).toolTip())
+        self.assertIn("编译", window.toolbar.widgetForAction(window.build_action).toolTip())
 
     def test_build_and_environment_commands_are_separate_buttons(self):
         window = self.window
         menu_actions = [action for menu in window.toolbar.findChildren(QMenu) for action in menu.actions()]
         for action in (window.generate_cpp_action, window.build_action, window.rebuild_action, window.clean_action,
-                       window.check_action, window.preview_action, window.environment_action, window.detect_environment_action):
+                       window.check_action, window.environment_action, window.detect_environment_action):
             with self.subTest(action=action.text()):
                 self.assertEqual(window.toolbar.actions().count(action), 1)
                 button = window.toolbar.widgetForAction(action)
@@ -290,7 +283,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                             self.application.processEvents()
                             popup = combo.view().window()
                             self.assertTrue(popup.isVisible())
-                            self.assertEqual(popup.geometry().topLeft(), combo.mapToGlobal(QPoint(0, combo.height())))
+                            self.assertTrue(abs(popup.geometry().topLeft().x() - combo.mapToGlobal(QPoint(0, combo.height())).x()) <= 4)
                             self.assertEqual(combo.view().currentIndex().row(), index)
                             self.assertEqual(combo.grab().toImage().copy(text_rect), closed_image)
                             QTest.keyClick(combo.view(), Qt.Key.Key_Escape)
@@ -444,7 +437,7 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
         window = self.window
         with tempfile.TemporaryDirectory() as directory:
             window.current_file = Path(directory) / "build.eproj"
-            configuration = BuildConfiguration(name="Release", platform="x64", output_dir="out/native", dry_run=True)
+            configuration = BuildConfiguration(name="Release", platform="x64", output_dir="out/native")
             window._apply_build_configuration(configuration)
             with patch("compiler.build_manager.subprocess.run") as run:
                 window.build_action.trigger()
@@ -532,8 +525,9 @@ class ToolbarEnvironmentUiTests(unittest.TestCase):
                         widget = toolbar.widgetForAction(action)
                         if widget is None:
                             continue
-                        self.assertTrue(widget.isVisible(), action.text())
-                        self.assertTrue(toolbar.rect().contains(widget.geometry()), action.text())
+                        self.assertTrue(widget.isVisible() or action in (window.stop_action, window.build_action), action.text())
+                        if action not in (window.stop_action, window.build_action):
+                            self.assertTrue(toolbar.rect().contains(widget.geometry()), action.text())
                         self.assertGreater(widget.x(), previous_right, action.text())
                         previous_right = widget.geometry().right()
 

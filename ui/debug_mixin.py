@@ -40,7 +40,7 @@ class DebugMixin:
         self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run" or self._debug_session_active()) and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
-                       self.preview_action, self.export_cpp_action, self.save_action, self.save_all_action,
+                       self.export_cpp_action, self.save_action, self.save_all_action,
                        self.save_as_action, self.save_source_action, self.new_file_action, self.new_page_action,
                        self.add_reference_action, self.undo_action, self.redo_action):
             action.setEnabled(project_open and not active)
@@ -189,7 +189,7 @@ class DebugMixin:
             return
         self._clear_pending_debug()
         self.show_output_tab("构建")
-        self.output_panel.build_log.clear()
+        self.output.clear()
         try:
             self.sync_all_pages()
             errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
@@ -202,12 +202,19 @@ class DebugMixin:
                     self._report_execution_error("项目保存失败，已取消调试构建。", tab="构建")
                     return
             elif self.current_file is None:
-                self.output_panel.build_log.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
-            configuration = replace(self._effective_build_configuration(), dry_run=False)
+                self.output.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
+            configuration = self._effective_build_configuration()
             if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
                 return
             root = self._project_root()
             executable = self.build_manager.launch_executable(self.document.program, root, configuration)
+            if not executable:
+                result = self.build_manager.build(self.document.program, root, configuration, dry_run=False)
+                self.output.appendPlainText(str(result.output or ""))
+                if result.success is not True:
+                    self._report_execution_error("调试前自动编译失败。", tab="构建")
+                    return
+                executable = self.build_manager.launch_executable(self.document.program, root, configuration)
             if executable:
                 generated_project, _generated = self.build_manager.generate(self.document.program, root, configuration)
                 source_positions = {}
@@ -510,19 +517,18 @@ class DebugMixin:
 
     def _report_execution_error(self, message: str, *, tab: str = "输出") -> None:
         self.show_output_tab(tab)
-        target = {"输出": self.output, "构建": self.output_panel.build_log,
-                  "转换报告": self.output_panel.conversion_report}[tab]
+        target = self.output
         text = f"[错误] {message}"
         target.appendPlainText(text)
         self.output_panel.errors.appendPlainText(text)
         self.statusBar().showMessage(message.splitlines()[0], 7000)
 
     def _on_process_command(self, command: str) -> None:
-        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        target = self.output
         target.appendPlainText(f"[命令] {command}\n")
 
     def _on_process_output(self, text: str) -> None:
-        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        target = self.output
         cursor = target.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText(text)
@@ -531,7 +537,7 @@ class DebugMixin:
 
     def _on_process_finished(self, successful: bool, cancelled: bool) -> None:
         state = "已取消" if cancelled else "成功" if successful else "失败"
-        target = self.output if self._process_kind == "run" else self.output_panel.build_log
+        target = self.output
         target.appendPlainText(f"[完成] {state}")
         self.statusBar().showMessage(f"进程{state}", 5000)
         self._process_kind = ""

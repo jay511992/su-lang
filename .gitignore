@@ -17,3 +17,4 @@ __pycache__/
 !/tools/README.md
 /generated/
 test_output.txt
+tests/

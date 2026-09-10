@@ -267,7 +267,7 @@ class ProjectPanel(QWidget):
             request("generate_cpp", "生成 C++ 工程", "generated_root")
         if kind in {"build_root", "build_config"}:
             request("generate_cpp", "生成 C++ 工程", "generated_root")
-            request("build_cpp", "编译（预演）" if self._configuration.dry_run else "编译", "build_root")
+            request("build_cpp", "编译", "build_root")
             request("configure_environment", "项目环境…", "settings")
 
         if item.childCount():
@@ -461,7 +461,7 @@ class PropertyPanel(QWidget):
                 "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
                 "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
-                "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("生成器", configuration.cmake_generator), ("模式", "dry-run" if configuration.dry_run else "实际构建")]),
+                "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("编译器", configuration.compiler or "自动")]),
                 "resources_root": ("资源", [("数量", 0), ("类型", "图标、图片和其他工程资源"), ("状态", "资源设计器尚未配置")]),
                 "resource_files": ("资源文件", [("数量", 0), ("状态", "当前项目暂无资源文件")]),
                 "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
@@ -584,8 +584,8 @@ class OutputPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
-        for title in ("错误列表", "输出", "构建", "转换报告", "调用表", "监视表", "变量表", "编辑历史"):
-            if title in {"调用表", "监视表", "变量表"}:
+        for title in ("错误列表", "输出", "调用表", "变量表"):
+            if title in {"调用表", "变量表"}:
                 page = QTableWidget()
                 configure_table(page, ["名称", "值", "备注"])
             else:
@@ -596,17 +596,13 @@ class OutputPanel(QWidget):
             self.tabs.addTab(page, title)
         self.errors = self.tabs.widget(0)
         self.output = self.tabs.widget(1)
-        self.build_log = self.tabs.widget(2)
-        self.conversion_report = self.tabs.widget(3)
-        self.call_stack = self.tabs.widget(4)
-        self.watch = self.tabs.widget(5)
-        self.variables = self.tabs.widget(6)
-        self.edit_history = self.tabs.widget(7)
+        self.call_stack = self.tabs.widget(2)
+        self.variables = self.tabs.widget(3)
         self.breakpoints = BreakpointPanel()
         self.tabs.addTab(self.breakpoints, "断点")
         self.hints = self.tabs.widget(0)
         self.output.setPlainText("就绪。Ctrl+F7 生成 C++，Ctrl+Shift+B 构建，Ctrl+Alt+F7 检查项目。\nF5 配置调试；Ctrl+F5 运行已有程序。原生调试器尚未接入。")
-        for table in (self.call_stack, self.watch, self.variables):
+        for table in (self.call_stack, self.variables):
             table.setToolTip("调试适配器尚未接入，无运行时数据；不会用 AST 声明值模拟调试结果")
         self.clear_button = QToolButton()
         self.clear_button.setText("清空")
@@ -624,12 +620,6 @@ class OutputPanel(QWidget):
             if self.tabs.tabText(index) == title:
                 self.tabs.setCurrentIndex(index)
                 return
-
-    def set_watch_rows(self, rows: list[tuple[str, str, str]]) -> None:
-        self.watch.setRowCount(len(rows))
-        for row, values in enumerate(rows):
-            for column, value in enumerate(values):
-                self.watch.setItem(row, column, QTableWidgetItem(value))
 
     def set_variable_rows(self, rows: list[tuple[str, str, str]]) -> None:
         self.variables.setRowCount(len(rows))
