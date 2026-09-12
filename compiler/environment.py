@@ -26,6 +26,11 @@ def ide_tools_root() -> Path:
     return application / "tools"
 
 
+def ide_application_root() -> Path:
+    """Return the directory containing IDE resources such as lib/."""
+    return Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+
+
 def bundled_tool_paths(root: str | Path | None = None) -> dict[str, Path]:
     """Return the canonical shared IDE tool paths.
 
@@ -158,7 +163,7 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
     for root in (ide_tools_root(), Path(project_root).resolve() / ".sulang/tools"):
         bundled = bundled_tool_paths(root)
         if os.name == "nt" and bundled["compiler"].is_file():
-            return replace(config, platform="x64",
+            return replace(config,
                            compiler=str(bundled["compiler"]),
                            debugger=str(bundled["debugger"]) if bundled["debugger"].is_file() else config.debugger)
     detected = detect_toolchain(project_root, config)

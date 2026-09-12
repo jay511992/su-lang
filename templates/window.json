@@ -1,0 +1,27 @@
+{
+  "id": "window",
+  "name": "窗口程序",
+  "description": "Windows 桌面应用，包含可编辑的 Win32 窗口与消息循环。",
+  "target_kind": "executable",
+  "subsystem": "windows",
+  "has_startup": true,
+  "startup_statements": [
+    "信息框（“欢迎使用 **SuLang（速语言）**”）"
+  ],
+  "sample_statements": [
+    "返回（0）"
+  ],
+  "file_embeds": [
+    {
+      "name": "NativeWindow",
+      "content": "#include <windows.h>\n\nLRESULT CALLBACK EideWindowProc(HWND window, UINT message, WPARAM wordParam, LPARAM longParam) {\n    if (message == WM_DESTROY) {\n        PostQuitMessage(0);\n        return 0;\n    }\n    return DefWindowProcW(window, message, wordParam, longParam);\n}\n\nvoid EideRunWindow() {\n    HINSTANCE instance = GetModuleHandleW(nullptr);\n    const wchar_t* className = L\"EideMainWindow\";\n    WNDCLASSW windowClass{};\n    windowClass.lpfnWndProc = EideWindowProc;\n    windowClass.hInstance = instance;\n    windowClass.lpszClassName = className;\n    windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));\n    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);\n    if (!RegisterClassW(&windowClass)) {\n        return;\n    }\n    HWND window = CreateWindowExW(0, className, L\"SuLang 窗口程序\", WS_OVERLAPPEDWINDOW,\n                                 CW_USEDEFAULT, CW_USEDEFAULT, 960, 640,\n                                 nullptr, nullptr, instance, nullptr);\n    if (!window) {\n        UnregisterClassW(className, instance);\n        return;\n    }\n    ShowWindow(window, SW_SHOWDEFAULT);\n    UpdateWindow(window);\n    MSG message{};\n    while (GetMessageW(&message, nullptr, 0, 0) > 0) {\n        TranslateMessage(&message);\n        DispatchMessageW(&message);\n    }\n    UnregisterClassW(className, instance);\n}\n"
+    }
+  ],
+  "startup_embeds": [
+    {
+      "name": "CreateWindow",
+      "content": "EideRunWindow();"
+    }
+  ]
+}
+

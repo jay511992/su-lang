@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from model.flow_ast import build_flow_ast
 
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
@@ -141,6 +142,14 @@ class ModelValidator:
                     self._check_unique(variable_names, variable.name, "参数或局部变量", variable.id, issues)
                 for statement in subroutine.statements:
                     check_id(statement.id, "语句")
+                flow = build_flow_ast(subroutine.statements)
+                for diagnostic in flow.diagnostics:
+                    issues.append(ValidationIssue(
+                        diagnostic.level,
+                        f"flow_{diagnostic.code}",
+                        diagnostic.message,
+                        diagnostic.statement_id or subroutine.id,
+                    ))
         return issues
 
     _WINDOWS_RESERVED_NAMES = {

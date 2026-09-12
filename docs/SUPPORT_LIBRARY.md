@@ -1,89 +1,77 @@
-# C++ 支持库开发说明
+# SuLang 支持库规范（`.sulib`）
 
-## 目录约定
+IDE 内置支持库统一放在：
 
 ```text
-my-library/
-├─ 图形库.sumod
-├─ include/              # 对外头文件
-├─ lib/                  # .lib/.a/.so/.dylib
-├─ bin/                  # 动态库运行时文件
-└─ docs/index.md         # 命令、类型和使用说明
+<IDE目录>/lib/<英文目录名>/
 ```
 
-## 清单
+每个支持库目录必须使用英文名称，只读取目录内按文件名排序后的第一个 `.sulib` 文件作为清单入口。其余 `.sulib` 文件不会合并，适合保留备用版本或迁移文件。旧版 `.sumod` 和 `eide-module.json` 仅用于兼容读取。
+
+```text
+lib/
+└─ netcore/
+   ├─ netcore.sulib
+   ├─ include/
+   │  └─ netcore.h
+   ├─ lib/
+   │  └─ libnetcore.a
+   └─ runtime/
+      └─ netcore.dll
+```
+
+## 清单示例
 
 ```json
 {
-  "id": "graphics",
-  "name": "图形库",
-  "version": "1.0.0",
+  "id": "netcore",
+  "name": "网络核心库",
+  "version": "1.2.0",
+  "author": "SuLang Team",
+  "homepage": "https://example.invalid/netcore",
+  "description": "提供 TCP 和 HTTP 基础能力。",
   "kind": "dynamic",
-  "platforms": ["windows-x64"],
+  "systems": ["windows-x64", "windows-x86"],
+  "files": ["include/netcore.h", "lib/libnetcore.dll.a", "runtime/netcore.dll"],
+  "headers": ["include/netcore.h"],
   "include_dirs": ["include"],
   "library_dirs": ["lib"],
-  "libraries": ["graphics"],
-  "runtime_files": ["bin/graphics.dll"],
+  "libraries": ["netcore"],
+  "runtime_files": ["runtime/netcore.dll"],
+  "compile_definitions": ["SULANG_NETCORE=1"],
   "dependencies": [],
-  "documentation": "docs/index.md"
+  "documentation": "docs/README.md"
 }
 ```
 
-将清单文件命名为 `模块名.sumod`。旧版 `eide-module.json` 仍可读取。`kind` 只能使用 `static` 或 `dynamic`。路径相对于清单所在目录。模块 ID 必须稳定且不能包含空白；版本升级不应改变 ID。
+字段说明：
 
-## 加载流程
+- `id`：英文稳定标识，只允许字母、数字、下划线和短横线，必须以字母开头。
+- `name`：界面显示名称，可以使用中文。
+- `version`：支持库版本。
+- `author`、`homepage`：作者和项目主页。
+- `description` / `documentation`：简介和文档路径或说明文本。
+- `kind`：`static`、`dynamic` 或 `module`。
+- `systems`：支持的平台标识，例如 `windows-x64`、`windows-x86`、`linux-x64`。
+- `files`：支持库目录内需要分发或校验的全部文件。
+- `headers`：用于 C++ include 和代码补全解析的头文件。
+- `include_dirs`：编译器头文件搜索目录。
+- `library_dirs`：编译器库文件搜索目录。
+- `libraries`：链接库名或库文件相对路径。
+- `runtime_files`：运行时需要复制到输出目录的 DLL/共享库文件。
+- `compile_definitions`：编译宏定义，可写 `NAME=VALUE`。
+- `dependencies`：其他 `.sulib` 的 `id` 列表，加载时进行拓扑解析。
 
-`ModuleLoader.discover()` 扫描模块目录并读取清单，`ModuleRegistry` 检查重复 ID、解析依赖拓扑并保留诊断。工程引用仍通过 `Program.module_references` 保存；不要把清单对象序列化进 AST。
+所有文件路径必须是支持库目录内的相对路径，不能使用绝对路径或 `..`。清单加载后，头文件进入代码补全，include 和链接字段进入直接 C++ 编译流程。
 
-## 头文件符号解析
+标准发现位置为：
 
-支持库可在清单的 `headers` 字段中列出头文件，IDE 会自动解析其中的函数与类型声明，提取的符号将出现在代码补全列表中。
-
-### 元数据注释
-
-在函数声明上方使用 `// @` 前缀的注释为声明附加元数据：
-
-```c
-// @name 创建窗口
-// @description 创建一个新的图形窗口并返回句柄
-// @param title 窗口标题文本
-// @param width 窗口宽度（像素）
-// @param height 窗口高度（像素）
-// @return 窗口句柄，失败返回 -1
-int create_window(const char* title, int width, int height);
+```text
+<IDE目录>/lib/
+<项目目录>/modules/
+%USERPROFILE%/.sulang/modules/
 ```
 
-支持的元数据键：
+## IDE 中查看支持库
 
-| 键 | 说明 |
-|----|------|
-| `@name` | 函数显示名称（可使用中文，覆盖原始函数名） |
-| `@description` | 函数说明 |
-| `@param 参数名 说明` | 参数说明 |
-| `@return` | 返回值说明 |
-| `@remark` | 备注 |
-
-### 提取的符号
-
-- **函数**：返回类型、名称、参数列表（含类型与引用/数组标记）
-- **类型**：`typedef` 别名、`struct`、`enum` 名称
-
-### 在清单中声明头文件
-
-```json
-{
-  "id": "graphics",
-  "name": "图形库",
-  "headers": ["include/graphics.h"]
-}
-```
-
-在工程的"配置模块引用"对话框中也可直接添加头文件并点击"解析符号"预览提取结果。
-
-## C++ 对接建议
-
-- 头文件提供明确的 C/C++ ABI 和初始化/释放接口。
-- 动态库必须列出运行时文件，构建或运行阶段由宿主复制到目标目录。
-- 静态库必须列出依赖库和链接顺序。
-- 每个导出命令、数据类型和错误码写入 `docs/index.md`。
-- 同时提供 Debug/Release 和目标平台版本，并在清单中准确填写平台。
+启动 IDE 后，左侧“支持库”页会直接列出已发现的支持库。单击支持库名称，中央编辑区域会打开富文本详情页，内容包括基本信息、平台与构建参数、头文件及全部文件清单、运行时文件、依赖、头文件解析出的函数和类型、解析诊断以及原始 `.sulib` 清单。详情页为只读视图，修改支持库时直接编辑对应目录中的 `.sulib` 文件并重新启动 IDE 即可重新扫描。

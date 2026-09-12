@@ -1,0 +1,248 @@
+"""代码行参数展开与调用参数解析。"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from modules.core_syntax import CoreSyntax, syntax_by_name
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterField:
+    """单个可填写参数的展示信息。"""
+
+    name: str
+    type_name: str
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterInvocation:
+    """一行代码中可展开的函数调用。"""
+
+    command: str
+    syntax: CoreSyntax
+    prefix: str
+    opener: str
+    closer: str
+    arguments: tuple[str, ...]
+
+    @property
+    def fields(self) -> tuple[ParameterField, ...]:
+        return tuple(ParameterField(*item) for item in self.syntax.parameters)
+
+
+_CALL_HEAD = re.compile(r"^(?P<prefix>\s*\.?\s*[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*(?P<opener>[（(])")
+
+
+def parse_parameter_invocation(line: str) -> ParameterInvocation | None:
+    """解析带参数描述的中文或英文函数调用。"""
+    match = _CALL_HEAD.match(line)
+    if match is None:
+        return None
+    command = match.group("prefix").strip().lstrip(".").strip()
+    syntax = syntax_by_name(command)
+    if syntax is None or not syntax.parameters:
+        return None
+    opener = match.group("opener")
+    closer = "）" if opener == "（" else ")"
+    opening_position = match.end() - 1
+    closing_position = _matching_close(line, opening_position, opener, closer)
+    if closing_position < 0:
+        return None
+    arguments = tuple(_split_arguments(line[opening_position + 1:closing_position]))
+    return ParameterInvocation(
+        command=command,
+        syntax=syntax,
+        prefix=line[:match.end("prefix")].rstrip(),
+        opener=opener,
+        closer=closer,
+        arguments=arguments,
+    )
+
+
+def collect_parameter_invocations(lines: list[str]) -> dict[int, ParameterInvocation]:
+    """按行缓存可展开调用，避免每次绘制都重新解析。"""
+    return {index: invocation for index, line in enumerate(lines)
+            if (invocation := parse_parameter_invocation(line)) is not None}
+
+
+def format_parameter_invocation(invocation: ParameterInvocation, arguments: list[str] | tuple[str, ...]) -> str:
+    """使用原调用风格生成一行代码。"""
+    values = [str(value).strip() for value in arguments]
+    return f"{invocation.prefix}{invocation.opener}{'，'.join(values)}{invocation.closer}"
+
+
+def _matching_close(text: str, opening_position: int, opener: str, closer: str) -> int:
+    depth = 0
+    quote = ""
+    escaped = False
+    for index in range(opening_position, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote or (quote == "“" and char == "”"):
+                quote = ""
+            continue
+        if char in {"\"", "'", "“"}:
+            quote = char
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _split_arguments(text: str) -> list[str]:
+    values: list[str] = []
+    start = 0
+    depth = 0
+    quote = ""
+    escaped = False
+    for index, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote or (quote == "“" and char == "”"):
+                quote = ""
+            continue
+        if char in {"\"", "'", "“"}:
+            quote = char
+        elif char in "（([{":
+            depth += 1
+        elif char in "）)]}":
+            depth = max(0, depth - 1)
+        elif char in ",，" and depth == 0:
+            values.append(text[start:index].strip())
+            start = index + 1
+    values.append(text[start:].strip())
+    if len(values) == 1 and not values[0]:
+        return []
+    return values
+
+
+class InlineParameterPanel(QFrame):
+    """函数参数填写弹窗，不参与正文文档布局。"""
+
+    applied = Signal(object, object)
+    closed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._invocation: ParameterInvocation | None = None
+        self._row = -1
+        self._editors: list[QLineEdit] = []
+        self.setObjectName("InlineParameterPanel")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet(
+            "QFrame#InlineParameterPanel { background: #252526; color: #d7e2ee; "
+            "border: 1px solid #596575; border-radius: 3px; }"
+            "QLabel { color: #d7e2ee; }"
+            "QLabel[paramType='true'] { color: #858585; font-size: 11px; }"
+            "QLineEdit { background: #1e1e1e; color: #f0f0f0; border: 1px solid #454549; "
+            "padding: 3px 5px; min-width: 230px; }"
+            "QPushButton { padding: 3px 12px; }"
+        )
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(10, 8, 10, 8)
+        self._layout.setSpacing(6)
+        self._title = QLabel(self)
+        self._title.setStyleSheet("font-weight: 600; color: #4fc1ff;")
+        self._layout.addWidget(self._title)
+        self._form = QFormLayout()
+        self._form.setContentsMargins(0, 0, 0, 0)
+        self._form.setHorizontalSpacing(10)
+        self._form.setVerticalSpacing(5)
+        self._layout.addLayout(self._form)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        collapse = QPushButton("收起", self)
+        collapse.clicked.connect(self.hide)
+        apply_button = QPushButton("应用", self)
+        apply_button.setDefault(True)
+        apply_button.clicked.connect(self._apply)
+        buttons.addWidget(collapse)
+        buttons.addWidget(apply_button)
+        self._layout.addLayout(buttons)
+
+    @property
+    def row(self) -> int:
+        return self._row
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # 点击外部、按 Escape 和点击收起按钮均同步清除展开图标状态。
+        self.closed.emit()
+
+    def open_for(self, invocation: ParameterInvocation, row: int, anchor: QPoint) -> None:
+        self._invocation = invocation
+        self._row = row
+        self._clear_form()
+        self._title.setText(f"{invocation.command} 参数")
+        values = list(invocation.arguments)
+        for index, field in enumerate(invocation.fields):
+            label = QLabel(field.name, self)
+            label.setToolTip(field.description)
+            type_label = QLabel(field.type_name, self)
+            type_label.setProperty("paramType", True)
+            type_label.setToolTip(field.description)
+            label_box_widget = QWidget(self)
+            label_box = QVBoxLayout(label_box_widget)
+            label_box.setContentsMargins(0, 0, 0, 0)
+            label_box.setSpacing(0)
+            label_box.addWidget(label)
+            label_box.addWidget(type_label)
+            editor = QLineEdit(self)
+            editor.setPlaceholderText(field.description or "可省略")
+            editor.setText(values[index] if index < len(values) else "")
+            self._form.addRow(label_box_widget, editor)
+            self._editors.append(editor)
+        self.adjustSize()
+        screen = QApplication.screenAt(anchor)
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            x = min(anchor.x(), bounds.right() - self.width())
+            y = min(anchor.y(), bounds.bottom() - self.height())
+            self.move(max(bounds.left(), x), max(bounds.top(), y))
+        else:
+            self.move(anchor)
+        self.show()
+        self.raise_()
+        if self._editors:
+            self._editors[0].setFocus()
+            self._editors[0].selectAll()
+
+    def _clear_form(self) -> None:
+        while self._form.rowCount():
+            self._form.removeRow(0)
+        self._editors.clear()
+
+    def _apply(self) -> None:
+        if self._invocation is None:
+            return
+        values = tuple(editor.text().strip() for editor in self._editors)
+        invocation = self._invocation
+        row = self._row
+        self.hide()
+        self.applied.emit((row, invocation), values)

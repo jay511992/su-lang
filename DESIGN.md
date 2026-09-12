@@ -688,6 +688,11 @@ interface Statement {
 
 * 普通语句直接输出文本
 
+语法高亮使用 `modules/syntax_registry.py` 的统一注册表。IDE 启动时注册系统语法、
+内置数据类型以及已发现支持库的函数、数据类型和常量；源码编辑器、表格代码编辑器
+和代码补全共用该注册表。支持库的中文显示名称作为 SuLang 调用名，英文名称作为
+代码别名，两者都会高亮和补全。
+
 ### 6.5 快捷键体系
 
 
@@ -907,14 +912,14 @@ CppGenerator + BuildManager
 第一阶段生成保守、可读的 C++20 工程：
 
 ```text
-.e AST → CppGenerator → generated/cpp/*.cpp + CMakeLists.txt
+.su AST → CppGenerator → .sulang/generated/cpp/*.cpp
                          ↓
-                  BuildManager
+                  BuildManager（后台直接编译）
                          ↓
-                 CMake configure/build
+                 C++ compiler
 ```
 
-UI 默认打开“直接编译（直接编译）”，避免在没有确认的情况下触发外部构建；关闭预演后，`BuildManager` 生成 CMake 配置命令和构建命令，由 `ProcessRunner` 通过 `QProcess` 异步执行，并在输出面板显示命令、输出、退出码和完成状态。`BuildConfiguration` 持久化配置、平台、生成器、编译器、构建/生成目录、运行目标、启动参数和项目级环境变量。
+UI 默认执行实际编译；`BuildManager` 在后台线程按当前配置调用 C++ 编译器，输出面板显示配置、诊断、耗时和最终产物路径。`BuildConfiguration` 持久化配置、平台、编译器、构建/生成目录、运行目标、启动参数和项目级环境变量，旧 CMake 字段仅用于兼容旧项目。
 
 构建目录固定按 `build/<平台>/<配置>` 隔离，生成目录和构建目录必须位于项目根目录内且不能互相包含。环境检测只解析可执行文件路径，不安装组件、不修改系统环境；执行时将项目变量覆盖到子进程环境。
 
@@ -932,7 +937,7 @@ UI 默认打开“直接编译（直接编译）”，避免在没有确认的�
 
 ### 可扩展编译与转换接口
 
-编译相关逻辑分为三个边界：`CppGenerator` 负责 AST 到 C++/CMake 的生成，`BuildManager` 负责项目路径与构建计划，`CompilerConnector` 负责工具链检测、配置校验和外部进程执行。Qt 界面只消费构建计划与诊断，不直接拼接编译命令。后续接入 MSVC、MinGW、Clang、Ninja 或远程构建时，应新增连接器实现或工具链适配器，不修改 AST。
+编译相关逻辑分为三个边界：`CppGenerator` 负责 AST 到 C++ 的生成，`BuildManager` 负责项目路径、临时编译空间和直接编译，`CompilerConnector` 负责工具链检测与兼容旧构建计划。Qt 界面只消费构建结果与诊断，不直接拼接编译命令。后续接入 MSVC、MinGW、Clang 或远程构建时，应新增工具链适配器，不修改 AST。
 
 代码转换统一经过 `converter.SourceConverter`：源码文本解析为 AST，使用 `ModelValidator` 校验，再交给生成器输出。转换失败返回带 `level`、`code`、`message` 和稳定节点 ID 的诊断，不静默丢弃无法识别的内容。后续可在 `converter` 下增加 IR、规范化 pass 和其他语言 emitter。
 

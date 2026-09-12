@@ -299,6 +299,7 @@ class StartupWindow(QMainWindow):
         self.setMinimumSize(760, 500)
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.workspace = None
+        self._handoff_to_workspace = False
         self.page = StartupPage(RecentProjects(), self)
         self.page.new_project_requested.connect(self._new_project)
         self.page.open_project_requested.connect(self._open_project)
@@ -320,13 +321,15 @@ class StartupWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         """当工作区窗口关闭时，恢复启动器显示。"""
-        if obj is self.workspace and event.type() == QEvent.Type.Close:
+        if (obj is self.workspace and event.type() == QEvent.Type.Close
+                and not self._handoff_to_workspace and not self.isHidden()):
             QTimer.singleShot(0, self._show_launcher)
         return super().eventFilter(obj, event)
 
     def _show_launcher(self) -> None:
         """在工作区关闭后重新显示启动器并刷新最近项目。"""
-        if self.workspace is not None and not self.workspace.isVisible():
+        if (self.workspace is not None and not self.workspace.isVisible()
+                and not self._handoff_to_workspace and not self.isVisible()):
             self.page.refresh()
             self.show()
             self.raise_()
@@ -335,10 +338,13 @@ class StartupWindow(QMainWindow):
     def _new_project(self) -> None:
         workspace = self._create_workspace()
         if workspace.new_project_from_template(self):
+            self._handoff_to_workspace = True
             workspace.show()
             workspace.raise_()
             workspace.activateWindow()
-            self.hide()
+            # The launcher is a temporary window. Close it after the workspace
+            # is visible so it cannot remain in the taskbar or receive focus.
+            self.close()
         else:
             workspace.hide()
             self.show()
@@ -348,10 +354,11 @@ class StartupWindow(QMainWindow):
     def _open_project(self, path: str) -> None:
         workspace = self._create_workspace()
         if workspace.open_project_path(path):
+            self._handoff_to_workspace = True
             workspace.show()
             workspace.raise_()
             workspace.activateWindow()
-            self.hide()
+            self.close()
         else:
             workspace.hide()
             self.show()
@@ -365,6 +372,6 @@ class StartupWindow(QMainWindow):
         QMessageBox.information(self, "开发环境", "\n".join(lines))
 
     def closeEvent(self, event) -> None:
-        if self.workspace is not None:
+        if self.workspace is not None and not self._handoff_to_workspace:
             self.workspace.close()
         event.accept()

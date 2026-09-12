@@ -19,6 +19,18 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
+也可以通过启动参数直接进入 IDE 并打开项目：
+
+```powershell
+python app.py path\to\项目.suproj
+python app.py --open path\to\程序启动.su
+python app.py --build path\to\项目.suproj
+python app.py --debug path\to\项目.suproj
+python app.py --run path\to\项目.suproj
+```
+
+位置参数或 `--open` 支持 `.suproj`、`.eproj`、`.su`、`.e` 文件；传入只包含一个项目文件的目录时会自动打开该项目。没有路径时仍显示启动页。
+
 ## 测试
 
 ```powershell
@@ -109,7 +121,7 @@ state/                  # 文档状态、统一提交、撤销重做
     structure_editor.py # 不依赖 Qt 的程序集/子程序结构编辑命令
     subroutine_editor.py # 旧模块导入兼容入口
 converter/              # 源码 → AST → C++ 工程转换管线
-compiler/               # C++ 生成、CMake、工具链连接器和工程导出
+compiler/               # C++ 生成、直接编译、工具链连接器和工程导出
 modules/                # C++ 支持库清单、发现和依赖解析
 docs/                   # 架构和支持库开发文档
 tests/                  # 核心契约及 Qt 界面回归测试
@@ -141,9 +153,9 @@ DESIGN.md               # 产品和技术设计基线
 
 顶部使用两行固定的横向工具栏。第一行是主工具栏，第二行是独立调试工具栏；菜单与工具栏复用同一批 `QAction`，保持快捷键、启用状态和提示一致：
 
-- 主工具栏从左到右为：新建/打开/保存/全部保存 → 撤销/重做/剪切/复制/粘贴 → 配置/平台 → 生成 C++/构建/重新构建/清理/检查/预演 → 项目环境/检测开发环境。
+- 主工具栏从左到右为：新建/打开/保存/全部保存 → 撤销/重做/剪切/复制/粘贴 → 配置/平台 → 生成 C++/编译/重新编译/清理/检查 → 项目环境/检测开发环境。
 - 调试工具栏独立位于主工具栏下一行，从左到右为：启动调试/不调试运行 → 重启/停止 → 中断/单步跳过/单步执行/跳出函数 → 切换断点/删除所有断点。调试相关操作不再挤占构建和环境按钮所在的主工具栏。
-- 构建、重新构建、清理、检查、预演开关、项目环境和检测开发环境均为独立按钮，单击直接执行，无下拉菜单。“新建”箭头保留代码文件、子程序和模块引用；“启动调试”保留下拉入口，同时“不调试运行”作为调试工具栏中的独立按钮显示。
+- 编译、重新编译、清理、检查、项目环境和检测开发环境均为独立按钮，单击直接执行，无下拉菜单。“新建”箭头保留代码文件、子程序和模块引用；“启动调试”保留下拉入口，同时“不调试运行”作为调试工具栏中的独立按钮显示。
 - 源码导出等低频文件操作保留在菜单；剪切/复制/粘贴保留在主工具栏、编辑菜单及原有快捷键中。调用堆栈、监视、变量、错误列表和构建输出由底部标签切换，不在工具栏重复占位。调试运行状态显示在状态栏，不显示额外工作区标语。
 - “视图 → 工具栏”提供“主工具栏”和“调试工具栏”两个显隐选项，恢复默认布局会同时恢复两行工具栏；最小窗口下仍保持横向排列，不产生第三条工具栏。
 - 配置/平台下拉框按最长选项和当前字体自适应，不写死像素宽度、不随选中项反复伸缩；箭头区域与文字、图标分开，长配置名和弹出选项完整显示。
@@ -287,7 +299,7 @@ int NativeAdd(int left, int right) { return left + right; }
 
 ### C++ 转换与构建
 
-`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp` 与 `CMakeLists.txt`；`compiler/build_manager.py` 负责生成、CMake 配置和构建命令编排；`ui/process_runner.py` 使用 `QProcess` 异步执行构建和运行命令。新项目默认执行实际构建，预演可单独开启。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB；生成文件写入项目 `.sulang/generated/cpp`，构建目录为 `build/<位数>（发布产物）`，运行文件位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
+`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp`；`compiler/build_manager.py` 按当前配置直接调用 C++ 编译器，`ui/process_runner.py` 使用 `QProcess` 异步执行运行命令。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源，但默认构建不生成 CMake 工程，也没有预演模式；生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
 
 
 

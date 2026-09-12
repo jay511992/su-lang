@@ -1,0 +1,19 @@
+{
+  "id": "testlib",
+  "name": "SuLang 测试支持库",
+  "version": "1.0.0",
+  "author": "SuLang IDE",
+  "homepage": "https://example.invalid/sulang/testlib",
+  "description": "用于验证 .sulib 加载、头文件解析、代码补全和编译参数传递。",
+  "kind": "static",
+  "systems": ["windows-x64", "windows-x86", "native"],
+  "files": ["include/testlib.h", "src/testlib.cpp"],
+  "headers": ["include/testlib.h"],
+  "include_dirs": ["include"],
+  "library_dirs": [],
+  "libraries": [],
+  "runtime_files": [],
+  "compile_definitions": ["SULANG_TESTLIB=1"],
+  "dependencies": [],
+  "documentation": "用于 IDE 开发测试，不提供外部二进制依赖。"
+}

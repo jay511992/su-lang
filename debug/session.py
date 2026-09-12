@@ -75,13 +75,20 @@ class MiDebuggerSession(DebugSession):
         self.state = DebugState.IDLE
         self._token = 0
         self._events: queue.Queue[str] = queue.Queue()
+        # MI command responses and inferior output share one stream. A fast
+        # console program can print and exit before the command token arrives;
+        # keep asynchronous records read while waiting for that token.
+        self._deferred_events: list[str] = []
         self._reader: threading.Thread | None = None
         self._breakpoint_numbers: dict[tuple[str, int], str] = {}
+        self._breakpoint_errors: list[tuple[str, int, str]] = []
+        self.working_directory: Path = Path.cwd()
 
     def start(self, executable, arguments, working_directory, environment, breakpoints=()) -> None:
         if self.process is not None:
             raise ValueError("调试会话已经启动")
         self.state = DebugState.STARTING
+        self.working_directory = Path(working_directory).resolve()
         try:
             self.process = subprocess.Popen([self.debugger, "--interpreter=mi2"], cwd=Path(working_directory), env=environment,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -93,8 +100,9 @@ class MiDebuggerSession(DebugSession):
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
         # 尽早关闭交互确认、分页和在线符号拉取，避免 GDB 在启动阶段阻塞。
-        for setup in ("-gdb-set confirm off", "-gdb-set pagination off",
-                      "-gdb-set debuginfod enabled off"):
+        setup_commands = ("-gdb-set confirm off", "-gdb-set pagination off",
+                          "-gdb-set debuginfod enabled off", "-gdb-set new-console on")
+        for setup in setup_commands:
             try:
                 self._command(setup)
             except (ValueError, TimeoutError):
@@ -102,19 +110,46 @@ class MiDebuggerSession(DebugSession):
         executable_path = self._debugger_path(executable, working_directory)
         self._command(f"-file-exec-and-symbols {self._quote(executable_path)}")
         self._breakpoint_numbers.clear()
-        for source_file, line in breakpoints:
-            # MI expects the entire filename:line location as one quoted
-            # argument. Source paths are DWARF identities rather than cwd paths.
+        self._breakpoint_errors.clear()
+        # Generated sources are copied to a temporary ASCII compile directory
+        # and mapped back into the project by the debug information. Tell GDB
+        # where those real source files live, then use their basename for
+        # breakpoint lookup. This avoids cwd-relative path identity mismatches
+        # in MinGW GDB, especially when the project path contains non-ASCII
+        # characters.
+        source_directories: list[str] = []
+        for source_file, _line in breakpoints:
+            parent = str(Path(source_file).resolve().parent)
+            if parent not in source_directories:
+                source_directories.append(parent)
+        if source_directories:
             try:
-                response = self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+                self._command(f"-environment-directory {self._quote(os.pathsep.join(source_directories))}")
+            except (ValueError, TimeoutError):
+                pass
+        for source_file, line in breakpoints:
+            # Resolve generated sources relative to GDB's cwd. This also keeps
+            # MinGW MI commands ASCII when the project path contains Chinese.
+            try:
+                path = self._breakpoint_location(source_file)
+                response = self._command(f"-break-insert -f {self._quote(f'{path}:{line}')}")
                 for line_text in response:
                     number = self._mi_field(line_text, "number")
                     if number:
                         self._breakpoint_numbers[(source_file, line)] = number
                         break
-            except (ValueError, TimeoutError):
-                pass
+                if (source_file, line) not in self._breakpoint_numbers:
+                    self._breakpoint_errors.append((str(source_file), line, "GDB 未返回断点编号"))
+            except (ValueError, TimeoutError) as error:
+                self._breakpoint_errors.append((str(source_file), line, str(error)))
         self._command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
+        # Keep MI textual records in UTF-8 so Chinese program output is not
+        # converted through the active Windows ANSI code page.
+        try:
+            self._command("-gdb-set charset UTF-8")
+            self._command("-gdb-set target-charset UTF-8")
+        except (ValueError, TimeoutError):
+            pass
         self._command("-exec-run")
         self.state = DebugState.RUNNING
 
@@ -147,6 +182,7 @@ class MiDebuggerSession(DebugSession):
                 if "^error" in line:
                     raise ValueError(self._mi_field(line, "msg") or line)
                 return response
+            self._deferred_events.append(line)
 
     def _async(self, command: str) -> None:
         self._command(command, wait=False)
@@ -157,39 +193,57 @@ class MiDebuggerSession(DebugSession):
 
     def poll_events(self) -> list[DebugEvent]:
         events: list[DebugEvent] = []
+        pending = self._deferred_events
+        self._deferred_events = []
+        for line in pending:
+            self._parse_event_line(line, events)
         while True:
             try:
                 line = self._events.get_nowait()
             except queue.Empty:
                 break
-            if "*stopped" in line or "=thread-group-exited" in line:
-                if "*stopped" in line:
-                    self.state = DebugState.STOPPED
-                    payload = {}
-                    for key in ("reason", "thread-id", "frame", "fullname", "line", "func", "signal-name"):
-                        value = self._mi_field(line, key)
-                        if value:
-                            payload[key] = value
-                    events.append(DebugEvent("stopped", payload))
-                else:
-                    self.state = DebugState.EXITED
-                    payload = {}
-                    exit_code = self._mi_field(line, "exit-code")
-                    if exit_code:
-                        payload["exit-code"] = exit_code
-                    events.append(DebugEvent("exited", payload))
-            elif "*running" in line:
-                self.state = DebugState.RUNNING
-                events.append(DebugEvent("running"))
-            elif line.startswith("~\""):
-                events.append(DebugEvent("console", {"text": self._mi_field(line, "text")}))
-            elif line.startswith("@\""):
-                events.append(DebugEvent("output", {"text": self._mi_field(line, "text")}))
-            elif "^error" in line and not line.startswith(("*", "=", "~", "@")):
-                msg = self._mi_field(line, "msg")
-                if msg:
-                    events.append(DebugEvent("error", {"message": msg}))
+            self._parse_event_line(line, events)
+        if self.process is not None and self.process.poll() is not None and self.state not in {DebugState.EXITED, DebugState.FAILED}:
+            self.state = DebugState.EXITED
+            events.append(DebugEvent("exited", {"exit-code": str(self.process.returncode)}))
         return events
+
+    def _parse_event_line(self, line: str, events: list[DebugEvent]) -> None:
+        if "*stopped" in line or "=thread-group-exited" in line:
+            if "*stopped" in line:
+                payload = {}
+                for key in ("reason", "thread-id", "frame", "fullname", "line", "func", "signal-name"):
+                    value = self._mi_field(line, key)
+                    if value:
+                        payload[key] = value
+                reason = payload.get("reason", "")
+                if reason.startswith("exited") or reason == "exited-normally":
+                    if self.state != DebugState.EXITED:
+                        self.state = DebugState.EXITED
+                        events.append(DebugEvent("exited", payload))
+                else:
+                    self.state = DebugState.STOPPED
+                    events.append(DebugEvent("stopped", payload))
+            else:
+                if self.state == DebugState.EXITED:
+                    return
+                self.state = DebugState.EXITED
+                payload = {}
+                exit_code = self._mi_field(line, "exit-code")
+                if exit_code:
+                    payload["exit-code"] = exit_code
+                events.append(DebugEvent("exited", payload))
+        elif "*running" in line:
+            self.state = DebugState.RUNNING
+            events.append(DebugEvent("running"))
+        elif line.startswith("~\""):
+            events.append(DebugEvent("console", {"text": self._mi_field(line, "text")}))
+        elif line.startswith("@\""):
+            events.append(DebugEvent("output", {"text": self._mi_field(line, "text")}))
+        elif "^error" in line and not line.startswith(("*", "=", "~", "@")):
+            msg = self._mi_field(line, "msg")
+            if msg:
+                events.append(DebugEvent("error", {"message": msg}))
 
     def pause(self) -> None:
         self._async("-exec-interrupt")
@@ -226,7 +280,8 @@ class MiDebuggerSession(DebugSession):
 
     def add_breakpoint(self, source_file: str, line: int) -> str:
         """向运行中的调试器插入断点，返回 GDB 分配的断点编号。"""
-        response = self._command(f"-break-insert {self._quote(f'{source_file}:{line}')}")
+        path = self._breakpoint_location(source_file)
+        response = self._command(f"-break-insert -f {self._quote(f'{path}:{line}')}")
         for line_text in response:
             number = self._mi_field(line_text, "number")
             if number:
@@ -285,24 +340,51 @@ class MiDebuggerSession(DebugSession):
     def close(self) -> None:
         if self.process is None:
             return
+        process = self.process
+        self.process = None
         try:
-            if self.process.stdin:
-                self._command("-gdb-exit")
-        except (OSError, TimeoutError, ValueError):
-            self.process.terminate()
+            if process.stdin:
+                process.stdin.write("-gdb-exit\n")
+                process.stdin.flush()
+        except (OSError, BrokenPipeError):
+            pass
         try:
-            self.process.wait(timeout=2)
+            if os.name == "nt" and process.pid:
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               capture_output=True, check=False, timeout=0.5)
+            else:
+                process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=2)
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            try:
+                process.kill()
+                process.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        self.process = None
         self.state = DebugState.EXITED
+
+    @staticmethod
+    def terminate_process_tree(pid: int, timeout: float = 0.8) -> None:
+        """Best-effort, non-blocking cleanup for a stale debugger tree."""
+        if not pid:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, check=False, timeout=timeout)
+            else:
+                os.kill(pid, 15)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     @staticmethod
     def _quote(value: str) -> str:
@@ -326,6 +408,23 @@ class MiDebuggerSession(DebugSession):
         except (OSError, ValueError):
             pass
         return str(value)
+
+    @staticmethod
+    def _breakpoint_path(value: str | Path, working_directory: str | Path) -> str:
+        path = Path(value)
+        cwd = Path(working_directory).resolve()
+        try:
+            relative = os.path.relpath(path.resolve(), cwd)
+            if relative.isascii():
+                return relative.replace("\\", "/")
+        except (OSError, ValueError):
+            pass
+        return str(value).replace("\\", "/")
+
+    @staticmethod
+    def _breakpoint_location(value: str | Path) -> str:
+        """Return a stable source identity for GDB's DWARF lookup."""
+        return Path(value).name
 
     @staticmethod
     def _mi_field(line: str, name: str) -> str:

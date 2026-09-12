@@ -147,6 +147,7 @@ class ModuleReference:
     libraries: list[str] = field(default_factory=list)
     compile_definitions: list[str] = field(default_factory=list)
     headers: list[str] = field(default_factory=list)
+    runtime_files: list[str] = field(default_factory=list)
     enabled: bool = True
     remark: str = ""
 
@@ -161,6 +162,7 @@ class ModuleReference:
             "libraries": list(self.libraries),
             "compile_definitions": list(self.compile_definitions),
             "headers": list(self.headers),
+            "runtime_files": list(self.runtime_files),
             "enabled": self.enabled,
             "remark": self.remark,
         }
@@ -181,6 +183,7 @@ class ModuleReference:
             libraries=values("libraries"),
             compile_definitions=values("compile_definitions"),
             headers=values("headers"),
+            runtime_files=values("runtime_files"),
             enabled=bool(data.get("enabled", True)),
             remark=str(data.get("remark", "")),
         )

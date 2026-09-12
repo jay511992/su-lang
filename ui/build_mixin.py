@@ -5,12 +5,12 @@
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
+from time import monotonic
 
 from copy import deepcopy
-from PySide6.QtCore import QSignalBlocker, QThread, Signal
+from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
@@ -94,6 +94,7 @@ class BuildMixin:
                 raise ValueError("请先停止当前构建或程序，再修改环境")
             configuration.resolve_directories(self._project_root())
             changed = self.document.set_build_configuration(configuration)
+            self.build_configuration = configuration
             self.refresh_project_tree()
             self._update_window_title()
             if changed:
@@ -155,9 +156,9 @@ class BuildMixin:
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             self.output.clear()
             if errors:
-                self.output.appendPlainText("转换前校验失败：")
+                self.output_message("转换前校验失败：")
                 for issue in errors:
-                    self.output.appendPlainText(f"[错误] {issue.code}: {issue.message}")
+                    self.output_message(f"[错误] {issue.code}: {issue.message}")
                 self.statusBar().showMessage("C++ 转换未执行", 5000)
                 return
             project, generated = self.build_manager.generate(self.document.program, self._project_root(), self.build_configuration)
@@ -214,29 +215,71 @@ class BuildMixin:
             self.output.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:
                 raise ValueError("请先保存项目，再执行实际构建")
+            if not self._save_before_build():
+                return
             self._start_build_worker(self.document.program, root, configuration, operation,
                                      lambda result: self._finish_build(result, operation))
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"C++ 构建失败：{error}", tab="输出")
 
+    def _save_before_build(self) -> bool:
+        """Commit open editor drafts and persist them before compiling."""
+        self.sync_all_pages()
+        if not self.document.dirty:
+            return True
+        self._save_to(self.current_file)
+        if self.document.dirty:
+            self._report_execution_error("项目存在未保存代码，保存失败，已取消编译。", tab="输出")
+            return False
+        return True
+
     def _start_build_worker(self, program, root, configuration, operation, callback) -> None:
+        current = getattr(self, "_build_worker", None)
+        if current is not None and current.isRunning():
+            self.statusBar().showMessage("已有编译任务正在执行", 3000)
+            return
         worker = _BuildWorker(self.build_manager, program, root, configuration, operation)
         self._build_worker = worker
+        self._build_task_active = True
+        self._build_started_at = monotonic()
+        self.output.appendPlainText(f"[构建] 开始 {operation} · {configuration.name} · {configuration.platform}")
+        self.output.appendPlainText(f"[项目] {root}")
+        self.output.appendPlainText(f"[配置] {configuration.name} · {configuration.platform}")
         worker.completed.connect(callback)
         worker.failed.connect(lambda message: self._finish_build_error(message, operation))
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda: setattr(self, "_build_worker", None))
+        worker.finished.connect(self._on_build_worker_finished)
         self._update_debug_actions()
         self.statusBar().showMessage("正在编译…", 0)
         worker.start()
 
+    def _on_build_worker_finished(self) -> None:
+        self._build_worker = None
+        self._build_task_active = False
+        self._update_debug_actions()
+        if getattr(self, "_launch_after_build", False):
+            self._launch_after_build = False
+            QTimer.singleShot(0, self.run_project)
+        elif getattr(self, "_start_debug_after_build", False):
+            self._start_debug_after_build = False
+            QTimer.singleShot(0, self._start_debug_session)
+
     def _finish_build(self, result, operation: str) -> None:
-        self.output.appendPlainText(str(result.output or ""))
+        if result.output:
+            self.output.appendPlainText(result.output)
+            if not result.success:
+                self.output_panel.errors.appendPlainText(result.output)
+        if result.output_path:
+            self.output.appendPlainText(f"[输出] {result.output_path}")
+        elapsed = monotonic() - getattr(self, "_build_started_at", monotonic())
+        self.output.appendPlainText(f"[构建] {'已完成' if result.success else '失败'} · {elapsed:.2f}s")
         self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
         self._update_debug_actions()
 
     def _finish_build_error(self, message: str, operation: str) -> None:
         self._report_execution_error(f"C++ 构建失败：{message}", tab="输出")
+        self.output.appendPlainText(f"[构建] 任务异常 · {operation}")
+        self._launch_after_build = False
         self._update_debug_actions()
 
     def _ensure_managed_tool_directory(self, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:

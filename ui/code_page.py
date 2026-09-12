@@ -1,16 +1,25 @@
 from __future__ import annotations
 
-from difflib import SequenceMatcher
-
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QInputDialog, QLabel, QMenu, QMessageBox,
-    QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication,
+    QComboBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
+from modules.code_formatter import FormatOptions, format_code, is_sulang_source
+from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from ui.code_editor import KEYWORDS, CodeEditor
-from ui.structured_editor import StructuredCodeEditor, remap_line_numbers
+from ui.structured_editor import StructuredCodeEditor
 from ui.table_view import StructureTableView
 
 
@@ -24,7 +33,7 @@ class CodePage(QWidget):
     history_requested = Signal(bool)
     breakpoint_requested = Signal(str, int)
 
-    def __init__(self, document: ProjectDocument, node_id: str):
+    def __init__(self, document: ProjectDocument, node_id: str, syntax_registry: SyntaxRegistry | None = None):
         super().__init__()
         self.document = document
         document.program.ensure_code_files()
@@ -43,18 +52,20 @@ class CodePage(QWidget):
         self.code_file_id = code_file.id if code_file is not None else ""
         self.assembly_id = assembly.id
         self.subroutine_id = found[1].id if found else (assembly.subroutines[0].id if assembly.subroutines else "")
-        self.source_editor = CodeEditor()
+        self.syntax_registry = syntax_registry or build_syntax_registry()
+        self.source_editor = CodeEditor(self.syntax_registry)
         self.source_editor.delegate_history = True
         self.source_editor.history_requested.connect(self.history_requested)
         self.source_editor.setAccessibleName("当前代码文件源码")
         self.source_baseline = document.read_code_file_source(self.code_file_id)
         self._loading_source = False
+        self._completion_source_key: tuple | None = None
         self._breakpoint_lines: set[int] = set()
         self._saved_assembly = assembly.to_dict()
         self._saved_source = self.source_baseline
         self.mode = "table"
         self.setObjectName("CodePage")
-        self.structured = StructuredCodeEditor(document, assembly.id, self)
+        self.structured = StructuredCodeEditor(document, assembly.id, self, self.syntax_registry)
         self.object_combo = QComboBox()
         self.member_combo = QComboBox()
         for combo, name in ((self.object_combo, "程序集导航"), (self.member_combo, "子程序导航")):
@@ -139,8 +150,26 @@ class CodePage(QWidget):
 
     def _refresh_completion_words(self) -> None:
         """从文档收集补全候选词（关键字、类型、子程序、变量、支持库符号）。"""
+        # 导航下拉框会在光标移动、表格选中等高频路径触发刷新。只有
+        # 程序符号集合实际变化时才重建补全模型，避免反复解析头文件。
+        symbol_key = tuple(
+            (assembly.id, assembly.name,
+             tuple((item.id, item.name) for item in assembly.global_variables),
+             tuple((routine.id, routine.name,
+                    tuple((item.id, item.name) for item in routine.parameters),
+                    tuple((item.id, item.name) for item in routine.variables))
+                   for routine in assembly.subroutines))
+            for assembly in self.document.program.assemblies
+        )
+        completion_key = (id(self.syntax_registry), symbol_key,
+                          tuple((item.id, item.enabled, item.path, tuple(item.headers))
+                                for item in self.document.program.module_references))
+        if completion_key == self._completion_source_key:
+            return
+        self._completion_source_key = completion_key
         words = set(KEYWORDS)
         words.update({"整数型", "小数型", "文本型", "逻辑型", "无返回值", "通用型"})
+        words.update(self.syntax_registry.all_names())
         for assembly in self.document.program.assemblies:
             words.add(assembly.name)
             for variable in assembly.global_variables:
@@ -161,38 +190,31 @@ class CodePage(QWidget):
             for header in reference.headers:
                 from pathlib import Path
                 header_path = Path(header)
+                if not header_path.is_absolute() and reference.path:
+                    header_path = Path(reference.path) / header_path
                 if header_path.is_file():
                     try:
                         symbols = parser.parse_file(header_path)
                         words.update(symbols.all_names())
+                        for symbol in (*symbols.functions, *symbols.types, *symbols.constants):
+                            if getattr(symbol, "display_name", ""):
+                                words.add(symbol.display_name)
                     except (OSError, ValueError):
                         pass
         words.discard("")
-        self.source_editor.set_completion_words(words)
+        entries = list(self.syntax_registry.completion_entries())
+        registered = {item[0] for item in entries}
+        entries.extend((word, word, "项目符号", "", ()) for word in sorted(words - registered, key=str.casefold))
+        self.source_editor.set_completion_entries(entries)
 
     def _breakpoint_requested(self, line: int) -> None:
-        source_lines = self.source_editor.toPlainText().splitlines()
-        if not 1 <= line <= len(source_lines) or not source_lines[line - 1].strip():
-            return
-        try:
-            self.sync()
-        except (KeyError, ValueError) as error:
-            self.show_error(str(error))
-            return
-        # Serializing a source draft can normalize blank lines and indentation.
-        # Follow the clicked line through that normalization before converting
-        # the canonical source location to a stable statement breakpoint.
-        canonical = self.source_editor.toPlainText().splitlines()
-        matcher = SequenceMatcher(None, [value.strip() for value in source_lines],
-                                  [value.strip() for value in canonical], autojunk=False)
-        for block in matcher.get_matching_blocks():
-            if block.a <= line - 1 < block.a + block.size:
-                self.breakpoint_requested.emit(self.code_file_id, block.b + line - block.a)
-                return
+        self.show_error("断点只能在表格代码编辑框中设置")
 
     def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
         self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
-        self._refresh_source_breakpoint_markers()
+        # Breakpoints are displayed and edited only in the structured table
+        # body. The source view remains a plain source representation.
+        self.source_editor.set_breakpoint_lines([])
         ranges = self.document.get_statement_line_ranges(self.code_file_id)
         offsets = {
             statement_id: {line - start for line in self._breakpoint_lines if start <= line <= end}
@@ -201,10 +223,7 @@ class CodePage(QWidget):
         self.structured.set_statement_breakpoints(offsets)
 
     def _refresh_source_breakpoint_markers(self) -> None:
-        self.source_editor.set_breakpoint_lines(remap_line_numbers(
-            self.document.read_code_file_source(self.code_file_id), self.source_editor.toPlainText(),
-            self._breakpoint_lines,
-        ))
+        self.source_editor.set_breakpoint_lines([])
 
     def _body_breakpoint_requested(self, subroutine_id: str, local_line: int) -> None:
         if local_line < 1:
@@ -230,7 +249,7 @@ class CodePage(QWidget):
 
     def request_current_breakpoint(self) -> None:
         if self.mode == "source":
-            self._breakpoint_requested(self.source_editor.textCursor().blockNumber() + 1)
+            self.show_error("断点只能在表格代码编辑框中设置")
             return
         # Declaration tables do not have an executable source location.
         if self.active_table() is not None:
@@ -388,14 +407,31 @@ class CodePage(QWidget):
     def read_source(self) -> str:
         return self.source_editor.toPlainText()
 
-    def write_source(self, source: str) -> None:
+    def write_source(self, source: str, *, validate: bool = True) -> None:
         self.structured.submit()
-        self.document.write_code_file_source(self.code_file_id, source)
+        self.document.write_code_file_source(self.code_file_id, source, validate=validate)
         self._load_source(self.document.read_code_file_source(self.code_file_id))
         self.refresh_from_document()
         self.document_changed.emit()
 
-    def sync(self) -> None:
+    def format_code(self) -> bool:
+        """格式化当前模式正文；表格模式只处理当前子程序。"""
+        if self.mode == "table":
+            editor = self.current_editor()
+            return bool(editor and editor.format_code())
+        source = self.source_editor.toPlainText()
+        options = FormatOptions(strip_command_leading_whitespace=is_sulang_source(source))
+        formatted = format_code(source, options)
+        if formatted == source:
+            return False
+        cursor_position = self.source_editor.textCursor().position()
+        self.source_editor.setPlainText(formatted)
+        cursor = self.source_editor.textCursor()
+        cursor.setPosition(min(cursor_position, self.source_editor.document().characterCount() - 1))
+        self.source_editor.setTextCursor(cursor)
+        return True
+
+    def sync(self, *, validate: bool = True) -> None:
         before = self.document.snapshot().to_dict()
         self.structured.submit()
         source = self.source_editor.toPlainText()
@@ -403,7 +439,7 @@ class CodePage(QWidget):
             current = self.document.read_code_file_source(self.code_file_id)
             if current != self.source_baseline:
                 raise ValueError("源码对应的结构已变化；草稿仍保留，请先核对后再同步")
-            self.document.write_code_file_source(self.code_file_id, source)
+            self.document.write_code_file_source(self.code_file_id, source, validate=validate)
         canonical = self.document.read_code_file_source(self.code_file_id)
         self._load_source(canonical)
         if self.document.snapshot().to_dict() != before:
@@ -533,6 +569,7 @@ class CodePage(QWidget):
 
     def shutdown(self) -> None:
         self.blockSignals(True)
+        self.source_editor.stop_deferred_updates()
         self.structured.stop_timers()
         tables = list(self.structured.tables.values()) + [table for block in self.structured.blocks.values() for table in block.tables.values()]
         for table in tables:

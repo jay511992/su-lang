@@ -15,8 +15,14 @@ from .ast import (
     Variable,
 )
 from .validator import ModelValidator, ValidationIssue
+from .flow_ast import (
+    FlowAst, FlowAstBuilder, FlowBreak, FlowContinue, FlowCountLoop, FlowDiagnostic,
+    FlowDoWhile, FlowEnd, FlowForLoop, FlowIf, FlowInstruction, FlowNode, FlowReturn,
+    FlowSwitch, FlowWhile, build_flow_ast,
+)
 from .project_templates import (
     PROJECT_METADATA_KEYS, PROJECT_TEMPLATES, ProjectTemplate, create_project,
+    load_templates,
     template_by_id, validate_project_name,
 )
 
@@ -35,10 +41,27 @@ __all__ = [
     "TypeDefinition",
     "ValidationIssue",
     "Variable",
+    "FlowAst",
+    "FlowAstBuilder",
+    "FlowBreak",
+    "FlowContinue",
+    "FlowCountLoop",
+    "FlowDiagnostic",
+    "FlowDoWhile",
+    "FlowEnd",
+    "FlowForLoop",
+    "FlowIf",
+    "FlowInstruction",
+    "FlowNode",
+    "FlowReturn",
+    "FlowSwitch",
+    "FlowWhile",
+    "build_flow_ast",
     "PROJECT_TEMPLATES",
     "PROJECT_METADATA_KEYS",
     "ProjectTemplate",
     "create_project",
+    "load_templates",
     "template_by_id",
     "validate_project_name",
 ]

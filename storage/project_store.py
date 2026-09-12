@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import datetime
-from datetime import datetime
 from pathlib import Path
 
 from model.ast import Assembly, CodeFile, DataType, ModuleReference, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
@@ -18,7 +17,6 @@ class ProjectStore:
     LEGACY_FORMAT = "eide-project"
     VERSION = 2
     MANIFEST_VERSION = 4
-    SQLITE_SCHEMA_VERSION = 1
 
     @staticmethod
     def _backup(target: Path) -> Path | None:

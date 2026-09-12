@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 from pathlib import Path
 
-from model.project_templates import PROJECT_TEMPLATES, validate_project_name
+from model.project_templates import load_templates, validate_project_name
 
 
 class ProjectTemplateDialog(QDialog):
@@ -19,7 +19,9 @@ class ProjectTemplateDialog(QDialog):
         self.setMinimumSize(760, 560)
         self.resize(820, 600)
         self.setFont(QFont("Microsoft YaHei UI", 9))
-        self.name_edit = QLineEdit("未命名项目")
+        self._default_name = True
+        self.name_edit = QLineEdit()
+        self.name_edit.textEdited.connect(self._name_edited)
         self.name_edit.setPlaceholderText("项目名称")
         self.settings = QSettings("SuLang", "SuLangIDE")
         remembered = str(self.settings.value("new_project/location", "") or "")
@@ -44,7 +46,8 @@ class ProjectTemplateDialog(QDialog):
         self.error_label = QLabel()
         self.error_label.setObjectName("ErrorLabel")
         self.error_label.setWordWrap(True)
-        for template in PROJECT_TEMPLATES:
+        self.templates = load_templates()
+        for template in self.templates:
             item = QListWidgetItem(template.name)
             item.setData(Qt.ItemDataRole.UserRole, template.id)
             item.setToolTip(template.description)
@@ -101,11 +104,16 @@ class ProjectTemplateDialog(QDialog):
 
     def _selection_changed(self, current, _previous) -> None:
         template_id = current.data(Qt.ItemDataRole.UserRole) if current else "console"
-        template = next(item for item in PROJECT_TEMPLATES if item.id == template_id)
+        template = next(item for item in self.templates if item.id == template_id)
         self.description.setText(template.description)
         self.template_info_title.setText(template.name)
         self.template_info_kind.setText(f"目标类型：{template.target_kind}  ·  子系统：{template.subsystem}")
         self.template_info_description.setText(template.description)
+        if self._default_name:
+            self.name_edit.setText(f"{template.name}_项目1")
+
+    def _name_edited(self, _value: str) -> None:
+        self._default_name = False
 
     def _browse_location(self) -> None:
         selected = QFileDialog.getExistingDirectory(self, "选择项目保存位置", self.location_edit.text() or str(Path.cwd()))

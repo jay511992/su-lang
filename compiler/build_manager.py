@@ -29,6 +29,8 @@ class BuildResult:
     output: str = ""
     generated: list[Path] = field(default_factory=list)
     commands: list[list[str]] = field(default_factory=list)
+    output_path: Path | None = None
+    source_files: list[Path] = field(default_factory=list)
 
 
 class BuildManager:
@@ -61,7 +63,9 @@ class BuildManager:
         _source_dir, build_dir = config.resolve_directories(project_root)
         suffix = ".exe" if os.name == "nt" else ""
         target_name = self.generator._target_name(program)
-        return build_dir / "bin" / f"{target_name}{suffix}"
+        # Executable targets are published directly under build/<bitness> (or
+        # the equivalent Debug cache directory); keep the output layout flat.
+        return build_dir / f"{target_name}{suffix}"
 
     def launch_executable(self, program: Program, project_root: str | Path,
                           configuration: BuildConfiguration | None = None) -> str:
@@ -80,7 +84,7 @@ class BuildManager:
         if expected is None:
             return ""
         _source_dir, build_dir = config.resolve_directories(project_root)
-        candidates = (expected, build_dir / config.name / expected.name, build_dir / expected.name)
+        candidates = (expected, build_dir / config.name / expected.name)
         for candidate in candidates:
             resolved = candidate.resolve()
             if resolved.is_relative_to(build_dir) and resolved.is_file():
@@ -94,7 +98,7 @@ class BuildManager:
             raise ValueError(f"不支持的构建操作：{operation}")
         source_dir, build_dir = config.resolve_directories(project_root)
         environment = tool_environment(project_root, process_environment(config.environment))
-        runtime_dir = (build_dir / "bin").as_posix()
+        runtime_dir = build_dir.as_posix()
         # Retain this legacy plan API for integrations; normal builds use the
         # direct compiler path below and do not invoke CMake.
         cmake_command = requested.cmake_path
@@ -132,19 +136,34 @@ class BuildManager:
                 cache_dir = root / config.IDE_DIRECTORY / "build" / bitness / config.name
                 if cache_dir.exists():
                     shutil.rmtree(cache_dir)
-            return BuildResult(True, dry_run, [], "已清理直接编译输出目录。", [], [])
+            return BuildResult(True, dry_run, [], "", [], [], output_path=build_dir, source_files=[])
         project, generated = self.generate(program, root, config)
         source_dir, build_dir = config.resolve_directories(root)
+        if project.diagnostics:
+            # Do not publish a binary when the derived flow AST reports a
+            # malformed or unsupported command.  Emitting a comment for a
+            # control-flow command would otherwise produce a misleadingly
+            # successful build with different runtime behaviour.
+            diagnostics = "\n".join(str(item) for item in project.diagnostics)
+            return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
         compiler = resolve_executable(config.compiler or "c++", root, tool_environment(root, process_environment(config.environment)))
         target_kind = str(program.metadata.get("target_kind", "executable"))
         target_name = self.generator._target_name(program)
         suffix = ".exe" if os.name == "nt" and target_kind == "executable" else ""
         if target_kind == "static":
-            output = build_dir / "lib" / f"lib{target_name}.a"
+            output_path = build_dir / "lib" / f"lib{target_name}.a"
         elif target_kind in {"shared", "module"}:
-            output = build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
+            output_path = build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
         else:
-            output = build_dir / "bin" / f"{target_name}{suffix}"
+            output_path = build_dir / f"{target_name}{suffix}"
+        # Never allow a failed rebuild to fall back to a stale executable.
+        stale_targets = [output_path, build_dir / "bin" / output_path.name]
+        for stale_target in stale_targets:
+            if stale_target.exists():
+                try:
+                    stale_target.unlink()
+                except OSError:
+                    pass
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
         # MinGW's linker can fail when the final output path contains non-ASCII
         # characters. Compile in an ASCII temporary workspace and publish the
@@ -164,39 +183,144 @@ class BuildManager:
             target = compile_root / source.name
             shutil.copy2(source, target)
             compile_sources.append(target)
-        compile_output = compile_root / output.name
+        # Headers generated alongside translation units must be available in
+        # the ASCII compile workspace as well (library targets always emit a
+        # shared type header). Preserve their relative basename so includes
+        # resolve exactly as they do in the project generated directory.
+        for generated_file in generated:
+            if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}:
+                target = compile_root / generated_file.name
+                shutil.copy2(generated_file, target)
+        compile_output = compile_root / output_path.name
         commands: list[list[str]] = []
+        environment = tool_environment(root, process_environment(config.environment))
         if compiler:
-            output.parent.mkdir(parents=True, exist_ok=True)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            include_dirs, library_dirs, libraries, definitions = self._module_build_flags(program, root)
+            # Shared/module targets expose public symbols through an API macro
+            # that switches between ``dllimport`` and ``dllexport``.  Direct
+            # compiler builds do not receive CMake's target definition, so
+            # define the target's BUILDING macro explicitly while compiling
+            # the library itself.
+            if target_kind in {"shared", "module"}:
+                building_macro = getattr(self.generator, "_building_macro", "")
+                if building_macro and f"-D{building_macro}" not in definitions:
+                    definitions = [*definitions, f"-D{building_macro}"]
             if target_kind == "static":
-                compile_output = compile_root / output.with_suffix(".o").name
-                commands.append([compiler, "-std=c++20", "-c", *[path.name for path in compile_sources], "-o", compile_output.name])
+                # Compile each translation unit separately, then archive the
+                # objects.  Passing multiple sources with one ``-o`` is
+                # rejected by GCC and previously made static-library builds
+                # fail as soon as a project contained more than one file.
+                objects: list[Path] = []
+                for index, source in enumerate(compile_sources):
+                    object_path = compile_root / f"su_obj_{index}.o"
+                    objects.append(object_path)
+                    commands.append([compiler, "-std=c++20", *definitions, *include_dirs,
+                                     "-c", source.name, "-o", object_path.name])
+                archive_tool = shutil.which("ar", path=environment.get("PATH", "")) or "ar"
+                compile_output = compile_root / output_path.name
+                commands.append([archive_tool, "rcs", compile_output.name, *[item.name for item in objects]])
             else:
-                command = [compiler, "-std=c++20", *[path.name for path in compile_sources], "-o", compile_output.name]
+                command = [compiler, "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
+                           *definitions, *include_dirs,
+                           *[path.name for path in compile_sources], "-o", compile_output.name]
+                # Debug builds must retain DWARF symbols and avoid aggressive
+                # optimization, otherwise GDB cannot bind source breakpoints
+                # reliably to generated statements.
+                if config.name == "Debug":
+                    command[1:1] = ["-g", "-O0", f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"]
+                elif config.name == "RelWithDebInfo":
+                    command[1:1] = ["-g", "-O2", f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"]
+                elif config.name == "MinSizeRel":
+                    command[1:1] = ["-Os"]
+                else:
+                    command[1:1] = ["-O2"]
                 if target_kind in {"shared", "module"}:
                     command.insert(1, "-shared")
+                command.extend([*library_dirs, *libraries])
                 commands.append(command)
         else:
             commands.append([config.compiler or "c++"])
         if not compiler:
-            return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands)
-        environment = tool_environment(root, process_environment(config.environment))
+            return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
         try:
-            completed = subprocess.run(commands[0], cwd=compile_root, env=environment, capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout)
+            completed = None
+            for command in commands:
+                completed = subprocess.run(command, cwd=compile_root, env=environment, capture_output=True,
+                                           text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout)
+                if completed.returncode != 0:
+                    break
+            assert completed is not None
         except subprocess.TimeoutExpired:
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, commands[0], f"直接编译超过 {config.process_timeout} 秒。", generated, commands)
+            return BuildResult(False, False, commands[0], f"直接编译超过 {config.process_timeout} 秒。", generated, commands, output_path=output_path, source_files=sources)
         except OSError as error:
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands)
+            return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
         connector_result = type("Result", (), {"success": completed.returncode == 0,
             "output": (completed.stdout + "\n" + completed.stderr).strip(), "diagnostics": []})()
-        output = connector_result.output
+        build_output = connector_result.output
         if completed.returncode == 0 and compile_output.exists():
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(compile_output, output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(compile_output, output_path)
+            legacy_bin = build_dir / "bin"
+            if legacy_bin.is_dir():
+                try:
+                    legacy_bin.rmdir()
+                except OSError:
+                    pass
         shutil.rmtree(compile_root, ignore_errors=True)
         if connector_result.diagnostics:
-            output += "\n" + "\n".join(item.message for item in connector_result.diagnostics)
-        return BuildResult(connector_result.success, False, commands[-1], output, generated, commands)
+            build_output += "\n" + "\n".join(item.message for item in connector_result.diagnostics)
+        return BuildResult(connector_result.success, False, commands[-1], build_output, generated, commands, output_path=output_path, source_files=sources)
+
+    @staticmethod
+    def _module_build_flags(program: Program, project_root: Path) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Resolve enabled module references into direct compiler flags."""
+        include_flags: list[str] = []
+        library_flags: list[str] = []
+        libraries: list[str] = []
+        definitions: list[str] = []
+        seen: set[tuple[str, str]] = set()
+
+        def resolve(value: str, base: Path) -> Path:
+            path = Path(value)
+            return (base / path).resolve() if not path.is_absolute() else path.resolve()
+
+        for reference in program.module_references:
+            if not reference.enabled:
+                continue
+            base = resolve(reference.path, project_root) if reference.path else project_root
+            if reference.path and (reference.headers or reference.kind in {"static_library", "dynamic_library", "package"}):
+                if base.is_dir():
+                    key = ("I", str(base))
+                    if key not in seen:
+                        include_flags.append(f"-I{base}")
+                        seen.add(key)
+                elif base.is_file() and base.suffix.casefold() in {".a", ".lib", ".dll", ".so", ".dylib"}:
+                    library_flags.append(str(base))
+            for value in reference.include_dirs:
+                path = resolve(value, base)
+                key = ("I", str(path))
+                if key not in seen:
+                    include_flags.append(f"-I{path}")
+                    seen.add(key)
+            for value in reference.library_dirs:
+                path = resolve(value, base)
+                key = ("L", str(path))
+                if key not in seen:
+                    library_flags.append(f"-L{path}")
+                    seen.add(key)
+            for value in reference.libraries:
+                token = str(value).strip()
+                if token and token not in libraries:
+                    library_path = resolve(token, base)
+                    if Path(token).is_absolute() or Path(token).suffix.casefold() in {".a", ".lib", ".dll", ".so", ".dylib"}:
+                        libraries.append(str(library_path if not Path(token).is_absolute() else Path(token)))
+                    else:
+                        libraries.append(token if token.startswith("-l") else f"-l{token}")
+            for value in reference.compile_definitions:
+                token = str(value).strip()
+                if token:
+                    definitions.append(token if token.startswith("-D") else f"-D{token}")
+        return include_flags, library_flags, libraries, definitions

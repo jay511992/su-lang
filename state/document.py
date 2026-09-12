@@ -39,6 +39,8 @@ class ProjectDocument:
         self.serializer = SourceSerializer()
         self.validator = ModelValidator()
         self.dirty = False
+        # 打开项目时仅记录源码解析/流程诊断，不阻止项目进入编辑器。
+        self.load_diagnostics: list[str] = []
         self._migrate_debug_breakpoints()
 
     @classmethod
@@ -60,9 +62,9 @@ class ProjectDocument:
             document.program.metadata["source_format"] = "cpp"
         document._migrate_debug_breakpoints()
         if is_manifest:
-            document.reload_all_code_files(project_file.parent, require_all=True)
+            document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
         else:
-            document.reload_all_code_files(project_file.parent, require_all=False)
+            document.reload_all_code_files(project_file.parent, require_all=False, strict=False)
         document.history.clear()
         document.dirty = False
         return document
@@ -339,16 +341,17 @@ class ProjectDocument:
 
         return self.commit_validated("写入子程序源码", operation)
 
-    def save(self, path: str | Path | None = None, write_source_sidecar: bool = True) -> Path:
+    def save(self, path: str | Path | None = None, write_source_sidecar: bool = True, *, validate: bool = True) -> Path:
         target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
         self.program.ensure_code_files()
         self._migrate_debug_breakpoints()
         self._apply_source_format(target, self.program)
         self._normalize_debug_breakpoints(self.program, source_program=self.program)
-        errors = [issue for issue in self.validate() if issue.level == "error"]
-        if errors:
-            details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
-            raise ValueError(f"项目校验失败：\n{details}")
+        if validate:
+            errors = [issue for issue in self.validate() if issue.level == "error"]
+            if errors:
+                details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
+                raise ValueError(f"项目校验失败：\n{details}")
         self._save_project_transaction(target, write_source_sidecar)
         self.path = target
         self._apply_source_format(target, self.program)
@@ -432,15 +435,16 @@ class ProjectDocument:
             program.metadata.pop("source_format", None)
         return program
 
-    def parse_code_file_source(self, code_file_id: str, source: str) -> Program:
+    def parse_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> Program:
         code_file = self.get_code_file(code_file_id)
         parsed = self.serializer.deserialize_code_file(source, code_file.name)
         candidate = self.snapshot()
         self._apply_parsed_code_file(candidate, code_file_id, parsed)
         self._resolve_program_types(candidate)
-        errors = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
-        if errors:
-            raise ValueError("\n".join(errors))
+        if validate:
+            errors = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
+            if errors:
+                raise ValueError("\n".join(errors))
         return candidate
 
     @staticmethod
@@ -519,8 +523,8 @@ class ProjectDocument:
         for old_subroutine, new_subroutine in ProjectDocument._match_nodes(old.subroutines, new.subroutines, lambda item: item.name):
             ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
 
-    def write_code_file_source(self, code_file_id: str, source: str) -> bool:
-        candidate = self.parse_code_file_source(code_file_id, source)
+    def write_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> bool:
+        candidate = self.parse_code_file_source(code_file_id, source, validate=validate)
         return self.replace_program(candidate, "写入代码文件源码")
 
     def source_path_for_code_file(self, code_file_id: str, project_root: str | Path | None = None) -> Path:
@@ -540,19 +544,28 @@ class ProjectDocument:
             raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
         return target
 
-    def load_code_file_source(self, code_file_id: str, path: str | Path) -> bool:
+    def load_code_file_source(self, code_file_id: str, path: str | Path, *, strict: bool = True) -> bool:
         source_path = Path(path)
         source = source_path.read_text(encoding="utf-8")
-        candidate = self.parse_code_file_source(code_file_id, source)
+        try:
+            candidate = self.parse_code_file_source(code_file_id, source, validate=strict)
+        except (OSError, ValueError, KeyError) as error:
+            if strict:
+                raise
+            self.load_diagnostics.append(f"{source_path.name}：{error}")
+            return False
+        if not strict:
+            diagnostics = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
+            self.load_diagnostics.extend(f"{source_path.name}：{message}" for message in diagnostics)
         changed = candidate.to_dict() != self.program.to_dict()
         if changed:
             self.program = candidate
         return changed
 
-    def reload_code_file(self, code_file_id: str, path: str | Path) -> bool:
-        return self.load_code_file_source(code_file_id, path)
+    def reload_code_file(self, code_file_id: str, path: str | Path, *, strict: bool = True) -> bool:
+        return self.load_code_file_source(code_file_id, path, strict=strict)
 
-    def reload_all_code_files(self, project_root: str | Path, require_all: bool = False) -> None:
+    def reload_all_code_files(self, project_root: str | Path, require_all: bool = False, *, strict: bool = True) -> None:
         before = self.snapshot()
         try:
             for code_file in list(self.program.code_files):
@@ -561,7 +574,7 @@ class ProjectDocument:
                     if require_all:
                         raise FileNotFoundError(f"找不到代码文件源码：{source_path}")
                     continue
-                self.load_code_file_source(code_file.id, source_path)
+                self.load_code_file_source(code_file.id, source_path, strict=strict)
         except Exception:
             self.program = before
             raise

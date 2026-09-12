@@ -2,8 +2,20 @@ from __future__ import annotations
 
 import re
 from copy import copy
+from typing import ClassVar
 
-from model.ast import Assembly, CppEmbed, DataType, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
+from model.ast import (
+    Assembly,
+    CppEmbed,
+    DataType,
+    Parameter,
+    Program,
+    SourcePosition,
+    Statement,
+    Subroutine,
+    TypeDefinition,
+    Variable,
+)
 from model.data_types import type_label
 
 
@@ -18,18 +30,18 @@ class SourceSerializer:
     CPP_BEGIN_MARKERS = (CPP_BEGIN, LEGACY_CPP_BEGIN)
     CPP_END_MARKERS = (CPP_END, LEGACY_CPP_END)
     STATEMENT_DIRECTIVE_PREFIXES = (
-        ".如果", ".否则", ".判断", ".选择", ".计次循环", ".循环",
+        ".如果", ".否则", ".结束如果", ".判断", ".判断尾", ".选择", ".计次循环", ".循环",
         ".变量循环", ".数组循环", ".返回", ".跳出循环", ".继续循环",
     )
     CPP_HEADER = "// SuLang source v1"
-    CPP_TO_SULANG_TYPES = {
+    CPP_TO_SULANG_TYPES: ClassVar[dict[str, str]] = {
         "void": "无返回值", "bool": "逻辑型", "char": "字节型", "std::uint8_t": "字节型",
         "short": "短整数型", "int16_t": "短整数型", "int": "整数型", "long": "长整数型",
         "long long": "长整数型", "float": "小数型", "double": "小数型",
         "long double": "双精度小数型", "std::string": "文本型", "string": "文本型",
         "std::vector<std::uint8_t>": "字节集",
     }
-    SULANG_TO_CPP_TYPES = {
+    SULANG_TO_CPP_TYPES: ClassVar[dict[str, str]] = {
         value: key for key, value in CPP_TO_SULANG_TYPES.items()
         if key not in {"char", "int16_t", "float", "long", "string"}
     }
@@ -287,7 +299,9 @@ class SourceSerializer:
                     current_cpp.content += ("\n" if current_cpp.content else "") + preserved
                 continue
             if not line:
-                next_line = self._next_nonempty_line(source_lines, line_index)
+                # 序列化只在下一个结构声明前插入一行分隔。仅消费紧邻
+                # 声明的这一行，其前面的连续空行仍属于当前子程序正文。
+                next_line = source_lines[line_index + 1].strip() if line_index + 1 < len(source_lines) else ""
                 if current_subroutine is not None and self._is_structural_separator(next_line):
                     continue
                 if current_subroutine is not None:
@@ -413,7 +427,7 @@ class SourceSerializer:
         brace_depth = 0
         source_lines = source.replace("\r\n", "\n").replace("\r", "\n").splitlines()
         for line_number, raw_line in enumerate(source_lines, 1):
-            preserved = raw_line.rstrip()
+            preserved = raw_line
             stripped = preserved.strip()
             if current_cpp is not None:
                 if stripped in self.CPP_END_MARKERS:
@@ -432,11 +446,16 @@ class SourceSerializer:
                     current_cpp.content += ("\n" if current_cpp.content else "") + preserved
                 continue
             if not stripped or stripped.startswith("//"):
-                continue
-            if stripped == self.CPP_HEADER:
-                continue
-            if stripped.startswith("// project:"):
-                program.name = stripped.split(":", 1)[1].strip() or program.name
+                if current_subroutine is not None:
+                    # 正文的空行和整行注释是用户内容；只移除序列化添加的
+                    # 八个空格，保留原有缩进和行尾空白，也不统计注释里的括号。
+                    body_text = preserved.removeprefix("        ")
+                    current_subroutine.statements.append(Statement(
+                        kind="raw", text=body_text,
+                        source_position=SourcePosition(line_number, 1),
+                    ))
+                elif stripped.startswith("// project:"):
+                    program.name = stripped.split(":", 1)[1].strip() or program.name
                 continue
             cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if stripped.startswith(marker)), None)
             if cpp_begin is not None:
@@ -455,7 +474,7 @@ class SourceSerializer:
                         current_subroutine.variables.append(declaration)
                         continue
                 body_started = True
-                body_text = preserved[8:] if preserved.startswith("        ") else preserved
+                body_text = preserved.removeprefix("        ")
                 current_subroutine.statements.append(Statement(
                     kind=self._statement_kind(stripped), text=body_text,
                     source_position=SourcePosition(line_number, 1),
@@ -576,9 +595,8 @@ class SourceSerializer:
         """Parse one routine without silently discarding declarations or blank code lines."""
         if self._looks_like_cpp_source(source):
             parsed = self.deserialize_cpp(source)
-            if assembly_name:
-                if len(parsed.assemblies) != 1 or parsed.assemblies[0].name != assembly_name:
-                    raise ValueError("子程序所属程序集与当前代码页不一致")
+            if assembly_name and (len(parsed.assemblies) != 1 or parsed.assemblies[0].name != assembly_name):
+                raise ValueError("子程序所属程序集与当前代码页不一致")
             if len(parsed.assemblies[0].subroutines) != 1:
                 raise ValueError("单个代码页只能编辑一个子程序")
             return parsed.assemblies[0].subroutines[0]
@@ -770,11 +788,13 @@ class SourceSerializer:
         return "\n".join(self._statement_lines(statement))
 
     def _statement_kind(self, text: str) -> str:
+        if text.startswith(("结束如果", ".结束如果", "如果尾", ".如果尾", "如果真尾", ".如果真尾")):
+            return "if_end"
         if text.startswith(".如果"):
             return "if"
-        if text.startswith(".计次循环首") or text.startswith(".循环"):
+        if text.startswith((".计次循环首", ".循环")):
             return "loop"
-        if text.startswith("返回") or text.startswith(".返回"):
+        if text.startswith(("返回", ".返回")):
             return "return"
         if text.startswith("跳出循环"):
             return "break"
@@ -797,13 +817,6 @@ class SourceSerializer:
             lines.extend(embed.content.splitlines())
         lines.append(self.CPP_END)
         return lines
-
-    @staticmethod
-    def _next_nonempty_line(source_lines: list[str], current_index: int) -> str:
-        for raw_line in source_lines[current_index + 1:]:
-            if raw_line.strip():
-                return raw_line.strip()
-        return ""
 
     def _is_structural_separator(self, line: str) -> bool:
         return (

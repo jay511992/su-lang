@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.table_models import StructureTableModel
+from ui.code_editor import configure_line_edit_completion
+from modules.syntax_registry import SyntaxRegistry
 
 
 class CellDelegate(QStyledItemDelegate):
@@ -18,8 +20,9 @@ class CellDelegate(QStyledItemDelegate):
     LINE_EDIT_VERTICAL_MARGIN = 1
 
     draft_changed = Signal()
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
+        self.syntax_registry = syntax_registry
         self.active_editor = None
         self._submitting = False
         self._pressed_check_index = QPersistentModelIndex()
@@ -113,9 +116,11 @@ class CellDelegate(QStyledItemDelegate):
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             editor.addItems(index.model().available_types(index.column()))
+            configure_line_edit_completion(editor.lineEdit(), self.syntax_registry)
         else:
             editor = QLineEdit(parent)
             editor.setFrame(False)
+            configure_line_edit_completion(editor, self.syntax_registry)
         self.active_editor = editor
         editor.setProperty("commit_ok", True)
         editor.setProperty("original_value", str(index.data(Qt.ItemDataRole.EditRole) or ""))
@@ -209,6 +214,13 @@ class CellDelegate(QStyledItemDelegate):
         if watched is self.active_editor:
             if event.type() == QEvent.Type.KeyPress:
                 key = event.key()
+                line_editor = watched.lineEdit() if isinstance(watched, QComboBox) else watched
+                smart_completer = line_editor.property("smart_completer")
+                # 补全器优先处理确认键，选中候选后再由表格提交编辑。
+                if (smart_completer is not None and smart_completer.popup().isVisible()
+                        and key in {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab}):
+                    smart_completer.accept_current_completion()
+                    return True
                 if key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
                     self.commitData.emit(watched)
                     if watched.property("commit_ok"):
@@ -232,13 +244,13 @@ class StructureTableView(QTableView):
     position_changed = Signal()
     draft_changed = Signal()
 
-    def __init__(self, model: StructureTableModel, parent=None):
+    def __init__(self, model: StructureTableModel, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
         self._edit_click_position = QPoint()
         self.setModel(model)
         self.setObjectName("StructureTable")
         self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
-        self.cell_delegate = CellDelegate(self)
+        self.cell_delegate = CellDelegate(self, syntax_registry)
         self.setItemDelegate(self.cell_delegate)
         self.cell_delegate.draft_changed.connect(self.draft_changed)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)

@@ -1,0 +1,15 @@
+{
+  "id": "module",
+  "name": "模块",
+  "description": "生成可由宿主程序加载的 C++ MODULE 动态库。",
+  "target_kind": "module",
+  "subsystem": "library",
+  "has_startup": false,
+  "startup_statements": [],
+  "sample_statements": [
+    "返回（0）"
+  ],
+  "file_embeds": [],
+  "startup_embeds": []
+}
+
