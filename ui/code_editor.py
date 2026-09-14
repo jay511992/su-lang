@@ -658,7 +658,7 @@ class CodeEditor(QPlainTextEdit):
     flow_layout_changed = Signal()
 
     def __init__(self, syntax_registry: SyntaxRegistry | None = None, *, show_flow_guides: bool = False,
-                 parent=None):
+                 parent=None, create_line_number_area: bool = True):
         super().__init__(parent)
         self._supports_flow_guides = bool(show_flow_guides)
         self._show_flow_guides = bool(show_flow_guides)
@@ -698,7 +698,9 @@ class CodeEditor(QPlainTextEdit):
         self._cursor_blink_timer.timeout.connect(self._toggle_cursor_visibility)
         self._external_line_number_area = False
         self._external_line_number_width = 0
-        self.line_number_area = LineNumberArea(self)
+        # 嵌入结构化编辑页的正文由页面级共享栏绘制行号；这种模式不创建
+        # 隐藏的独立 QWidget，避免一个编辑页存在多套行号组件。
+        self.line_number_area = LineNumberArea(self) if create_line_number_area else None
         self.setObjectName("CodeEditor")
         self.setFont(QFont("Consolas", 10))
         # 正文存在视觉重绘时，Qt 原生光标仍按源码缩进绘制，会被重绘覆盖。
@@ -712,7 +714,8 @@ class CodeEditor(QPlainTextEdit):
         self.setPlaceholderText("在此输入 SuLang / C++ 风格源码…")
         self.highlighter = CodeHighlighter(self.document(), syntax_registry)
         self.blockCountChanged.connect(self.update_line_number_width)
-        self.updateRequest.connect(self.update_line_number_area)
+        if self.line_number_area is not None:
+            self.updateRequest.connect(self.update_line_number_area)
         self.cursorPositionChanged.connect(self.highlight_current_line)
         self.cursorPositionChanged.connect(self._reset_cursor_blink)
         self.update_line_number_width(0)
@@ -788,7 +791,8 @@ class CodeEditor(QPlainTextEdit):
             self._refresh_flow_guides(immediate=True)
         self.update_line_number_width(0)
         self.highlight_current_line()
-        self.line_number_area.update()
+        if self.line_number_area is not None:
+            self.line_number_area.update()
         self.viewport().update()
 
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
@@ -1344,7 +1348,8 @@ class CodeEditor(QPlainTextEdit):
         self._first_line_number = first_line_number
         self._minimum_line_number_width = minimum_width
         self.update_line_number_width(0)
-        self.line_number_area.update()
+        if self.line_number_area is not None:
+            self.line_number_area.update()
 
     def line_number_width(self):
         return self.required_line_number_width(self.blockCount() - 1)
@@ -1381,7 +1386,8 @@ class CodeEditor(QPlainTextEdit):
 
     def line_number_text_geometry(self) -> tuple[int, int]:
         """返回行号数字区域，避开断点圆点和折叠标记。"""
-        return self.line_number_text_geometry_for_width(self.line_number_area.width())
+        area_width = self.line_number_area.width() if self.line_number_area is not None else 0
+        return self.line_number_text_geometry_for_width(area_width)
 
     def line_number_text_geometry_for_width(self, area_width: int) -> tuple[int, int]:
         """按指定行号栏宽度返回数字区域，供结构化编辑器共享栏复用。"""
@@ -1398,10 +1404,11 @@ class CodeEditor(QPlainTextEdit):
             return
         self._external_line_number_area = enabled
         self._external_line_number_width = width if enabled else 0
-        if enabled:
-            self.line_number_area.hide()
-        else:
-            self.line_number_area.show()
+        if self.line_number_area is not None:
+            if enabled:
+                self.line_number_area.hide()
+            else:
+                self.line_number_area.show()
         self.update_line_number_width(0)
         self.viewport().update()
 
@@ -1436,7 +1443,8 @@ class CodeEditor(QPlainTextEdit):
         self._last_flow_row = max((index for index, line in enumerate(lines) if line.strip()), default=-1)
         self._apply_flow_fold_visibility(emit_layout_change=False)
         self.update_line_number_width(0)
-        self.line_number_area.update()
+        if self.line_number_area is not None:
+            self.line_number_area.update()
         self.flow_layout_changed.emit()
 
     def toggle_flow_fold(self, start_row: int) -> bool:
@@ -1473,7 +1481,8 @@ class CodeEditor(QPlainTextEdit):
         if visibility_changed:
             self.document().markContentsDirty(0, self.document().characterCount())
         self.viewport().update()
-        self.line_number_area.update()
+        if self.line_number_area is not None:
+            self.line_number_area.update()
         if emit_layout_change:
             self.flow_layout_changed.emit()
 
@@ -1499,14 +1508,15 @@ class CodeEditor(QPlainTextEdit):
 
     def _position_gutters(self):
         content_rect = self.contentsRect()
-        self.line_number_area.setGeometry(
-            QRect(content_rect.left(), content_rect.top(), self.line_number_width(), content_rect.height())
-        )
+        if self.line_number_area is not None:
+            self.line_number_area.setGeometry(
+                QRect(content_rect.left(), content_rect.top(), self.line_number_width(), content_rect.height())
+            )
 
     def update_line_number_area(self, rect, dy):
         # Qt 退出阶段偶尔会在信号参数已经失效时再次触发 updateRequest；
         # 行号栏不应阻止编辑器正常销毁。
-        if not isinstance(rect, QRect):
+        if self.line_number_area is None or not isinstance(rect, QRect):
             return
         if dy:
             self.line_number_area.scroll(0, dy)
@@ -1640,6 +1650,8 @@ class CodeEditor(QPlainTextEdit):
             block = block.next()
 
     def paint_line_numbers(self, event):
+        if self.line_number_area is None:
+            return
         painter = QPainter(self.line_number_area)
         painter.fillRect(event.rect(), self.viewport().palette().base())
         self.paint_line_numbers_at(painter, event.rect(), self.line_number_area.width())
@@ -1848,7 +1860,8 @@ class CodeEditor(QPlainTextEdit):
 
     def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
         self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
-        self.line_number_area.update()
+        if self.line_number_area is not None:
+            self.line_number_area.update()
         self._refresh_extra_selections()
 
     def highlight_current_line(self):

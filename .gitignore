@@ -12,6 +12,7 @@ __pycache__/
 !/debug/*.py
 .sulang/
 build/
+.trae/
 /tools/*
 !/tools/README.md
 /generated/
