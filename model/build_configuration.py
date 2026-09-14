@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path, PureWindowsPath
-from typing import ClassVar
+from typing import Any, ClassVar
 
 
 @dataclass(slots=True)
@@ -82,7 +82,9 @@ class BuildConfiguration:
         if "dry_run" in data:
             raise ValueError("已移除预演模式配置，请使用直接编译")
         defaults = cls()
-        values = {item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)}
+        values: dict[str, Any] = {
+            item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)
+        }
         # Migrate persisted profiles from the pre-SuLang layout in memory.
         # The next save writes only the new project-local paths.
         for key, replacement in (("build_dir", "build"), ("output_dir", ".sulang/generated/cpp"),
@@ -96,7 +98,7 @@ class BuildConfiguration:
             values["auto_toolchain"] = False
         configuration = cls(**values)
         configuration.validate()
-        return cls(**configuration.to_dict())
+        return configuration
 
     def validate(self) -> None:
         for item in fields(self):

@@ -4,8 +4,21 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
+from typing import ClassVar
+from uuid import uuid4
 
-from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Program, Statement, Subroutine
+from model.ast import (
+    Assembly,
+    CodeFile,
+    CppEmbed,
+    DataType,
+    ModuleReference,
+    Parameter,
+    Program,
+    Statement,
+    Subroutine,
+    Variable,
+)
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
 from model.project_templates import PROJECT_METADATA_KEYS
@@ -26,7 +39,7 @@ from storage.source_serializer import SourceSerializer
 
 
 class ProjectDocument:
-    """Single source of truth for AST state and editor persistence."""
+    """AST 状态与编辑器持久化的唯一事实来源。"""
 
     def __init__(self, program: Program | None = None):
         self.program = program or Program.create_default()
@@ -266,11 +279,24 @@ class ProjectDocument:
             target = self.get_subroutine(subroutine_id)
             if source == self.read_subroutine_source(subroutine_id):
                 continue
-            assembly, _ = self.program.find_subroutine(subroutine_id)
+            found = self.program.find_subroutine(subroutine_id)
+            if found is None:
+                raise KeyError(f"找不到子程序：{subroutine_id}")
+            assembly, _ = found
             parsed = self.serializer.deserialize_subroutine(source, assembly.name)
             self._preserve_subroutine_ids(target, parsed)
-            old_nodes = {node.id: node for node in [target, *target.parameters, *target.variables]}
-            for node in [parsed, *parsed.parameters, *parsed.variables]:
+            previous_nodes: tuple[Subroutine | Parameter | Variable, ...] = (
+                target,
+                *target.parameters,
+                *target.variables,
+            )
+            old_nodes = {node.id: node for node in previous_nodes}
+            parsed_nodes: tuple[Subroutine | Parameter | Variable, ...] = (
+                parsed,
+                *parsed.parameters,
+                *parsed.variables,
+            )
+            for node in parsed_nodes:
                 field = "return_type" if isinstance(node, Subroutine) else "type"
                 previous = old_nodes.get(node.id)
                 current_type = getattr(previous, field) if previous is not None else DataType("")
@@ -293,16 +319,26 @@ class ProjectDocument:
 
     def save(self, path: str | Path | None = None, write_source_sidecar: bool = True, *, validate: bool = True) -> Path:
         target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
-        self.program.ensure_code_files()
-        self._migrate_debug_breakpoints()
-        self._apply_source_format(target, self.program)
-        self._normalize_debug_breakpoints(self.program, source_program=self.program)
-        if validate:
-            errors = [issue for issue in self.validate() if issue.level == "error"]
-            if errors:
-                details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
-                raise ValueError(f"项目校验失败：\n{details}")
-        self._save_project_transaction(target, write_source_sidecar)
+        before = self.snapshot()
+        previous_path = self.path
+        previous_dirty = self.dirty
+        try:
+            self.program.ensure_code_files()
+            self._migrate_debug_breakpoints()
+            self._apply_source_format(target, self.program)
+            self._normalize_debug_breakpoints(self.program, source_program=self.program)
+            if validate:
+                errors = [issue for issue in self.validate() if issue.level == "error"]
+                if errors:
+                    details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
+                    raise ValueError(f"项目校验失败：\n{details}")
+            self._save_project_transaction(target, write_source_sidecar)
+        except Exception:
+            # 格式迁移和断点规范化也属于保存事务；磁盘写入失败时恢复内存状态。
+            self.program = before
+            self.path = previous_path
+            self.dirty = previous_dirty
+            raise
         self.path = target
         self._apply_source_format(target, self.program)
         self.dirty = False
@@ -314,9 +350,8 @@ class ProjectDocument:
     def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
         root = target.parent.resolve()
         root.mkdir(parents=True, exist_ok=True)
-        temporary_root = root / f".{target.stem}.sulang-save-{self.program.id}"
-        if temporary_root.exists():
-            self._remove_tree(temporary_root)
+        # 稳定 ID 来自项目数据，不能直接进入临时目录名；随机后缀同时避免并发保存冲突。
+        temporary_root = root / f".{target.stem}.sulang-save-{uuid4().hex}"
         temporary_root.mkdir(parents=True)
         try:
             temporary_project = temporary_root / target.name
@@ -410,7 +445,7 @@ class ProjectDocument:
             index for index, assembly in enumerate(program.assemblies)
             if assembly.id in set(code_file.assembly_ids)
         ]
-        replacements = []
+        replacements: list[Assembly] = []
         for index, new_assembly in enumerate(parsed.assemblies):
             old_assembly = next(
                 (candidate for candidate in old_assemblies if candidate.name == new_assembly.name and candidate.id not in {item.id for item in replacements}),
@@ -496,13 +531,14 @@ class ProjectDocument:
 
     def load_code_file_source(self, code_file_id: str, path: str | Path, *, strict: bool = True) -> bool:
         source_path = Path(path)
-        source = source_path.read_text(encoding="utf-8")
         try:
+            source = source_path.read_text(encoding="utf-8")
             candidate = self.parse_code_file_source(code_file_id, source, validate=strict)
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, UnicodeError, ValueError, KeyError) as error:
             if strict:
                 raise
-            self.load_diagnostics.append(f"{source_path.name}：{error}")
+            message = "文件不是有效的 UTF-8 文本" if isinstance(error, UnicodeError) else str(error)
+            self.load_diagnostics.append(f"{source_path.name}：{message}")
             return False
         if not strict:
             diagnostics = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
@@ -517,6 +553,8 @@ class ProjectDocument:
 
     def reload_all_code_files(self, project_root: str | Path, require_all: bool = False, *, strict: bool = True) -> None:
         before = self.snapshot()
+        previous_diagnostics = list(self.load_diagnostics)
+        self.load_diagnostics.clear()
         try:
             for code_file in list(self.program.code_files):
                 source_path = self.source_path_for_code_file(code_file.id, project_root)
@@ -527,6 +565,7 @@ class ProjectDocument:
                 self.load_code_file_source(code_file.id, source_path, strict=strict)
         except Exception:
             self.program = before
+            self.load_diagnostics[:] = previous_diagnostics
             raise
 
     def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
@@ -554,7 +593,7 @@ class ProjectDocument:
     def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
         names = {item.name.casefold() for item in self.program.code_files}
         paths = {item.relative_path.replace("\\", "/").casefold() for item in self.program.code_files}
-        requested_path = None
+        requested_path: PurePosixPath | None = None
         if relative_path is not None:
             raw_path = str(relative_path).replace("\\", "/").strip()
             parsed_path = PurePosixPath(raw_path)
@@ -575,7 +614,7 @@ class ProjectDocument:
             suffix += 1
         name = candidate_name
         if requested_path is None:
-            requested_path = Path(f"{name}{SOURCE_SUFFIX}")
+            requested_path = PurePosixPath(f"{name}{SOURCE_SUFFIX}")
         elif name != requested_path.stem:
             requested_path = requested_path.with_name(f"{name}{SOURCE_SUFFIX}")
         directory = requested_path.parent
@@ -664,15 +703,34 @@ class ProjectDocument:
 
         return self.commit_validated("移除代码文件", operation)
 
-    def add_module_reference(self, name: str | None = None, kind: str = "project", path: str = "") -> str:
-        names = {item.name for item in self.program.module_references}
+    _MODULE_REFERENCE_EDITABLE_FIELDS: ClassVar[set[str]] = {
+        "name", "kind", "path", "include_dirs", "library_dirs", "libraries",
+        "compile_definitions", "headers", "runtime_files", "remark",
+    }
+
+    def add_module_reference(
+        self,
+        name: str | None = None,
+        kind: str = "project",
+        path: str = "",
+        *,
+        values: dict[str, object] | None = None,
+    ) -> str:
+        """原子添加模块引用；界面可一次提交全部字段，失败时不留半成品。"""
+        submitted = dict(values or {})
+        unknown_fields = set(submitted) - self._MODULE_REFERENCE_EDITABLE_FIELDS
+        if unknown_fields:
+            raise ValueError(f"不支持的模块引用字段：{', '.join(sorted(unknown_fields))}")
+        names = {item.name.casefold() for item in self.program.module_references}
         base = (name or "模块引用").strip() or "模块引用"
         candidate = base
         number = 2
-        while candidate in names:
+        while candidate.casefold() in names:
             candidate = f"{base}{number}"
             number += 1
         reference = ModuleReference(name=candidate, kind=kind, path=path)
+        for field_name, value in submitted.items():
+            setattr(reference, field_name, value)
 
         def operation(program: Program) -> None:
             program.module_references.append(reference)
@@ -681,17 +739,23 @@ class ProjectDocument:
         return reference.id
 
     def update_module_reference(self, reference_id: str, values: dict[str, object]) -> bool:
+        unknown_fields = set(values) - self._MODULE_REFERENCE_EDITABLE_FIELDS
+        if unknown_fields:
+            raise ValueError(f"不支持的模块引用字段：{', '.join(sorted(unknown_fields))}")
+
         def operation(program: Program) -> None:
             reference = next((item for item in program.module_references if item.id == reference_id), None)
             if reference is None:
                 raise KeyError(f"找不到模块引用：{reference_id}")
-            for field_name in ("name", "kind", "path", "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers"):
-                if field_name in values:
-                    setattr(reference, field_name, values[field_name])
+            for field_name, value in values.items():
+                setattr(reference, field_name, value)
 
         return self.commit_validated("配置模块引用", operation)
 
     def set_module_reference_enabled(self, reference_id: str, enabled: bool) -> bool:
+        if not isinstance(enabled, bool):
+            raise ValueError("模块启用状态必须是布尔值")  # noqa: TRY004
+
         def operation(program: Program) -> None:
             reference = next((item for item in program.module_references if item.id == reference_id), None)
             if reference is None:
@@ -702,6 +766,8 @@ class ProjectDocument:
 
     def remove_module_reference(self, reference_id: str) -> bool:
         def operation(program: Program) -> None:
+            if not any(item.id == reference_id for item in program.module_references):
+                raise KeyError(f"找不到模块引用：{reference_id}")
             program.module_references[:] = [item for item in program.module_references if item.id != reference_id]
 
         return self.commit_validated("删除模块引用", operation)
@@ -731,6 +797,8 @@ class ProjectDocument:
             target = program.find_code_file(code_file_id)
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
+            if not any(item.id == embed_id for item in target.cpp_embeds):
+                raise KeyError(f"找不到 C++ 嵌入：{embed_id}")
             target.cpp_embeds[:] = [item for item in target.cpp_embeds if item.id != embed_id]
 
         return self.commit_validated("删除 C++ 嵌入", operation)

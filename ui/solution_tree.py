@@ -198,18 +198,19 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
     def declaration_root(label: str, kind: str, item_kind: str) -> SolutionNode:
         children = []
         for assembly in program.assemblies:
-            values = assembly.global_variables if item_kind == "global_variable" else assembly.type_definitions
-            if not values:
-                continue
             if item_kind == "global_variable":
-                nodes = [_variable_node(item, item_kind) for item in values]
+                if not assembly.global_variables:
+                    continue
+                nodes = [_variable_node(item, item_kind) for item in assembly.global_variables]
             else:
+                if not assembly.type_definitions:
+                    continue
                 nodes = [SolutionNode(
                     item.name, "type_definition", item.id,
                     tooltip=f"{item.kind} {item.name}\n{item.remark}",
                     icon="class" if item.kind == "class" else "type_definition",
                     children=[_variable_node(member, "type_member") for member in item.members],
-                ) for item in values]
+                ) for item in assembly.type_definitions]
             legacy_kind = "globals" if item_kind == "global_variable" else "types"
             children.append(SolutionNode(
                 assembly.name, legacy_kind, assembly.id,

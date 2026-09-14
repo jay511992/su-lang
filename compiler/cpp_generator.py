@@ -5,12 +5,14 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import ClassVar
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
 from model.flow_ast import (
+    FlowAst,
     FlowBreak,
     FlowContinue,
     FlowCountLoop,
@@ -25,6 +27,7 @@ from model.flow_ast import (
     FlowWhile,
     build_flow_ast,
 )
+from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from storage.source_serializer import SourceSerializer
 
 
@@ -45,17 +48,29 @@ class CppProject:
 
     def write_to(self, output_dir: str | Path, include_cmake: bool = True) -> list[Path]:
         root = Path(output_dir).resolve()
+        targets: list[tuple[GeneratedCppFile, Path]] = []
+        used_targets: set[str] = set()
+        for generated in self.files:
+            relative = Path(generated.relative_path)
+            target = (root / relative).resolve()
+            if not generated.relative_path.strip() or relative.is_absolute() or target == root or root not in target.parents:
+                raise ValueError(f"生成文件路径超出输出目录：{generated.relative_path}")
+            normalized = str(target).casefold()
+            if normalized in used_targets:
+                raise ValueError(f"生成文件路径重复：{generated.relative_path}")
+            used_targets.add(normalized)
+            targets.append((generated, target))
+        cmake_path = (root / "CMakeLists.txt").resolve()
+        if include_cmake and str(cmake_path).casefold() in used_targets:
+            raise ValueError("生成文件路径与 CMakeLists.txt 重复")
+
         root.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
-        for generated in self.files:
-            target = (root / generated.relative_path).resolve()
-            if root not in target.parents and target != root:
-                raise ValueError(f"生成文件路径超出输出目录：{generated.relative_path}")
+        for generated, target in targets:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(generated.content, encoding="utf-8")
             written.append(target)
         if include_cmake:
-            cmake_path = root / "CMakeLists.txt"
             cmake_path.write_text(self.cmake, encoding="utf-8")
             written.append(cmake_path)
         return written
@@ -97,6 +112,7 @@ class CppGenerator:
         self._building_macro = ""
         self._current_return_type: DataType | None = None
         self._flow_statement_map: dict[str, Statement] = {}
+        self._flow_ast_cache: dict[str, FlowAst] = {}
 
     def generate(
         self,
@@ -105,6 +121,7 @@ class CppGenerator:
         generated_root: str | Path | None = None,
     ) -> CppProject:
         program.ensure_code_files()
+        self._flow_ast_cache = {}
         self._target_kind = str(program.metadata.get("target_kind", "executable"))
         self._subsystem = str(program.metadata.get("subsystem", "console"))
         if self._target_kind not in {"executable", "static", "shared", "module"}:
@@ -116,10 +133,13 @@ class CppGenerator:
             assembly.id: self._short_symbol(assembly.id, used_symbols)
             for assembly in program.assemblies
         }
+        top_level_nodes: Iterable[Variable | TypeDefinition | Subroutine] = chain.from_iterable(
+            (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines)
+            for assembly in program.assemblies
+        )
         self._symbol_names = {
             node.id: self._short_symbol(node.id, used_symbols)
-            for assembly in program.assemblies
-            for node in [*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines]
+            for node in top_level_nodes
         }
         self._symbol_names.update({
             parameter.id: self._short_symbol(parameter.id, used_symbols)
@@ -164,12 +184,14 @@ class CppGenerator:
             else ""
         )
         files: list[GeneratedCppFile] = []
+        generated_paths: set[str] = set()
         diagnostics: list[str] = []
         # Build the derived flow AST up front so malformed/unsupported flow
         # commands are reported even when the source can still be emitted.
         for assembly in program.assemblies:
             for subroutine in assembly.subroutines:
                 flow = build_flow_ast(subroutine.statements)
+                self._flow_ast_cache[subroutine.id] = flow
                 diagnostics.extend(
                     f"流程诊断[{item.code}]：{item.message}"
                     for item in flow.diagnostics
@@ -182,14 +204,16 @@ class CppGenerator:
                         )
         if self._shared_header_name:
             files.append(GeneratedCppFile(self._shared_header_name, self._render_shared_header(program)))
+        serializer = SourceSerializer()
         for code_file in program.code_files:
             assemblies = [assembly for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
             if not assemblies:
                 diagnostics.append(f"代码文件没有对应程序集：{code_file.name}")
                 continue
             relative = self._safe_generated_path(code_file)
+            relative = self._deduplicate_generated_path(relative, code_file.id, generated_paths)
             self._current_source_file_id = code_file.id
-            self._current_source_lines = SourceSerializer().statement_line_ranges(program, code_file.id)
+            self._current_source_lines = serializer.statement_line_ranges(program, code_file.id)
             files.append(GeneratedCppFile(
                 relative,
                 self._render_code_file(program, code_file, assemblies, root, output_root),
@@ -207,6 +231,23 @@ class CppGenerator:
             target_file.content = target_file.content.rstrip() + "\n\n" + self._render_main(assembly, subroutine)
         cmake = self._render_cmake(program, files, root, output_root)
         return CppProject(program.name, files, cmake, diagnostics)
+
+    @staticmethod
+    def _deduplicate_generated_path(relative_path: str, source_id: str, used: set[str]) -> str:
+        """确保不同源码扩展名或大小写不会映射到同一个 C++ 文件。"""
+        key = relative_path.casefold()
+        if key not in used:
+            used.add(key)
+            return relative_path
+        path = Path(relative_path)
+        digest = hashlib.sha1(source_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        candidate = path.with_name(f"{path.stem}_{digest}{path.suffix}").as_posix()
+        offset = 1
+        while candidate.casefold() in used:
+            candidate = path.with_name(f"{path.stem}_{digest}_{offset}{path.suffix}").as_posix()
+            offset += 1
+        used.add(candidate.casefold())
+        return candidate
 
     @staticmethod
     def _safe_generated_path(code_file: CodeFile) -> str:
@@ -440,7 +481,9 @@ class CppGenerator:
             lines.append("")
         self._current_return_type = subroutine.return_type
         self._flow_statement_map = {statement.id: statement for statement in subroutine.statements}
-        flow = build_flow_ast(subroutine.statements)
+        flow = self._flow_ast_cache.get(subroutine.id)
+        if flow is None:
+            flow = build_flow_ast(subroutine.statements)
         lines.extend(self._render_flow_nodes(flow.nodes, indent=1))
         self._flow_statement_map = {}
         self._current_return_type = None
@@ -576,12 +619,24 @@ class CppGenerator:
     def _render_main(self, assembly: Assembly, subroutine: Subroutine) -> str:
         namespace = self._assembly_symbol(assembly)
         name = self._symbol(subroutine)
-        arguments = ", ".join(self._default_value(parameter.type) for parameter in subroutine.parameters)
+        declarations: list[str] = []
+        arguments: list[str] = []
+        for index, parameter in enumerate(subroutine.parameters):
+            if parameter.is_by_ref:
+                argument = f"su_arg_{index}"
+                base = self._data_type(parameter.type)
+                storage_type = f"std::vector<{base}>" if parameter.is_array else base
+                declarations.append(f"    {storage_type} {argument}{{}};")
+                arguments.append(argument)
+            else:
+                arguments.append(self._default_value(parameter.type))
+        call = f"    {namespace}::{name}({', '.join(arguments)});"
         if self._subsystem == "windows":
             return "\n".join([
                 "#include <windows.h>",
                 "int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {",
-                f"    {namespace}::{name}({arguments});",
+                *declarations,
+                call,
                 "    return 0;",
                 "}",
             ])
@@ -591,7 +646,8 @@ class CppGenerator:
             "    SetConsoleOutputCP(CP_UTF8);",
             "    SetConsoleCP(CP_UTF8);",
             "#endif",
-            f"    {namespace}::{name}({arguments});",
+            *declarations,
+            call,
             "    return 0;",
             "}",
         ])
@@ -910,10 +966,16 @@ class CppGenerator:
                     symbols = parser.parse_file(path)
                 except (OSError, ValueError):
                     continue
-                for item in (*symbols.functions, *symbols.types, *symbols.constants):
-                    if getattr(item, "display_name", "") and item.display_name != item.name:
+                items: Iterable[LibraryFunction | LibraryType | LibraryConstant] = chain(
+                    symbols.functions,
+                    symbols.types,
+                    symbols.constants,
+                )
+                for item in items:
+                    if item.display_name and item.display_name != item.name:
                         result[item.display_name] = item.name
-                    for parameter in getattr(item, "parameters", ()):
+                    parameters = item.parameters if isinstance(item, LibraryFunction) else ()
+                    for parameter in parameters:
                         if parameter.display_name and parameter.display_name != parameter.name:
                             result[parameter.display_name] = parameter.name
         return result

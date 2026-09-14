@@ -5,6 +5,7 @@ import queue
 import re
 import subprocess
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -28,8 +29,10 @@ class DebugEvent:
 class DebugSession:
     """Debugger protocol boundary used by UI; implementations must not own AST state."""
 
+    state: DebugState = DebugState.IDLE
+
     def start(self, executable: str | Path, arguments: list[str], working_directory: str | Path,
-              environment: dict[str, str], breakpoints: list[tuple[str, int]] = ()) -> None:
+              environment: dict[str, str], breakpoints: Iterable[tuple[str, int]] = ()) -> None:
         raise NotImplementedError
 
     def continue_execution(self) -> None:
@@ -57,6 +60,15 @@ class DebugSession:
         raise NotImplementedError
 
     def list_variables(self) -> list[tuple[str, str]]:
+        raise NotImplementedError
+
+    def list_frames(self) -> list[dict[str, str]]:
+        raise NotImplementedError
+
+    def add_breakpoint(self, source_file: str, line: int) -> str:
+        raise NotImplementedError
+
+    def remove_breakpoint(self, breakpoint_number: str) -> None:
         raise NotImplementedError
 
     def close(self) -> None:

@@ -94,7 +94,9 @@ class ModelValidator:
                 if not isinstance(getattr(reference, field_name), str):
                     issues.append(ValidationIssue("error", "invalid_reference_field",
                                                   f"模块引用字段 {field_name} 必须是文本", reference.id))
-            for field_name in ("include_dirs", "library_dirs", "libraries", "compile_definitions"):
+            for field_name in (
+                "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers", "runtime_files",
+            ):
                 values = getattr(reference, field_name)
                 if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
                     issues.append(ValidationIssue("error", "invalid_reference_field",

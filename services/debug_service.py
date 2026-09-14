@@ -208,6 +208,11 @@ class DebugService:
             )
         except Exception:
             self.session = None
+            self.breakpoint_numbers.clear()
+            try:
+                session.close()
+            except (OSError, ValueError, TimeoutError):
+                pass
             raise
         debugger_numbers = getattr(session, "_breakpoint_numbers", {})
         self.breakpoint_numbers.clear()
@@ -266,7 +271,7 @@ class DebugService:
     def list_frames(self) -> list[dict[str, str]]:
         """读取当前线程调用栈；无参数，返回调试帧字典列表。"""
         session = self._require_session()
-        return session.list_frames()  # type: ignore[attr-defined]
+        return session.list_frames()
 
     def restart(self) -> None:
         """重新启动当前调试会话并保留断点；无参数，无返回值。"""
@@ -316,7 +321,7 @@ class DebugService:
             return ""
         match = matches[0]
         generated_path = str((self._output_root / match.generated_file).resolve())
-        number = session.add_breakpoint(generated_path, match.generated_line)  # type: ignore[attr-defined]
+        number = session.add_breakpoint(generated_path, match.generated_line)
         if number:
             self.breakpoint_numbers[(source_file_id, source_line)] = number
         return number
@@ -325,7 +330,7 @@ class DebugService:
         """从当前会话删除源断点；参数为源文件 ID 和行号，无返回值。"""
         number = self.breakpoint_numbers.pop((source_file_id, source_line), "")
         if number:
-            self._require_session().remove_breakpoint(number)  # type: ignore[attr-defined]
+            self._require_session().remove_breakpoint(number)
 
     def start_process(self, target: RunTarget) -> None:
         """通过注入的进程委托启动普通运行目标；参数为运行目标，无返回值。"""

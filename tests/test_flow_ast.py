@@ -1,5 +1,5 @@
 from model.ast import Statement
-from model.flow_ast import FlowBreak, FlowIf, FlowWhile, build_flow_ast
+from model.flow_ast import FlowBreak, FlowCountLoop, FlowForLoop, FlowIf, FlowWhile, build_flow_ast
 
 
 def statements(*lines: str) -> list[Statement]:
@@ -166,3 +166,36 @@ def test_nested_if_inside_else_is_not_flattened_into_else_if():
     assert isinstance(outer, FlowIf)
     assert isinstance(outer.else_body[0], FlowIf)
     assert not outer.else_body[0].is_else_if
+
+
+def test_nested_expression_commas_are_not_treated_as_loop_argument_separators():
+    tree = build_flow_ast(statements(
+        "判断循环首（小于（总数，10））",
+        "判断循环尾（）",
+        "计次循环首（相加（1，2），索引）",
+        "计次循环尾（）",
+        "变量循环首（取随机数（1，3），10，1，索引）",
+        "变量循环尾（）",
+    ))
+
+    assert tree.valid
+    assert isinstance(tree.nodes[0], FlowWhile)
+    assert tree.nodes[0].condition == "小于（总数，10）"
+    assert isinstance(tree.nodes[1], FlowCountLoop)
+    assert tree.nodes[1].count == "相加（1，2）"
+    assert tree.nodes[1].counter == "索引"
+    assert isinstance(tree.nodes[2], FlowForLoop)
+    assert tree.nodes[2].start == "取随机数（1，3）"
+    assert (tree.nodes[2].target, tree.nodes[2].step, tree.nodes[2].variable) == ("10", "1", "索引")
+
+
+def test_flow_argument_split_preserves_commas_inside_strings():
+    tree = build_flow_ast(statements(
+        '计次循环首（文本长度（"a,b"），索引）',
+        "计次循环尾（）",
+    ))
+
+    assert tree.valid
+    assert isinstance(tree.nodes[0], FlowCountLoop)
+    assert tree.nodes[0].count == '文本长度（"a,b"）'
+    assert tree.nodes[0].counter == "索引"

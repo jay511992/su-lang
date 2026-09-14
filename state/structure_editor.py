@@ -24,7 +24,7 @@ DECLARATION_DIRECTIVES = {
 
 
 class StructureEditor(ABC):
-    """Qt-independent, validated commands addressing document nodes by stable ID."""
+    """不依赖 Qt、通过稳定 ID 定位文档节点且带校验的编辑命令。"""
 
     def __init__(self, document: ProjectDocument, node_id: str):
         self.document = document
@@ -35,7 +35,7 @@ class StructureEditor(ABC):
 
     @abstractmethod
     def _scope(self, program: Program):
-        """Resolve the editable scope for the stable node id."""
+        """根据稳定节点 ID 解析可编辑范围。"""
         raise NotImplementedError
 
     def _rows(self, routine: Subroutine | Assembly, section: str) -> list:
@@ -71,7 +71,7 @@ class StructureEditor(ABC):
         if section == "assembly" and field == "name" and node.name != value:
             prefix = node.name + "."
             for assembly in program.assemblies:
-                nodes = list(assembly.global_variables)
+                nodes: list[Subroutine | Parameter | Variable] = list(assembly.global_variables)
                 for definition in assembly.type_definitions:
                     nodes.extend(definition.members)
                 for routine in assembly.subroutines:
@@ -93,12 +93,16 @@ class StructureEditor(ABC):
 
         return self._commit("修改表格单元格", operation)
 
-    def _new_row(self, routine: Subroutine, section: str):
+    def _new_row(self, routine: Subroutine | Assembly, section: str) -> Statement | Parameter | Variable:
         if section == "statements":
             return Statement()
         if section not in {"parameters", "variables", "global_variables"}:
             raise ValueError("不能插入子程序声明行")
-        used = {node.name for node in (routine.global_variables if isinstance(routine, Assembly) else [*routine.parameters, *routine.variables])}
+        if isinstance(routine, Assembly):
+            name_nodes: Sequence[Parameter | Variable] = routine.global_variables
+        else:
+            name_nodes = (*routine.parameters, *routine.variables)
+        used = {node.name for node in name_nodes}
         prefix = "参数" if section == "parameters" else "变量"
         suffix = 1
         while f"{prefix}{suffix}" in used:
@@ -167,11 +171,12 @@ class StructureEditor(ABC):
                 if row + offset == len(rows):
                     rows.append(self._new_row(routine, section))
                 for field, value in zip(fields[column:], values):
+                    assigned_value: object = value
                     if field.startswith("is_") and isinstance(value, str):
                         if value.strip().lower() not in {"1", "0", "true", "false", "是", "否", "", "✓"}:
                             raise ValueError("布尔列仅接受 1/0、true/false、是/否")
-                        value = value.strip().lower() in {"1", "true", "是", "✓"}
-                    self._assign(program, rows[row + offset], section, field, value)
+                        assigned_value = value.strip().lower() in {"1", "true", "是", "✓"}
+                    self._assign(program, rows[row + offset], section, field, assigned_value)
 
         return self._commit("粘贴表格内容", operation)
 

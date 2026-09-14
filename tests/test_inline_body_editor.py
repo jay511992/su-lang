@@ -380,9 +380,19 @@ def test_structured_editor_uses_one_shared_line_number_area(qapp):
     assert editor.findChildren(StructuredLineNumberArea) == [editor.shared_line_number_area]
     assert editor.shared_line_number_area.isVisible()
     assert all(not block.body.line_number_area.isVisible() for block in blocks)
-    assert blocks[0].body.display_line_number(0) == 1
-    assert blocks[1].body.display_line_number(0) == blocks[0].body.blockCount() + 1
-    assert all(block.body.viewportMargins().left() == 0 for block in blocks)
+    # 声明表格与正文按布局顺序连续编号，正文起始行号需跳过前置表格行。
+    first_body_line = 1
+    for section in ("assembly", "global_variables"):
+        first_body_line += editor.tables[section].model().rowCount()
+    for section in ("declaration", "parameters", "variables"):
+        first_body_line += blocks[0].tables[section].model().rowCount()
+    assert blocks[0].body.display_line_number(0) == first_body_line
+    second_body_line = first_body_line + blocks[0].body.blockCount()
+    for section in ("declaration", "parameters", "variables"):
+        second_body_line += blocks[1].tables[section].model().rowCount()
+    assert blocks[1].body.display_line_number(0) == second_body_line
+    # 正文自身不叠加行号空白，仅保留流程线槽位（文档边距已归零）。
+    assert all(block.body.viewportMargins().left() == 16 for block in blocks)
 
     gutter_right = editor.shared_line_number_area.geometry().right()
     for block in blocks:

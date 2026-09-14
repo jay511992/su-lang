@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,7 +63,9 @@ _COMMON_FUNCTION_SYNTAX: tuple[CoreSyntax, ...] = (
 
 def _load_documented_syntax() -> tuple[CoreSyntax, ...]:
     """从项目的“系统语法”目录读取算术、比较和位运算说明。"""
-    root = Path(__file__).resolve().parent.parent / "系统语法"
+    source_root = Path(__file__).resolve().parent.parent / "系统语法"
+    installed_root = Path(sys.prefix) / "share" / "sulang-ide" / "system-syntax"
+    root = source_root if source_root.is_dir() else installed_root
     result: list[CoreSyntax] = []
     known_names = {item.name for item in (*_FLOW_SYNTAX, *_COMMON_FUNCTION_SYNTAX)}
     aliases = {
@@ -99,9 +102,9 @@ def _load_documented_syntax() -> tuple[CoreSyntax, ...]:
                 english = f"su_{digest}"
             description_lines = []
             for line in block.splitlines():
-                line = line.strip()
-                if line and not any(line.startswith(prefix) for prefix in ("---", "调用格式：", "英文名称：", "参数<", "操作系统需求：", "〈对应命令〉：")):
-                    description_lines.append(line)
+                stripped = line.strip()
+                if stripped and not any(stripped.startswith(prefix) for prefix in ("---", "调用格式：", "英文名称：", "参数<", "操作系统需求：", "〈对应命令〉：")):
+                    description_lines.append(stripped)
             description = " ".join(description_lines)
             params = tuple((m.group(1), m.group(2), m.group(3).strip() or "参数说明") for m in re.finditer(
                 r"参数<\d+>的名称为“([^”]+)”，类型为“([^”]+)”([^\r\n]*)", block))

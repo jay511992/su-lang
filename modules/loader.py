@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,12 +67,16 @@ class ModuleLoader:
         """Return standard user, project and bundled support-library roots."""
         roots: list[Path] = []
         if application_root:
-            roots.append(Path(application_root) / "lib")
+            application_path = Path(application_root)
+            roots.append(application_path / "lib")
             roots.append(Path(application_root) / "modules")
             # Frozen/packaged layouts may place support libraries beside the
             # executable while development runs keep them beside the source.
             if (Path(application_root) / "tools").is_dir():
                 roots.append(Path(application_root) / "tools" / "lib")
+            installed_lib = Path(sys.prefix) / "share" / "sulang-ide" / "lib"
+            if installed_lib.is_dir():
+                roots.append(installed_lib)
         if project_root:
             roots.append(Path(project_root) / "modules")
         user_root = Path.home() / ".sulang" / "modules"
@@ -82,7 +88,7 @@ class ModuleLoader:
                 result.append(resolved)
         return result
 
-    def discover(self, directories: list[str | Path]) -> ModuleRegistry:
+    def discover(self, directories: Sequence[str | Path]) -> ModuleRegistry:
         registry = ModuleRegistry()
         for directory in directories:
             root = Path(directory).resolve()

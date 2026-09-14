@@ -19,7 +19,9 @@ class BreakpointPanel(QTableWidget):
         self.setObjectName("BreakpointPanel")
         self.setAccessibleName("断点列表")
         self.setToolTip("显示项目全部断点；行号为完整源码文件中的位置。双击或按 Enter 定位对应代码。")
-        self.horizontalHeaderItem(2).setToolTip("完整源码文件的行号，包含声明；双击断点可跳转。")
+        line_header = self.horizontalHeaderItem(2)
+        if line_header is not None:
+            line_header.setToolTip("完整源码文件的行号，包含声明；双击断点可跳转。")
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setWordWrap(False)
         self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -67,8 +69,8 @@ class BreakpointPanel(QTableWidget):
                 self.setCurrentItem(None)
                 if current_id is not None:
                     for row in range(self.rowCount()):
-                        item = self.item(row, 0)
-                        if item.data(Qt.ItemDataRole.UserRole)["id"] == current_id:
+                        current_item = self.item(row, 0)
+                        if current_item is not None and current_item.data(Qt.ItemDataRole.UserRole)["id"] == current_id:
                             self.setCurrentCell(row, 0)
                             self.selectRow(row)
                             break

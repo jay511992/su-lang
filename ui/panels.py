@@ -6,7 +6,7 @@ from html import escape
 from time import monotonic
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -51,11 +51,19 @@ def configure_table(table: QTableWidget, headers: list[str]) -> None:
 
 
 def walk_tree(tree: QTreeWidget) -> Iterable[QTreeWidgetItem]:
-    pending = [tree.topLevelItem(index) for index in reversed(range(tree.topLevelItemCount()))]
+    pending = [
+        item
+        for index in reversed(range(tree.topLevelItemCount()))
+        if (item := tree.topLevelItem(index)) is not None
+    ]
     while pending:
         item = pending.pop()
         yield item
-        pending.extend(item.child(index) for index in reversed(range(item.childCount())))
+        pending.extend(
+            child
+            for index in reversed(range(item.childCount()))
+            if (child := item.child(index)) is not None
+        )
 
 
 class ProjectPanel(QWidget):
@@ -201,7 +209,7 @@ class ProjectPanel(QWidget):
             category.setExpanded(True)
 
     def _build_core_syntax(self) -> None:
-        categories = {}
+        categories: dict[str, QTreeWidgetItem] = {}
         for syntax in CORE_SYNTAX:
             category = categories.get(syntax.category)
             if category is None:
@@ -245,6 +253,8 @@ class ProjectPanel(QWidget):
         """在支持库树中直接展示已发现的 .sulib 支持库列表。"""
         for index in range(self.library_tree.topLevelItemCount() - 1, -1, -1):
             item = self.library_tree.topLevelItem(index)
+            if item is None:
+                continue
             data = item.data(0, NODE_ROLE)
             if isinstance(data, tuple) and data[0] == "support_library":
                 self.library_tree.takeTopLevelItem(index)
@@ -399,20 +409,24 @@ class ProjectPanel(QWidget):
         if item.childCount():
             if menu.actions():
                 menu.addSeparator()
-            expand_action = menu.addAction(self.icons.icon("locate"), "展开")
+            expand_action = QAction(self.icons.icon("locate"), "展开", menu)
+            menu.addAction(expand_action)
             expand_action.setEnabled(not item.isExpanded())
             expand_action.triggered.connect(lambda: item.setExpanded(True))
-            collapse_action = menu.addAction(self.icons.icon("collapse"), "折叠")
+            collapse_action = QAction(self.icons.icon("collapse"), "折叠", menu)
+            menu.addAction(collapse_action)
             collapse_action.setEnabled(item.isExpanded())
             collapse_action.triggered.connect(lambda: item.setExpanded(False))
         if menu.actions():
             menu.addSeparator()
-        properties_action = menu.addAction("属性")
+        properties_action = QAction("属性", menu)
+        menu.addAction(properties_action)
         properties_action.triggered.connect(
             lambda: self.node_action_requested.emit("show_properties", kind, node_id)
         )
         menu.addSeparator()
-        copy_action = menu.addAction("复制名称")
+        copy_action = QAction("复制名称", menu)
+        menu.addAction(copy_action)
         copy_action.triggered.connect(lambda: QApplication.clipboard().setText(item.text(0)))
         return menu
 
@@ -499,7 +513,9 @@ class ProjectPanel(QWidget):
         with QSignalBlocker(self.tree):
             self.tree.collapseAll()
             for index in range(self.tree.topLevelItemCount()):
-                self.tree.topLevelItem(index).setExpanded(True)
+                item = self.tree.topLevelItem(index)
+                if item is not None:
+                    item.setExpanded(True)
 
     def filter_tree(self, text: str) -> None:
         if self._program is None:
@@ -515,14 +531,22 @@ class ProjectPanel(QWidget):
 
         def apply_filter(item: QTreeWidgetItem, parent_matches: bool = False) -> bool:
             matches = parent_matches or not query or query in item.data(0, SEARCH_ROLE)
-            child_matches = [apply_filter(item.child(index), matches) for index in range(item.childCount())]
+            child_matches = [
+                apply_filter(child, matches)
+                for index in range(item.childCount())
+                if (child := item.child(index)) is not None
+            ]
             visible = matches or any(child_matches)
             item.setHidden(not visible)
             if query and any(child_matches):
                 item.setExpanded(True)
             return visible
 
-        visible_roots = [apply_filter(self.tree.topLevelItem(index)) for index in range(self.tree.topLevelItemCount())]
+        visible_roots = [
+            apply_filter(item)
+            for index in range(self.tree.topLevelItemCount())
+            if (item := self.tree.topLevelItem(index)) is not None
+        ]
         self.filter_hint.setVisible(bool(query) and not any(visible_roots))
 
 
@@ -566,7 +590,7 @@ class PropertyPanel(QWidget):
         self.set_pending(False)
         if kind == "fixed_file":
             category = node_id.rsplit(":", 1)[-1]
-            labels = {
+            labels: dict[str, tuple[str, str]] = {
                 "resources": ("资源.su", "项目固定资源文件入口"),
                 "global_variables": ("全局变量.su", "项目固定全局变量文件入口"),
                 "types": ("数据类型.su", "项目固定数据类型文件入口"),
@@ -583,7 +607,7 @@ class PropertyPanel(QWidget):
         if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config",
                     "resources_root", "resource_files", "global_variables_root", "types_root", "modules_root"}:
             configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
-            labels = {
+            root_details: dict[str, tuple[str, list[tuple[str, object]]]] = {
                 "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
                 "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
@@ -594,7 +618,9 @@ class PropertyPanel(QWidget):
                 "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
                 "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
             }
-            title, rows = labels[{"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)]
+            title, rows = root_details[
+                {"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)
+            ]
             self.display(title, rows)
             return
         if kind == "source_folder":
@@ -610,12 +636,13 @@ class PropertyPanel(QWidget):
         if kind in {"globals", "types", "subroutines"}:
             assembly = next((item for item in program.assemblies if item.id == node_id), None)
             if assembly is not None:
-                label, nodes = {
-                    "globals": ("全局变量", assembly.global_variables),
-                    "types": ("数据类型", assembly.type_definitions),
-                    "subroutines": ("子程序", assembly.subroutines),
+                label = {"globals": "全局变量", "types": "数据类型", "subroutines": "子程序"}[kind]
+                count = {
+                    "globals": len(assembly.global_variables),
+                    "types": len(assembly.type_definitions),
+                    "subroutines": len(assembly.subroutines),
                 }[kind]
-                self.display(label, [("程序集", assembly.name), ("数量", len(nodes))])
+                self.display(label, [("程序集", assembly.name), ("数量", count)])
                 return
         if kind in {"parameters", "variables"}:
             found = program.find_subroutine(node_id)
@@ -636,9 +663,10 @@ class PropertyPanel(QWidget):
             reference = next((item for item in program.module_references if item.id == node_id), None)
             if reference is not None:
                 self.display("模块引用", [("名称", reference.name), ("类型", reference.kind), ("路径", reference.path),
-                                           ("启用", "是" if reference.enabled else "否"),
-                                           ("头文件目录", len(reference.include_dirs)), ("库目录", len(reference.library_dirs)),
-                                           ("链接库", ", ".join(reference.libraries)), ("备注", reference.remark)])
+                                            ("启用", "是" if reference.enabled else "否"),
+                                            ("头文件目录", len(reference.include_dirs)), ("库目录", len(reference.library_dirs)),
+                                            ("链接库", ", ".join(reference.libraries)),
+                                            ("运行时文件", ", ".join(reference.runtime_files)), ("备注", reference.remark)])
                 return
         for assembly in program.assemblies:
             if node_id == assembly.id:
@@ -959,10 +987,10 @@ class OutputPanel(QWidget):
                 page.setMaximumBlockCount(5000)
                 page.setPlaceholderText("暂无记录")
             self.tabs.addTab(page, title)
-        self.errors = self.tabs.widget(0)
-        self.output = self.tabs.widget(1)
-        self.call_stack = self.tabs.widget(2)
-        self.variables = self.tabs.widget(3)
+        self.errors = self._diagnostic_page(0)
+        self.output = self._diagnostic_page(1)
+        self.call_stack = self._table_page(2)
+        self.variables = self._table_page(3)
         self.breakpoints = BreakpointPanel()
         self.tabs.addTab(self.breakpoints, "断点")
         self.hints = self.tabs.widget(0)
@@ -979,6 +1007,18 @@ class OutputPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
         self.setMinimumHeight(110)
+
+    def _diagnostic_page(self, index: int) -> DiagnosticTextEdit:
+        page = self.tabs.widget(index)
+        if not isinstance(page, DiagnosticTextEdit):
+            raise TypeError("输出页类型无效")
+        return page
+
+    def _table_page(self, index: int) -> QTableWidget:
+        page = self.tabs.widget(index)
+        if not isinstance(page, QTableWidget):
+            raise TypeError("调试表格页类型无效")
+        return page
 
     def show_tab(self, title: str) -> None:
         for index in range(self.tabs.count()):

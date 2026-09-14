@@ -1,0 +1,54 @@
+name: quality
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: 安装项目与开发依赖
+        run: python -m pip install -e ".[dev]"
+
+      - name: 检查代码规范
+        run: python -m ruff check .
+
+      - name: 检查全部生产源码类型
+        run: python -m mypy
+
+      - name: 运行测试并检查覆盖率
+        run: python -m coverage run -m pytest -q
+
+      - name: 输出覆盖率报告
+        run: python -m coverage report --fail-under=70
+
+      - name: 采集轻量性能趋势
+        run: >-
+          python tools/benchmark_performance.py
+          --samples 1
+          --editor-lines 100
+          --output build/performance-ci.json
+
+      - name: 保存性能趋势报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-windows-python310
+          path: build/performance-ci.json
+          if-no-files-found: error
+          retention-days: 30

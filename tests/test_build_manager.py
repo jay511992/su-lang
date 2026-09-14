@@ -1,0 +1,353 @@
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import compiler.build_manager as build_manager_module
+from compiler.build_manager import BuildManager
+from compiler.cpp_generator import CppProject
+from model.ast import Assembly, ModuleReference, Program, Subroutine
+from model.build_configuration import BuildConfiguration
+
+
+def test_build_dry_run_has_no_file_system_side_effects(tmp_path):
+    """验证 build 预演只返回命令计划，不创建生成或构建目录。"""
+    manager = BuildManager()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="missing-compiler")
+
+    result = manager.build(Program(name="预演项目"), tmp_path, configuration, dry_run=True)
+
+    assert result.success is True
+    assert result.dry_run is True
+    assert result.commands
+    assert not (tmp_path / ".sulang").exists()
+    assert not (tmp_path / "build").exists()
+
+
+def test_clean_dry_run_does_not_delete_build_directory(tmp_path):
+    """验证 clean 预演保留现有构建产物。"""
+    manager = BuildManager()
+    configuration = BuildConfiguration(auto_toolchain=False)
+    _source_dir, build_dir = configuration.resolve_directories(tmp_path)
+    build_dir.mkdir(parents=True)
+    artifact = build_dir / "existing.exe"
+    artifact.write_text("binary", encoding="utf-8")
+
+    result = manager.build(Program(name="预演项目"), tmp_path, configuration, dry_run=True, operation="clean")
+
+    assert result.success is True
+    assert result.dry_run is True
+    assert artifact.read_text(encoding="utf-8") == "binary"
+
+
+def test_build_rejects_unknown_operation_before_writing(tmp_path):
+    """验证未知构建操作在产生文件副作用前失败。"""
+    manager = BuildManager()
+
+    try:
+        manager.build(Program(), tmp_path, operation="publish")
+    except ValueError as error:
+        assert "不支持的构建操作" in str(error)
+    else:
+        raise AssertionError("未知构建操作必须失败")
+
+    assert not (tmp_path / ".sulang").exists()
+
+
+def test_output_path_for_executable_static_and_shared(tmp_path):
+    """验证三种目标类型推导出正确的最终产物路径。"""
+    manager = BuildManager()
+    build_dir = tmp_path / "build"
+    assert manager._output_path("executable", "demo", build_dir) == build_dir / ("demo.exe" if os.name == "nt" else "demo")
+    assert manager._output_path("static", "demo", build_dir) == build_dir / "lib" / "libdemo.a"
+    shared = manager._output_path("shared", "demo", build_dir)
+    assert shared.name in {"demo.dll", "libdemo.so"}
+
+
+def test_build_commands_for_executable_uses_cpp20_and_optimization(tmp_path):
+    """验证可执行目标生成符合 C++20 与配置优化级别的编译命令。"""
+    manager = BuildManager()
+    program = Program(name="demo")
+    config = BuildConfiguration(auto_toolchain=False, name="Release")
+    commands = manager._build_commands(
+        program,
+        tmp_path,
+        config,
+        tmp_path / "generated",
+        "g++",
+        "executable",
+        tmp_path / ".compile",
+        [Path("main.cpp")],
+        tmp_path / ".compile" / "demo",
+        [],
+    )
+    assert len(commands) == 1
+    command = commands[0]
+    assert command[0] == "g++"
+    assert "-std=c++20" in command
+    assert "-O2" in command
+    assert "main.cpp" in command
+    assert command[command.index("-o") + 1] == "demo"
+
+
+def test_missing_compiler_cleans_prepared_workspace(tmp_path, monkeypatch):
+    """验证找不到编译器时不会遗留已复制的编译工作区。"""
+    manager = BuildManager()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="missing-cxx")
+    source = tmp_path / "generated" / "main.cpp"
+    source.parent.mkdir()
+    source.write_text("int main() {}", encoding="utf-8")
+    project = CppProject("demo", {}, "", [])
+    monkeypatch.setattr(manager, "generate", lambda *_args: (project, [source]))
+    monkeypatch.setattr(build_manager_module, "resolve_executable", lambda *_args: "")
+
+    result = manager.build(Program(name="demo"), tmp_path, configuration)
+    _source_dir, build_dir = configuration.resolve_directories(tmp_path)
+
+    assert result.success is False
+    assert "找不到 C++ 编译器" in result.output
+    assert not (build_dir / ".compile").exists()
+
+
+def test_run_compile_rejects_success_without_expected_artifact(tmp_path, monkeypatch):
+    """验证编译器返回零但没有产物时不能报告构建成功。"""
+    manager = BuildManager()
+    compile_root = tmp_path / ".compile"
+    compile_root.mkdir()
+    monkeypatch.setattr(
+        build_manager_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(["c++"], 0, "完成", ""),
+    )
+
+    result = manager._run_compile(
+        BuildConfiguration(auto_toolchain=False),
+        tmp_path,
+        tmp_path / "build",
+        compile_root,
+        [["c++", "main.cpp"]],
+        [],
+        tmp_path / "build" / "app.exe",
+        compile_root / "app.exe",
+        [],
+    )
+
+    assert result.success is False
+    assert "未生成预期产物" in result.output
+    assert not compile_root.exists()
+
+
+def test_run_compile_preserves_all_command_output_and_publishes_atomically(tmp_path, monkeypatch):
+    """验证多步构建保留全部输出，并通过临时文件发布最终产物。"""
+    manager = BuildManager()
+    compile_root = tmp_path / ".compile"
+    compile_root.mkdir()
+    compile_output = compile_root / "libdemo.a"
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        if len(calls) == 2:
+            compile_output.write_bytes(b"new-binary")
+        return subprocess.CompletedProcess(command, 0, f"步骤{len(calls)}", None)
+
+    monkeypatch.setattr(build_manager_module.subprocess, "run", run)
+    output_path = tmp_path / "build" / "lib" / "libdemo.a"
+    result = manager._run_compile(
+        BuildConfiguration(auto_toolchain=False),
+        tmp_path,
+        tmp_path / "build",
+        compile_root,
+        [["c++", "-c", "main.cpp"], ["ar", "rcs", "libdemo.a"]],
+        [],
+        output_path,
+        compile_output,
+        [],
+    )
+
+    assert result.success is True
+    assert result.command == calls[-1]
+    assert result.output == "步骤1\n步骤2"
+    assert output_path.read_bytes() == b"new-binary"
+    assert not list(output_path.parent.glob(".libdemo.a.*.tmp"))
+    assert not compile_root.exists()
+
+
+def test_publish_failure_preserves_existing_target_and_removes_temporary(tmp_path, monkeypatch):
+    """验证产物复制中断时保留旧目标并清理部分临时文件。"""
+    compile_output = tmp_path / "compiled.exe"
+    compile_output.write_bytes(b"new")
+    output_path = tmp_path / "release" / "app.exe"
+    output_path.parent.mkdir()
+    output_path.write_bytes(b"old")
+
+    def fail_copy(_source, target):
+        Path(target).write_bytes(b"partial")
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(build_manager_module.shutil, "copy2", fail_copy)
+    with pytest.raises(OSError, match="磁盘已满"):
+        BuildManager._publish_compile_output(compile_output, output_path)
+
+    assert output_path.read_bytes() == b"old"
+    assert not list(output_path.parent.glob(".app.exe.*.tmp"))
+
+
+def test_run_compile_without_commands_returns_structured_failure(tmp_path):
+    """验证空命令不会触发断言或越界异常。"""
+    compile_root = tmp_path / ".compile"
+    compile_root.mkdir()
+
+    result = BuildManager()._run_compile(
+        BuildConfiguration(auto_toolchain=False),
+        tmp_path,
+        tmp_path / "build",
+        compile_root,
+        [],
+        [],
+        tmp_path / "build" / "app.exe",
+        compile_root / "app.exe",
+        [],
+    )
+
+    assert result.success is False
+    assert result.command == []
+    assert "没有可执行" in result.output
+    assert not compile_root.exists()
+
+
+def test_module_runtime_files_resolve_relative_to_reference_and_reject_duplicates(tmp_path):
+    """验证运行时资源按模块根解析，且扁平发布时不允许名称冲突。"""
+    first = tmp_path / "first" / "runtime" / "shared.dll"
+    second = tmp_path / "second" / "shared.dll"
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    program = Program(module_references=[
+        ModuleReference(name="一", path="first", runtime_files=["runtime/shared.dll"]),
+        ModuleReference(name="二", path="second", runtime_files=["shared.dll"]),
+    ])
+
+    files, error = BuildManager._module_runtime_files(program, tmp_path)
+
+    assert files == []
+    assert "目标名称重复" in error
+
+
+def test_missing_module_runtime_file_blocks_build_before_compiler(tmp_path, monkeypatch):
+    """验证配置的运行时文件缺失时不会继续启动编译器。"""
+    program = Program(
+        assemblies=[Assembly(subroutines=[Subroutine(name="_启动子程序")])],
+        module_references=[ModuleReference(name="运行库", path="lib", runtime_files=["missing.dll"])],
+    )
+    program.ensure_code_files()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="g++")
+    called = False
+
+    def run(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("运行时资源校验失败后不应启动编译器")
+
+    monkeypatch.setattr(build_manager_module.subprocess, "run", run)
+
+    result = BuildManager().build(program, tmp_path, configuration)
+
+    assert result.success is False
+    assert "运行时文件不存在" in result.output
+    assert called is False
+
+
+def test_failed_compile_preserves_existing_published_artifact(tmp_path, monkeypatch):
+    """验证重新构建失败时保留上次成功产物，界面仍以本次失败结果为准。"""
+    manager = BuildManager()
+    program = Program(assemblies=[Assembly(subroutines=[Subroutine(name="_启动子程序")])])
+    program.ensure_code_files()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="g++")
+    expected = manager.executable_path(program, tmp_path, configuration)
+    assert expected is not None
+    expected.parent.mkdir(parents=True)
+    expected.write_bytes(b"old-binary")
+    monkeypatch.setattr(build_manager_module, "resolve_executable", lambda *_args: "g++")
+    monkeypatch.setattr(
+        build_manager_module.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "编译失败"),
+    )
+
+    result = manager.build(program, tmp_path, configuration)
+
+    assert result.success is False
+    assert expected.read_bytes() == b"old-binary"
+
+
+def test_publish_runtime_files_is_atomic_per_file_and_cleans_temporary(tmp_path, monkeypatch):
+    """验证复制失败不会覆盖已有资源，也不会残留临时文件。"""
+    source = tmp_path / "source.dll"
+    source.write_bytes(b"new")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    target = output_dir / "runtime.dll"
+    target.write_bytes(b"old")
+
+    def fail_copy(_source, temporary):
+        Path(temporary).write_bytes(b"partial")
+        raise OSError("复制失败")
+
+    monkeypatch.setattr(build_manager_module.shutil, "copy2", fail_copy)
+    with pytest.raises(OSError, match="复制失败"):
+        BuildManager._publish_runtime_files([(source, "runtime.dll")], output_dir)
+
+    assert target.read_bytes() == b"old"
+    assert not list(output_dir.glob(".runtime.dll.*.tmp"))
+
+
+def test_publish_build_outputs_rejects_runtime_collision_before_writing(tmp_path):
+    """验证运行时资源不能覆盖同名主构建产物。"""
+    executable = tmp_path / "compiled.exe"
+    runtime = tmp_path / "runtime.exe"
+    executable.write_bytes(b"binary")
+    runtime.write_bytes(b"runtime")
+    output = tmp_path / "output" / "app.exe"
+
+    with pytest.raises(ValueError, match="发布目标重复"):
+        BuildManager._publish_build_outputs([
+            (executable, output),
+            (runtime, output),
+        ])
+
+    assert not output.exists()
+
+
+def test_publish_build_outputs_rolls_back_all_targets_when_commit_fails(tmp_path, monkeypatch):
+    """验证第二个目标替换失败时恢复主产物和所有旧运行时资源。"""
+    first_source = tmp_path / "first.new"
+    second_source = tmp_path / "second.new"
+    first_source.write_bytes(b"new-first")
+    second_source.write_bytes(b"new-second")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    first_target = output_dir / "app.exe"
+    second_target = output_dir / "runtime.dll"
+    first_target.write_bytes(b"old-first")
+    second_target.write_bytes(b"old-second")
+    original_replace = Path.replace
+
+    def replace(path, target):
+        if Path(path).suffix == ".tmp" and Path(target) == second_target:
+            raise OSError("第二个目标失败")
+        return original_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(OSError, match="第二个目标失败"):
+        BuildManager._publish_build_outputs([
+            (first_source, first_target),
+            (second_source, second_target),
+        ])
+
+    assert first_target.read_bytes() == b"old-first"
+    assert second_target.read_bytes() == b"old-second"
+    assert not list(output_dir.glob(".*.tmp"))
+    assert not list(output_dir.glob(".*.bak"))

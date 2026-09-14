@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from model.ast import Assembly
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
 from modules.code_formatter import (
@@ -50,6 +51,7 @@ class CodePage(QWidget):
         document.program.ensure_code_files()
         found = document.program.find_subroutine(node_id)
         code_file = document.program.find_code_file(node_id) or document.code_file_for_node(node_id)
+        assembly: Assembly | None
         if found:
             assembly = found[0]
         elif code_file is not None:
@@ -273,9 +275,6 @@ class CodePage(QWidget):
                             for name in (symbol.name, symbol.display_name)
                             if name
                         )
-                        for symbol in (*symbols.functions, *symbols.types, *symbols.constants):
-                            if getattr(symbol, "display_name", ""):
-                                words.add(symbol.display_name)
                     except (OSError, ValueError):
                         pass
         external_symbols = {
@@ -291,7 +290,10 @@ class CodePage(QWidget):
         words.discard("")
         entries = list(self.syntax_registry.completion_entries())
         registered = {item[0] for item in entries}
-        entries.extend((word, word, "项目符号", "", ()) for word in sorted(words - registered, key=str.casefold))
+        entries.extend(
+            (word, word, "项目符号", "", (), True, "项目符号")
+            for word in sorted(words - registered, key=str.casefold)
+        )
         self.source_editor.set_completion_entries(entries)
         self.structured.set_completion_entries(entries)
 

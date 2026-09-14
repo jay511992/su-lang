@@ -200,6 +200,8 @@ class FlowAstBuilder:
                     result.diagnostics.append(self._error("unexpected_branch", f"分支“{command}”没有对应的如果", statement))
                     continue
                 frame = stack[-1]
+                if not isinstance(frame.node, FlowIf):
+                    continue
                 if frame.node.has_else:
                     result.diagnostics.append(self._error(
                         "duplicate_branch",
@@ -228,12 +230,14 @@ class FlowAstBuilder:
                     current = frame.node.else_body
                 continue
             if canonical in {"到循环尾", "跳出循环"}:
-                node = FlowContinue(statement.id, statement.source_position) if canonical == "到循环尾" else FlowBreak(statement.id, statement.source_position)
+                loop_control: FlowNode = (FlowContinue(statement.id, statement.source_position)
+                                          if canonical == "到循环尾"
+                                          else FlowBreak(statement.id, statement.source_position))
                 if canonical == "到循环尾" and not any(self._is_loop(frame.node) for frame in stack):
                     result.diagnostics.append(self._error("continue_outside_loop", "“到循环尾”必须位于循环内", statement))
                 if canonical == "跳出循环" and not any(self._is_loop(frame.node) for frame in stack):
                     result.diagnostics.append(self._error("break_outside_loop", "“跳出循环”必须位于循环内", statement))
-                current.append(node)
+                current.append(loop_control)
                 continue
             if canonical == "返回":
                 current.append(FlowReturn(statement.id, statement.source_position, args))
@@ -247,17 +251,17 @@ class FlowAstBuilder:
             if canonical in {"如果", "如果真"}:
                 # 条件块默认按缩进和下一个同级命令自动结束；
                 # ``结束如果`` 仍可作为兼容写法显式关闭整条条件链。
-                node = FlowIf(statement.id, statement.source_position, args)
-                node.legacy_arrow = canonical == "如果真"
-                current.append(node)
+                conditional = FlowIf(statement.id, statement.source_position, args)
+                conditional.legacy_arrow = canonical == "如果真"
+                current.append(conditional)
                 stack.append(_Frame(
-                    node,
-                    node.then_body,
+                    conditional,
+                    conditional.then_body,
                     frozenset({"结束如果"}),
                     indent=indent,
-                    condition_chain=node,
+                    condition_chain=conditional,
                 ))
-                current = node.then_body
+                current = conditional.then_body
                 continue
             if canonical == "判断":
                 current.append(FlowSwitch(statement.id, statement.source_position, args))
@@ -284,10 +288,10 @@ class FlowAstBuilder:
             start_info = self._STARTS.get(canonical)
             if start_info:
                 node_type, tails = start_info
-                node = self._make_start(node_type, statement, args)
-                current.append(node)
-                body = self._body(node)
-                stack.append(_Frame(node, body, tails, indent))
+                start_node = self._make_start(node_type, statement, args)
+                current.append(start_node)
+                body = self._body(start_node)
+                stack.append(_Frame(start_node, body, tails, indent))
                 current = body
                 continue
             current.append(FlowInstruction(statement.id, statement.source_position, raw))
@@ -338,7 +342,34 @@ class FlowAstBuilder:
 
     @staticmethod
     def _split_args(args: str) -> list[str]:
-        return [item.strip() for item in args.replace("，", ",").split(",")]
+        """仅按顶层逗号拆分流程参数，保留嵌套表达式和字符串内容。"""
+        result: list[str] = []
+        start = 0
+        stack: list[str] = []
+        pairs = {")": "(", "）": "（", "]": "[", "】": "【", "}": "{"}
+        quote: str | None = None
+        escaped = False
+        for index, character in enumerate(args):
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif character == "\\" and quote in {'"', "'"}:
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                continue
+            if character in {'"', "'", "“", "‘"}:
+                quote = {"“": "”", "‘": "’"}.get(character, character)
+            elif character in "(（[【{":
+                stack.append(character)
+            elif character in ")）]】}":
+                if stack and stack[-1] == pairs[character]:
+                    stack.pop()
+            elif character in ",，" and not stack:
+                result.append(args[start:index].strip())
+                start = index + 1
+        result.append(args[start:].strip())
+        return result
 
     def _make_start(self, node_type, statement: Statement, args: str) -> FlowNode:
         values = self._split_args(args) if args else []
@@ -353,13 +384,16 @@ class FlowAstBuilder:
             return FlowDoWhile(*common)
         if node_type is FlowCountLoop:
             return FlowCountLoop(*common, values[0] if values else "", values[1] if len(values) > 1 else "")
-        return FlowForLoop(*common, *(values + [""] * 4)[:4])
+        padded = (values + [""] * 4)[:4]
+        return FlowForLoop(*common, padded[0], padded[1], padded[2], padded[3])
 
     @staticmethod
     def _body(node: FlowNode) -> list[FlowNode]:
         if isinstance(node, FlowIf):
             return node.then_body
-        return node.body  # type: ignore[attr-defined]
+        if isinstance(node, (FlowSwitch, FlowWhile, FlowDoWhile, FlowCountLoop, FlowForLoop)):
+            return node.body
+        raise TypeError(f"流程节点没有正文：{type(node).__name__}")
 
     @staticmethod
     def _parent_body(stack: list[_Frame]) -> list[FlowNode]:

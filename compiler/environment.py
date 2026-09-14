@@ -5,6 +5,7 @@ import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import TypedDict
 
 from model.build_configuration import BuildConfiguration
 
@@ -17,6 +18,22 @@ _BUNDLED_TOOL_RELATIVE_PATHS = {
     "debugger": ("mingw64", "bin", "gdb.exe"),
     "ninja_path": ("ninja", "ninja.exe"),
 }
+
+
+class ToolchainInspection(TypedDict):
+    root: Path
+    exists: bool
+    ready: bool
+    missing: tuple[str, ...]
+    paths: dict[str, Path]
+
+
+class ManagedToolchainStatus(TypedDict):
+    root: Path
+    exists: bool
+    ready: bool
+    detected: dict[str, str]
+    missing: tuple[str, ...]
 
 
 def ide_tools_root() -> Path:
@@ -41,7 +58,7 @@ def bundled_tool_paths(root: str | Path | None = None) -> dict[str, Path]:
     return {name: base.joinpath(*parts) for name, parts in _BUNDLED_TOOL_RELATIVE_PATHS.items()}
 
 
-def inspect_bundled_toolchain(root: str | Path | None = None) -> dict[str, object]:
+def inspect_bundled_toolchain(root: str | Path | None = None) -> ToolchainInspection:
     """Inspect the designated shared IDE tool directory without executing tools.
 
     The result is intentionally serialisable so callers can display a concise
@@ -130,7 +147,10 @@ def detect_toolchain(project_root: str | Path = ".", configuration: BuildConfigu
     }
 
 
-def managed_toolchain_status(project_root: str | Path = ".", configuration: BuildConfiguration | None = None) -> dict[str, object]:
+def managed_toolchain_status(
+    project_root: str | Path = ".",
+    configuration: BuildConfiguration | None = None,
+) -> ManagedToolchainStatus:
     """Describe the shared IDE tool directory and the tools it currently provides.
 
     The status is intentionally read-only.  Callers use it before build/debug

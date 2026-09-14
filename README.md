@@ -34,15 +34,31 @@ python app.py --run path\to\项目.suproj
 ## 测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m mypy
+.\.venv\Scripts\python.exe -m coverage run -m pytest -q
+.\.venv\Scripts\python.exe -m coverage report --fail-under=70
 ```
 
 如需无窗口测试：
 
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pytest -q
 ```
+
+性能趋势与发布环境清单使用独立工具维护：
+
+```powershell
+.\.venv\Scripts\python.exe tools\benchmark_performance.py --samples 3 --editor-lines 5000 --include-build --output build\performance.json
+.\.venv\Scripts\python.exe tools\generate_release_manifest.py --require-tools --check
+```
+
+性能数据只适合同机纵向比较，详见 [性能趋势基线](docs/PERFORMANCE.md)；发布所用的
+Python、依赖和随附工具链版本及校验值见
+[发布环境清单](docs/RELEASE_ENVIRONMENT.json)。
 
 ## 项目存储
 
@@ -52,8 +68,6 @@ $env:QT_QPA_PLATFORM = "offscreen"
 项目.suproj             # 项目清单：配置、代码文件路径、稳定 ID、符号摘要
 src/*.su                # 代码文件：纯文本源码，打开/保存的权威内容
 项目.su                 # 所有代码文件拼接的可选汇总源码
-```
-
 ```
 
 项目文件中的核心层级为：
@@ -105,7 +119,10 @@ document.save("项目.suproj")
 app.py                  # 兼容启动入口
 ui/                     # Qt 界面层
     main_window.py      # 主窗口、菜单、停靠区及文档接口编排
+    project_lifecycle.py # 项目创建、打开、恢复、保存及关闭协调
     code_editor.py      # 源码输入、行号及语法高亮
+    completion.py       # 补全过滤、候选绘制及行内插入
+    text_input.py       # 粘贴、缩进与删除边界的纯文本规则
     code_page.py        # 程序集页、成员导航、表格/源码切换与读写接口
     structured_editor.py # 同一滚动区内的程序集表、子程序块与正文
     table_models.py     # AST 快照映射到 QAbstractTableModel
@@ -125,7 +142,9 @@ compiler/               # C++ 生成、直接编译、工具链连接器和工�
 modules/                # C++ 支持库清单、发现和依赖解析
 docs/                   # 架构和支持库开发文档
 tests/                  # 核心契约及 Qt 界面回归测试
-DESIGN.md               # 产品和技术设计基线
+docs/ARCHITECTURE.md    # 产品和技术设计基线
+docs/PERFORMANCE.md     # 启动与大型编辑器性能趋势口径
+docs/RELEASE_ENVIRONMENT.json # 可复现发布环境及工具链校验清单
 ```
 
 新增功能时建议遵循：
@@ -139,7 +158,7 @@ DESIGN.md               # 产品和技术设计基线
 
 ## 界面整理（2026-09-08）
 
-沿用 `DESIGN.md` 的四区布局和深色主题，保留项目文档、AST 与存储接口。
+沿用 `docs/ARCHITECTURE.md` 的分层设计和深色主题，保留项目文档、AST 与存储接口。
 
 - 左侧：工作夹 / 支持库标签，支持程序结构筛选；程序树按“代码文件 → 程序集 → 子程序”展示参数、局部变量与类型成员。
 - 中央：每个代码文件对应独立底部代码页 TAB，可拖动排序、关闭与重开；程序集 / 子程序下拉框使用真实节点 ID 跨文件导航，不生成示例节点。
@@ -164,7 +183,7 @@ DESIGN.md               # 产品和技术设计基线
 - 构建目录按 `build/<平台>/<配置>` 隔离；生成目录和构建目录经过项目边界校验；工作目录和可执行程序在启动前检查是否存在，允许使用项目外的工具，环境变量只覆盖子进程、不修改系统环境。
 - `Ctrl+F7` 生成 C++，`Ctrl+Shift+B` 按当前模式构建，`Ctrl+Alt+F7` 检查项目，`F5` 使用当前配置直接启动调试，`Ctrl+F5` 启动已有程序，`Shift+F5` 停止运行或取消构建；构建、运行和调试过程及错误统一显示在底部日志。
 
-当前调试边界保持真实：`Ctrl+F5` 是真实的异步不调试运行，支持参数、工作目录、项目环境、输出捕获、停止和重新启动；`F9` 断点和 `F10/F11/Shift+F11` 单步暂时禁用。调用堆栈、监视和局部变量标签可以打开，但在接入原生 C++ 调试器、源码映射和运行时协议前不提供运行时数据，不用 AST 静态数据冒充调试结果。
+当前调试通过 GDB/MI（或兼容的 `lldb-mi`）连接真实原生程序：`F9` 可在源码或表格正文设置断点，程序暂停后可使用 `F10/F11/Shift+F11` 单步，并查看调用堆栈、局部变量或求值表达式。`Ctrl+F5` 提供异步不调试运行，支持参数、工作目录、项目环境、输出捕获、停止和重新启动。功能依赖带调试信息的可执行文件、源码映射和可用的 MI 调试器；完整表达式级编译诊断仍不在当前范围内。
 
 快捷键：
 
@@ -256,7 +275,7 @@ source = commands.read_body()
 
 测试覆盖连续布局、代码文件 TAB 去重、单元格键盘/鼠标、类型与布尔值、行增删移动、剪贴板原子性、空表显隐、无效草稿保护、稳定 ID、元数据、批量源码提交、保存加载、撤销重做、窄窗口与正文滚动。
 
-本轮实现的是易语言风格的声明表与代码正文组合，不是完整易语言兼容 IDE：未实现语义化流程树、断点调试、自动补全、窗口设计器、编译运行或原生易语言二进制项目兼容。正文保留为带稳定 ID 的语句文本及粗粒度 `kind`；任意代码转换仍需后续语法/语义解析。
+本轮实现的是易语言风格的声明表与代码正文组合，不是完整易语言兼容 IDE。当前已提供语法候选补全、流程结构解析、C++ 生成与编译、普通运行以及基于 GDB/MI 的断点调试；尚未实现窗口设计器、原生易语言二进制项目兼容和任意易语言语法的完整转换。转换范围以现有语法注册表、模块清单和诊断结果为准。
 
 
 ## VS2022 风格工程壳层与 C++ 转换
@@ -283,7 +302,7 @@ source = commands.read_body()
 
 ### 模块引用与 C++ 嵌入
 
-`Program.module_references` 保存项目级依赖，支持 `project`、`static_library`、`dynamic_library`、`include_directory`、`source_directory` 和 `package` 类型，并记录 include 目录、库目录、链接库和编译定义。
+`Program.module_references` 保存项目级依赖，支持 `project`、`static_library`、`dynamic_library`、`include_directory`、`source_directory` 和 `package` 类型，并记录 include 目录、库目录、链接库、编译定义、头文件、运行时文件和备注。模块引用配置窗口可直接维护这些字段；构建会先验证启用引用的运行时文件，再将可执行文件与 DLL/共享库作为一组事务式发布到同一产物目录，缺失、同名或复制失败均不会报告伪成功。
 
 `CodeFile.cpp_embeds` 保存从 `.e` 纯文本中解析出的 C++ 混合代码块，但它不是解决方案树节点，也没有独立编辑页或菜单入口。源码格式如下：
 
@@ -299,7 +318,7 @@ int NativeAdd(int left, int right) { return left + right; }
 
 ### C++ 转换与构建
 
-`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp`；`compiler/build_manager.py` 按当前配置直接调用 C++ 编译器，`ui/process_runner.py` 使用 `QProcess` 异步执行运行命令。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源，但默认构建不生成 CMake 工程，也没有预演模式；生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
+`compiler/cpp_generator.py` 将 AST 生成可读的 `.cpp`；`compiler/build_manager.py` 按当前配置直接调用 C++ 编译器，`ui/process_runner.py` 使用 `QProcess` 异步执行运行命令。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源；默认界面构建直接执行编译且不生成 CMake 工程，服务接口的预演模式只返回命令计划，不探测工具、创建目录或启动进程。生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
 
 
 

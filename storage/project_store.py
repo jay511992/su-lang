@@ -30,6 +30,30 @@ class ProjectStore:
     MANIFEST_VERSION = 4
 
     @staticmethod
+    def _object(value: object, label: str) -> dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"{label}必须是对象")  # noqa: TRY004
+        return value
+
+    @classmethod
+    def _object_list(cls, value: object, label: str) -> list[dict]:
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise ValueError(f"{label}必须是对象列表")
+        return value
+
+    @classmethod
+    def _validate_manifest_assembly(cls, item: dict) -> None:
+        for key, label in (("global_variables", "全局变量"), ("type_definitions", "数据类型"), ("subroutines", "子程序")):
+            cls._object_list(item.get(key, []), label)
+        for type_definition in cls._object_list(item.get("type_definitions", []), "数据类型"):
+            cls._object_list(type_definition.get("members", []), "数据类型成员")
+        for subroutine in cls._object_list(item.get("subroutines", []), "子程序"):
+            for key, label in (("parameters", "参数"), ("variables", "局部变量"), ("statements", "代码语句")):
+                cls._object_list(subroutine.get(key, []), label)
+            for statement in cls._object_list(subroutine.get("statements", []), "代码语句"):
+                cls._object(statement.get("metadata", {}), "代码语句 metadata")
+
+    @staticmethod
     def _backup(target: Path) -> Path | None:
         if not target.exists():
             return None
@@ -49,10 +73,16 @@ class ProjectStore:
 
     def load_json(self, path: str | Path) -> Program:
         source = Path(path)
-        payload = json.loads(source.read_text(encoding="utf-8"))
+        try:
+            payload = self._object(json.loads(source.read_text(encoding="utf-8")), "项目文件")
+        except json.JSONDecodeError as error:
+            raise ValueError(f"项目文件不是有效 JSON：第 {error.lineno} 行") from error
         if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
             raise ValueError(f"不支持的项目格式：{payload.get('format')}")
-        version = int(payload.get("version", 1))
+        try:
+            version = int(payload.get("version", 1))
+        except (TypeError, ValueError) as error:
+            raise ValueError("项目文件 version 必须是整数") from error
         if version > self.VERSION:
             raise ValueError(f"项目文件版本 {version} 高于当前支持版本 {self.VERSION}")
         return Program.from_dict(payload.get("program", payload))
@@ -85,21 +115,33 @@ class ProjectStore:
     def load_manifest(self, path: str | Path) -> tuple[Program, bool]:
         """Load metadata and report whether the project uses the new manifest."""
         source = Path(path)
-        payload = json.loads(source.read_text(encoding="utf-8"))
+        try:
+            payload = self._object(json.loads(source.read_text(encoding="utf-8")), "项目清单")
+        except json.JSONDecodeError as error:
+            raise ValueError(f"项目清单不是有效 JSON：第 {error.lineno} 行") from error
         if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
             raise ValueError(f"不支持的项目格式：{payload.get('format')}")
-        version = int(payload.get("version", 1))
+        try:
+            version = int(payload.get("version", 1))
+        except (TypeError, ValueError) as error:
+            raise ValueError("项目清单 version 必须是整数") from error
         if version <= self.VERSION and "program" in payload:
             return Program.from_dict(payload.get("program", payload)), False
         if version > self.MANIFEST_VERSION:
             raise ValueError(f"项目文件版本 {version} 高于当前支持版本 {self.MANIFEST_VERSION}")
-        project = payload.get("project", {})
+        project = self._object(payload.get("project", {}), "项目清单 project")
+        project_metadata = self._object(project.get("metadata", {}), "项目 metadata")
+        module_references = self._object_list(project.get("module_references", []), "模块引用")
+        assemblies = self._object_list(payload.get("assemblies", []), "程序集")
+        code_files = self._object_list(payload.get("code_files", []), "代码文件")
+        for assembly in assemblies:
+            self._validate_manifest_assembly(assembly)
         program = Program(
             id=str(project.get("id") or payload.get("id") or ""),
             name=str(project.get("name", payload.get("name", "未命名项目"))),
             description=str(project.get("description", "")),
-            metadata=dict(project.get("metadata", {})),
-            module_references=[ModuleReference.from_dict(item) for item in project.get("module_references", [])],
+            metadata=dict(project_metadata),
+            module_references=[ModuleReference.from_dict(item) for item in module_references],
             assemblies=[
                 Assembly(
                     id=str(item.get("id") or ""),
@@ -160,9 +202,9 @@ class ProjectStore:
                         for subroutine in item.get("subroutines", [])
                     ],
                 )
-                for item in payload.get("assemblies", [])
+                for item in assemblies
             ],
-            code_files=[CodeFile.from_dict(item) for item in payload.get("code_files", [])],
+            code_files=[CodeFile.from_dict(item) for item in code_files],
         )
         if not program.id:
             program.id = Program().id

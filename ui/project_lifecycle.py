@@ -1,0 +1,261 @@
+"""主窗口的项目创建、打开、恢复、保存与关闭前持久化流程。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
+
+from compiler.environment import ide_application_root
+from model.project_templates import create_project, template_by_id
+from modules.syntax_registry import build_syntax_registry
+from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
+from state.document import ProjectDocument
+from ui.code_page import CodePage
+from ui.project_template_dialog import ProjectTemplateDialog
+
+if TYPE_CHECKING:
+    from ui.main_window_protocol import MainWindowProtocol
+
+
+class ProjectLifecycleMixin:
+    """项目生命周期相关界面用例，保持主窗口只负责控件编排。"""
+
+    def _autosave_document(self: MainWindowProtocol) -> None:
+        if not self.has_open_project or not self.document.dirty:
+            return
+        try:
+            self.project_service.autosave(self.document)
+        except OSError as error:
+            self.statusBar().showMessage(f"自动保存失败：{error}", 5000)
+
+    def open_project_path(self: MainWindowProtocol, file_name: str) -> bool:
+        path = Path(file_name)
+        if not path.exists():
+            QMessageBox.warning(self, "项目不存在", f"找不到项目文件：{path}")
+            return False
+        if self._execution_active() or not self._confirm_discard_or_save():
+            return False
+        return self._load_project_path(path)
+
+    def _load_project_path(self: MainWindowProtocol, path: Path) -> bool:
+        """打开已确认存在的项目，并处理恢复草稿和界面激活。"""
+        try:
+            document = self.project_service.open(path)
+            if document.has_autosave():
+                answer = QMessageBox.question(
+                    self,
+                    "发现自动保存草稿",
+                    f"检测到项目存在自动保存草稿，是否恢复？\n{document.autosave_path()}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.project_service.recover(document)
+                    self.statusBar().showMessage("已恢复自动保存草稿，请保存项目", 5000)
+                else:
+                    self.project_service.discard_recovery(document)
+            self._activate_project_document(document, recent_path=path, discover_root=path.parent)
+            self.output_message(f"已打开：{path}")
+            if document.load_diagnostics:
+                self.show_output_tab("错误列表")
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "打开失败", str(error))
+            return False
+
+    def _activate_project_document(
+        self: MainWindowProtocol,
+        document: ProjectDocument,
+        *,
+        recent_path: Path | None = None,
+        discover_root: Path | None = None,
+    ) -> None:
+        """统一替换活动文档、刷新项目模块和首个代码页。"""
+        self._launch_debug_after_config = False
+        self._clear_pending_debug()
+        self.document = document
+        self.current_file = document.path
+        if document.load_diagnostics:
+            self.output_panel.errors.clear()
+            self.output_panel.errors.appendPlainText("项目打开时发现代码问题（未阻止打开）：")
+            self.output_panel.errors.appendPlainText("\n".join(
+                f"[代码] {message}" for message in document.load_diagnostics
+            ))
+        if discover_root is not None:
+            # 项目 modules/lib 与全局目录共同参与发现；全局同 ID 模块保持优先。
+            project_registry = self.module_loader.discover(
+                self.module_loader.default_directories(
+                    project_root=discover_root,
+                    application_root=ide_application_root(),
+                )
+            )
+            for module_id, manifest in project_registry.modules.items():
+                if self.module_registry.get(module_id) is None:
+                    self.module_registry.register(manifest)
+            self.syntax_registry = build_syntax_registry(self.module_registry)
+            if hasattr(self, "project_panel"):
+                self.project_panel.set_support_libraries(list(self.module_registry.modules.values()))
+        self._close_all_tabs_without_prompt()
+        self.refresh_project_tree()
+        first_file = next(iter(self.document.program.code_files), None)
+        if first_file:
+            self.open_code_file(first_file.id)
+        else:
+            self.on_code_tab_changed(-1)
+        if recent_path is not None:
+            self.recent_projects.add(recent_path)
+            self.startup_page.refresh()
+        self._update_window_title()
+
+    def new_project(self: MainWindowProtocol) -> None:
+        self.new_project_from_template()
+
+    def new_project_from_template(self: MainWindowProtocol, dialog_parent=None) -> bool:
+        if self._execution_active():
+            return False
+        dialog = ProjectTemplateDialog(dialog_parent or self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            values = dialog.values()
+            template_id, name = values[:2]
+            location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
+            program = create_project(template_id, name)
+            program.metadata["source_format"] = "cpp"
+            document = self.project_service.create(program)
+            project_file = location / name / f"{name}{PROJECT_SUFFIX}" if location is not None else None
+            if project_file is not None and project_file.exists():
+                QMessageBox.warning(self, "新建项目", f"项目已存在，未覆盖：{project_file}")
+                return False
+            if not self._confirm_discard_or_save():
+                return False
+            if project_file is not None:
+                self.project_service.save(document, project_file)
+            self._activate_project_document(document, recent_path=project_file)
+            self.output_message(f"已新建项目：{name}（{template_by_id(template_id).name}）")
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "新建项目失败", str(error))
+            return False
+        finally:
+            dialog.deleteLater()
+
+    def open_project(self: MainWindowProtocol) -> None:
+        if self._execution_active():
+            return
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开项目或源码",
+            "",
+            "SuLang 项目/源码 (*.suproj *.su *.eproj *.e);;所有文件 (*.*)",
+        )
+        if file_name:
+            self.open_project_path(file_name)
+
+    def save_project(self: MainWindowProtocol) -> bool:
+        if not self.has_open_project:
+            return False
+        if self.current_file is None:
+            return self.save_as_project()
+        return self._save_to(self.current_file)
+
+    def save_as_project(self: MainWindowProtocol) -> bool:
+        if not self.has_open_project:
+            return False
+        file_name, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存项目",
+            f"项目{PROJECT_SUFFIX}",
+            "SuLang 项目 (*.suproj);;旧版项目 (*.eproj);;所有文件 (*.*)",
+        )
+        if file_name:
+            return self._save_to(project_path(file_name))
+        return False
+
+    def _save_to(self: MainWindowProtocol, path: Path, *, validate: bool = True) -> bool:
+        if not self.has_open_project:
+            return False
+        try:
+            self.sync_all_pages(validate=validate)
+            saved = self.document.save(path, validate=validate)
+            self.current_file = saved
+            self.recent_projects.add(saved)
+            self.startup_page.refresh()
+            for index in range(self.code_tabs.count()):
+                page = self.code_tabs.widget(index)
+                if isinstance(page, CodePage):
+                    page.mark_saved()
+            self._update_tab_titles()
+            self._update_window_title()
+            self.output_message(f"项目已保存：{saved}")
+            self.statusBar().showMessage("项目已保存")
+            return True
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.critical(self, "保存失败", str(error))
+            return False
+
+    def save_source_file(self: MainWindowProtocol) -> None:
+        if not self.has_open_project:
+            return
+        try:
+            self.sync_all_pages()
+        except (KeyError, ValueError) as error:
+            QMessageBox.critical(self, "导出源码失败", str(error))
+            return
+        file_name, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存源码",
+            f"项目{SOURCE_SUFFIX}",
+            "SuLang 源码 (*.su);;旧版源码 (*.e);;所有文件 (*.*)",
+        )
+        if file_name:
+            try:
+                saved = self.document.save_source(file_name)
+                self.output_message(f"源码已保存：{saved}")
+            except OSError as error:
+                QMessageBox.critical(self, "保存源码失败", str(error))
+
+    def _confirm_discard_or_save(self: MainWindowProtocol) -> bool:
+        if not self.has_open_project:
+            return True
+        if not self.document.dirty and not any(
+            isinstance((page := self.code_tabs.widget(index)), CodePage) and page.has_pending
+            for index in range(self.code_tabs.count())
+        ):
+            return True
+        result = QMessageBox.question(
+            self,
+            "未保存修改",
+            "项目有未保存修改，是否保存？",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+        )
+        if result == QMessageBox.StandardButton.Cancel:
+            return False
+        if result == QMessageBox.StandardButton.Save:
+            # 项目切换属于关闭流程，允许保留尚未通过校验的编辑草稿。
+            if self.current_file is not None:
+                return self._save_to(self.current_file, validate=False)
+            if self.document.dirty:
+                return self.save_as_project()
+        return True
+
+    def _save_on_close(self: MainWindowProtocol) -> bool:
+        """窗口退出前持久化编辑器修改，失败时阻止关闭。"""
+        if not self.has_open_project:
+            return True
+        try:
+            self.sync_all_pages(validate=False)
+            if self.current_file is not None and (self.document.dirty or any(
+                isinstance((page := self.code_tabs.widget(index)), CodePage) and page.has_pending
+                for index in range(self.code_tabs.count())
+            )):
+                return self._save_to(self.current_file, validate=False)
+            if self.current_file is None and self.document.dirty:
+                # 无路径项目无法生成恢复副本，必须显式选择保存位置后才能安全退出。
+                return self.save_as_project()
+            return True
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.critical(self, "自动保存失败", str(error))
+            return False

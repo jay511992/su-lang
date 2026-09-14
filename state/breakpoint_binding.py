@@ -46,7 +46,10 @@ class BreakpointBinding:
                 return line_range[0]
             return None
         try:
-            line = int(breakpoint.get("line", 0))
+            raw_line = breakpoint.get("line", 0)
+            if not isinstance(raw_line, (str, bytes, bytearray, int, float)) or isinstance(raw_line, bool):
+                return None
+            line = int(raw_line)
         except (TypeError, ValueError):
             return None
         return line if line > 0 else None

@@ -33,19 +33,19 @@ def _parse_parameters(param_text: str) -> tuple[LibraryParameter, ...]:
     if not param_text.strip() or param_text.strip() == "void":
         return ()
     for raw in param_text.split(","):
-        raw = raw.strip()
-        if not raw:
+        cleaned = raw.strip()
+        if not cleaned:
             continue
         # 分离类型和参数名
-        match = re.match(r"(.+?)\s+(\w+)\s*$", raw)
+        match = re.match(r"(.+?)\s+(\w+)\s*$", cleaned)
         if match:
             type_part = match.group(1).strip()
             name = match.group(2).strip()
         else:
             type_part = ""
-            name = raw
+            name = cleaned
         is_by_ref = "&" in type_part
-        is_array = "[" in raw
+        is_array = "[" in cleaned
         params.append(LibraryParameter(name=name, type=type_part, is_by_ref=is_by_ref, is_array=is_array))
     return tuple(params)
 
@@ -232,8 +232,8 @@ class HeaderParser:
             members: list[LibraryParameter] = []
             body = text[text.find("{") + 1:text.rfind("}")] if "{" in text and "}" in text else ""
             for declaration in body.split(";"):
-                declaration = declaration.strip().strip("{}")
-                member = re.match(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?$", declaration)
+                cleaned = declaration.strip().strip("{}")
+                member = re.match(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?$", cleaned)
                 if member:
                     members.append(LibraryParameter(name=member.group(2), type=member.group(1).strip()))
             meta = meta or {}

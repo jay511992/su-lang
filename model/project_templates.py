@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from model.ast import Assembly, CppEmbed, DataType, Program, Statement, Subroutine
 from model.project_skeletons import WINDOW_SOURCE
 
-TEMPLATE_DIRECTORY = Path(__file__).resolve().parents[1] / "templates"
+_SOURCE_TEMPLATE_DIRECTORY = Path(__file__).resolve().parents[1] / "templates"
+_INSTALLED_TEMPLATE_DIRECTORY = Path(sys.prefix) / "share" / "sulang-ide" / "templates"
+TEMPLATE_DIRECTORY = (_SOURCE_TEMPLATE_DIRECTORY if _SOURCE_TEMPLATE_DIRECTORY.is_dir()
+                      else _INSTALLED_TEMPLATE_DIRECTORY)
 
 @dataclass(frozen=True, slots=True)
 class ProjectTemplate:

@@ -36,10 +36,21 @@ class Breakpoint:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> Breakpoint:
-        return cls(file_id=data.get("file_id", ""), line=data.get("line", 0),
-                   statement_id=data.get("statement_id", ""), enabled=data.get("enabled", True),
-                   condition=data.get("condition", ""), hit_count=data.get("hit_count", 0),
-                   id=data.get("id", ""))
+        file_id = data.get("file_id", "")
+        line = data.get("line", 0)
+        statement_id = data.get("statement_id", "")
+        enabled = data.get("enabled", True)
+        condition = data.get("condition", "")
+        hit_count = data.get("hit_count", 0)
+        breakpoint_id = data.get("id", "")
+        if not isinstance(file_id, str) or not isinstance(line, int) or isinstance(line, bool):
+            raise TypeError("断点文件标识或行号无效")
+        if not isinstance(statement_id, str) or not isinstance(enabled, bool) or not isinstance(condition, str):
+            raise TypeError("断点属性无效")
+        if not isinstance(hit_count, int) or isinstance(hit_count, bool) or not isinstance(breakpoint_id, str):
+            raise TypeError("断点命中次数或标识无效")
+        return cls(file_id=file_id, line=line, statement_id=statement_id, enabled=enabled,
+                   condition=condition, hit_count=hit_count, id=breakpoint_id)
 
 
 class BreakpointManager:

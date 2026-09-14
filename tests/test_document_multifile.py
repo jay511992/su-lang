@@ -1,0 +1,120 @@
+"""多源码文件载入、合并、诊断与回滚契约测试。"""
+
+from __future__ import annotations
+
+import pytest
+
+from model.ast import Assembly, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
+from state.document import ProjectDocument
+
+
+def _multifile_document() -> ProjectDocument:
+    first = Assembly(
+        name="第一程序集",
+        subroutines=[Subroutine(name="第一过程", statements=[Statement(text="打印输出（1）")])],
+    )
+    second = Assembly(
+        name="第二程序集",
+        type_definitions=[TypeDefinition(name="记录", members=[Variable(name="编号", type=DataType("整数型"))])],
+        subroutines=[Subroutine(name="第二过程", statements=[Statement(text="打印输出（2）")])],
+    )
+    return ProjectDocument(Program(name="多文件项目", assemblies=[first, second]))
+
+
+def test_non_strict_source_read_error_is_diagnostic_without_mutation(tmp_path):
+    """非严格载入遇到损坏编码时保留内存 AST，并给出带文件名的诊断。"""
+    document = _multifile_document()
+    code_file = document.program.code_files[0]
+    source_path = tmp_path / code_file.relative_path
+    source_path.write_bytes(b"\xff\xfe\x00")
+    before = document.snapshot().to_dict()
+
+    changed = document.load_code_file_source(code_file.id, source_path, strict=False)
+
+    assert changed is False
+    assert document.program.to_dict() == before
+    assert len(document.load_diagnostics) == 1
+    assert source_path.name in document.load_diagnostics[0]
+    assert "UTF-8" in document.load_diagnostics[0]
+
+
+def test_non_strict_bulk_reload_continues_after_corrupt_source(tmp_path):
+    """一个坏文件不能阻止同项目中的其他有效源码覆盖清单内容。"""
+    document = _multifile_document()
+    first_file, second_file = document.program.code_files
+    first_path = tmp_path / first_file.relative_path
+    second_path = tmp_path / second_file.relative_path
+    first_path.write_bytes(b"\xff\xfe\x00")
+    second_source = document.read_code_file_source(second_file.id).replace("打印输出（2）", "打印输出（22）")
+    second_path.write_text(second_source, encoding="utf-8")
+    first_statement_id = document.program.assemblies[0].subroutines[0].statements[0].id
+    second_statement_id = document.program.assemblies[1].subroutines[0].statements[0].id
+
+    document.reload_all_code_files(tmp_path, require_all=True, strict=False)
+
+    assert document.program.assemblies[0].subroutines[0].statements[0].text == "打印输出（1）"
+    assert document.program.assemblies[0].subroutines[0].statements[0].id == first_statement_id
+    assert document.program.assemblies[1].subroutines[0].statements[0].text == "打印输出（22）"
+    assert document.program.assemblies[1].subroutines[0].statements[0].id == second_statement_id
+    assert len(document.load_diagnostics) == 1
+    assert first_path.name in document.load_diagnostics[0]
+
+
+def test_strict_bulk_reload_rolls_back_earlier_valid_file(tmp_path):
+    """严格批量载入后续失败时恢复整个项目，不能留下前半批更新。"""
+    document = _multifile_document()
+    first_file, second_file = document.program.code_files
+    first_source = document.read_code_file_source(first_file.id).replace("打印输出（1）", "打印输出（11）")
+    (tmp_path / first_file.relative_path).write_text(first_source, encoding="utf-8")
+    (tmp_path / second_file.relative_path).write_text(".程序集\n", encoding="utf-8")
+    before = document.snapshot().to_dict()
+
+    with pytest.raises(ValueError):
+        document.reload_all_code_files(tmp_path, require_all=True, strict=True)
+
+    assert document.program.to_dict() == before
+    assert document.load_diagnostics == []
+
+
+def test_bulk_reload_replaces_diagnostics_and_restores_them_on_exception(tmp_path):
+    """批量诊断代表本轮结果；整组异常时恢复调用前的诊断状态。"""
+    document = _multifile_document()
+    first_file, second_file = document.program.code_files
+    (tmp_path / first_file.relative_path).write_bytes(b"\xff\xfe")
+    (tmp_path / second_file.relative_path).write_text(
+        document.read_code_file_source(second_file.id),
+        encoding="utf-8",
+    )
+
+    document.reload_all_code_files(tmp_path, require_all=True, strict=False)
+    first_diagnostics = list(document.load_diagnostics)
+    document.reload_all_code_files(tmp_path, require_all=True, strict=False)
+
+    assert document.load_diagnostics == first_diagnostics
+
+    (tmp_path / second_file.relative_path).unlink()
+    with pytest.raises(FileNotFoundError):
+        document.reload_all_code_files(tmp_path, require_all=True, strict=False)
+    assert document.load_diagnostics == first_diagnostics
+
+
+def test_cross_file_custom_type_resolves_after_later_definition(tmp_path):
+    """先载入的引用可在后续文件声明类型后重新解析为稳定的自定义类型。"""
+    document = _multifile_document()
+    first_file, second_file = document.program.code_files
+    first_source = document.read_code_file_source(first_file.id).replace(
+        ".子程序 第一过程, 无返回值",
+        ".全局变量 当前记录, 第二程序集.新增记录\n\n.子程序 第一过程, 无返回值",
+    )
+    second_source = document.read_code_file_source(second_file.id).replace(
+        ".数据类型 记录, struct",
+        ".数据类型 记录, struct\n.数据类型 新增记录, struct",
+    )
+    (tmp_path / first_file.relative_path).write_text(first_source, encoding="utf-8")
+    (tmp_path / second_file.relative_path).write_text(second_source, encoding="utf-8")
+
+    document.reload_all_code_files(tmp_path, require_all=True, strict=True)
+
+    data_type = document.program.assemblies[0].global_variables[0].type
+    assert data_type.is_custom is True
+    assert data_type.qualified_name == "第二程序集.新增记录"

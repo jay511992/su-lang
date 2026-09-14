@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from compiler.cpp_generator import CppGenerator, CppProject
 from compiler.environment import (
@@ -55,10 +56,10 @@ class BuildManager:
 
     def executable_path(self, program: Program, project_root: str | Path,
                         configuration: BuildConfiguration | None = None) -> Path | None:
-        """Return the generated executable's stable path without creating files.
+        """在不创建文件的情况下返回生成后可执行程序的稳定路径。
 
-        Libraries have no automatic launch target. Explicit launch settings
-        are resolved separately by :meth:`launch_executable`.
+        库目标没有自动启动入口；显式启动设置由 :meth:`launch_executable`
+        单独解析。
         """
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         if program.metadata.get("target_kind", "executable") != "executable":
@@ -66,17 +67,16 @@ class BuildManager:
         _source_dir, build_dir = config.resolve_directories(project_root)
         suffix = ".exe" if os.name == "nt" else ""
         target_name = self.generator._target_name(program)
-        # Executable targets are published directly under build/<bitness> (or
-        # the equivalent Debug cache directory); keep the output layout flat.
+        # 可执行目标直接发布到 build/<位数>（或对应的 Debug 缓存目录），
+        # 输出目录保持扁平，避免启动目标产生歧义。
         return build_dir / f"{target_name}{suffix}"
 
     def launch_executable(self, program: Program, project_root: str | Path,
                           configuration: BuildConfiguration | None = None) -> str:
-        """Resolve the requested launch target, or this project's exact output.
+        """解析显式启动目标，或返回当前项目的精确构建产物。
 
-        Existing projects can retain the older CMake output layout. Never
-        search arbitrary executable files: CMake's compiler probes and other
-        projects' binaries are not launch targets.
+        旧项目可以保留原 CMake 输出布局，但不能搜索任意可执行文件；CMake
+        探测程序和其他项目产物都不是当前项目的启动目标。
         """
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         config.validate()
@@ -102,8 +102,7 @@ class BuildManager:
         source_dir, build_dir = config.resolve_directories(project_root)
         environment = tool_environment(project_root, process_environment(config.environment))
         runtime_dir = build_dir.as_posix()
-        # Retain this legacy plan API for integrations; normal builds use the
-        # direct compiler path below and do not invoke CMake.
+        # 为集成方保留旧版计划接口；普通构建走下方直接编译路径，不调用 CMake。
         cmake_command = requested.cmake_path
         configure = [cmake_command, "-S", str(source_dir), "-B", str(build_dir),
                      f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={runtime_dir}",
@@ -169,25 +168,40 @@ class BuildManager:
         project, generated = self.generate(program, root, config)
         source_dir, build_dir = config.resolve_directories(root)
         if project.diagnostics:
-            # Do not publish a binary when the derived flow AST reports a
-            # malformed or unsupported command.  Emitting a comment for a
-            # control-flow command would otherwise produce a misleadingly
-            # successful build with different runtime behaviour.
+            # 派生流程 AST 报告语法损坏或不支持的命令时不能发布二进制；否则把
+            # 流程命令退化成注释会得到行为不同却显示成功的误导性构建结果。
             diagnostics = "\n".join(str(item) for item in project.diagnostics)
             return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
+        runtime_files, runtime_error = self._module_runtime_files(program, root)
+        if runtime_error:
+            return BuildResult(
+                False, False, [], runtime_error, generated, [],
+                output_path=self.executable_path(program, root, config), source_files=[],
+            )
         compiler = resolve_executable(config.compiler or "c++", root, tool_environment(root, process_environment(config.environment)))
         target_kind = str(program.metadata.get("target_kind", "executable"))
         target_name = self.generator._target_name(program)
         output_path = self._output_path(target_kind, target_name, build_dir)
-        self._remove_stale_targets(output_path, build_dir)
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
         compile_root, compile_sources = self._prepare_compile_workspace(config, root, build_dir, generated, sources)
         compile_output = compile_root / output_path.name
         definitions = self._module_build_flags(program, root)[3]
         commands = self._build_commands(program, root, config, source_dir, compiler, target_kind, compile_root, compile_sources, compile_output, definitions)
         if not compiler:
+            shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
-        return self._run_compile(config, root, build_dir, compile_root, commands, generated, output_path, compile_output, sources)
+        return self._run_compile(
+            config,
+            root,
+            build_dir,
+            compile_root,
+            commands,
+            generated,
+            output_path,
+            compile_output,
+            sources,
+            runtime_files,
+        )
 
     def _output_path(self, target_kind: str, target_name: str, build_dir: Path) -> Path:
         """按目标类型推导最终产物路径。"""
@@ -197,15 +211,6 @@ class BuildManager:
         if target_kind in {"shared", "module"}:
             return build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
         return build_dir / f"{target_name}{suffix}"
-
-    def _remove_stale_targets(self, output_path: Path, build_dir: Path) -> None:
-        """清理旧产物，避免失败构建回退到过期可执行文件。"""
-        for stale_target in (output_path, build_dir / "bin" / output_path.name):
-            if stale_target.exists():
-                try:
-                    stale_target.unlink()
-                except OSError:
-                    pass
 
     def _prepare_compile_workspace(self, config: BuildConfiguration, root: Path, build_dir: Path,
                                    generated: list[Path], sources: list[Path]) -> tuple[Path, list[Path]]:
@@ -239,10 +244,8 @@ class BuildManager:
         if not compiler:
             return [[config.compiler or "c++"]]
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
-        # Shared/module targets expose public symbols through an API macro
-        # that switches between ``dllimport`` and ``dllexport``.  Direct
-        # compiler builds do not receive CMake's target definition, so define
-        # the target's BUILDING macro explicitly while compiling the library.
+        # 共享库/模块通过 API 宏切换 dllimport 与 dllexport。直接编译不会收到
+        # CMake 的目标定义，因此编译库时显式加入 BUILDING 宏。
         if target_kind in {"shared", "module"}:
             building_macro = getattr(self.generator, "_building_macro", "")
             if building_macro and f"-D{building_macro}" not in definitions:
@@ -260,9 +263,8 @@ class BuildManager:
         else:
             command = [compiler, "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
                        *definitions, *include_dirs, *[path.name for path in compile_sources], "-o", output_path.name]
-            # Debug builds must retain DWARF symbols and avoid aggressive
-            # optimization, otherwise GDB cannot bind source breakpoints
-            # reliably to generated statements.
+            # Debug 构建必须保留 DWARF 符号并关闭激进优化，否则 GDB 无法把
+            # 源码断点稳定映射到生成语句。
             if config.name == "Debug":
                 command[1:1] = ["-g", "-O0", f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"]
             elif config.name == "RelWithDebInfo":
@@ -279,41 +281,157 @@ class BuildManager:
 
     def _run_compile(self, config: BuildConfiguration, root: Path, build_dir: Path, compile_root: Path,
                      commands: list[list[str]], generated: list[Path], output_path: Path,
-                     compile_output: Path, sources: list[Path]) -> BuildResult:
+                     compile_output: Path, sources: list[Path],
+                     runtime_files: list[tuple[Path, str]] | None = None) -> BuildResult:
         """顺序执行编译命令并处理超时、启动失败与产物发布。"""
         environment = tool_environment(root, process_environment(config.environment))
+        if not commands:
+            shutil.rmtree(compile_root, ignore_errors=True)
+            return BuildResult(
+                False, False, [], "没有可执行的编译命令。", generated, [],
+                output_path=output_path, source_files=sources,
+            )
+        active_command = commands[0]
+        outputs: list[str] = []
         try:
             completed = None
             for command in commands:
+                active_command = command
                 completed = subprocess.run(command, cwd=compile_root, env=environment, capture_output=True,
                                            text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout,
                                            check=False)
+                command_output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+                if command_output:
+                    outputs.append(command_output)
                 if completed.returncode != 0:
                     break
             assert completed is not None
         except subprocess.TimeoutExpired:
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, commands[0], f"直接编译超过 {config.process_timeout} 秒。", generated, commands, output_path=output_path, source_files=sources)
+            return BuildResult(False, False, active_command, f"直接编译超过 {config.process_timeout} 秒。", generated, commands, output_path=output_path, source_files=sources)
         except OSError as error:
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
-        build_output = (completed.stdout + "\n" + completed.stderr).strip()
+            return BuildResult(False, False, active_command, f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
+        build_output = "\n".join(outputs)
         success = completed.returncode == 0
-        if success and compile_output.exists():
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(compile_output, output_path)
-            legacy_bin = build_dir / "bin"
-            if legacy_bin.is_dir():
+        if success and not compile_output.is_file():
+            success = False
+            missing_message = f"编译器返回成功，但未生成预期产物：{compile_output.name}"
+            build_output = "\n".join(item for item in (build_output, missing_message) if item)
+        elif success:
+            try:
+                self._publish_build_outputs([
+                    (compile_output, output_path),
+                    *((source, output_path.parent / target_name) for source, target_name in (runtime_files or [])),
+                ])
+            except (OSError, ValueError) as error:
+                success = False
+                publish_message = f"无法发布构建产物或模块运行时文件：{error}"
+                build_output = "\n".join(item for item in (build_output, publish_message) if item)
+            else:
+                legacy_bin = build_dir / "bin"
+                if legacy_bin.is_dir():
+                    try:
+                        legacy_bin.rmdir()
+                    except OSError:
+                        pass
+        shutil.rmtree(compile_root, ignore_errors=True)
+        return BuildResult(success, False, active_command, build_output, generated, commands, output_path=output_path, source_files=sources)
+
+    @staticmethod
+    def _publish_compile_output(compile_output: Path, output_path: Path) -> None:
+        """通过同目录临时文件原子发布产物，失败时不留下半成品。"""
+        BuildManager._publish_build_outputs([(compile_output, output_path)])
+
+    @staticmethod
+    def _publish_build_outputs(files: list[tuple[Path, Path]]) -> None:
+        """事务式发布构建产物和运行时资源，任一失败时恢复整组旧文件。"""
+        normalized_targets: set[str] = set()
+        for _source, target in files:
+            key = str(target.resolve()).casefold()
+            if key in normalized_targets:
+                raise ValueError(f"发布目标重复：{target.name}")
+            normalized_targets.add(key)
+
+        staged: list[tuple[Path, Path]] = []
+        committed: list[tuple[Path, Path | None, bool]] = []
+        try:
+            for source, target in files:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+                staged.append((temporary, target))
+                shutil.copy2(source, temporary)
+            for temporary, target in staged:
+                backup: Path | None = None
+                if target.exists():
+                    backup = target.with_name(f".{target.name}.{uuid4().hex}.bak")
+                    target.replace(backup)
+                committed.append((target, backup, False))
+                temporary.replace(target)
+                committed[-1] = (target, backup, True)
+        except OSError:
+            for target, backup, published in reversed(committed):
                 try:
-                    legacy_bin.rmdir()
+                    if published:
+                        target.unlink(missing_ok=True)
+                    if backup is not None and backup.exists():
+                        backup.replace(target)
+                except OSError:
+                    continue
+            for temporary, _target in staged:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    continue
+            raise
+        for _target, backup, _published in committed:
+            if backup is not None:
+                try:
+                    backup.unlink(missing_ok=True)
                 except OSError:
                     pass
-        shutil.rmtree(compile_root, ignore_errors=True)
-        return BuildResult(success, False, commands[-1], build_output, generated, commands, output_path=output_path, source_files=sources)
+
+    @staticmethod
+    def _module_runtime_files(program: Program, project_root: Path) -> tuple[list[tuple[Path, str]], str]:
+        """解析启用模块的运行时文件，并拒绝缺失、目录或目标重名。"""
+        result: list[tuple[Path, str]] = []
+        targets: set[str] = set()
+        for reference in program.module_references:
+            if not reference.enabled:
+                continue
+            base = Path(reference.path) if reference.path else project_root
+            if not base.is_absolute():
+                base = project_root / base
+            if base.is_file() or (not base.exists() and base.suffix):
+                base = base.parent
+            for value in reference.runtime_files:
+                runtime = Path(value)
+                source = runtime if runtime.is_absolute() else base / runtime
+                try:
+                    source = source.resolve()
+                except OSError as error:
+                    return [], f"无法解析模块运行时文件：{value}（{error}）"
+                if not source.is_file():
+                    return [], f"模块运行时文件不存在或不是文件：{source}"
+                target_name = source.name
+                key = target_name.casefold()
+                if key in targets:
+                    return [], f"模块运行时文件目标名称重复：{target_name}"
+                targets.add(key)
+                result.append((source, target_name))
+        return result, ""
+
+    @staticmethod
+    def _publish_runtime_files(files: list[tuple[Path, str]], output_dir: Path) -> None:
+        """兼容独立发布调用，底层复用整组事务发布。"""
+        BuildManager._publish_build_outputs([
+            (source, output_dir / target_name)
+            for source, target_name in files
+        ])
 
     @staticmethod
     def _module_build_flags(program: Program, project_root: Path) -> tuple[list[str], list[str], list[str], list[str]]:
-        """Resolve enabled module references into direct compiler flags."""
+        """把启用的模块引用解析为直接编译参数。"""
         include_flags: list[str] = []
         library_flags: list[str] = []
         libraries: list[str] = []

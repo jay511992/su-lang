@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 Progress = Callable[[str], None]
 _MARKER = ".sulang-package.json"
@@ -58,8 +58,17 @@ def _report(progress: Progress | None, message: str) -> None:
 
 
 def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_link(path: Path) -> bool:
+    """兼容 Python 3.10 检测符号链接和 Windows 目录联接。"""
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or bool(is_junction and is_junction())
 
 
 def _safe_relative_path(name: str) -> PurePosixPath:
@@ -106,7 +115,7 @@ def _extract(archive: Path, destination: Path, progress: Progress | None) -> Non
         members = source.infolist()
         if len(members) > 100000 or sum(item.file_size for item in members) > _MAX_UNPACKED_SIZE:
             raise ValueError("工具压缩包超出允许的解压大小")
-        entries: list[tuple[object, Path]] = []
+        entries: list[tuple[ZipInfo, Path]] = []
         seen: set[str] = set()
         for item in members:
             relative = _safe_relative_path(item.filename)
@@ -134,7 +143,7 @@ def _extract(archive: Path, destination: Path, progress: Progress | None) -> Non
 def _manifest(package: ToolPackage, root: Path) -> dict[str, object]:
     files = {}
     for path in root.rglob("*"):
-        if path.is_symlink() or path.is_junction():
+        if _is_link(path):
             raise ValueError("工具安装目录不能包含链接")
         if path.is_file():
             files[path.relative_to(root).as_posix()] = {"size": path.stat().st_size, "sha256": _file_digest(path)}
@@ -148,7 +157,7 @@ def _manifest(package: ToolPackage, root: Path) -> dict[str, object]:
 
 def _installed(package: ToolPackage, root: Path) -> bool:
     try:
-        if root.is_symlink() or root.is_junction():
+        if _is_link(root):
             return False
         manifest = json.loads((root / _MARKER).read_text(encoding="utf-8"))
         if (manifest.get("name") != package.name or manifest.get("version") != package.version
@@ -160,7 +169,7 @@ def _installed(package: ToolPackage, root: Path) -> bool:
         for name, details in files.items():
             relative = _safe_relative_path(name)
             target = root.joinpath(*relative.parts)
-            if (not target.resolve().is_relative_to(root.resolve()) or target.is_symlink()
+            if (not target.resolve().is_relative_to(root.resolve()) or _is_link(target)
                     or not target.is_file() or target.stat().st_size != details["size"]
                     or _file_digest(target) != details["sha256"]):
                 return False
@@ -174,7 +183,7 @@ def _install_package(package: ToolPackage, destination: Path, progress: Progress
     if _installed(package, target):
         _report(progress, f"{package.name} {package.version} 已安装且完整，跳过下载")
         return
-    if target.is_symlink() or target.is_junction() or (target.exists() and not target.is_dir()):
+    if _is_link(target) or (target.exists() and not target.is_dir()):
         raise ValueError(f"工具安装目标必须是普通目录：{target}")
     with tempfile.TemporaryDirectory(prefix=f".install-{package.name}-", dir=destination) as staging_name:
         staging = Path(staging_name)
@@ -205,7 +214,7 @@ def _install_package(package: ToolPackage, destination: Path, progress: Progress
                     raise OSError(f"{package.name} 安装失败，原工具完整保留在 {previous}：{rollback_error}") from install_error
             raise
         if had_previous:
-            if previous.is_symlink() or previous.is_junction() or not previous.resolve().is_relative_to(destination):
+            if _is_link(previous) or not previous.resolve().is_relative_to(destination):
                 raise ValueError(f"旧工具备份目录超出安装位置：{previous}")
             shutil.rmtree(previous)
         _report(progress, f"{package.name} {package.version} 安装完成：{target}")

@@ -15,6 +15,26 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
+def _mapping(data: Any, label: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError(f"{label}必须是对象")  # noqa: TRY004
+    return data
+
+
+def _mapping_list(data: dict[str, Any], key: str, label: str) -> list[dict[str, Any]]:
+    value = data.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise ValueError(f"{label}必须是对象列表")
+    return value
+
+
+def _string_list(data: dict[str, Any], key: str, label: str) -> list[str]:
+    value = data.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"{label}必须是字符串列表")
+    return list(value)
+
+
 @dataclass(frozen=True, slots=True)
 class DataType:
     name: str = "无返回值"
@@ -49,7 +69,13 @@ class SourcePosition:
     def from_dict(cls, data: Any) -> SourcePosition | None:
         if not data:
             return None
-        return cls(line=int(data.get("line", 0)), column=int(data.get("column", 0)))
+        value = _mapping(data, "源码位置")
+        try:
+            line = int(value.get("line", 0))
+            column = int(value.get("column", 0))
+        except (TypeError, ValueError) as error:
+            raise ValueError("源码位置的行列必须是整数") from error
+        return cls(line=line, column=column)
 
 
 @dataclass(slots=True)
@@ -69,6 +95,7 @@ class Parameter:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Parameter:
+        data = _mapping(data, "参数")
         return cls(
             id=str(data.get("id") or new_id("param")),
             name=str(data.get("name", "")),
@@ -96,6 +123,7 @@ class Variable:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Variable:
+        data = _mapping(data, "变量")
         return cls(
             id=str(data.get("id") or new_id("var")),
             name=str(data.get("name", "")),
@@ -125,12 +153,13 @@ class TypeDefinition:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TypeDefinition:
+        data = _mapping(data, "数据类型")
         return cls(
             id=str(data.get("id") or new_id("type")),
             name=str(data.get("name", "新数据类型")),
             kind=str(data.get("kind", "struct")),
             remark=str(data.get("remark", "")),
-            members=[Variable.from_dict(item) for item in data.get("members", [])],
+            members=[Variable.from_dict(item) for item in _mapping_list(data, "members", "数据类型成员")],
         )
 
 
@@ -169,21 +198,19 @@ class ModuleReference:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModuleReference:
-        def values(key: str) -> list[str]:
-            raw = data.get(key, [])
-            return [str(item) for item in raw] if isinstance(raw, (list, tuple)) else []
+        data = _mapping(data, "模块引用")
 
         return cls(
             id=str(data.get("id") or new_id("ref")),
             name=str(data.get("name", "基础模块")),
             kind=str(data.get("kind", "project")),
             path=str(data.get("path", "")),
-            include_dirs=values("include_dirs"),
-            library_dirs=values("library_dirs"),
-            libraries=values("libraries"),
-            compile_definitions=values("compile_definitions"),
-            headers=values("headers"),
-            runtime_files=values("runtime_files"),
+            include_dirs=_string_list(data, "include_dirs", "模块 include 目录"),
+            library_dirs=_string_list(data, "library_dirs", "模块库目录"),
+            libraries=_string_list(data, "libraries", "模块库"),
+            compile_definitions=_string_list(data, "compile_definitions", "模块编译宏"),
+            headers=_string_list(data, "headers", "模块头文件"),
+            runtime_files=_string_list(data, "runtime_files", "模块运行时文件"),
             enabled=bool(data.get("enabled", True)),
             remark=str(data.get("remark", "")),
         )
@@ -216,6 +243,7 @@ class CppEmbed:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CppEmbed:
+        data = _mapping(data, "C++ 嵌入")
         return cls(
             id=str(data.get("id") or new_id("cpp")),
             name=str(data.get("name", "NativeCode")),
@@ -243,12 +271,16 @@ class Statement:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Statement:
+        data = _mapping(data, "代码语句")
+        metadata = data.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("代码语句 metadata 必须是对象")  # noqa: TRY004
         return cls(
             id=str(data.get("id") or new_id("stmt")),
             kind=str(data.get("kind", "raw")),
             text=str(data.get("text", "")),
             source_position=SourcePosition.from_dict(data.get("source_position")),
-            metadata=deepcopy(data.get("metadata", {})),
+            metadata=deepcopy(metadata),
         )
 
 
@@ -277,15 +309,16 @@ class Subroutine:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Subroutine:
+        data = _mapping(data, "子程序")
         return cls(
             id=str(data.get("id") or new_id("sub")),
             name=str(data.get("name", "新子程序")),
             return_type=DataType.from_dict(data.get("return_type", "无返回值")),
             is_public=bool(data.get("is_public", False)),
             remark=str(data.get("remark", "")),
-            parameters=[Parameter.from_dict(item) for item in data.get("parameters", [])],
-            variables=[Variable.from_dict(item) for item in data.get("variables", [])],
-            statements=[Statement.from_dict(item) for item in data.get("statements", [])],
+            parameters=[Parameter.from_dict(item) for item in _mapping_list(data, "parameters", "参数")],
+            variables=[Variable.from_dict(item) for item in _mapping_list(data, "variables", "局部变量")],
+            statements=[Statement.from_dict(item) for item in _mapping_list(data, "statements", "代码语句")],
         )
 
 
@@ -310,13 +343,14 @@ class Assembly:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Assembly:
+        data = _mapping(data, "程序集")
         return cls(
             id=str(data.get("id") or new_id("asm")),
             name=str(data.get("name", "程序集1")),
             remark=str(data.get("remark", "")),
-            global_variables=[Variable.from_dict(item) for item in data.get("global_variables", [])],
-            type_definitions=[TypeDefinition.from_dict(item) for item in data.get("type_definitions", [])],
-            subroutines=[Subroutine.from_dict(item) for item in data.get("subroutines", [])],
+            global_variables=[Variable.from_dict(item) for item in _mapping_list(data, "global_variables", "全局变量")],
+            type_definitions=[TypeDefinition.from_dict(item) for item in _mapping_list(data, "type_definitions", "数据类型")],
+            subroutines=[Subroutine.from_dict(item) for item in _mapping_list(data, "subroutines", "子程序")],
         )
 
 
@@ -341,12 +375,16 @@ class CodeFile:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CodeFile:
+        data = _mapping(data, "代码文件")
+        assembly_ids = data.get("assembly_ids", data.get("assemblies", []))
+        if not isinstance(assembly_ids, list) or any(not isinstance(item, str) for item in assembly_ids):
+            raise ValueError("代码文件程序集引用必须是字符串列表")
         return cls(
             id=str(data.get("id") or new_id("file")),
             name=str(data.get("name", "代码文件1")),
             relative_path=str(data.get("relative_path", data.get("path", f"代码文件1{SOURCE_SUFFIX}"))),
-            assembly_ids=[str(item) for item in data.get("assembly_ids", data.get("assemblies", []))],
-            cpp_embeds=[CppEmbed.from_dict(item) for item in data.get("cpp_embeds", [])],
+            assembly_ids=list(assembly_ids),
+            cpp_embeds=[CppEmbed.from_dict(item) for item in _mapping_list(data, "cpp_embeds", "代码文件 C++ 嵌入")],
         )
 
 
@@ -375,18 +413,26 @@ class Program:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Program:
-        version = int(data.get("schema_version", 1))
+        data = _mapping(data, "项目")
+        try:
+            version = int(data.get("schema_version", 1))
+        except (TypeError, ValueError) as error:
+            raise ValueError("项目 schema_version 必须是整数") from error
         if version > SCHEMA_VERSION:
             raise ValueError(f"项目版本 {version} 高于当前支持版本 {SCHEMA_VERSION}")
+        metadata = data.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("项目 metadata 必须是对象")  # noqa: TRY004
         return cls(
             schema_version=SCHEMA_VERSION,
             id=str(data.get("id") or new_id("program")),
             name=str(data.get("name", "未命名项目")),
             description=str(data.get("description", "")),
-            assemblies=[Assembly.from_dict(item) for item in data.get("assemblies", [])],
-            metadata=deepcopy(data.get("metadata", {})),
-            code_files=[CodeFile.from_dict(item) for item in data.get("code_files", data.get("files", []))],
-            module_references=[ModuleReference.from_dict(item) for item in data.get("module_references", [])],
+            assemblies=[Assembly.from_dict(item) for item in _mapping_list(data, "assemblies", "程序集")],
+            metadata=deepcopy(metadata),
+            code_files=[CodeFile.from_dict(item) for item in _mapping_list(
+                {"items": data.get("code_files", data.get("files", []))}, "items", "代码文件")],
+            module_references=[ModuleReference.from_dict(item) for item in _mapping_list(data, "module_references", "模块引用")],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:

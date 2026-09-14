@@ -62,9 +62,21 @@ class ConnectorResult:
 
 
 class CompilerConnector:
-    """Pure Python bridge for CMake and native compiler toolchains."""
+    """连接 CMake 与原生编译器工具链的纯 Python 边界。"""
 
     OPERATIONS = frozenset({"build", "rebuild", "clean"})
+    _LOCATION_PATTERNS = (
+        re.compile(
+            r"^(?P<file>.+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx)):"
+            r"(?P<line>\d+)(?::\d+)?:\s*(?P<level>fatal\s+error|error|warning)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"^(?P<file>.+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx))"
+            r"\((?P<line>\d+)(?:,\d+)?\)\s*:\s*(?P<level>fatal\s+error|error|warning)\b",
+            re.IGNORECASE,
+        ),
+    )
 
     def detect(self, project_root: str | Path = ".", configuration: BuildConfiguration | None = None) -> list[ToolchainInfo]:
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
@@ -84,7 +96,8 @@ class CompilerConnector:
                                                check=False)
                     lines = (completed.stdout or completed.stderr or "").strip().splitlines()
                     details = lines[0] if completed.returncode == 0 and lines else ""
-                    version = re.search(r"\d+(?:\.\d+)+", details).group(0) if re.search(r"\d+(?:\.\d+)+", details) else ""
+                    version_match = re.search(r"\d+(?:\.\d+)+", details)
+                    version = version_match.group(0) if version_match else ""
                 except (OSError, subprocess.SubprocessError):
                     details = "无法读取版本"
             detected.append(ToolchainInfo(name, executable, version, bool(executable), details))
@@ -100,6 +113,8 @@ class CompilerConnector:
             return diagnostics
         if request.operation not in self.OPERATIONS:
             diagnostics.append(ConnectorDiagnostic("error", "invalid_operation", f"不支持的操作：{request.operation}"))
+        if request.dry_run or diagnostics:
+            return diagnostics
         configuration = resolve_toolchain_configuration(request.configuration, request.project_root)
         environment = tool_environment(request.project_root, process_environment(configuration.environment))
         if configuration.compiler and not resolve_executable(configuration.compiler, request.project_root, environment):
@@ -110,32 +125,107 @@ class CompilerConnector:
         diagnostics = [] if request.validated else self.validate(request)
         if diagnostics:
             return ConnectorResult(False, commands, diagnostics=diagnostics)
+        command_diagnostic = self._validate_commands(commands)
+        if command_diagnostic:
+            return ConnectorResult(False, commands, diagnostics=[command_diagnostic])
+        if request.dry_run:
+            return ConnectorResult(True, commands, "预演模式：未启动任何外部进程。")
         configuration = resolve_toolchain_configuration(request.configuration, request.project_root)
         environment = tool_environment(request.project_root, process_environment(configuration.environment))
         output: list[str] = []
-        cmake = request.cmake_executable or resolve_executable(configuration.cmake_path, request.project_root, environment)
+        cmake = request.cmake_executable or resolve_executable(
+            configuration.cmake_path,
+            request.project_root,
+            environment,
+        )
+        if not cmake:
+            diagnostic = ConnectorDiagnostic("error", "cmake_not_found", "未找到 CMake 可执行程序")
+            return ConnectorResult(False, commands, diagnostics=[diagnostic])
+        if not isinstance(cmake, str) or any(character in cmake for character in "\0\r\n"):
+            diagnostic = ConnectorDiagnostic("error", "invalid_cmake", "CMake 可执行程序路径无效")
+            return ConnectorResult(False, commands, diagnostics=[diagnostic])
         runner = request.runner or subprocess.run
         for command in commands:
             actual = [cmake, *command[1:]]
             try:
-                completed = runner(actual, cwd=request.project_root, env=environment, capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace",
-                                   timeout=configuration.process_timeout)
+                completed = runner(
+                    actual,
+                    cwd=request.project_root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=configuration.process_timeout,
+                    check=False,
+                )
             except subprocess.TimeoutExpired:
-                diagnostic = ConnectorDiagnostic("error", "process_timeout",
-                                                 f"命令执行超过 {configuration.process_timeout} 秒", tuple(actual))
+                diagnostic = ConnectorDiagnostic(
+                    "error",
+                    "process_timeout",
+                    f"命令执行超过 {configuration.process_timeout} 秒",
+                    tuple(actual),
+                )
                 return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 diagnostic = ConnectorDiagnostic("error", "process_start_failed", str(error), tuple(actual))
                 return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
-            text = (completed.stdout + "\n" + completed.stderr).strip()
-            output.append(text)
+            except subprocess.SubprocessError as error:
+                diagnostic = ConnectorDiagnostic("error", "process_failed", str(error), tuple(actual))
+                return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
+            text = "\n".join(
+                part for part in (getattr(completed, "stdout", "") or "", getattr(completed, "stderr", "") or "")
+                if part
+            ).strip()
+            if text:
+                output.append(text)
             for line in text.splitlines():
-                match = re.search(r"(?P<file>[^\s:]+\.(?:cpp|cc|cxx|h|hpp)):(?P<line>\d+)(?::\d+)?", line)
-                if match and ("error" in line.casefold() or "warning" in line.casefold()):
-                    diagnostics.append(ConnectorDiagnostic("error" if "error" in line.casefold() else "warning",
-                        "compiler_location", line, tuple(actual), match.group("file"), int(match.group("line"))))
-            if completed.returncode:
-                diagnostic = ConnectorDiagnostic("error", "build_failed", f"命令退出码：{completed.returncode}", tuple(actual))
+                location = self._parse_location(line, actual)
+                if location:
+                    diagnostics.append(location)
+            returncode = int(getattr(completed, "returncode", 0))
+            if returncode:
+                diagnostic = ConnectorDiagnostic(
+                    "error",
+                    "build_failed",
+                    f"命令退出码：{returncode}",
+                    tuple(actual),
+                )
                 return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
         return ConnectorResult(True, commands, "\n".join(output), diagnostics)
+
+    @staticmethod
+    def _validate_commands(commands: object) -> ConnectorDiagnostic | None:
+        """校验来自后端的参数，避免无效值进入平台进程接口。"""
+        if not isinstance(commands, list) or not commands:
+            return ConnectorDiagnostic("error", "invalid_command", "命令集合必须是非空列表")
+        for command in commands:
+            if (
+                not isinstance(command, list)
+                or not command
+                or any(
+                    not isinstance(argument, str)
+                    or "\0" in argument
+                    or (index == 0 and not argument.strip())
+                    for index, argument in enumerate(command)
+                )
+            ):
+                return ConnectorDiagnostic("error", "invalid_command", "命令必须包含有效的字符串参数")
+        return None
+
+    def _parse_location(self, line: str, command: list[str]) -> ConnectorDiagnostic | None:
+        """解析 GCC/Clang 与 MSVC 常见的源码位置格式。"""
+        for pattern in self._LOCATION_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            level = match.group("level").casefold()
+            return ConnectorDiagnostic(
+                "warning" if level == "warning" else "error",
+                "compiler_location",
+                line,
+                tuple(command),
+                match.group("file"),
+                int(match.group("line")),
+            )
+        return None

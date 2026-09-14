@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 from math import ceil
 
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QLayout, QScrollArea, QVBoxLayout, QWidget
 
 from model.editor_settings import EditorSettings
@@ -60,21 +60,43 @@ class StructuredLineNumberArea(QWidget):
         if width <= 0:
             painter.end()
             return
-        for block in self.owner._ordered_routine_blocks():
-            body = block.body
-            top_left = self.body_viewport_origin(body)
-            y_offset = top_left.y()
-            clip = event.rect().intersected(
-                QRect(0, y_offset, width, body.viewport().height())
-            )
-            if clip.isValid():
-                # ``paint_line_numbers_at`` 使用正文的字体度量计算基线，
-                # 共享 painter 也必须切换到同一个字体。
-                painter.save()
-                painter.setFont(body.font())
-                body.paint_line_numbers_at(painter, clip, width, y_offset)
-                painter.restore()
+        for _kind, widget, first_line, _count in self.owner._line_number_segments:
+            if isinstance(widget, CodeEditor):
+                top_left = self.body_viewport_origin(widget)
+                y_offset = top_left.y()
+                clip = event.rect().intersected(
+                    QRect(0, y_offset, width, widget.viewport().height())
+                )
+                if clip.isValid():
+                    # ``paint_line_numbers_at`` 使用正文的字体度量计算基线，
+                    # 共享 painter 也必须切换到同一个字体。
+                    painter.save()
+                    painter.setFont(widget.font())
+                    widget.paint_line_numbers_at(painter, clip, width, y_offset)
+                    painter.restore()
+            else:
+                self._paint_table_numbers(painter, event.rect(), widget, first_line, width)
         painter.end()
+
+    def _paint_table_numbers(self, painter: QPainter, clip: QRect,
+                             table, first_line: int, width: int) -> None:
+        """在共享栏中绘制声明表格的行号，与正文行号右对齐。"""
+        origin = self.mapFromGlobal(table.viewport().mapToGlobal(QPoint(0, 0)))
+        row_height = table.verticalHeader().defaultSectionSize()
+        # 行号右侧预留折叠标记槽位，与正文行号保持同一右边界。
+        text_right = max(6, width - 16)
+        painter.setPen(QColor("#858585"))
+        for row in range(table.model().rowCount()):
+            top = origin.y() + row * row_height
+            if top + row_height < clip.top() or top > clip.bottom():
+                continue
+            number = str(first_line + row)
+            text_width = self.fontMetrics().horizontalAdvance(number)
+            painter.drawText(
+                QRect(text_right - text_width, top, text_width, row_height),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                number,
+            )
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -147,6 +169,9 @@ class PlainBodyEditor(CodeEditor):
         if self._embedded_in_structured_editor:
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            # 文档边距四边统一，用于流程线槽位会同时给正文首尾留出多余空白。
+            # 嵌入正文改为通过 viewport 左边距保留流程线槽位，边距归零消除首尾空隙。
+            self.document().setDocumentMargin(0)
         self._baseline = commands.read_body()
         self.setPlainText(self._baseline)
         self.document().setModified(False)
@@ -156,6 +181,8 @@ class PlainBodyEditor(CodeEditor):
 
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         super().apply_editor_settings(settings)
+        if self._embedded_in_structured_editor:
+            self.document().setDocumentMargin(0)
         self.fit_embedded_content()
 
     def _visible_visual_line_count(self) -> int:
@@ -174,11 +201,9 @@ class PlainBodyEditor(CodeEditor):
             return
         self._fitting_embedded_content = True
         try:
-            document_margin = self.document().documentMargin()
             margins = self.contentsMargins()
             target_height = ceil(
                 self._visible_visual_line_count() * self.fontMetrics().lineSpacing()
-                + document_margin * 2
                 + margins.top() + margins.bottom() + 2
             )
             if self.height() != target_height:
@@ -256,7 +281,7 @@ class RoutineBlock(QWidget):
         self.tables: dict[str, StructureTableView] = {}
         layout = QVBoxLayout(self)
         self.block_layout = layout
-        layout.setContentsMargins(0, 0, 0, 8)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         declarations = QWidget(self)
         declarations_layout = QVBoxLayout(declarations)
@@ -344,9 +369,12 @@ class StructuredCodeEditor(QScrollArea):
         self.assembly_id = assembly_id
         self.commands = AssemblyEditor(document, assembly_id)
         self.active_id = ""
-        self.last_table = None
+        self.last_table: StructureTableView | None = None
         self.blocks: dict[str, RoutineBlock] = {}
         self._statement_breakpoint_offsets: dict[str, set[int]] = {}
+        self._line_number_segments: list[
+            tuple[str, StructureTableView | CodeEditor, int, int]
+        ] = []
         self._completion_entries = tuple(self.syntax_registry.completion_entries())
         self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
         self.setObjectName("StructuredCodeEditor")
@@ -381,6 +409,9 @@ class StructuredCodeEditor(QScrollArea):
             self.tables[section] = table
             header_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         self.content_layout.addWidget(assembly_header)
+        # 末尾的弹性空间吸收外层视口的多余高度，避免 RoutineBlock 被拉伸后
+        # 其声明表格在块内居中，导致正文首尾出现不对称的空白行。
+        self.content_layout.addStretch(1)
         self.setWidget(self.content)
         self.refresh()
 
@@ -474,9 +505,26 @@ class StructuredCodeEditor(QScrollArea):
         super().resizeEvent(event)
         self.refresh_shared_line_numbers()
 
-    def refresh_line_numbers(self) -> None:
+    def _collect_line_segments(self) -> list[tuple[str, StructureTableView | CodeEditor, int]]:
+        """按内容布局顺序收集共享行号栏需要覆盖的表格与正文段。"""
         ordered_blocks = self._ordered_routine_blocks()
-        total_lines = sum(block.body.blockCount() for block in ordered_blocks)
+        segments: list[tuple[str, StructureTableView | CodeEditor, int]] = []
+        for section in ("assembly", "global_variables"):
+            table = self.tables[section]
+            if table.model().rowCount() > 0:
+                segments.append(("table", table, table.model().rowCount()))
+        for block in ordered_blocks:
+            for section in ("declaration", "parameters", "variables"):
+                table = block.tables[section]
+                if table.model().rowCount() > 0:
+                    segments.append(("table", table, table.model().rowCount()))
+            segments.append(("body", block.body, block.body.blockCount()))
+        return segments
+
+    def refresh_line_numbers(self) -> None:
+        segments = self._collect_line_segments()
+        ordered_blocks = self._ordered_routine_blocks()
+        total_lines = sum(count for _kind, _widget, count in segments)
         gutter_visible = any(
             block.body._show_line_numbers
             or block.body._show_breakpoint_gutter
@@ -493,14 +541,20 @@ class StructuredCodeEditor(QScrollArea):
         self._gutter_width = gutter_width
         self.header_layout.setContentsMargins(gutter_width, 0, 0, 14)
         first_line = 1
+        self._line_number_segments = []
+        for kind, widget, count in segments:
+            self._line_number_segments.append((kind, widget, first_line, count))
+            if isinstance(widget, StructureTableView):
+                widget.set_line_number_origin(first_line)
+            else:
+                widget.set_line_number_origin(first_line, gutter_width)
+                widget.set_external_line_number_area(True, gutter_width)
+            first_line += count
         for block in ordered_blocks:
-            block.body.set_line_number_origin(first_line, gutter_width)
-            block.body.set_external_line_number_area(True, gutter_width)
             # 共享行号栏占据子程序块的左侧；正文自身只保留流程线槽位，
             # 避免正文再次叠加一段行号空白。
-            block.block_layout.setContentsMargins(gutter_width, 0, 0, 8)
+            block.block_layout.setContentsMargins(gutter_width, 0, 0, 0)
             block.declarations_layout.setContentsMargins(0, 0, 0, 0)
-            first_line += block.body.blockCount()
         self.refresh_shared_line_numbers()
         self._refresh_breakpoint_markers()
         self.cursor_changed.emit()

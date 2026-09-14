@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
@@ -29,36 +31,42 @@ from PySide6.QtWidgets import (
 from compiler import BuildConfiguration
 from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
-from debug.session import DebugState
+from debug.session import DebugSession, DebugState
+from debug.source_map import SourceMap
 from model.ast import Assembly, Program
 from model.editor_settings import EditorSettings
-from model.project_templates import create_project, template_by_id
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
 from modules.syntax_registry import build_syntax_registry
-from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
+from project_formats import SOURCE_SUFFIX
 from services.build_service import BuildService
 from services.debug_service import DebugService
 from services.project_service import ProjectService
 from state.structure_editor import AssemblyEditor
 from storage.editor_settings import EditorSettingsStore
 from storage.recent_projects import RecentProjects
-from ui.build_mixin import BuildMixin
+from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.debug_mixin import DebugMixin
 from ui.icons import SolutionIcons
+from ui.module_reference_mixin import ModuleReferenceMixin
 from ui.new_code_file_dialog import NewCodeFileDialog
 from ui.options_dialog import EditorOptionsDialog
 from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, SupportLibraryPage
 from ui.process_runner import ProcessRunner
-from ui.project_dialogs import ModuleReferenceDialog
-from ui.project_template_dialog import ProjectTemplateDialog
+from ui.project_lifecycle import ProjectLifecycleMixin
 from ui.startup_page import StartupPage
 from ui.toolbar_controls import ToolbarComboBox
 
 
-class MainWindow(QMainWindow, BuildMixin, DebugMixin):
+class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, ModuleReferenceMixin):
+    _pending_debug_configuration: BuildConfiguration | None
+    _pending_debug_source_map: SourceMap | None
+    _build_worker: _BuildWorker | None
+    _last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None
+    debug_session: DebugSession | None
+
     def __init__(self):
         super().__init__()
         self.project_service = ProjectService()
@@ -126,14 +134,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.show_startup_page()
         self._update_window_title()
         self.statusBar().showMessage("就绪", 3000)
-
-    def _autosave_document(self) -> None:
-        if not self.has_open_project or not self.document.dirty:
-            return
-        try:
-            self.document.autosave()
-        except OSError as error:
-            self.statusBar().showMessage(f"自动保存失败：{error}", 5000)
 
     def _apply_runtime_configuration(self) -> None:
         self.autosave_timer.setInterval(self.build_configuration.autosave_interval * 1000)
@@ -296,64 +296,62 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             self.property_panel.set_pending(page.has_pending)
 
     def _create_actions(self):
-        self.new_action = QAction("新建项目", self, shortcut=QKeySequence.New, triggered=self.new_project)
-        self.open_action = QAction("打开项目…", self, shortcut=QKeySequence.Open, triggered=self.open_project)
-        self.save_action = QAction("保存", self, shortcut=QKeySequence.Save, triggered=self.save_project)
-        self.save_all_action = QAction("全部保存", self, shortcut="Ctrl+Shift+S", triggered=self.save_project)
-        self.save_as_action = QAction("另存为…", self, triggered=self.save_as_project)
-        self.save_source_action = QAction("导出源码…", self, triggered=self.save_source_file)
-        self.exit_action = QAction("退出", self, shortcut=QKeySequence.Quit, triggered=self.close)
-        self.undo_action = QAction("撤销", self, shortcut=QKeySequence.Undo, triggered=self.undo_current)
-        self.redo_action = QAction("重做", self, shortcut="Ctrl+Y", triggered=self.redo_current)
-        self.cut_action = QAction("剪切", self, shortcut=QKeySequence.Cut, triggered=self.cut_current)
-        self.copy_action = QAction("复制", self, shortcut=QKeySequence.Copy, triggered=self.copy_current)
-        self.paste_action = QAction("粘贴", self, shortcut=QKeySequence.Paste, triggered=self.paste_current)
-        self.rename_action = QAction("重命名标识符", self, shortcut="Ctrl+R", triggered=self.rename_current)
-        self.format_action = QAction("格式化代码", self, shortcut="Ctrl+K, Ctrl+F", triggered=self.format_current)
-        self.run_action = QAction("启动调试", self, shortcut="F5", triggered=self.run_project)
-        self.start_without_debug_action = QAction("开始执行（不调试）", self, shortcut="Ctrl+F5", triggered=self.start_without_debug)
-        self.check_action = QAction("检查项目", self, shortcut="Ctrl+Alt+F7", triggered=self.check_project)
-        self.generate_cpp_action = QAction("生成 C++ 工程", self, shortcut="Ctrl+F7", triggered=self.generate_cpp_project)
-        self.export_cpp_action = QAction("导出 C++ 项目…", self, triggered=self.export_cpp_project)
-        self.build_action = QAction("编译", self, shortcut="Ctrl+Shift+B", triggered=self.build_cpp_project)
-        self.rebuild_action = QAction("重新构建", self, triggered=lambda: self.build_cpp_project("rebuild"))
-        self.clean_action = QAction("清理构建", self, triggered=lambda: self.build_cpp_project("clean"))
-        self.restart_debug_action = QAction("重新启动（不调试）", self, shortcut="Ctrl+Shift+F5", triggered=self.restart_debug)
-        self.break_debug_action = QAction("中断调试", self, triggered=self.break_debug)
-        self.stop_action = QAction("停止", self, shortcut="Shift+F5", triggered=self.stop_project)
+        standard = QKeySequence.StandardKey
+        self.new_action = self._action("新建项目", self.new_project, standard.New)
+        self.open_action = self._action("打开项目…", self.open_project, standard.Open)
+        self.save_action = self._action("保存", self.save_project, standard.Save)
+        self.save_all_action = self._action("全部保存", self.save_project, "Ctrl+Shift+S")
+        self.save_as_action = self._action("另存为…", self.save_as_project)
+        self.save_source_action = self._action("导出源码…", self.save_source_file)
+        self.exit_action = self._action("退出", self.close, standard.Quit)
+        self.undo_action = self._action("撤销", self.undo_current, standard.Undo)
+        self.redo_action = self._action("重做", self.redo_current, "Ctrl+Y")
+        self.cut_action = self._action("剪切", self.cut_current, standard.Cut)
+        self.copy_action = self._action("复制", self.copy_current, standard.Copy)
+        self.paste_action = self._action("粘贴", self.paste_current, standard.Paste)
+        self.rename_action = self._action("重命名标识符", self.rename_current, "Ctrl+R")
+        self.format_action = self._action("格式化代码", self.format_current, "Ctrl+K, Ctrl+F")
+        self.run_action = self._action("启动调试", self.run_project, "F5")
+        self.start_without_debug_action = self._action("开始执行（不调试）", self.start_without_debug, "Ctrl+F5")
+        self.check_action = self._action("检查项目", self.check_project, "Ctrl+Alt+F7")
+        self.generate_cpp_action = self._action("生成 C++ 工程", self.generate_cpp_project, "Ctrl+F7")
+        self.export_cpp_action = self._action("导出 C++ 项目…", self.export_cpp_project)
+        self.build_action = self._action("编译", self.build_cpp_project, "Ctrl+Shift+B")
+        self.rebuild_action = self._action("重新构建", lambda: self.build_cpp_project("rebuild"))
+        self.clean_action = self._action("清理构建", lambda: self.build_cpp_project("clean"))
+        self.restart_debug_action = self._action("重新启动（不调试）", self.restart_debug, "Ctrl+Shift+F5")
+        self.break_debug_action = self._action("中断调试", self.break_debug)
+        self.stop_action = self._action("停止", self.stop_project, "Shift+F5")
         self.stop_action.setEnabled(False)
-        self.step_over_action = QAction("单步跳过", self, shortcut="F10", triggered=lambda: self.debug_step("单步跳过"))
-        self.step_into_action = QAction("单步执行", self, shortcut="F11", triggered=lambda: self.debug_step("单步执行"))
-        self.step_out_action = QAction("跳出函数", self, shortcut="Shift+F11", triggered=lambda: self.debug_step("跳出函数"))
-        self.breakpoint_action = QAction("切换断点", self, shortcut="F9")
-        self.breakpoint_action.triggered.connect(self.toggle_current_breakpoint)
-        self.remove_breakpoints_action = QAction("删除所有断点", self, shortcut="Ctrl+Shift+F9")
-        self.remove_breakpoints_action.triggered.connect(self.remove_all_breakpoints)
-        self.environment_action = QAction("项目环境…", self, shortcut="Alt+Enter", triggered=self.configure_build_environment)
-        self.detect_environment_action = QAction("检测开发环境", self, triggered=self.detect_build_environment)
-        self.options_action = QAction("选项…", self, triggered=self.show_options)
-        self.show_call_stack_action = QAction("调用堆栈", self, triggered=lambda: self.show_output_tab("调用表"))
-        self.show_variables_action = QAction("局部变量", self, triggered=lambda: self.show_output_tab("变量表"))
-        self.show_breakpoints_action = QAction("断点", self, shortcut="Ctrl+Alt+B",
-                                               triggered=lambda: self.show_output_tab("断点"))
-        self.evaluate_action = QAction("求值表达式…", self, triggered=self.evaluate_debug_expression)
-        self.set_value_action = QAction("修改变量值…", self, triggered=self.set_debug_value)
-        self.show_errors_action = QAction("错误列表", self, triggered=lambda: self.show_output_tab("错误列表"))
-        self.new_page_action = QAction("新建子程序", self, shortcut="Ctrl+Shift+N", triggered=self.new_subroutine)
-        self.new_file_action = QAction("新建代码文件", self, shortcut="Ctrl+Alt+N", triggered=lambda: self.new_code_file())
-        self.add_reference_action = QAction("添加模块引用", self, shortcut="Ctrl+Alt+R", triggered=self.add_module_reference)
-        self.close_page_action = QAction("关闭代码页", self, shortcut="Ctrl+W", triggered=self.close_current_page)
-        self.startup_action = QAction("启动页", self, shortcut="Ctrl+Alt+Home", triggered=self.show_startup_page)
-        self.next_page_action = QAction("下一个代码页", self, shortcut="Ctrl+Tab", triggered=lambda: self.cycle_page(1))
-        self.previous_page_action = QAction("上一个代码页", self, shortcut="Ctrl+Shift+Tab", triggered=lambda: self.cycle_page(-1))
-        self.about_action = QAction("关于", self, triggered=self.show_about)
+        self.step_over_action = self._action("单步跳过", lambda: self.debug_step("单步跳过"), "F10")
+        self.step_into_action = self._action("单步执行", lambda: self.debug_step("单步执行"), "F11")
+        self.step_out_action = self._action("跳出函数", lambda: self.debug_step("跳出函数"), "Shift+F11")
+        self.breakpoint_action = self._action("切换断点", self.toggle_current_breakpoint, "F9")
+        self.remove_breakpoints_action = self._action("删除所有断点", self.remove_all_breakpoints, "Ctrl+Shift+F9")
+        self.environment_action = self._action("项目环境…", self.configure_build_environment, "Alt+Enter")
+        self.detect_environment_action = self._action("检测开发环境", self.detect_build_environment)
+        self.options_action = self._action("选项…", self.show_options)
+        self.show_call_stack_action = self._action("调用堆栈", lambda: self.show_output_tab("调用表"))
+        self.show_variables_action = self._action("局部变量", lambda: self.show_output_tab("变量表"))
+        self.show_breakpoints_action = self._action("断点", lambda: self.show_output_tab("断点"), "Ctrl+Alt+B")
+        self.evaluate_action = self._action("求值表达式…", self.evaluate_debug_expression)
+        self.set_value_action = self._action("修改变量值…", self.set_debug_value)
+        self.show_errors_action = self._action("错误列表", lambda: self.show_output_tab("错误列表"))
+        self.new_page_action = self._action("新建子程序", self.new_subroutine, "Ctrl+Shift+N")
+        self.new_file_action = self._action("新建代码文件", self.new_code_file, "Ctrl+Alt+N")
+        self.add_reference_action = self._action("添加模块引用", self.add_module_reference, "Ctrl+Alt+R")
+        self.close_page_action = self._action("关闭代码页", self.close_current_page, "Ctrl+W")
+        self.startup_action = self._action("启动页", self.show_startup_page, "Ctrl+Alt+Home")
+        self.next_page_action = self._action("下一个代码页", lambda: self.cycle_page(1), "Ctrl+Tab")
+        self.previous_page_action = self._action("上一个代码页", lambda: self.cycle_page(-1), "Ctrl+Shift+Tab")
+        self.about_action = self._action("关于", self.show_about)
         self.project_panel_action = self.project_dock.toggleViewAction()
         self.project_panel_action.setShortcut("Ctrl+B")
         self.property_panel_action = self.property_dock.toggleViewAction()
         self.property_panel_action.setShortcut("Ctrl+Shift+F")
         self.bottom_panel_action = self.bottom_dock.toggleViewAction()
         self.bottom_panel_action.setShortcut("Ctrl+`")
-        self.reset_layout_action = QAction("恢复默认布局", self, triggered=self.reset_layout)
+        self.reset_layout_action = self._action("恢复默认布局", self.reset_layout)
         for action, standard_icon in (
             (self.new_action, QStyle.StandardPixmap.SP_FileIcon),
             (self.open_action, QStyle.StandardPixmap.SP_DirOpenIcon),
@@ -402,6 +400,20 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
         self.remove_breakpoints_action.setToolTip("删除当前工程全部断点")
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
+
+    def _action(
+        self,
+        text: str,
+        callback: Callable[..., Any] | None = None,
+        shortcut: QKeySequence.StandardKey | QKeySequence | str | None = None,
+    ) -> QAction:
+        """统一创建动作，避免构造参数与信号连接分散在菜单定义中。"""
+        action = QAction(text, self)
+        if shortcut is not None:
+            action.setShortcut(shortcut)
+        if callback is not None:
+            action.triggered.connect(callback)
+        return action
 
     def close_current_page(self) -> None:
         index = self.code_tabs.currentIndex()
@@ -603,70 +615,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             self.code_tabs.setTabToolTip(index, "支持库和系统语法详细信息")
         self._support_library_tab_index = index
 
-    def open_project_path(self, file_name: str) -> bool:
-        path = Path(file_name)
-        if not path.exists():
-            QMessageBox.warning(self, "项目不存在", f"找不到项目文件：{path}")
-            return False
-        if self._execution_active() or not self._confirm_discard_or_save():
-            return False
-        try:
-            document = self.project_service.open(path)
-            if document.has_autosave():
-                answer = QMessageBox.question(
-                    self,
-                    "发现自动保存草稿",
-                    f"检测到项目存在自动保存草稿，是否恢复？\n{document.autosave_path()}",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes,
-                )
-                if answer == QMessageBox.StandardButton.Yes:
-                    self.project_service.recover(document)
-                    self.statusBar().showMessage("已恢复自动保存草稿，请保存项目", 5000)
-                else:
-                    self.project_service.discard_recovery(document)
-            self._launch_debug_after_config = False
-            self._clear_pending_debug()
-            self.document = document
-            self.current_file = document.path
-            if document.load_diagnostics:
-                self.output_panel.errors.clear()
-                self.output_panel.errors.appendPlainText("项目打开时发现代码问题（未阻止打开）：")
-                self.output_panel.errors.appendPlainText("\n".join(
-                    f"[代码] {message}" for message in document.load_diagnostics
-                ))
-            # 项目目录中的 modules/lib 也参与支持库和语法注册，便于项目携带
-            # 私有支持库；全局同 ID 支持库保持 IDE 版本优先。
-            project_registry = self.module_loader.discover(
-                self.module_loader.default_directories(
-                    project_root=path.parent,
-                    application_root=ide_application_root(),
-                )
-            )
-            for module_id, manifest in project_registry.modules.items():
-                if self.module_registry.get(module_id) is None:
-                    self.module_registry.register(manifest)
-            self.syntax_registry = build_syntax_registry(self.module_registry)
-            if hasattr(self, "project_panel"):
-                self.project_panel.set_support_libraries(list(self.module_registry.modules.values()))
-            self._close_all_tabs_without_prompt()
-            self.refresh_project_tree()
-            first_file = next(iter(self.document.program.code_files), None)
-            if first_file:
-                self.open_code_file(first_file.id)
-            else:
-                self.on_code_tab_changed(-1)
-            self.recent_projects.add(path)
-            self.startup_page.refresh()
-            self._update_window_title()
-            self.output_message(f"已打开：{path}")
-            if document.load_diagnostics:
-                self.show_output_tab("错误列表")
-            return True
-        except (OSError, ValueError) as error:
-            QMessageBox.critical(self, "打开失败", str(error))
-            return False
-
     def _add_toolbar_menu(
         self, toolbar: QToolBar, action: QAction, entries: tuple[QAction | None, ...],
     ) -> QToolButton:
@@ -699,7 +647,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             action.setEnabled(project_open and not active)
         for action in (self.new_action, self.open_action):
             action.setEnabled(not active)
-        stopped = debug_active and self.debug_session.state == DebugState.STOPPED
+        stopped = (
+            debug_active
+            and self.debug_session is not None
+            and self.debug_session.state == DebugState.STOPPED
+        )
         self.break_debug_action.setEnabled(debug_active and not stopped)
         for action in (self.step_over_action, self.step_into_action, self.step_out_action):
             action.setEnabled(stopped)
@@ -916,46 +868,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self._update_window_title()
 
     def delete_subroutine_from_tree(self, subroutine_id: str) -> None:
-        code_file = self.document.code_file_for_subroutine(subroutine_id)
+        code_file = self.document.code_file_for_node(subroutine_id)
         if code_file is None:
             raise KeyError(f"找不到子程序所属代码文件：{subroutine_id}")
         self.open_code_page(subroutine_id)
         page = self.current_page()
         if page is not None:
             page.delete_subroutine()
-
-    def configure_module_reference(self, reference_id: str) -> None:
-        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
-        if reference is None:
-            raise KeyError(f"找不到模块引用：{reference_id}")
-        dialog = ModuleReferenceDialog(reference, self)
-        if dialog.exec() != dialog.DialogCode.Accepted:
-            return
-        self.document.update_module_reference(reference_id, dialog.values())
-        self.refresh_project_tree()
-        self._update_window_title()
-
-    def toggle_module_reference(self, reference_id: str) -> None:
-        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
-        if reference is None:
-            raise KeyError(f"找不到模块引用：{reference_id}")
-        self.document.set_module_reference_enabled(reference_id, not reference.enabled)
-        self.refresh_project_tree()
-        self._update_window_title()
-
-    def remove_module_reference(self, reference_id: str) -> None:
-        reference = next((item for item in self.document.program.module_references if item.id == reference_id), None)
-        if reference is None:
-            raise KeyError(f"找不到模块引用：{reference_id}")
-        answer = QMessageBox.question(
-            self, "移除模块引用", f"确定移除模块引用“{reference.name}”吗？可通过撤销恢复。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.document.remove_module_reference(reference_id)
-            self.refresh_project_tree()
-            self._update_window_title()
 
     def _on_node_selected(self, kind: str, node_id: str) -> None:
         if kind == "code_file":
@@ -968,9 +887,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             self.property_panel.show_node(self.document.program, kind, node_id)
         elif kind in {"parameter", "variable"}:
             for routine in self.document.program.all_subroutines():
-                if any(node.id == node_id for node in [*routine.parameters, *routine.variables]):
+                found_parameter = any(node.id == node_id for node in routine.parameters)
+                found_variable = any(node.id == node_id for node in routine.variables)
+                if found_parameter or found_variable:
                     self.open_code_page(routine.id)
                     page = self.current_page()
+                    if page is None:
+                        break
                     if page.mode == "table":
                         section = "parameters" if kind == "parameter" else "variables"
                         table = page.structured.blocks[routine.id].tables[section]
@@ -1087,9 +1010,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
     def open_code_file(self, code_file_id: str):
         try:
             code_file = self.document.get_code_file(code_file_id)
-            page = next((self.code_tabs.widget(index) for index in range(self.code_tabs.count())
-                         if isinstance(self.code_tabs.widget(index), CodePage)
-                         and self.code_tabs.widget(index).code_file_id == code_file.id), None)
+            page = next((widget for index in range(self.code_tabs.count())
+                         if isinstance((widget := self.code_tabs.widget(index)), CodePage)
+                         and widget.code_file_id == code_file.id), None)
             if page is None:
                 page = self._create_code_page(code_file.id)
             index = self.code_tabs.indexOf(page)
@@ -1312,13 +1235,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             target = editor.lineEdit() if hasattr(editor, "lineEdit") else editor
             getattr(target, "redo" if redo else "undo")()
             return True
-        editor = page.current_editor()
-        if editor is None:
+        code_editor = page.current_editor()
+        if code_editor is None:
             return False
-        pending = page.has_source_drafts if page.mode == "source" else getattr(editor, "pending", False)
-        available = editor.document().isRedoAvailable() if redo else editor.document().isUndoAvailable()
+        pending = page.has_source_drafts if page.mode == "source" else getattr(code_editor, "pending", False)
+        available = code_editor.document().isRedoAvailable() if redo else code_editor.document().isUndoAvailable()
         if available and (redo or pending):
-            getattr(editor, "redo" if redo else "undo")()
+            getattr(code_editor, "redo" if redo else "undo")()
             return True
         return False
 
@@ -1426,113 +1349,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.open_code_page(node_id)
         self._update_window_title()
 
-    def new_project(self):
-        self.new_project_from_template()
-
-    def new_project_from_template(self, dialog_parent=None) -> bool:
-        if self._execution_active():
-            return False
-        dialog = ProjectTemplateDialog(dialog_parent or self)
-        try:
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return False
-            values = dialog.values()
-            template_id, name = values[:2]
-            location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
-            program = create_project(template_id, name)
-            program.metadata["source_format"] = "cpp"
-            document = self.project_service.create(program)
-            if self._execution_active() or not self._confirm_discard_or_save():
-                return False
-            project_path = None
-            if location is not None:
-                project_path = location / name / f"{name}{PROJECT_SUFFIX}"
-                if project_path.exists():
-                    QMessageBox.warning(self, "新建项目", f"项目已存在，未覆盖：{project_path}")
-                    return False
-                document.save(project_path)
-            self._launch_debug_after_config = False
-            self._clear_pending_debug()
-            self.document = document
-            self.current_file = document.path
-            self._close_all_tabs_without_prompt()
-            self.refresh_project_tree()
-            first_file = next(iter(self.document.program.code_files), None)
-            if first_file:
-                self.open_code_file(first_file.id)
-            else:
-                self.on_code_tab_changed(-1)
-            if project_path is not None:
-                self.recent_projects.add(project_path)
-                self.startup_page.refresh()
-            self._update_window_title()
-            self.output_message(f"已新建项目：{name}（{template_by_id(template_id).name}）")
-            return True
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "新建项目失败", str(error))
-            return False
-        finally:
-            dialog.deleteLater()
-
-    def open_project(self):
-        if self._execution_active():
-            return
-        if not self._confirm_discard_or_save():
-            return
-        file_name, _ = QFileDialog.getOpenFileName(self, "打开项目或源码", "", "SuLang 项目/源码 (*.suproj *.su *.eproj *.e);;所有文件 (*.*)")
-        if not file_name:
-            return
-        self.open_project_path(file_name)
-
-    def save_project(self):
-        if not self.has_open_project:
-            return
-        if self.current_file is None:
-            self.save_as_project()
-            return
-        self._save_to(self.current_file)
-
-    def save_as_project(self):
-        if not self.has_open_project:
-            return
-        file_name, _ = QFileDialog.getSaveFileName(self, "保存项目", f"项目{PROJECT_SUFFIX}", "SuLang 项目 (*.suproj);;旧版项目 (*.eproj);;所有文件 (*.*)")
-        if file_name:
-            self._save_to(project_path(file_name))
-
-    def _save_to(self, path: Path, *, validate: bool = True):
-        if not self.has_open_project:
-            return
-        try:
-            self.sync_all_pages(validate=validate)
-            saved = self.document.save(path, validate=validate)
-            self.current_file = saved
-            self.recent_projects.add(saved)
-            self.startup_page.refresh()
-            for index in range(self.code_tabs.count()):
-                self.code_tabs.widget(index).mark_saved()
-            self._update_tab_titles()
-            self._update_window_title()
-            self.output_message(f"项目已保存：{saved}")
-            self.statusBar().showMessage("项目已保存")
-        except (OSError, ValueError, KeyError) as error:
-            QMessageBox.critical(self, "保存失败", str(error))
-
-    def save_source_file(self):
-        if not self.has_open_project:
-            return
-        try:
-            self.sync_all_pages()
-        except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "导出源码失败", str(error))
-            return
-        file_name, _ = QFileDialog.getSaveFileName(self, "保存源码", f"项目{SOURCE_SUFFIX}", "SuLang 源码 (*.su);;旧版源码 (*.e);;所有文件 (*.*)")
-        if file_name:
-            try:
-                saved = self.document.save_source(file_name)
-                self.output_message(f"源码已保存：{saved}")
-            except OSError as error:
-                QMessageBox.critical(self, "保存源码失败", str(error))
-
     def _close_all_tabs_without_prompt(self):
         while self.code_tabs.count():
             index = 0
@@ -1542,49 +1358,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             self.code_tabs.removeTab(index)
             if page and page is not getattr(self, "support_library_page", None):
                 page.deleteLater()
-
-    def _confirm_discard_or_save(self) -> bool:
-        if not self.has_open_project:
-            return True
-        if not self.document.dirty and not any(
-            isinstance(self.code_tabs.widget(index), CodePage) and self.code_tabs.widget(index).has_pending
-            for index in range(self.code_tabs.count())
-        ):
-            return True
-        result = QMessageBox.question(self, "未保存修改", "项目有未保存修改，是否保存？", QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
-        if result == QMessageBox.StandardButton.Cancel:
-            return False
-        if result == QMessageBox.StandardButton.Save:
-            # 项目切换属于关闭流程，允许保留尚未通过校验的编辑草稿。
-            if self.current_file is not None:
-                self._save_to(self.current_file, validate=False)
-            elif self.document.dirty:
-                self.document.autosave()
-            return True
-        return True
-
-
-    def add_module_reference(self) -> None:
-        if not self.has_open_project:
-            return
-        from model.ast import ModuleReference
-
-        try:
-            draft = ModuleReference()
-            dialog = ModuleReferenceDialog(draft, self)
-            if dialog.exec() != dialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-            reference_id = self.document.add_module_reference(
-                str(values.get("name") or "模块引用"),
-                str(values.get("kind") or "project"),
-                str(values.get("path") or ""),
-            )
-            self.document.update_module_reference(reference_id, values)
-            self.refresh_project_tree()
-            self._update_window_title()
-        except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "模块引用失败", str(error))
 
 
     def cut_current(self):
@@ -1644,27 +1417,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             if isinstance(page, CodePage):
                 page.shutdown()
         event.accept()
-
-    def _save_on_close(self) -> bool:
-        """Persist editor changes automatically before the window exits."""
-        if not self.has_open_project:
-            return True
-        try:
-            self.sync_all_pages(validate=False)
-            if self.current_file is not None and (self.document.dirty or any(
-                isinstance(self.code_tabs.widget(index), CodePage) and self.code_tabs.widget(index).has_pending
-                for index in range(self.code_tabs.count())
-            )):
-                self._save_to(self.current_file, validate=False)
-                return True
-            if self.current_file is None and self.document.dirty:
-                # A project without a path cannot be committed to a manifest;
-                # keep a recovery copy so closing never loses editor content.
-                self.document.autosave()
-            return True
-        except (OSError, ValueError, KeyError) as error:
-            QMessageBox.critical(self, "自动保存失败", str(error))
-            return False
 
     def _apply_style(self):
         palette = self.palette()

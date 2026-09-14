@@ -1,0 +1,220 @@
+"""storage.source_serializer 的源码解析与往返契约测试。"""
+
+import pytest
+
+from model.ast import (
+    Assembly,
+    CppEmbed,
+    DataType,
+    Parameter,
+    Program,
+    Statement,
+    Subroutine,
+    TypeDefinition,
+    Variable,
+)
+from storage.source_serializer import SourceSerializer
+
+
+def test_serialize_deserialize_roundtrip_sulang():
+    serializer = SourceSerializer()
+    program = Program(name="示例", assemblies=[Assembly(name="程序集1", subroutines=[Subroutine(name="子程序1")])])
+    program.ensure_code_files()
+
+    source = serializer.serialize(program)
+    restored = serializer.deserialize(source)
+
+    assert restored.name == program.name
+    assert restored.assemblies[0].name == "程序集1"
+
+
+def test_deserialize_rejects_declaration_out_of_order():
+    serializer = SourceSerializer()
+    with pytest.raises(ValueError):
+        serializer.deserialize(".子程序 子程序1\n.局部变量 计数, 整数型\n.参数 参数1, 整数型\n")
+
+
+def test_deserialize_cpp_parses_namespace_and_function():
+    serializer = SourceSerializer()
+    source = (
+        "// SuLang source v1\n"
+        "// project: 示例\n\n"
+        "namespace 程序集1 {\n"
+        "    int 子程序1() {\n"
+        "        return 0;\n"
+        "    }\n"
+        "}\n"
+    )
+
+    program = serializer.deserialize_cpp(source)
+
+    assert program.assemblies[0].name == "程序集1"
+    assert program.assemblies[0].subroutines[0].name == "子程序1"
+
+
+def test_deserialize_subroutine_rejects_multiple_routines():
+    serializer = SourceSerializer()
+    with pytest.raises(ValueError):
+        serializer.deserialize_subroutine(".子程序 子程序1\n.子程序 子程序2\n")
+
+
+def test_deserialize_rejects_unterminated_cpp_embed():
+    serializer = SourceSerializer()
+    with pytest.raises(ValueError):
+        serializer.deserialize(".子程序 子程序1\n#嵌入C开始 NativeCode\nint x;\n")
+
+
+def test_sulang_roundtrip_preserves_declarations_flags_remarks_and_embeds():
+    """组合往返应保留所有可写声明字段与两种 C++ 嵌入。"""
+    serializer = SourceSerializer()
+    routine = Subroutine(
+        name="计算",
+        return_type=DataType("整数型"),
+        is_public=True,
+        remark="公开接口",
+        parameters=[Parameter(
+            name="输入",
+            type=DataType("文本型"),
+            is_by_ref=True,
+            is_nullable=True,
+            is_array=True,
+            remark="参数备注",
+        )],
+        variables=[Variable(
+            name="缓存",
+            type=DataType("字节型"),
+            is_static=True,
+            is_array=True,
+            remark="局部备注",
+        )],
+        statements=[Statement(kind="return", text="返回（1）")],
+    )
+    assembly = Assembly(
+        name="核心",
+        remark="程序集备注",
+        global_variables=[Variable(name="状态", type=DataType("逻辑型"), remark="全局备注")],
+        type_definitions=[TypeDefinition(
+            name="记录",
+            kind="class",
+            remark="类型备注",
+            members=[Variable(name="编号", type=DataType("长整数型"), remark="成员备注")],
+        )],
+        subroutines=[routine],
+    )
+    program = Program(name="组合项目", description="说明", assemblies=[assembly])
+    program.ensure_code_files()
+    program.code_files[0].cpp_embeds = [
+        CppEmbed(name="内联", content="int native_value = 1;"),
+        CppEmbed(name="外部", mode="file", path="native/helper.cpp"),
+    ]
+
+    restored = serializer.deserialize(serializer.serialize(program))
+
+    restored_assembly = restored.assemblies[0]
+    restored_routine = restored_assembly.subroutines[0]
+    assert restored.description == "说明"
+    assert restored_assembly.remark == "程序集备注"
+    assert restored_assembly.global_variables[0].remark == "全局备注"
+    assert restored_assembly.type_definitions[0].kind == "class"
+    assert restored_assembly.type_definitions[0].members[0].remark == "成员备注"
+    assert restored_routine.is_public is True
+    assert restored_routine.parameters[0].is_by_ref is True
+    assert restored_routine.parameters[0].is_nullable is True
+    assert restored_routine.parameters[0].is_array is True
+    assert restored_routine.variables[0].is_static is True
+    assert restored_routine.variables[0].is_array is True
+    assert [(item.mode, item.name, item.path, item.content) for item in restored.code_files[0].cpp_embeds] == [
+        ("inline", "内联", "", "int native_value = 1;"),
+        ("file", "外部", "native/helper.cpp", ""),
+    ]
+
+
+def test_structural_text_keeps_url_double_slashes():
+    serializer = SourceSerializer()
+    source = (
+        ".版本 2\n"
+        ".项目 网络项目\n"
+        ".说明 https://example.invalid/docs\n"
+        ".程序集 核心  // 备注\n"
+    )
+
+    restored = serializer.deserialize(source)
+
+    assert restored.description == "https://example.invalid/docs"
+    assert restored.assemblies[0].remark == "备注"
+
+
+def test_cpp_roundtrip_preserves_arrays_public_remark_and_template_parameters():
+    serializer = SourceSerializer()
+    routine = Subroutine(
+        name="处理",
+        return_type=DataType("整数型"),
+        is_public=True,
+        remark="接口备注",
+        parameters=[
+            Parameter(name="回调", type=DataType("std::function<void(int, int)>")),
+            Parameter(name="数据", type=DataType("整数型"), is_by_ref=True, is_array=True),
+        ],
+        variables=[Variable(name="缓冲", type=DataType("字节型"), is_static=True, is_array=True)],
+        statements=[Statement(text='打印输出（"}"）'), Statement(kind="return", text="返回（0）")],
+    )
+    assembly = Assembly(
+        name="核心",
+        global_variables=[Variable(name="全局表", type=DataType("整数型"), is_array=True)],
+        type_definitions=[TypeDefinition(
+            name="记录",
+            members=[Variable(name="字节表", type=DataType("字节型"), is_array=True)],
+        )],
+        subroutines=[routine],
+    )
+    program = Program(name="Cxx项目", assemblies=[assembly], metadata={"source_format": "cpp"})
+    program.ensure_code_files()
+
+    source = serializer.serialize(program)
+    restored = serializer.deserialize(source)
+
+    restored_assembly = restored.assemblies[0]
+    restored_routine = restored_assembly.subroutines[0]
+    assert "int 全局表[];" in source
+    assert "std::uint8_t 字节表[];" in source
+    assert "static std::uint8_t 缓冲[];" in source
+    assert restored_routine.is_public is True
+    assert restored_routine.remark == "接口备注"
+    assert [item.name for item in restored_routine.parameters] == ["回调", "数据"]
+    assert restored_routine.parameters[0].type.name == "std::function<void(int, int)>"
+    assert restored_routine.parameters[1].is_by_ref is True
+    assert restored_routine.parameters[1].is_array is True
+    assert restored_assembly.global_variables[0].is_array is True
+    assert restored_assembly.type_definitions[0].members[0].is_array is True
+    assert restored_routine.variables[0].is_static is True
+    assert restored_routine.variables[0].is_array is True
+
+
+def test_cpp_parser_ignores_braces_inside_strings_and_inline_comments():
+    serializer = SourceSerializer()
+    source = (
+        "// SuLang source v1\n"
+        "// project: 括号\n\n"
+        "namespace 核心 {\n"
+        "    void 测试() {\n"
+        '        打印输出（"}"）;  // 注释中的 { 不应改变层级\n'
+        "    }\n"
+        "}\n"
+    )
+
+    restored = serializer.deserialize_cpp(source)
+
+    assert restored.assemblies[0].subroutines[0].statements[0].text.endswith("不应改变层级")
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        (".程序集 核心\n.成员 编号, 整数型\n", "位置错误"),
+        (".程序集 核心\n.数据类型 记录, struct\n.成员 编号\n", "需要有效"),
+        ("// SuLang source v1\nnamespace 核心 {\n    void 测试(void 参数) {\n", "不能使用 void"),
+    ],
+)
+def test_deserialize_rejects_invalid_combined_declarations(source, message):
+    with pytest.raises(ValueError, match=message):
+        SourceSerializer().deserialize(source)

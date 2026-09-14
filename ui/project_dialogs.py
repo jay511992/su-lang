@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMessageBox,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -36,6 +37,8 @@ class ModuleReferenceDialog(QDialog):
         self.library_dirs_edit = QLineEdit(";".join(reference.library_dirs))
         self.libraries_edit = QLineEdit(";".join(reference.libraries))
         self.definitions_edit = QLineEdit(";".join(reference.compile_definitions))
+        self.runtime_files_edit = QLineEdit(";".join(reference.runtime_files))
+        self.remark_edit = QLineEdit(reference.remark)
         form = QFormLayout()
         form.addRow("名称", self.name_edit)
         form.addRow("类型", self.kind_edit)
@@ -44,6 +47,8 @@ class ModuleReferenceDialog(QDialog):
         form.addRow("库目录", self.library_dirs_edit)
         form.addRow("链接库", self.libraries_edit)
         form.addRow("编译定义", self.definitions_edit)
+        form.addRow("运行时文件", self.runtime_files_edit)
+        form.addRow("备注", self.remark_edit)
 
         # 头文件导入区
         header_label = QLabel("头文件（导入后可解析符号用于补全）")
@@ -67,7 +72,7 @@ class ModuleReferenceDialog(QDialog):
         self.symbol_preview.setMaximumHeight(140)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_values)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -111,6 +116,14 @@ class ModuleReferenceDialog(QDialog):
             lines.append("")
         self.symbol_preview.setPlainText("\n".join(lines))
 
+    def _accept_values(self) -> None:
+        """在关闭对话框前验证必填字段，避免无效输入丢失编辑现场。"""
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "模块引用无效", "模块引用名称不能为空。")
+            self.name_edit.setFocus()
+            return
+        self.accept()
+
     def values(self) -> dict[str, object]:
         split = lambda text: [item.strip() for item in text.split(";") if item.strip()]
         headers = [self.header_list.item(i).text() for i in range(self.header_list.count())]
@@ -123,4 +136,6 @@ class ModuleReferenceDialog(QDialog):
             "libraries": split(self.libraries_edit.text()),
             "compile_definitions": split(self.definitions_edit.text()),
             "headers": headers,
+            "runtime_files": split(self.runtime_files_edit.text()),
+            "remark": self.remark_edit.text().strip(),
         }

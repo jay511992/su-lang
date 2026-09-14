@@ -157,12 +157,12 @@ class SourceSerializer:
     def _serialize_cpp_assembly_lines(self, assembly: Assembly) -> list[str]:
         lines = ["", f"namespace {assembly.name} {{"]
         for variable in assembly.global_variables:
-            lines.append(f"    {self._cpp_variable_type(variable)} {variable.name};" + self._remark(variable.remark))
+            lines.append(f"    {self._cpp_variable_declaration(variable)};" + self._remark(variable.remark))
         for definition in assembly.type_definitions:
             lines.append("")
             lines.append(f"    {('class' if definition.kind == 'class' else 'struct')} {definition.name} {{")
             for member in definition.members:
-                lines.append(f"        {self._cpp_variable_type(member)} {member.name};" + self._remark(member.remark))
+                lines.append(f"        {self._cpp_variable_declaration(member)};" + self._remark(member.remark))
             lines.append("    };")
         for routine in assembly.subroutines:
             lines.append("")
@@ -172,10 +172,10 @@ class SourceSerializer:
 
     def _serialize_cpp_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
         parameters = ", ".join(self._cpp_parameter(parameter) for parameter in subroutine.parameters)
-        visibility = "  // 公开" if subroutine.is_public else ""
-        lines = [f"    {self._cpp_type(subroutine.return_type)} {subroutine.name}({parameters}) {{{visibility}" + self._remark(subroutine.remark)]
+        comment = self._cpp_subroutine_comment(subroutine)
+        lines = [f"    {self._cpp_type(subroutine.return_type)} {subroutine.name}({parameters}) {{{comment}"]
         for variable in subroutine.variables:
-            lines.append(f"        {self._cpp_variable_type(variable)} {variable.name};" + self._remark(variable.remark))
+            lines.append(f"        {self._cpp_variable_declaration(variable)};" + self._remark(variable.remark))
         for statement in subroutine.statements:
             for source_line in self._statement_lines(statement):
                 lines.append(f"        {source_line}")
@@ -188,10 +188,14 @@ class SourceSerializer:
         array = "[]" if parameter.is_array else ""
         return f"{prefix}{self._cpp_type(parameter.type)}{reference} {parameter.name}{array}"
 
-    def _cpp_variable_type(self, variable: Variable) -> str:
+    def _cpp_variable_declaration(self, variable: Variable) -> str:
         prefix = "static " if variable.is_static else ""
         array = "[]" if variable.is_array else ""
-        return f"{prefix}{self._cpp_type(variable.type)}{array}"
+        return f"{prefix}{self._cpp_type(variable.type)} {variable.name}{array}"
+
+    def _cpp_subroutine_comment(self, subroutine: Subroutine) -> str:
+        values = (["公开"] if subroutine.is_public else []) + ([subroutine.remark] if subroutine.remark else [])
+        return f"  // {'；'.join(values)}" if values else ""
 
     def _cpp_type(self, data_type: DataType) -> str:
         return self.SULANG_TO_CPP_TYPES.get(type_label(data_type), type_label(data_type))
@@ -463,7 +467,7 @@ class SourceSerializer:
                 current_cpp_subroutine = current_subroutine
                 continue
             if current_subroutine is not None:
-                if stripped == "}" and brace_depth == 1:
+                if self._is_cpp_closing_line(stripped) and brace_depth == 1:
                     current_subroutine = None
                     body_started = False
                     brace_depth = 1
@@ -479,10 +483,10 @@ class SourceSerializer:
                     kind=self._statement_kind(stripped), text=body_text,
                     source_position=SourcePosition(line_number, 1),
                 ))
-                brace_depth += stripped.count("{") - stripped.count("}")
+                brace_depth += self._cpp_brace_delta(preserved)
                 continue
             if current_type is not None:
-                if stripped in {"};", "}"}:
+                if self._is_cpp_closing_line(stripped, allow_semicolon=True):
                     current_type = None
                     continue
                 member = self._parse_cpp_variable_line(stripped, line_number)
@@ -496,7 +500,7 @@ class SourceSerializer:
                 program.assemblies.append(current_assembly)
                 brace_depth = 1
                 continue
-            if stripped == "}" and current_assembly is not None:
+            if self._is_cpp_closing_line(stripped) and current_assembly is not None:
                 current_assembly = None
                 continue
             if current_assembly is None:
@@ -511,10 +515,11 @@ class SourceSerializer:
             )
             if function_match:
                 return_type = self._cpp_data_type(function_match.group(1).strip(), True)
+                is_public, remark = self._parse_cpp_subroutine_comment(function_match.group(4) or "")
                 routine = Subroutine(
                     name=function_match.group(2), return_type=return_type,
-                    is_public=(function_match.group(4) or "").strip() == "公开",
-                    remark="" if (function_match.group(4) or "").strip() == "公开" else (function_match.group(4) or "").strip(),
+                    is_public=is_public,
+                    remark=remark,
                 )
                 routine.parameters = self._parse_cpp_parameters(function_match.group(3), line_number)
                 current_assembly.subroutines.append(routine)
@@ -544,7 +549,7 @@ class SourceSerializer:
         if not value.strip():
             return []
         result = []
-        for item in value.split(","):
+        for item in self._split_cpp_parameters(value, line_number):
             declaration = item.strip()
             is_array = declaration.endswith("[]")
             if is_array:
@@ -571,6 +576,85 @@ class SourceSerializer:
                                     is_by_ref=is_by_ref, is_nullable=is_nullable,
                                     is_array=is_array))
         return result
+
+    @staticmethod
+    def _split_cpp_parameters(value: str, line_number: int) -> list[str]:
+        """按顶层逗号拆分参数，保留模板、函数类型和字符串内的逗号。"""
+        result: list[str] = []
+        start = 0
+        stack: list[str] = []
+        pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
+        quote: str | None = None
+        escaped = False
+        for index, character in enumerate(value):
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                continue
+            if character in {'"', "'"}:
+                quote = character
+            elif character in "([{<":
+                stack.append(character)
+            elif character in ")]}>":
+                if not stack or stack[-1] != pairs[character]:
+                    raise ValueError(f"第 {line_number} 行：参数声明括号不匹配")
+                stack.pop()
+            elif character == "," and not stack:
+                result.append(value[start:index].strip())
+                start = index + 1
+        if quote is not None or stack:
+            raise ValueError(f"第 {line_number} 行：参数声明括号或引号未闭合")
+        result.append(value[start:].strip())
+        if any(not item for item in result):
+            raise ValueError(f"第 {line_number} 行：参数声明不能为空")
+        return result
+
+    @staticmethod
+    def _parse_cpp_subroutine_comment(value: str) -> tuple[bool, str]:
+        """解析生成格式，并兼容旧版重复 ``//`` 的公开接口备注。"""
+        normalized = value.strip()
+        if not normalized.startswith("公开"):
+            return False, normalized
+        remainder = normalized[len("公开"):].lstrip(" ；;:/")
+        return True, remainder.strip()
+
+    @staticmethod
+    def _is_cpp_closing_line(value: str, *, allow_semicolon: bool = False) -> bool:
+        suffix = r";?" if allow_semicolon else ""
+        return re.fullmatch(rf"\}}{suffix}\s*(?://.*)?", value) is not None
+
+    @staticmethod
+    def _cpp_brace_delta(value: str) -> int:
+        """统计 C++ 结构括号，忽略字符串、字符和行尾注释中的括号。"""
+        delta = 0
+        quote: str | None = None
+        escaped = False
+        index = 0
+        while index < len(value):
+            character = value[index]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                index += 1
+                continue
+            if character in {'"', "'"}:
+                quote = character
+            elif character == "/" and index + 1 < len(value) and value[index + 1] == "/":
+                break
+            elif character == "{":
+                delta += 1
+            elif character == "}":
+                delta -= 1
+            index += 1
+        return delta
 
     def _parse_cpp_variable_line(self, value: str, line_number: int) -> Variable | None:
         match = re.fullmatch(r"(?:(static)\s+)?(.+?)\s+([^\W\d][\w]*)(\[\])?;(?:\s*//\s*(.*))?", value, re.UNICODE)
@@ -610,6 +694,8 @@ class SourceSerializer:
             stripped = preserved.strip()
             if current_cpp is not None:
                 if stripped in self.CPP_END_MARKERS:
+                    if subroutine is None:
+                        raise ValueError(f"第 {line_number} 行：C++ 嵌入缺少所属子程序")
                     subroutine.statements.append(Statement(
                         kind="cpp_embed",
                         text=f"{self.CPP_BEGIN} {current_cpp.name}".rstrip(),
@@ -834,7 +920,7 @@ class SourceSerializer:
         return f"  // {remark}" if remark else ""
 
     def _split_remark(self, line: str) -> tuple[str, str]:
-        if "//" not in line:
+        match = re.search(r"\s+//\s*", line)
+        if match is None:
             return line, ""
-        value, remark = line.split("//", 1)
-        return value.rstrip(), remark.strip()
+        return line[:match.start()].rstrip(), line[match.end():].strip()

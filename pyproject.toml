@@ -12,10 +12,51 @@ dependencies = ["PySide6>=6.6"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-qt>=4.4", "coverage>=7", "ruff>=0.6", "mypy>=1.10"]
 
+[tool.setuptools]
+packages = ["compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui"]
+py-modules = ["app", "logging_config", "project_formats"]
+
+[tool.setuptools.package-data]
+ui = ["theme.qss", "assets/*.svg"]
+
+[tool.setuptools.data-files]
+"share/sulang-ide" = ["docs/RELEASE_ENVIRONMENT.json"]
+"share/sulang-ide/system-syntax" = ["系统语法/*.txt"]
+"share/sulang-ide/templates" = ["templates/*.json", "templates/README.md"]
+"share/sulang-ide/lib/testlib/include" = ["lib/testlib/include/*"]
+"share/sulang-ide/lib/testlib/src" = ["lib/testlib/src/*"]
+"share/sulang-ide/lib/testlib" = ["lib/testlib/*.sulib"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
 markers = ["slow: long running tests", "ui: Qt tests", "integration: cross-module tests"]
+
+[tool.mypy]
+python_version = "3.10"
+files = [
+    "app.py",
+    "logging_config.py",
+    "project_formats.py",
+    "model",
+    "state",
+    "storage",
+    "converter",
+    "compiler",
+    "debug",
+    "modules",
+    "services",
+    "ui",
+]
+follow_imports = "skip"
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+exclude = ["^\\.venv/", "^generated/", "^tools/"]
+
+[[tool.mypy.overrides]]
+module = "pypinyin"
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 120
@@ -25,3 +66,11 @@ exclude = [".venv", "generated", "test_output.txt"]
 [tool.coverage.run]
 branch = true
 source = ["model", "state", "storage", "converter", "compiler", "debug", "modules", "services"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

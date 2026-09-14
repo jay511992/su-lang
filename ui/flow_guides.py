@@ -1,4 +1,4 @@
-"""Flow-guide layout for editable, potentially incomplete SuLang source."""
+"""为可编辑且可能未完成的 SuLang 源码构建流程线布局。"""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ class FlowGuideRow:
     lane_levels: tuple[tuple[int, int], ...] = ()
     # 本行解析出的流程命令名，供视觉缩进层区分“判断”等特殊命令。
     command: str = ""
+    # 绘制使用的目标缩进列在布局阶段一次性计算，避免滚动时向前递归扫描。
+    visual_indent: float = 0.0
 
 
 @dataclass(slots=True)
@@ -224,9 +226,8 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             if frame.command in {"如果", "如果真"}:
                 closed_conditionals.add(frame.lane)
             _register_fold_range(layout, frame, line_index)
-            # A paired tail closes the current lane and returns execution to
-            # the surrounding block.  Retain the lane on this row so the
-            # painter can draw the short exit segment and its down arrow.
+            # 已配对的尾部关闭当前轨道并回到外层代码块；本行仍保留该轨道，
+            # 供绘制器画出短出口线段和向下箭头。
             row.ends.append(row.lane)
         row.ends.extend(lane for lane in pending_ends if lane not in row.ends)
         row.entries = tuple(dict.fromkeys(pending_entries))
@@ -261,10 +262,9 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             row.next_indent = max(indent, row.minimum_indent)
         layout.rows.append(row)
         layout.depth = max(layout.depth, row.depth, len(stack))
-    # An editor often contains several trailing empty blocks.  Close open
-    # visual lanes at the last real statement so they do not run to the bottom
-    # of the viewport.  This is display-only; the source remains incomplete
-    # and compiler validation still reports the missing tail.
+    # 编辑器通常包含多个尾随空块。在最后一条真实语句处关闭可见轨道，避免
+    # 流程线一直延伸到视口底部。这只影响显示；源码仍保持未完成状态，编译校验
+    # 也会继续报告缺失尾部。
     if last_meaningful >= 0 and stack:
         for frame in stack:
             if frame.lane not in layout.rows[last_meaningful].ends:
@@ -275,10 +275,47 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     if last_meaningful >= 0:
         for row in layout.rows[last_meaningful + 1:]:
             row.active_lanes = ()
+    _apply_visual_indents(layout.rows, source_lines)
     strokes, layout.conditional_jumps = build_conditional_strokes(layout.conditionals, len(layout.rows))
     for row, row_strokes in zip(layout.rows, strokes):
         row.conditional_strokes = tuple(row_strokes)
     return layout
+
+
+def _apply_visual_indents(rows: list[FlowGuideRow], source_lines: list[str]) -> None:
+    """线性计算每行视觉缩进，取代绘制阶段对前序行的重复回溯。"""
+    latest_start: dict[int, float] = {}
+    latest_body: dict[int, float] = {}
+    for row, text in zip(rows, source_lines):
+        lane_indents = dict(row.lane_indents)
+        if row.role == "body":
+            if row.active_lanes and row.active_lanes[-1] in latest_start:
+                row.visual_indent = latest_start[row.active_lanes[-1]] + visual_indent_columns(
+                    SOURCE_INDENT_COLUMNS
+                )
+            else:
+                row.visual_indent = visual_indent_columns(row.minimum_indent)
+        elif row.role == "start" and row.active_lanes:
+            # active_lanes 已包含当前头部；有父层时取前一条轨道。
+            parent_lane = row.active_lanes[-2] if len(row.active_lanes) > 1 else row.active_lanes[-1]
+            row.visual_indent = latest_body.get(
+                parent_lane,
+                visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent)),
+            )
+        elif row.role in {"branch", "tail"} and row.lane in latest_start:
+            row.visual_indent = latest_start[row.lane]
+        else:
+            row.visual_indent = visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
+
+        actual_indent = len(text) - len(text.lstrip())
+        actual_columns = len(text[:actual_indent].expandtabs(SOURCE_INDENT_COLUMNS))
+        if row.role == "start":
+            latest_start[row.lane] = row.visual_indent
+        elif row.role == "body":
+            # 编辑器只把正文左移，不会自动右移；记录上一正文实际可见列。
+            visible_indent = min(float(actual_columns), row.visual_indent) if row.lane_indents else float(actual_columns)
+            for lane in row.active_lanes:
+                latest_body[lane] = visible_indent
 
 
 def _matches_tail(command: str, frame: _Frame) -> bool:

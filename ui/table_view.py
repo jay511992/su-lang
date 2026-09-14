@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from modules.syntax_registry import SyntaxRegistry
-from ui.code_editor import configure_line_edit_completion
+from ui.completion import configure_line_edit_completion
 from ui.table_models import StructureTableModel
 
 
@@ -33,7 +33,7 @@ class CellDelegate(QStyledItemDelegate):
     def __init__(self, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
         self.syntax_registry = syntax_registry
-        self.active_editor = None
+        self.active_editor: QLineEdit | QComboBox | None = None
         self._submitting = False
         self._pressed_check_index = QPersistentModelIndex()
 
@@ -126,7 +126,7 @@ class CellDelegate(QStyledItemDelegate):
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             editor.addItems(index.model().available_types(index.column()))
-            configure_line_edit_completion(editor.lineEdit(), self.syntax_registry)
+            configure_line_edit_completion(self._line_editor(editor), self.syntax_registry)
         else:
             editor = QLineEdit(parent)
             editor.setFrame(False)
@@ -140,6 +140,16 @@ class CellDelegate(QStyledItemDelegate):
             editor.textChanged.connect(self.draft_changed)
         return editor
 
+    @staticmethod
+    def _line_editor(editor: QLineEdit | QComboBox) -> QLineEdit:
+        """返回单元格使用的文本编辑器，并防御异常 Qt 状态。"""
+        if isinstance(editor, QLineEdit):
+            return editor
+        line_editor = editor.lineEdit()
+        if line_editor is None:
+            raise RuntimeError("可编辑下拉框缺少文本编辑器")
+        return line_editor
+
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
         editor.setProperty("original_value", value)
@@ -147,7 +157,7 @@ class CellDelegate(QStyledItemDelegate):
             editor.setCurrentText(value)
         else:
             editor.setText(value)
-        line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+        line_editor = self._line_editor(editor)
         line_editor.setSelection(len(value), -len(value))
 
     def updateEditorGeometry(self, editor, option, index):
@@ -158,7 +168,7 @@ class CellDelegate(QStyledItemDelegate):
         editor.setLayoutDirection(cell_option.direction)
         editor.setGeometry(cell_option.rect)
         editor.ensurePolished()
-        line_editor = editor.lineEdit() if isinstance(editor, QComboBox) else editor
+        line_editor = self._line_editor(editor)
         line_editor.setFont(cell_option.font)
         foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
         editor.setStyleSheet(f"color: {foreground};")
@@ -183,7 +193,10 @@ class CellDelegate(QStyledItemDelegate):
         frame_option = QStyleOptionFrame()
         line_editor.initStyleOption(frame_option)
         contents = line_editor.style().subElementRect(QStyle.SubElement.SE_LineEditContents, frame_option, line_editor)
-        origin = line_editor.mapTo(editor.parentWidget(), contents.topLeft())
+        parent_widget = editor.parentWidget()
+        if parent_widget is None:
+            raise RuntimeError("单元格编辑器缺少父控件")
+        origin = line_editor.mapTo(parent_widget, contents.topLeft())
         left_margin = text_rect.left() - origin.x() - self.LINE_EDIT_HORIZONTAL_MARGIN
         top_margin = round(baseline) - origin.y() - line_editor.fontMetrics().ascent() - self.LINE_EDIT_VERTICAL_MARGIN
         line_editor.setTextMargins(left_margin, top_margin, text_margin - self.LINE_EDIT_HORIZONTAL_MARGIN, 0)
@@ -221,10 +234,11 @@ class CellDelegate(QStyledItemDelegate):
             self.closeEditor.emit(self.active_editor, QAbstractItemDelegate.EndEditHint.RevertModelCache)
 
     def eventFilter(self, watched, event):
-        if watched is self.active_editor:
+        active_editor = self.active_editor
+        if active_editor is not None and watched is active_editor:
             if event.type() == QEvent.Type.KeyPress:
                 key = event.key()
-                line_editor = watched.lineEdit() if isinstance(watched, QComboBox) else watched
+                line_editor = self._line_editor(active_editor)
                 smart_completer = line_editor.property("smart_completer")
                 # 补全器优先处理确认键，选中候选后再由表格提交编辑。
                 if (smart_completer is not None and smart_completer.popup().isVisible()
@@ -232,14 +246,14 @@ class CellDelegate(QStyledItemDelegate):
                     smart_completer.accept_current_completion()
                     return True
                 if key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
-                    self.commitData.emit(watched)
-                    if watched.property("commit_ok"):
+                    self.commitData.emit(active_editor)
+                    if active_editor.property("commit_ok"):
                         hint = QAbstractItemDelegate.EndEditHint.NoHint
                         if key == Qt.Key.Key_Tab:
                             hint = QAbstractItemDelegate.EndEditHint.EditNextItem
                         elif key == Qt.Key.Key_Backtab:
                             hint = QAbstractItemDelegate.EndEditHint.EditPreviousItem
-                        self.closeEditor.emit(watched, hint)
+                        self.closeEditor.emit(active_editor, hint)
                     return True
             if event.type() == QEvent.Type.FocusOut:
                 if QApplication.activePopupWidget() is not None:
@@ -257,6 +271,7 @@ class StructureTableView(QTableView):
     def __init__(self, model: StructureTableModel, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
         self._edit_click_position = QPoint()
+        self._first_line_number = 1
         self.setModel(model)
         self.setObjectName("StructureTable")
         self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
@@ -300,6 +315,20 @@ class StructureTableView(QTableView):
         self.horizontalHeader().setFixedHeight(24)
         self.setFixedHeight(24 + rows * self.verticalHeader().defaultSectionSize() + 2 * self.frameWidth())
         self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
+
+    def set_line_number_origin(self, first_line: int) -> None:
+        """设置表格首行在共享行号栏中的起始编号。"""
+        self._first_line_number = first_line
+
+    def display_line_number(self, row: int) -> int:
+        """返回表格指定行在共享行号栏中的编号。"""
+        return self._first_line_number + row
+
+    def row_top(self, row: int) -> int:
+        """返回表格行在表格 viewport（数据区）中的顶部 y 坐标。"""
+        if row < 0 or row >= self.model().rowCount():
+            return 0
+        return row * self.verticalHeader().defaultSectionSize()
 
     def refresh_from_document(self) -> None:
         if self.cell_delegate.active_editor is not None:
@@ -378,7 +407,7 @@ class StructureTableView(QTableView):
     def copy(self) -> None:
         editor = self.cell_delegate.active_editor
         if editor is not None:
-            (editor.lineEdit() if isinstance(editor, QComboBox) else editor).copy()
+            self.cell_delegate._line_editor(editor).copy()
             return
         indexes = [index for index in self.selectedIndexes() if self.model().columns[index.column()].kind not in {"flow", "reserved"}]
         if not indexes:
@@ -406,7 +435,7 @@ class StructureTableView(QTableView):
     def cut(self) -> None:
         editor = self.cell_delegate.active_editor
         if editor is not None:
-            (editor.lineEdit() if isinstance(editor, QComboBox) else editor).cut()
+            self.cell_delegate._line_editor(editor).cut()
             return
         self.copy()
         if self.model().section not in {"assembly", "declaration"}:
@@ -416,7 +445,7 @@ class StructureTableView(QTableView):
         editor = self.cell_delegate.active_editor
         text = QApplication.clipboard().text()
         if editor is not None and "\n" not in text and "\t" not in text:
-            (editor.lineEdit() if isinstance(editor, QComboBox) else editor).paste()
+            self.cell_delegate._line_editor(editor).paste()
             return
         if not text or not self.submit():
             return
