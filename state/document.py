@@ -1,29 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from difflib import SequenceMatcher
-from pathlib import Path
-from pathlib import PurePosixPath
-from typing import Callable, Iterable
+from pathlib import Path, PurePosixPath
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, ModuleReference, Program, Statement, Subroutine
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
 from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
-from state.history import History
-from storage.project_store import ProjectStore
-from storage.source_file_store import SourceFileStore
-from storage.source_serializer import SourceSerializer
 from project_formats import (
+    LEGACY_SOURCE_SUFFIX,
     PROJECT_SUFFIX,
     SOURCE_SUFFIX,
-    LEGACY_SOURCE_SUFFIX,
     is_legacy_project_path,
     project_path,
     source_suffix_for_project,
 )
-from debug.breakpoints import BreakpointManager
+from state.breakpoint_binding import BreakpointBinding
+from state.history import History
+from storage.project_store import ProjectStore
+from storage.source_file_store import SourceFileStore
+from storage.source_serializer import SourceSerializer
 
 
 class ProjectDocument:
@@ -38,19 +37,20 @@ class ProjectDocument:
         self.source_store = SourceFileStore()
         self.serializer = SourceSerializer()
         self.validator = ModelValidator()
+        self.breakpoint_binding = BreakpointBinding(self.serializer)
         self.dirty = False
         # 打开项目时仅记录源码解析/流程诊断，不阻止项目进入编辑器。
         self.load_diagnostics: list[str] = []
         self._migrate_debug_breakpoints()
 
     @classmethod
-    def create_default(cls) -> "ProjectDocument":
+    def create_default(cls) -> ProjectDocument:
         program = Program.create_default()
         program.metadata.pop("source_format", None)
         return cls(program)
 
     @classmethod
-    def load(cls, path: str | Path) -> "ProjectDocument":
+    def load(cls, path: str | Path) -> ProjectDocument:
         document = cls()
         project_file = project_path(path)
         document.program, is_manifest = document.store.load_manifest(project_file)
@@ -190,45 +190,12 @@ class ProjectDocument:
         document transaction; undo restores both source and breakpoints.
         """
         target = program or self.program
-        raw = target.metadata.get("debug_breakpoints", [])
-        if not isinstance(raw, list) or not raw:
-            return
         serialization = source_program or (self._serialization_program() if target is self.program else target)
-        ranges: dict[str, dict[str, tuple[int, int]]] = {}
-        for code_file in target.code_files:
-            try:
-                ranges[code_file.id] = self.serializer.statement_line_ranges(serialization, code_file.id)
-            except (KeyError, ValueError):
-                ranges[code_file.id] = {}
-        normalized = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            file_id = str(item.get("file_id", ""))
-            statement_id = str(item.get("statement_id", ""))
-            if file_id not in ranges:
-                continue
-            if not statement_id:
-                line = item.get("line")
-                if isinstance(line, int) and not isinstance(line, bool):
-                    statement_id = next((node_id for node_id, (start, end) in ranges[file_id].items()
-                                         if start <= line <= end), "")
-                    if statement_id:
-                        item["statement_id"] = statement_id
-            line_range = ranges.get(file_id, {}).get(statement_id)
-            if statement_id and line_range is None:
-                continue
-            if line_range:
-                item["line"] = line_range[0]
-            normalized.append(item)
-        if "debug_breakpoints" in target.metadata:
-            target.metadata["debug_breakpoints"] = normalized
+        self.breakpoint_binding.normalize(target, serialization)
 
     def _migrate_debug_breakpoints(self) -> None:
         """Bind old line-only breakpoints before source changes, without history."""
-        raw = self.program.metadata.get("debug_breakpoints", [])
-        if isinstance(raw, list) and any(isinstance(item, dict) and not item.get("statement_id") for item in raw):
-            self._normalize_debug_breakpoints()
+        self.breakpoint_binding.migrate(self.program, self._serialization_program())
 
     def read_source(self) -> str:
         return self.serializer.serialize(self._serialization_program())
@@ -247,12 +214,11 @@ class ProjectDocument:
         return self.commit_validated("更新构建和运行环境", operation)
 
     def get_debug_breakpoints(self) -> list[dict[str, object]]:
-        value = self.program.metadata.get("debug_breakpoints", [])
-        return [dict(item) for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+        return self.breakpoint_binding.get(self.program)
 
     def get_statement_line_ranges(self, code_file_id: str) -> dict[str, tuple[int, int]]:
         """Return current serialized source line ranges keyed by statement id."""
-        return self.serializer.statement_line_ranges(self._serialization_program(), code_file_id)
+        return self.breakpoint_binding.statement_line_ranges(self._serialization_program(), code_file_id)
 
     def debug_breakpoint_line(self, breakpoint: dict[str, object]) -> int | None:
         """Resolve a persisted breakpoint to its current source line.
@@ -260,27 +226,11 @@ class ProjectDocument:
         Statement IDs are preferred because table edits can shift line numbers;
         the stored line remains a compatibility fallback for older projects.
         """
-        file_id = str(breakpoint.get("file_id", ""))
-        statement_id = str(breakpoint.get("statement_id", ""))
-        if file_id and statement_id:
-            try:
-                line_range = self.get_statement_line_ranges(file_id).get(statement_id)
-            except (KeyError, ValueError):
-                line_range = None
-            if line_range:
-                return line_range[0]
-            return None
-        try:
-            line = int(breakpoint.get("line", 0))
-        except (TypeError, ValueError):
-            return None
-        return line if line > 0 else None
+        return self.breakpoint_binding.line(self.program, breakpoint)
 
     def set_debug_breakpoints(self, breakpoints: list[dict[str, object]]) -> bool:
-        normalized = BreakpointManager.from_list(breakpoints).to_list()
-
         def operation(program: Program) -> None:
-            program.metadata["debug_breakpoints"] = normalized
+            self.breakpoint_binding.set(program, breakpoints)
 
         return self.commit("更新断点", operation)
 
@@ -654,7 +604,7 @@ class ProjectDocument:
         normalized = self._normalize_source_folder(relative_path)
         folders = self.program.metadata.get("source_folders", [])
         if not isinstance(folders, list):
-            raise ValueError("源码目录索引格式无效")
+            raise ValueError("源码目录索引格式无效")  # noqa: TRY004
         if normalized in folders:
             return normalized
 

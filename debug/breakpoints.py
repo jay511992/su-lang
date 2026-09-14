@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
-from typing import Iterable
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from uuid import uuid4
 
 
@@ -25,17 +25,17 @@ class Breakpoint:
         if isinstance(self.hit_count, bool) or not isinstance(self.hit_count, int) or self.hit_count < 0:
             raise ValueError("断点命中次数不能为负数")
         if not isinstance(self.statement_id, str):
-            raise ValueError("断点语句标识必须是字符串")
+            raise TypeError("断点语句标识必须是字符串")
         if not isinstance(self.enabled, bool):
-            raise ValueError("断点启用状态必须是布尔值")
+            raise TypeError("断点启用状态必须是布尔值")
         if not isinstance(self.condition, str):
-            raise ValueError("断点条件必须是字符串")
+            raise TypeError("断点条件必须是字符串")
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, object]) -> "Breakpoint":
+    def from_dict(cls, data: dict[str, object]) -> Breakpoint:
         return cls(file_id=data.get("file_id", ""), line=data.get("line", 0),
                    statement_id=data.get("statement_id", ""), enabled=data.get("enabled", True),
                    condition=data.get("condition", ""), hit_count=data.get("hit_count", 0),
@@ -102,7 +102,7 @@ class BreakpointManager:
         return [item.to_dict() for item in self.all()]
 
     @classmethod
-    def from_list(cls, data: object) -> "BreakpointManager":
+    def from_list(cls, data: object) -> BreakpointManager:
         if not isinstance(data, list):
             return cls()
         items = []

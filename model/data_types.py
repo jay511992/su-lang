@@ -4,7 +4,6 @@ import re
 
 from model.ast import DataType, Program
 
-
 BUILTIN_TYPE_NAMES = (
     "字节型", "短整数型", "整数型", "长整数型", "小数型", "双精度小数型",
     "逻辑型", "日期时间型", "文本型", "字节集", "子程序指针",

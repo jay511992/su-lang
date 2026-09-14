@@ -10,6 +10,9 @@ from model.ast import DataType
 from model.data_types import type_choices, type_label
 from state.structure_editor import SECTION_FIELDS, StructureEditor
 
+# 作为 rowCount/columnCount 的默认父索引，避免在函数默认参数中重复构造。
+_INVALID_INDEX = QModelIndex()
+
 
 @dataclass(frozen=True)
 class TableColumn:
@@ -72,10 +75,10 @@ class StructureTableModel(QAbstractTableModel):
         self._rows = rows
         self.endResetModel()
 
-    def rowCount(self, parent=QModelIndex()) -> int:
+    def rowCount(self, parent=_INVALID_INDEX) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
-    def columnCount(self, parent=QModelIndex()) -> int:
+    def columnCount(self, parent=_INVALID_INDEX) -> int:
         return 0 if parent.isValid() else len(self.columns)
 
     def node_id(self, row: int) -> str:
@@ -124,9 +127,8 @@ class StructureTableModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole:
             return self.columns[section].title if orientation == Qt.Orientation.Horizontal else str(section + 1)
-        if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Horizontal:
-            if self.columns[section].kind == "bool":
-                return Qt.AlignmentFlag.AlignCenter
+        if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Horizontal and self.columns[section].kind == "bool":
+            return Qt.AlignmentFlag.AlignCenter
         return None
 
     def flags(self, index):

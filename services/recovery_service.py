@@ -1,6 +1,9 @@
 from __future__ import annotations
+
 from pathlib import Path
+
 from state.document import ProjectDocument
+
 
 class RecoveryService:
     def save(self, document: ProjectDocument) -> Path | None:

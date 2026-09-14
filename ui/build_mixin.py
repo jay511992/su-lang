@@ -9,6 +9,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
@@ -16,6 +17,9 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
 from services.build_service import BuildService
 from ui.build_environment_dialog import BuildConfigurationDialog
+
+if TYPE_CHECKING:
+    from ui.main_window_protocol import MainWindowProtocol
 
 
 class _BuildWorker(QThread):

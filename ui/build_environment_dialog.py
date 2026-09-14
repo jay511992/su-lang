@@ -1,17 +1,28 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from pathlib import Path
-import sys
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTabWidget,
-    QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
-from compiler.environment import environment_report, detect_toolchain, ide_tools_root, resolve_toolchain_configuration
+from compiler.environment import detect_toolchain, environment_report, ide_tools_root, resolve_toolchain_configuration
 from model.build_configuration import BuildConfiguration
 
 
@@ -28,7 +39,7 @@ class _ToolchainInstallThread(QThread):
             from compiler.toolchain_installer import install_toolchain
 
             install_toolchain(self.destination, self.progress.emit)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 — 线程边界必须兜底，避免工作线程静默终止
             self.outcome.emit(False, str(error))
         else:
             self.outcome.emit(True, "IDE 构建与调试环境已安装")

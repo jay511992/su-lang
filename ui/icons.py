@@ -4,7 +4,6 @@ from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-
 _GLYPHS = {
     "save": ('#c5a5ee', '<path d="M2 2h10l2 2v10H2zM5 2v4h6V2M5 14V9h6v5"/>'),
     "save_all": ('#c5a5ee', '<path d="M4 1h9l2 2v9M1 4h9l2 2v9H1zM4 4v4h5V4M4 15v-4h5v4"/>'),

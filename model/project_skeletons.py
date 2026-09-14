@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 WINDOW_SOURCE = """#include <windows.h>
 
 LRESULT CALLBACK EideWindowProc(HWND window, UINT message, WPARAM wordParam, LPARAM longParam) {

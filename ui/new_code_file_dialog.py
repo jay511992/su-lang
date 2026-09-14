@@ -18,11 +18,11 @@ from project_formats import SOURCE_SUFFIX
 class NewCodeFileDialog(QDialog):
     """Collect a source filename for a project-relative source directory."""
 
-    _RESERVED_NAMES = {
+    _RESERVED_NAMES = frozenset({
         "CON", "PRN", "AUX", "NUL",
         *(f"COM{index}" for index in range(1, 10)),
         *(f"LPT{index}" for index in range(1, 10)),
-    }
+    })
 
     def __init__(self, directory: str | Path, parent=None):
         super().__init__(parent)

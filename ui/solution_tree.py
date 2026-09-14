@@ -4,9 +4,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from model.build_configuration import BuildConfiguration
 from model.ast import Assembly, Parameter, Program, Variable
-
+from model.build_configuration import BuildConfiguration
 
 REFERENCE_CATEGORIES = {
     "project": ("项目引用", "program"),

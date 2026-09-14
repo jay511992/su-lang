@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +29,7 @@ class SourceMap:
         return [item for item in self.entries if item.source_file_id == file_id and item.source_line == line]
 
     @classmethod
-    def from_generated(cls, files, source_positions: dict[str, tuple[str, int]] | None = None) -> "SourceMap":
+    def from_generated(cls, files, source_positions: dict[str, tuple[str, int]] | None = None) -> SourceMap:
         result = cls()
         for generated in files:
             for line_number, line in enumerate(generated.content.splitlines(), 1):

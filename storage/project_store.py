@@ -5,8 +5,19 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from model.ast import Assembly, CodeFile, DataType, ModuleReference, Parameter, Program, SourcePosition, Statement, Subroutine, TypeDefinition, Variable
-from storage.paths import ProjectPaths
+from model.ast import (
+    Assembly,
+    CodeFile,
+    DataType,
+    ModuleReference,
+    Parameter,
+    Program,
+    SourcePosition,
+    Statement,
+    Subroutine,
+    TypeDefinition,
+    Variable,
+)
 from project_formats import project_path
 
 
@@ -22,7 +33,7 @@ class ProjectStore:
     def _backup(target: Path) -> Path | None:
         if not target.exists():
             return None
-        backup = target.with_name(f"{target.name}.bak-{datetime.now():%Y%m%d-%H%M%S}")
+        backup = target.with_name(f"{target.name}.bak-{datetime.now().astimezone():%Y%m%d-%H%M%S}")
         shutil.copy2(target, backup)
         return backup
 

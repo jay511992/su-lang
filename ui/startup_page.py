@@ -3,12 +3,24 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, Signal, QEvent, QTimer
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QFrame, QFileDialog, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QVBoxLayout, QHBoxLayout, QWidget, QMainWindow, QMessageBox, QMenu,
-    QBoxLayout, QSizePolicy, QStyle,
+    QBoxLayout,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
 )
 
 from storage.recent_projects import RecentProjects

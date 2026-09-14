@@ -5,7 +5,6 @@ from pathlib import Path
 
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter, LibrarySymbolSet, LibraryType
 
-
 # 匹配函数声明：返回类型 函数名(参数列表) ;
 _FUNCTION_RE = re.compile(
     r"^\s*(?:(?:extern\s+)(?:\"C\"\s*)?)?([\w:\s\*&<>]+?)\s+(~?\w+)\s*\(([^)]*)\)\s*;?\s*$"
@@ -74,7 +73,7 @@ class HeaderParser:
 
             if type_buffer:
                 type_buffer += " " + stripped
-                if stripped.endswith("};") or stripped.endswith("}"):
+                if stripped.endswith(("};", "}")):
                     typ = self._try_parse_type(type_buffer, pending_meta)
                     if typ is not None:
                         symbols.types.append(typ)

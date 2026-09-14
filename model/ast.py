@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable
+from typing import Any
 from uuid import uuid4
 
 from project_formats import SOURCE_SUFFIX
-
 
 SCHEMA_VERSION = 4
 
@@ -25,11 +25,11 @@ class DataType:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Any) -> "DataType":
+    def from_dict(cls, data: Any) -> DataType:
         if isinstance(data, str):
             return cls(name=data)
         if not isinstance(data, dict):
-            raise ValueError("数据类型必须是字符串或对象")
+            raise TypeError("数据类型必须是字符串或对象")
         return cls(
             name=str(data.get("name", "无返回值")),
             qualified_name=str(data.get("qualified_name", "")),
@@ -46,7 +46,7 @@ class SourcePosition:
         return {"line": self.line, "column": self.column}
 
     @classmethod
-    def from_dict(cls, data: Any) -> "SourcePosition | None":
+    def from_dict(cls, data: Any) -> SourcePosition | None:
         if not data:
             return None
         return cls(line=int(data.get("line", 0)), column=int(data.get("column", 0)))
@@ -68,7 +68,7 @@ class Parameter:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Parameter":
+    def from_dict(cls, data: dict[str, Any]) -> Parameter:
         return cls(
             id=str(data.get("id") or new_id("param")),
             name=str(data.get("name", "")),
@@ -95,7 +95,7 @@ class Variable:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Variable":
+    def from_dict(cls, data: dict[str, Any]) -> Variable:
         return cls(
             id=str(data.get("id") or new_id("var")),
             name=str(data.get("name", "")),
@@ -124,7 +124,7 @@ class TypeDefinition:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "TypeDefinition":
+    def from_dict(cls, data: dict[str, Any]) -> TypeDefinition:
         return cls(
             id=str(data.get("id") or new_id("type")),
             name=str(data.get("name", "新数据类型")),
@@ -168,7 +168,7 @@ class ModuleReference:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ModuleReference":
+    def from_dict(cls, data: dict[str, Any]) -> ModuleReference:
         def values(key: str) -> list[str]:
             raw = data.get(key, [])
             return [str(item) for item in raw] if isinstance(raw, (list, tuple)) else []
@@ -215,7 +215,7 @@ class CppEmbed:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CppEmbed":
+    def from_dict(cls, data: dict[str, Any]) -> CppEmbed:
         return cls(
             id=str(data.get("id") or new_id("cpp")),
             name=str(data.get("name", "NativeCode")),
@@ -242,7 +242,7 @@ class Statement:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Statement":
+    def from_dict(cls, data: dict[str, Any]) -> Statement:
         return cls(
             id=str(data.get("id") or new_id("stmt")),
             kind=str(data.get("kind", "raw")),
@@ -276,7 +276,7 @@ class Subroutine:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Subroutine":
+    def from_dict(cls, data: dict[str, Any]) -> Subroutine:
         return cls(
             id=str(data.get("id") or new_id("sub")),
             name=str(data.get("name", "新子程序")),
@@ -309,7 +309,7 @@ class Assembly:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Assembly":
+    def from_dict(cls, data: dict[str, Any]) -> Assembly:
         return cls(
             id=str(data.get("id") or new_id("asm")),
             name=str(data.get("name", "程序集1")),
@@ -340,7 +340,7 @@ class CodeFile:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CodeFile":
+    def from_dict(cls, data: dict[str, Any]) -> CodeFile:
         return cls(
             id=str(data.get("id") or new_id("file")),
             name=str(data.get("name", "代码文件1")),
@@ -374,7 +374,7 @@ class Program:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Program":
+    def from_dict(cls, data: dict[str, Any]) -> Program:
         version = int(data.get("schema_version", 1))
         if version > SCHEMA_VERSION:
             raise ValueError(f"项目版本 {version} 高于当前支持版本 {SCHEMA_VERSION}")
@@ -452,7 +452,7 @@ class Program:
         return self.code_files
 
     @classmethod
-    def create_default(cls) -> "Program":
+    def create_default(cls) -> Program:
         from model.project_templates import create_project
 
         return create_project("console")

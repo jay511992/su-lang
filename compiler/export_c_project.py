@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 
 from compiler.cpp_generator import CppGenerator
@@ -25,7 +25,7 @@ class ExportProjectResult:
 
 
 class CProjectExporter:
-    TARGETS = {"executable", "static", "shared", "module"}
+    TARGETS = frozenset({"executable", "static", "shared", "module"})
 
     def export(self, program: Program, options: ExportProjectOptions) -> ExportProjectResult:
         target_kind = options.target_kind or str(program.metadata.get("target_kind", "executable"))

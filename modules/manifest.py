@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from model.ast import ModuleReference
@@ -35,7 +35,7 @@ class ModuleManifest:
     LEGACY_SUFFIX = ".sumod"
 
     @classmethod
-    def load(cls, path: str | Path) -> "ModuleManifest":
+    def load(cls, path: str | Path) -> ModuleManifest:
         manifest_path = Path(path).resolve()
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not str(data.get("id", "")).strip():

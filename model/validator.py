@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.flow_ast import build_flow_ast
-
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
@@ -152,11 +151,11 @@ class ModelValidator:
                     ))
         return issues
 
-    _WINDOWS_RESERVED_NAMES = {
+    _WINDOWS_RESERVED_NAMES = frozenset({
         "CON", "PRN", "AUX", "NUL",
         *(f"COM{index}" for index in range(1, 10)),
         *(f"LPT{index}" for index in range(1, 10)),
-    }
+    })
 
     @staticmethod
     def _normalize_relative_path(value: str) -> str:

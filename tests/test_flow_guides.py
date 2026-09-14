@@ -207,3 +207,20 @@ def test_trailing_empty_rows_do_not_keep_flow_paint_lanes_open():
     assert layout.rows[2].active_lanes == ()
     assert layout.rows[3].active_lanes == ()
     assert layout.rows[4].active_lanes == ()
+
+
+def test_switch_branches_keep_command_and_shared_lane():
+    """验证判断命令：首判为 start，同缩进后续判断为 branch，共用同一轨道。"""
+    layout = build_flow_guides([
+        "判断（条件1）",
+        "    分支1代码",
+        "判断（条件2）",
+        "    分支2代码",
+        "判断尾（）",
+    ])
+
+    assert [row.role for row in layout.rows] == ["start", "body", "branch", "body", "tail"]
+    assert [row.command for row in layout.rows] == ["判断", "分支1代码", "判断", "分支2代码", "判断尾"]
+    assert layout.rows[0].lane == 0
+    assert layout.rows[2].lane == 0
+    assert layout.rows[4].ends == [0]

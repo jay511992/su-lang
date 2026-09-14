@@ -57,6 +57,8 @@ class FlowGuideRow:
     conditional_lanes: tuple[int, ...] = ()
     conditional_strokes: tuple[ConditionalStroke, ...] = ()
     lane_levels: tuple[tuple[int, int], ...] = ()
+    # 本行解析出的流程命令名，供视觉缩进层区分“判断”等特殊命令。
+    command: str = ""
 
 
 @dataclass(slots=True)
@@ -195,7 +197,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             if stack and indent > stack[-1].indent:
                 stack[-1].indented_body = True
 
-        row = FlowGuideRow(depth=len(stack))
+        row = FlowGuideRow(depth=len(stack), command=command)
         if stack and _is_branch(command, stack[-1], indent):
             row.role, row.lane = "branch", stack[-1].lane
             if stack[-1].start_row in layout.conditionals:

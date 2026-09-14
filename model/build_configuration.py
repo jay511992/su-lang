@@ -51,6 +51,11 @@ class BuildConfiguration:
     def default_debug_dir(cls, project_root: str | Path) -> Path:
         return cls.ide_root(project_root) / "debug"
 
+    def __post_init__(self) -> None:
+        # 构造与 replace() 时统一规范化平台别名，保持校验方法无副作用。
+        if self.platform == "native":
+            self.platform = "x64"
+
     def resolve_debug_directory(self, project_root: str | Path) -> Path:
         root = Path(project_root).resolve()
         # Include resolved overlap checks: a junction or symlink inside the
@@ -73,7 +78,7 @@ class BuildConfiguration:
         if data is None:
             return cls()
         if not isinstance(data, dict):
-            raise ValueError("构建环境必须是配置对象")
+            raise ValueError("构建环境必须是配置对象")  # noqa: TRY004
         if "dry_run" in data:
             raise ValueError("已移除预演模式配置，请使用直接编译")
         defaults = cls()
@@ -96,13 +101,12 @@ class BuildConfiguration:
     def validate(self) -> None:
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name not in {"environment", "arguments", "auto_toolchain", "process_timeout", "autosave_interval"}:
-                if not isinstance(value, str) or any(character in value for character in "\0\r\n"):
-                    raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
+            if item.name not in {"environment", "arguments", "auto_toolchain", "process_timeout", "autosave_interval"} and (
+                not isinstance(value, str) or any(character in value for character in "\0\r\n")
+            ):
+                raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
         if self.name not in self.CONFIGURATIONS:
             raise ValueError(f"不支持的构建配置：{self.name}")
-        if self.platform == "native":
-            self.platform = "x64"
         if self.platform not in self.PLATFORMS:
             raise ValueError(f"不支持的目标平台：{self.platform}")
         # CMake fields are retained only for loading old project profiles.
@@ -112,13 +116,13 @@ class BuildConfiguration:
         if not isinstance(self.autosave_interval, int) or isinstance(self.autosave_interval, bool) or not 10 <= self.autosave_interval <= 3600:
             raise ValueError("自动保存间隔必须是 10 到 3600 秒之间的整数")
         if not isinstance(self.auto_toolchain, bool):
-            raise ValueError("自动工具链选项必须为布尔值")
+            raise ValueError("自动工具链选项必须为布尔值")  # noqa: TRY004
         if not isinstance(self.arguments, list) or any(
             not isinstance(argument, str) or "\0" in argument for argument in self.arguments
         ):
             raise ValueError("运行参数必须为不含空字符的字符串列表")
         if not isinstance(self.environment, dict):
-            raise ValueError("环境变量必须为名称和值的映射")
+            raise ValueError("环境变量必须为名称和值的映射")  # noqa: TRY004
         names: set[str] = set()
         for name, value in self.environment.items():
             if not isinstance(name, str) or not name or any(character.isspace() or character in "=\0" for character in name):

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from pathlib import Path
 import re
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from compiler.environment import process_environment, resolve_executable, tool_environment, resolve_toolchain_configuration
+from compiler.environment import (
+    process_environment,
+    resolve_executable,
+    resolve_toolchain_configuration,
+    tool_environment,
+)
 from model.build_configuration import BuildConfiguration
 
 
@@ -59,7 +64,7 @@ class ConnectorResult:
 class CompilerConnector:
     """Pure Python bridge for CMake and native compiler toolchains."""
 
-    OPERATIONS = {"build", "rebuild", "clean"}
+    OPERATIONS = frozenset({"build", "rebuild", "clean"})
 
     def detect(self, project_root: str | Path = ".", configuration: BuildConfiguration | None = None) -> list[ToolchainInfo]:
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
@@ -75,7 +80,8 @@ class CompilerConnector:
             if executable:
                 try:
                     completed = subprocess.run([executable, "--version"], capture_output=True, text=True,
-                                               encoding="utf-8", errors="replace", timeout=5, env=environment)
+                                               encoding="utf-8", errors="replace", timeout=5, env=environment,
+                                               check=False)
                     lines = (completed.stdout or completed.stderr or "").strip().splitlines()
                     details = lines[0] if completed.returncode == 0 and lines else ""
                     version = re.search(r"\d+(?:\.\d+)+", details).group(0) if re.search(r"\d+(?:\.\d+)+", details) else ""

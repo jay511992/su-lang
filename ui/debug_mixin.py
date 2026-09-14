@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
@@ -15,6 +16,9 @@ from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
 from services.debug_service import DebugTarget
 from ui.code_page import CodePage
+
+if TYPE_CHECKING:
+    from ui.main_window_protocol import MainWindowProtocol
 
 
 class DebugMixin:
@@ -28,49 +32,6 @@ class DebugMixin:
         """Build/run and native debugging share the same project and tools."""
         return (self.process_runner.active or self._debug_session_active() or
                 bool(getattr(self, "_build_task_active", False)))
-
-    def _update_debug_actions(self) -> None:
-        if not hasattr(self, "run_action"):
-            return
-        debug_active = self._debug_session_active()
-        active = self._execution_active()
-        project_open = self.has_open_project
-        self.stop_action.setEnabled(active)
-        self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run" or self._debug_session_active()) and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
-        for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
-                       self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
-                       self.export_cpp_action, self.save_action, self.save_all_action,
-                       self.save_as_action, self.save_source_action, self.new_file_action, self.new_page_action,
-                       self.add_reference_action, self.undo_action, self.redo_action):
-            action.setEnabled(project_open and not active)
-        for action in (self.new_action, self.open_action):
-            action.setEnabled(not active)
-        stopped = debug_active and self.debug_session.state == DebugState.STOPPED
-        self.break_debug_action.setEnabled(debug_active and not stopped)
-        for action in (self.step_over_action, self.step_into_action, self.step_out_action):
-            action.setEnabled(stopped)
-            if not debug_active:
-                action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
-        current_page = self.current_page()
-        for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
-                       self.cut_action, self.copy_action, self.paste_action):
-            action.setEnabled(project_open and current_page is not None)
-        breakpoint_editable = (not self.process_runner.active and
-                               current_page is not None and current_page.current_editor() is not None and
-                               (not debug_active or stopped))
-        self.breakpoint_action.setEnabled(breakpoint_editable)
-        if not self.breakpoint_action.isEnabled():
-            self.breakpoint_action.setToolTip("F9：请打开代码页，并在程序停止或暂停时设置断点")
-        else:
-            self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
-        self.remove_breakpoints_action.setEnabled(project_open and not self.process_runner.active and (not debug_active or stopped))
-        if hasattr(self, "configuration_combo"):
-            self.configuration_combo.setEnabled(project_open and not active)
-            self.platform_combo.setEnabled(project_open and not active)
-        if hasattr(self, "debug_status"):
-            self.debug_status.setText("未打开项目" if not project_open else "调试已暂停" if stopped else "调试运行中" if debug_active
-                                      else "程序运行中（未调试）" if active and self._process_kind == "run"
-                                      else "构建执行中" if active else "调试就绪")
 
     def _on_breakpoint_requested(self, file_id: str, line: int) -> None:
         try:

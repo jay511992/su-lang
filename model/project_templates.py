@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
 from model.ast import Assembly, CppEmbed, DataType, Program, Statement, Subroutine
 from model.project_skeletons import WINDOW_SOURCE
@@ -46,7 +46,7 @@ def _from_dict(data: dict, path: Path) -> ProjectTemplate:
         return tuple(value)
     def embeds(key):
         value = data.get(key, [])
-        if not isinstance(value, list): raise ValueError(f"模板嵌入代码无效：{path.name}")
+        if not isinstance(value, list): raise ValueError(f"模板嵌入代码无效：{path.name}")  # noqa: TRY004
         return tuple({"name": str(x.get("name", "NativeCode")), "content": str(x["content"])} for x in value if isinstance(x, dict) and x.get("content"))
     return ProjectTemplate(template_id, str(data.get("name", template_id)), str(data.get("description", "")), str(data.get("target_kind", "executable")), str(data.get("subsystem", "console")), bool(data.get("has_startup", True)), strings("startup_statements"), strings("sample_statements", ("返回（0）",)), embeds("file_embeds"), embeds("startup_embeds"))
 

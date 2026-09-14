@@ -13,7 +13,7 @@ class ProjectPaths:
         self.source_file = source_path(self.project_file, ".e" if is_legacy_project_path(self.project_file) else ".su")
 
     @classmethod
-    def from_project_file(cls, path: str | Path) -> "ProjectPaths":
+    def from_project_file(cls, path: str | Path) -> ProjectPaths:
         return cls(path)
 
     def ensure_parent(self) -> None:

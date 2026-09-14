@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import os
-from pathlib import Path
 import shutil
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 from model.build_configuration import BuildConfiguration
-
 
 # The IDE ships one shared tool directory for all projects.  Keep the
 # canonical relative locations in one place so detection, diagnostics and the

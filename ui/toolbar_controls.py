@@ -3,7 +3,13 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPaintEvent
 from PySide6.QtWidgets import (
-    QComboBox, QListView, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox, QStylePainter,
+    QComboBox,
+    QListView,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStylePainter,
 )
 
 

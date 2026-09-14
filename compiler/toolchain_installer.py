@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import stat
 import tempfile
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zipfile import ZipFile
-
 
 Progress = Callable[[str], None]
 _MARKER = ".sulang-package.json"

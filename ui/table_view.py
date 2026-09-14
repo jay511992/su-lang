@@ -6,13 +6,23 @@ import io
 from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QAbstractItemDelegate, QAbstractItemView, QComboBox,
-    QHeaderView, QLineEdit, QMenu, QStyle, QStyledItemDelegate, QStyleOptionFrame, QStyleOptionViewItem, QTableView,
+    QAbstractItemDelegate,
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QHeaderView,
+    QLineEdit,
+    QMenu,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionFrame,
+    QStyleOptionViewItem,
+    QTableView,
 )
 
-from ui.table_models import StructureTableModel
-from ui.code_editor import configure_line_edit_completion
 from modules.syntax_registry import SyntaxRegistry
+from ui.code_editor import configure_line_edit_completion
+from ui.table_models import StructureTableModel
 
 
 class CellDelegate(QStyledItemDelegate):

@@ -829,8 +829,14 @@ class CodeEditor(QPlainTextEdit):
         self.setTextCursor(cursor)
         return True
 
-    def _normalize_line_at_cursor(self, *, keep_trailing_whitespace: bool = False) -> None:
-        """按当前流程块规范行首空白，按需保留编辑中的行尾空格。"""
+    def _normalize_line_at_cursor(self, *, keep_trailing_whitespace: bool = False,
+                                  complete_flow_dot: bool = False) -> None:
+        """按当前流程块规范行首空白，按需保留编辑中的行尾空格。
+
+        ``complete_flow_dot`` 仅在用户按回车且关闭自动缩进时开启，为缺少
+        前导点号的流程头/分支/尾部补点；补全、点击和失焦等场景不补点，
+        避免改写正文表格编辑器显式省略点号的流程命令。
+        """
         cursor = self.textCursor()
         block = cursor.block()
         if not block.isValid():
@@ -845,6 +851,7 @@ class CodeEditor(QPlainTextEdit):
         actual_indent = len(text[:leading_length].expandtabs(4))
         # 空行和流程命令行使用结构化缩进；已有正文保留用户的额外缩进，
         # 这样嵌套代码的源码层级不会因点击或输入而被改写。
+        dot_inserted = 0
         if not text.strip():
             indent = row.minimum_indent if (row.depth or row.role in {"start", "branch", "tail"}) else 0
             normalized = normalize_line_indent(text, indent)
@@ -860,6 +867,13 @@ class CodeEditor(QPlainTextEdit):
         else:
             indent = row.minimum_indent if row.role in {"start", "branch", "tail"} else 0
             normalized = normalize_line_indent(text, indent)
+            # 仅在回车且关闭自动缩进时补全流程命令的前导点号，避免普通
+            # 交互（补全、点击、失焦）改写显式省略点号的流程命令。
+            if (complete_flow_dot and row.role in {"start", "branch", "tail"}
+                    and normalized.strip() and not normalized.lstrip().startswith(".")):
+                leading = len(normalized) - len(normalized.lstrip())
+                normalized = normalized[:leading] + "." + normalized.lstrip()
+                dot_inserted = 1
         if normalized == block.text():
             return
         blank_line = not text.strip()
@@ -874,7 +888,7 @@ class CodeEditor(QPlainTextEdit):
         # 空行必须直接落在目标缩进末端；非空行保留光标相对正文的列位置。
         normalized_leading = len(normalized) - len(normalized.lstrip())
         body_column = max(0, old_column - leading)
-        new_column = normalized_leading if blank_line or old_column <= leading else normalized_leading + body_column
+        new_column = normalized_leading if blank_line or old_column <= leading else normalized_leading + body_column + dot_inserted
         edit.setPosition(block.position() + min(new_column, len(normalized)))
         self.setTextCursor(edit)
 
@@ -1098,12 +1112,14 @@ class CodeEditor(QPlainTextEdit):
             self._refresh_flow_guides(immediate=True)
         self._reset_cursor_blink()
 
-    def _prepare_cursor_for_edit(self, *, keep_trailing_whitespace: bool = False) -> None:
+    def _prepare_cursor_for_edit(self, *, keep_trailing_whitespace: bool = False,
+                                 complete_flow_dot: bool = False) -> None:
         """输入字符前整理当前行，可保留刚输入的代码分隔空格。"""
         if self.isReadOnly() or self.textCursor().hasSelection():
             return
         self._normalize_line_at_cursor(
-            keep_trailing_whitespace=keep_trailing_whitespace
+            keep_trailing_whitespace=keep_trailing_whitespace,
+            complete_flow_dot=complete_flow_dot,
         )
         if not keep_trailing_whitespace:
             self._trim_current_line_end()
@@ -2240,7 +2256,10 @@ class CodeEditor(QPlainTextEdit):
             and cursor.positionInBlock() == len(block.text())
             and (event.text() in {" ", "\t"} or block.text().endswith((" ", "\t")))
         )
-        self._prepare_cursor_for_edit(keep_trailing_whitespace=keep_trailing)
+        self._prepare_cursor_for_edit(
+            keep_trailing_whitespace=keep_trailing,
+            complete_flow_dot=event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter),
+        )
         self._completion_input = True
         try:
             super().keyPressEvent(event)

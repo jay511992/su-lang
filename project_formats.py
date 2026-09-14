@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-
 SOURCE_SUFFIX = ".su"
 PROJECT_SUFFIX = ".suproj"
 MODULE_SUFFIX = ".sumod"

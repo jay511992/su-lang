@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any
 
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, Variable
 from model.data_types import resolve_type
 from state.document import ProjectDocument
-
 
 SECTION_FIELDS = {
     "assembly": ("name", "remark"),
@@ -189,7 +188,7 @@ class SubroutineEditor(StructureEditor):
 
     def replace_body(self, text: str) -> bool:
         if not isinstance(text, str):
-            raise ValueError("代码正文必须是字符串")
+            raise ValueError("代码正文必须是字符串")  # noqa: TRY004
 
         def operation(program: Program) -> None:
             routine = self._scope(program)
