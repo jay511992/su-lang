@@ -6,34 +6,47 @@
 from __future__ import annotations
 
 import sys
+from copy import deepcopy
 from pathlib import Path
 from time import monotonic
 
-from copy import deepcopy
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
-from ui import main_window as _mw
+from services.build_service import BuildService
+from ui.build_environment_dialog import BuildConfigurationDialog
 
 
 class _BuildWorker(QThread):
+    """在 Qt 工作线程中执行构建服务调用，避免阻塞界面线程。"""
+
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, manager, program, root, configuration, operation):
+    def __init__(self, service: BuildService, program, root, configuration, operation):
+        """初始化构建工作线程。
+
+        参数：
+            service: 应用层构建服务。
+            program: 待构建项目。
+            root: 项目根目录。
+            configuration: 构建配置。
+            operation: build、rebuild 或 clean。
+        """
         super().__init__()
-        self.manager = manager
+        self.service = service
         self.program = deepcopy(program)
         self.root = Path(root)
         self.configuration = type(configuration).from_dict(configuration.to_dict())
         self.operation = operation
 
     def run(self) -> None:
+        """在线程中执行构建并发出成功或失败信号。"""
         try:
-            result = self.manager.build(self.program, self.root, self.configuration,
+            result = self.service.build(self.program, self.root, self.configuration,
                                         dry_run=False, operation=self.operation)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - 线程边界必须把未知异常转换为 Qt 信号
             self.failed.emit(str(error))
         else:
             self.completed.emit(result)
@@ -43,11 +56,9 @@ class BuildMixin:
     """C++ 生成、构建、环境检测与构建配置相关方法集合。"""
 
     def _effective_build_configuration(self) -> BuildConfiguration:
+        """返回构建服务解析后的当前项目配置。"""
         configuration = self.document.get_build_configuration()
-        try:
-            return _mw.resolve_toolchain_configuration(configuration, self._project_root())
-        except (OSError, ValueError):
-            return configuration
+        return self.build_service.effective_configuration(configuration, self._project_root())
 
     def _sync_build_controls(self) -> None:
         if not hasattr(self, "configuration_combo"):
@@ -110,7 +121,7 @@ class BuildMixin:
         if not self.has_open_project or self._execution_active():
             self._launch_debug_after_config = False
             return
-        dialog = _mw.BuildConfigurationDialog(self.document.get_build_configuration(), self, self._project_root(), tab)
+        dialog = BuildConfigurationDialog(self.document.get_build_configuration(), self, self._project_root(), tab)
         try:
             dialog.auto_detect_tools()
             if dialog.exec() == dialog.DialogCode.Accepted:
@@ -124,7 +135,7 @@ class BuildMixin:
     def detect_build_environment(self) -> None:
         self.show_output_tab("输出")
         self.output_message(f"[IDE] Python {sys.version.split()[0]} · {sys.executable}")
-        for line in _mw.environment_report(self.document.get_build_configuration(), self._project_root()):
+        for line in self.build_service.environment_report(self.document.get_build_configuration(), self._project_root()):
             self.output_message(f"[环境] {line}")
 
     def check_project(self) -> bool:
@@ -161,7 +172,7 @@ class BuildMixin:
                     self.output_message(f"[错误] {issue.code}: {issue.message}")
                 self.statusBar().showMessage("C++ 转换未执行", 5000)
                 return
-            project, generated = self.build_manager.generate(self.document.program, self._project_root(), self.build_configuration)
+            project, generated = self.build_service.generate(self.document.program, self._project_root(), self.build_configuration)
             self.output.appendPlainText(f"项目：{project.name}")
             for diagnostic in project.diagnostics:
                 self.output.appendPlainText(f"[警告] {diagnostic}")
@@ -238,7 +249,7 @@ class BuildMixin:
         if current is not None and current.isRunning():
             self.statusBar().showMessage("已有编译任务正在执行", 3000)
             return
-        worker = _BuildWorker(self.build_manager, program, root, configuration, operation)
+        worker = _BuildWorker(self.build_service, program, root, configuration, operation)
         self._build_worker = worker
         self._build_task_active = True
         self._build_started_at = monotonic()
@@ -288,29 +299,15 @@ class BuildMixin:
         在启动 CMake/GDB 之前检查便携工具包是否存在，若缺失则直接提示并给出环境对话框入口。
         手动配置模式保留原有的 PATH/自定义工具行为。
         """
-        if not configuration.auto_toolchain:
-            return True
-        tools_root = _mw.ide_tools_root().resolve()
-        bundle = _mw.inspect_bundled_toolchain(tools_root)
-        if not bundle["exists"]:
-            message = (f"未找到 IDE 公共构建/调试环境目录：{tools_root}\n"
-                       "请在“项目环境 → 环境变量”中安装或指定该目录后重试。")
-            self._report_execution_error(message, tab="输出" if require_debugger else "构建")
-            return False
-        required = ["compiler"]
-        if require_debugger:
-            required.append("debugger")
-        missing = [name for name in required if name in bundle["missing"]]
-        if missing:
-            labels = {"cmake_path": "CMake", "compiler": "C++ 编译器", "ninja_path": "Ninja", "debugger": "GDB/lldb-mi"}
-            names = "、".join(labels.get(item, item) for item in missing)
+        available, message = self.build_service.inspect_toolchain(
+            configuration, require_debugger=require_debugger
+        )
+        if not available:
             self._report_execution_error(
-                f"IDE 公共工具目录缺少：{names}\n目录：{tools_root}\n"
-                "请打开项目环境安装或修复工具后重试。",
+                message + "\n请打开项目环境安装或修复工具后重试。",
                 tab="输出" if require_debugger else "构建",
             )
-            return False
-        return True
+        return available
 
     def _project_root(self) -> Path:
         if self.current_file is not None:

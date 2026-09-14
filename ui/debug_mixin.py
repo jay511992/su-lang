@@ -5,17 +5,15 @@
 """
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QInputDialog, QMessageBox, QTableWidgetItem
 
-from compiler.environment import process_environment, tool_environment
-from ui import main_window as _mw
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
+from services.debug_service import DebugTarget
 from ui.code_page import CodePage
 
 
@@ -111,14 +109,8 @@ class DebugMixin:
             return
         key = (file_id, line)
         if added:
-            matches = self.debug_source_map.generated_for_source(file_id, line)
-            if not matches:
-                return
-            match = matches[0]
-            configuration = self._effective_build_configuration()
-            generated_path = str((self._project_root() / configuration.output_dir / match.generated_file).resolve())
             try:
-                number = self.debug_session.add_breakpoint(generated_path, match.generated_line)
+                number = self.debug_service.add_breakpoint(file_id, line)
                 if number:
                     self._gdb_breakpoint_numbers[key] = number
             except (ValueError, TimeoutError) as error:
@@ -127,7 +119,7 @@ class DebugMixin:
             number = self._gdb_breakpoint_numbers.pop(key, "")
             if number:
                 try:
-                    self.debug_session.remove_breakpoint(number)
+                    self.debug_service.remove_breakpoint(file_id, line)
                 except (ValueError, TimeoutError) as error:
                     self.output_message(f"[调试] 断点删除失败：{error}")
 
@@ -248,12 +240,15 @@ class DebugMixin:
             self._update_debug_actions()
             return
         configuration = self._pending_debug_configuration or self._effective_build_configuration()
-        generated_project, _generated = self.build_manager.generate(self.document.program, self._project_root(), configuration)
+        generated_project, _generated = self.build_service.generate(self.document.program, self._project_root(), configuration)
         source_positions = {}
         for code_file in self.document.program.code_files:
             for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
                 source_positions[statement_id] = (code_file.id, line)
-        self._pending_debug_source_map = _mw.SourceMap.from_generated(generated_project.files, source_positions)
+        self._pending_debug_source_map = self.debug_service.build_source_map(
+            generated_project,
+            source_positions,
+        )
         self._pending_debug_configuration = configuration
         self._launch_after_build = False
         self._start_debug_after_build = True
@@ -275,57 +270,38 @@ class DebugMixin:
             if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
                 self._clear_pending_debug()
                 return
-            environment = tool_environment(self._project_root(), process_environment(configuration.environment))
-            debugger = _mw.resolve_executable(configuration.debugger, self._project_root(), environment)
-            executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
-            if not debugger:
-                self._clear_pending_debug()
-                self._report_execution_error("未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
-                return
-            if not executable:
-                self._clear_pending_debug()
-                self._report_execution_error("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
-                return
-            self._terminate_debug_residue(executable)
-            directory = configuration.resolve_working_directory(self._project_root())
-            if not configuration.working_directory:
-                directory.mkdir(parents=True, exist_ok=True)
-            if not directory.is_dir():
-                raise ValueError(f"调试工作目录不存在：{directory}")
-            self.debug_source_map = self._pending_debug_source_map or _mw.SourceMap()
-            self.debug_session = _mw.MiDebuggerSession(debugger)
-            pairs = []
-            for item in self.breakpoints.all():
-                if not item.enabled:
-                    continue
-                matches = self.debug_source_map.generated_for_source(item.file_id, item.line)
-                for match in matches[:1]:
-                    generated_path = str((self._project_root() / configuration.output_dir / match.generated_file).resolve())
-                    pairs.append((generated_path, match.generated_line))
-            self.debug_session.start(executable, configuration.arguments, directory, environment, pairs)
-            self._gdb_breakpoint_numbers = {}
-            for item in self.breakpoints.all():
-                if not item.enabled:
-                    continue
-                matches = self.debug_source_map.generated_for_source(item.file_id, item.line)
-                if not matches:
-                    continue
-                match = matches[0]
-                generated_path = str((self._project_root() / configuration.output_dir / match.generated_file).resolve())
-                number = self.debug_session._breakpoint_numbers.get((generated_path, match.generated_line))
-                if number:
-                    self._gdb_breakpoint_numbers[(item.file_id, item.line)] = number
-            loaded = len(self.debug_session._breakpoint_numbers)
-            failed = len(getattr(self.debug_session, "_breakpoint_errors", ()))
+            self._terminate_debug_residue("")
+            source_positions = {}
+            for code_file in self.document.program.code_files:
+                for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
+                    source_positions[statement_id] = (code_file.id, line)
+            target = self.debug_service.prepare_target(
+                self.document.program, self._project_root(), configuration, self.breakpoints.all(), source_positions,
+                generated_project=None,
+            )
+            if self._pending_debug_source_map is not None:
+                target = DebugTarget(
+                    target.executable,
+                    target.debugger,
+                    target.arguments,
+                    target.working_directory,
+                    target.environment,
+                    self._pending_debug_source_map,
+                    target.breakpoints,
+                )
+            self.debug_session = self.debug_service.start(target)
+            self.debug_source_map = self.debug_service.source_map
+            loaded = self.debug_service.loaded_breakpoint_count
+            failed = len(self.debug_service.breakpoint_errors)
             if loaded:
                 self.output_message(f"[调试] 已加载断点：{loaded} 个")
             if failed:
                 self.output_message(f"[调试] 断点加载失败：{failed} 个")
-                for source_file, source_line, reason in getattr(self.debug_session, "_breakpoint_errors", ()):
+                for source_file, source_line, reason in self.debug_service.breakpoint_errors:
                     self.output_message(f"[调试] 断点失败：{Path(source_file).name}:{source_line}（{reason}）")
             self.debug_poll_timer.start()
             self._process_kind = "debug"
-            self.output_message(f"[调试] 调试目标已启动：{Path(executable).name}")
+            self.output_message(f"[调试] 调试目标已启动：{Path(target.executable).name}")
             self._update_debug_actions()
             self._clear_pending_debug()
         except (OSError, KeyError, ValueError, TimeoutError) as error:
@@ -369,24 +345,24 @@ class DebugMixin:
     def _close_debug_session(self) -> None:
         """Stop polling and release the native debugger process safely."""
         self.debug_poll_timer.stop()
-        session, self.debug_session = self.debug_session, None
-        self._gdb_breakpoint_numbers.clear()
-        if session is not None:
-            session.close()
+        self.debug_service.stop()
+        self.debug_session = None
+        self.debug_source_map = self.debug_service.source_map
+        self._gdb_breakpoint_numbers = self.debug_service.breakpoint_numbers
         if self._process_kind == "debug":
             self._process_kind = ""
         self._update_debug_actions()
 
     def break_debug(self) -> None:
-        if self.debug_session:
-            self.debug_session.pause()
+        if self.debug_service.session:
+            self.debug_service.pause()
             self._update_debug_actions()
 
     def debug_step(self, operation: str) -> None:
-        if not self.debug_session:
+        if not self.debug_service.session:
             return
-        {"单步跳过": self.debug_session.step_over, "单步执行": self.debug_session.step_into,
-         "跳出函数": self.debug_session.step_out}.get(operation, lambda: None)()
+        {"单步跳过": self.debug_service.step_over, "单步执行": self.debug_service.step_into,
+         "跳出函数": self.debug_service.step_out}.get(operation, lambda: None)()
 
     def evaluate_debug_expression(self) -> None:
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
@@ -396,7 +372,7 @@ class DebugMixin:
         if not accepted or not expression.strip():
             return
         try:
-            value = self.debug_session.evaluate(expression.strip())
+            value = self.debug_service.evaluate(expression.strip())
             self.output_panel.set_variable_rows([(expression.strip(), value, "当前暂停帧")])
             self.show_output_tab("变量表")
         except (ValueError, TimeoutError) as error:
@@ -413,15 +389,15 @@ class DebugMixin:
         if not accepted:
             return
         try:
-            self.debug_session.set_value(expression.strip(), value)
+            self.debug_service.set_value(expression.strip(), value)
             self.output_message(f"[调试] 已写入 {expression.strip()} = {value}")
         except (ValueError, TimeoutError) as error:
             QMessageBox.warning(self, "修改失败", str(error))
 
     def _poll_debug_events(self) -> None:
-        if not self.debug_session:
+        if not self.debug_service.session:
             return
-        for event in self.debug_session.poll_events():
+        for event in self.debug_service.poll_events():
             self._handle_debug_event(event)
         self._update_debug_actions()
 
@@ -443,7 +419,7 @@ class DebugMixin:
             else:
                 self.output_message("[调试] 已暂停：" + reason)
             try:
-                rows = [(name, value, "局部变量") for name, value in self.debug_session.list_variables()] if self.debug_session else []
+                rows = [(name, value, "局部变量") for name, value in self.debug_service.list_variables()] if self.debug_service.session else []
                 self.output_panel.set_variable_rows(rows)
             except (ValueError, TimeoutError):
                 self.output_panel.set_variable_rows([])
@@ -462,7 +438,7 @@ class DebugMixin:
             self.output_panel.call_stack.setRowCount(0)
             return
         try:
-            frames = self.debug_session.list_frames()
+            frames = self.debug_service.list_frames()
         except (ValueError, TimeoutError):
             self.output_panel.call_stack.setRowCount(0)
             return
@@ -493,18 +469,7 @@ class DebugMixin:
         self.raise_()
         self.activateWindow()
         self.showNormal()
-        generated = Path(file_name)
-        output_root = (self._project_root() / self.build_configuration.output_dir).resolve()
-        try:
-            relative = generated.resolve().relative_to(output_root).as_posix()
-        except (OSError, ValueError):
-            relative = str(file_name).replace("\\", "/").lstrip("./")
-        entry = self.debug_source_map.by_generated(relative, line)
-        if entry is None:
-            basename = Path(relative).name
-            entry = next((item for item in self.debug_source_map.entries
-                          if Path(item.generated_file).name == basename
-                          and item.generated_line == line), None)
+        entry = self.debug_service.map_location(file_name, line)
         if entry is None:
             return
         code_file = self.document.get_code_file(entry.source_file_id)
@@ -528,7 +493,7 @@ class DebugMixin:
     def restart_debug(self) -> None:
         if self._debug_session_active():
             try:
-                self.debug_session.restart()
+                self.debug_service.restart()
                 self.output_message("[调试] 已重新启动程序")
             except (ValueError, TimeoutError) as error:
                 self.output_message(f"[调试] 重启失败：{error}")
@@ -557,15 +522,12 @@ class DebugMixin:
         self.output_message(f"[运行] 正在启动：{self.document.program.name}")
         try:
             configuration = self._effective_build_configuration()
-            environment = tool_environment(self._project_root(), process_environment(configuration.environment))
-            executable = self.build_manager.launch_executable(self.document.program, self._project_root(), configuration)
-            if not executable:
-                raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标")
-            directory = configuration.resolve_working_directory(self._project_root())
-            if not configuration.working_directory:
-                directory.mkdir(parents=True, exist_ok=True)
-            if not directory.is_dir():
-                raise ValueError(f"工作目录不存在：{directory}")
+            target = self.debug_service.prepare_run_target(
+                self.document.program, self._project_root(), configuration,
+            )
+            executable = target.executable
+            directory = target.working_directory
+            environment = target.environment
             self.output_message(f"[调试] 目标：{executable}")
             self.output_message(f"[调试] 工作目录：{directory}")
             self.output_message(f"[调试] 参数：{' '.join(configuration.arguments) if configuration.arguments else '（无）'}")
@@ -576,7 +538,8 @@ class DebugMixin:
             self._restart_requested = False
             self._last_run_request = ([[executable, *configuration.arguments]], directory, environment)
             self._process_kind = "run"
-            self.process_runner.start(*self._last_run_request)
+            commands, directory, environment = self._last_run_request
+            self.process_runner.start(commands, directory, environment)
         except (OSError, ValueError) as error:
             self._process_kind = ""
             self._update_debug_actions()

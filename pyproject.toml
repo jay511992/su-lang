@@ -24,4 +24,4 @@ exclude = [".venv", "generated", "test_output.txt"]
 
 [tool.coverage.run]
 branch = true
-source = ["model", "state", "storage", "converter", "compiler", "debug", "modules"]
+source = ["model", "state", "storage", "converter", "compiler", "debug", "modules", "services"]

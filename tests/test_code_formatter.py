@@ -1,7 +1,12 @@
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from modules.code_formatter import FormatOptions, format_code
+from modules.code_formatter import (
+    FormatOptions,
+    format_code,
+    normalize_line_indent,
+    trim_nonblank_line_ends,
+)
 from ui.code_editor import CodeEditor
 from ui.structured_body import InlineBodyEditor
 
@@ -41,6 +46,26 @@ def test_formatter_can_disable_command_indent_stripping():
     source = "    信息框（）  \n"
 
     assert format_code(source, FormatOptions(strip_command_leading_whitespace=False)) == "    信息框（）\n"
+
+
+def test_normalize_line_indent_removes_extra_leading_whitespace():
+    assert normalize_line_indent("\t    普通代码（）  ", 4) == "    普通代码（）  "
+    assert normalize_line_indent("    普通代码（）", 0) == "普通代码（）"
+    assert normalize_line_indent("\t  ", 4) == "    "
+
+
+def test_trim_nonblank_line_ends_preserves_only_blank_line_indent():
+    source = "如果（）  \n    正文\t\n    \n\t\n结束如果（） "
+
+    assert trim_nonblank_line_ends(source) == "如果（）\n    正文\n    \n\t\n结束如果（）"
+
+
+def test_code_editor_load_removes_nonblank_trailing_whitespace(qapp):
+    editor = CodeEditor(show_flow_guides=True)
+    editor.setPlainText("如果（）  \n    正文\t\n    \n结束如果（） ")
+
+    assert editor.toPlainText() == "如果（）\n    正文\n    \n结束如果（）"
+    editor.close()
 
 
 @pytest.fixture(scope="session")

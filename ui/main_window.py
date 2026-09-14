@@ -6,53 +6,65 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
-    QDialog, QDockWidget, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-    QInputDialog, QPushButton, QStackedWidget, QStatusBar, QStyle, QTabWidget,
-    QToolBar, QToolButton, QVBoxLayout, QWidget, QSizePolicy,
+    QDialog,
+    QDockWidget,
+    QFileDialog,
+    QInputDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QStatusBar,
+    QStyle,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
-from compiler import BuildConfiguration, BuildManager, CProjectExporter
-# 以下符号在此再导出，供 BuildMixin/DebugMixin 通过 _mw.X 引用，
-# 同时供测试以 patch("ui.main_window.X") 方式打桩。
-from compiler.environment import (environment_report, resolve_executable,
-                                  resolve_toolchain_configuration,
-                                  ide_tools_root, ide_application_root, inspect_bundled_toolchain)
-from modules.loader import ModuleLoader
-from modules.core_syntax import syntax_by_name
-from modules.syntax_registry import build_syntax_registry
+from compiler import BuildConfiguration
+from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
-from debug.session import DebugState, MiDebuggerSession
-from debug.source_map import SourceMap
+from debug.session import DebugState
 from model.ast import Assembly, Program
+from model.editor_settings import EditorSettings
 from model.project_templates import create_project, template_by_id
-from state.document import ProjectDocument
+from modules.core_syntax import syntax_by_name
+from modules.loader import ModuleLoader
+from modules.syntax_registry import build_syntax_registry
+from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
+from services.build_service import BuildService
+from services.debug_service import DebugService
+from services.project_service import ProjectService
 from state.structure_editor import AssemblyEditor
-from storage.source_serializer import SourceSerializer
+from storage.editor_settings import EditorSettingsStore
+from storage.recent_projects import RecentProjects
+from ui.build_mixin import BuildMixin
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
-from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, SupportLibraryPage
-from ui.project_dialogs import ModuleReferenceDialog
-from ui.build_environment_dialog import BuildConfigurationDialog
-from ui.icons import SolutionIcons
-from ui.process_runner import ProcessRunner
-from ui.startup_page import StartupPage
-from ui.project_template_dialog import ProjectTemplateDialog
-from ui.new_code_file_dialog import NewCodeFileDialog
-from storage.recent_projects import RecentProjects
-from ui.toolbar_controls import ToolbarComboBox
-from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, is_source_path, project_path
-from ui.build_mixin import BuildMixin
 from ui.debug_mixin import DebugMixin
-from services.project_service import ProjectService
+from ui.icons import SolutionIcons
+from ui.new_code_file_dialog import NewCodeFileDialog
+from ui.options_dialog import EditorOptionsDialog
+from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, SupportLibraryPage
+from ui.process_runner import ProcessRunner
+from ui.project_dialogs import ModuleReferenceDialog
+from ui.project_template_dialog import ProjectTemplateDialog
+from ui.startup_page import StartupPage
+from ui.toolbar_controls import ToolbarComboBox
 
 
 class MainWindow(QMainWindow, BuildMixin, DebugMixin):
     def __init__(self):
         super().__init__()
-        self._startup_document = ProjectDocument(Program(name=""))
         self.project_service = ProjectService()
+        self.build_service = BuildService()
+        self._startup_document = self.project_service.create(Program(name=""))
         self.document = self._startup_document
-        self.build_manager = BuildManager()
         self.module_loader = ModuleLoader()
         self.module_registry = self.module_loader.discover(
             self.module_loader.default_directories(
@@ -66,6 +78,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.current_file: Path | None = None
         self._syncing_page = False
         self.process_runner = ProcessRunner(self)
+        self.debug_service = DebugService(self.build_service, process_runner=self.process_runner)
         self._process_kind = ""
         self._restart_requested = False
         self._launch_debug_after_config = False
@@ -78,9 +91,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self._preserve_debug_output = False
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()
-        self.debug_session: MiDebuggerSession | None = None
-        self.debug_source_map = SourceMap()
-        self._gdb_breakpoint_numbers: dict[tuple[str, int], str] = {}
+        self.debug_session = None
+        self.debug_source_map = self.debug_service.source_map
+        self._gdb_breakpoint_numbers = self.debug_service.breakpoint_numbers
         self.debug_poll_timer = QTimer(self)
         self.debug_poll_timer.setInterval(80)
         self.debug_poll_timer.timeout.connect(self._poll_debug_events)
@@ -89,6 +102,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.autosave_timer.timeout.connect(self._autosave_document)
         self.autosave_timer.start()
         self.recent_projects = RecentProjects()
+        self.editor_settings_store = EditorSettingsStore()
+        self.editor_settings = self.editor_settings_store.load()
         self.process_runner.active_changed.connect(lambda _active: self._update_debug_actions())
         self.process_runner.command_started.connect(self._on_process_command)
         self.process_runner.output.connect(self._on_process_output)
@@ -316,6 +331,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.remove_breakpoints_action.triggered.connect(self.remove_all_breakpoints)
         self.environment_action = QAction("项目环境…", self, shortcut="Alt+Enter", triggered=self.configure_build_environment)
         self.detect_environment_action = QAction("检测开发环境", self, triggered=self.detect_build_environment)
+        self.options_action = QAction("选项…", self, triggered=self.show_options)
         self.show_call_stack_action = QAction("调用堆栈", self, triggered=lambda: self.show_output_tab("调用表"))
         self.show_variables_action = QAction("局部变量", self, triggered=lambda: self.show_output_tab("变量表"))
         self.show_breakpoints_action = QAction("断点", self, shortcut="Ctrl+Alt+B",
@@ -373,6 +389,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
+            (self.options_action, "settings"),
             (self.show_call_stack_action, "assembly"), (self.show_variables_action, "variable"),
         ):
             action.setIcon(icons.icon(icon))
@@ -469,6 +486,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         tools_menu.addAction(self.add_reference_action)
         tools_menu.addAction(self.environment_action)
         tools_menu.addAction(self.detect_environment_action)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.options_action)
 
         window_menu = self.menuBar().addMenu("窗口(&W)")
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action):
@@ -592,12 +611,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         if self._execution_active() or not self._confirm_discard_or_save():
             return False
         try:
-            if is_source_path(path):
-                source = path.read_text(encoding="utf-8")
-                document = ProjectDocument(SourceSerializer().deserialize(source))
-                document.path = project_path(path)
-            else:
-                document = self.project_service.open(path)
+            document = self.project_service.open(path)
             if document.has_autosave():
                 answer = QMessageBox.question(
                     self,
@@ -823,9 +837,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self._update_window_title()
 
     def new_code_file_for_node(self, kind: str, node_id: str) -> None:
-        if kind == "program":
-            relative_directory = ""
-        elif kind == "sources_root":
+        if kind == "program" or kind == "sources_root":
             relative_directory = ""
         elif kind == "source_folder":
             relative_directory = node_id
@@ -1114,7 +1126,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         self.open_code_file(node_id)
 
     def _create_code_page(self, node_id: str) -> CodePage:
-        page = CodePage(self.document, node_id, self.syntax_registry)
+        page = CodePage(self.document, node_id, self.syntax_registry, self.editor_settings)
         page.navigate_requested.connect(self.open_code_page)
         page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
         page.draft_changed.connect(lambda page_ref=page: self.on_page_modified(page_ref, page_ref.has_pending))
@@ -1127,6 +1139,22 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
         index = self.code_tabs.addTab(page, page.page_name)
         self.code_tabs.setTabToolTip(index, page.page_name)
         return page
+
+    def show_options(self) -> None:
+        """打开 IDE 级选项，并把修改即时应用到所有代码页。"""
+        dialog = EditorOptionsDialog(self.editor_settings, self, self.apply_editor_settings)
+        dialog.exec()
+
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        """保存并应用跨项目编辑器设置。"""
+        self.editor_settings = settings.normalized()
+        self.editor_settings_store.save(self.editor_settings)
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            if isinstance(page, CodePage):
+                page.apply_editor_settings(self.editor_settings)
+        self._update_cursor_status()
+        self.statusBar().showMessage("编辑器设置已应用", 3000)
 
     def _on_page_validation_failed(self, page: CodePage, message: str) -> None:
         """把代码页校验错误同步到统一的底部错误列表。"""
@@ -1413,7 +1441,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin):
             location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
             program = create_project(template_id, name)
             program.metadata["source_format"] = "cpp"
-            document = ProjectDocument(program)
+            document = self.project_service.create(program)
             if self._execution_active() or not self._confirm_discard_or_save():
                 return False
             project_path = None

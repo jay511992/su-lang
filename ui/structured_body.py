@@ -23,7 +23,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextCursor, QTextLayout
+from PySide6.QtGui import QColor, QFontMetricsF, QKeySequence, QPalette, QTextCursor, QTextLayout
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -34,10 +34,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from modules.code_formatter import format_code
+from modules.code_formatter import format_code, trim_nonblank_line_ends
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.code_editor import FLOW_GUIDE_GUTTER_WIDTH
-from ui.flow_guides import FlowGuideLayout, build_flow_guides
+from ui.flow_guides import (
+    FlowGuideLayout,
+    build_flow_guides,
+    visual_indent_columns,
+)
 from ui.inline_parameters import (
     InlineParameterPanel,
     ParameterInvocation,
@@ -312,6 +316,54 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         layout.endLayout()
         return layout
 
+    def _body_visual_shift(self, text: str, physical_row: int) -> float:
+        """把流程正文移到所属判断命令的起始列。
+
+        文档中的缩进仍然保留，只有表格委托的绘制位置做视觉调整，
+        这样嵌套判断的命令和其正文可以共享同一列，同时不破坏编辑、
+        保存和流程解析所依赖的源码缩进。
+        """
+        if physical_row >= len(self.editor._flow_layout.rows):
+            return 0.0
+        row = self.editor._flow_layout.rows[physical_row]
+        if row.role not in {"body", "start", "branch", "tail"} or not row.lane_indents:
+            return 0.0
+        leading = len(text) - len(text.lstrip())
+        actual_indent = len(text[:leading].expandtabs(4))
+        target_indent = self._flow_visual_indent(physical_row, row)
+        space_width = QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
+        return max(0.0, (actual_indent - target_indent) * space_width)
+
+    def _flow_visual_indent(self, physical_row: int, row) -> float:
+        """返回表格正文中流程行的视觉缩进列。"""
+        lane_indents = dict(row.lane_indents)
+        if row.role == "body":
+            if row.active_lanes:
+                parent_lane = row.active_lanes[-1]
+                for index in range(physical_row - 1, -1, -1):
+                    previous = self.editor._flow_layout.rows[index]
+                    if previous.role == "start" and previous.lane == parent_lane:
+                        return self._flow_visual_indent(index, previous) + visual_indent_columns(4)
+            return visual_indent_columns(row.minimum_indent)
+        if row.role == "start" and row.active_lanes:
+            parent_lane = row.active_lanes[-2] if len(row.active_lanes) > 1 else row.active_lanes[-1]
+            for index in range(physical_row - 1, -1, -1):
+                previous = self.editor._flow_layout.rows[index]
+                if previous.role != "body" or parent_lane not in previous.active_lanes:
+                    continue
+                previous_text = self.editor.model.rows[index]
+                previous_leading = len(previous_text) - len(previous_text.lstrip())
+                previous_actual = len(previous_text[:previous_leading].expandtabs(4))
+                previous_shift = self._body_visual_shift(previous_text, index)
+                return previous_actual - previous_shift / QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
+            return visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
+        if row.role in {"branch", "tail"}:
+            for index in range(physical_row - 1, -1, -1):
+                previous = self.editor._flow_layout.rows[index]
+                if previous.role == "start" and previous.lane == row.lane:
+                    return self._flow_visual_indent(index, previous)
+        return visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
+
     def paint(self, painter, option, index):
         physical_row = int(index.data(Qt.ItemDataRole.UserRole) or 0)
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
@@ -355,7 +407,8 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         painter.setPen(self.editor.view.palette().color(QPalette.ColorRole.Text))
         if self.editor._active_editor is None:
             layout = self._text_layout(text, physical_row)
-            layout.draw(painter, QPoint(code_left, rect.top() + self.editor._text_top))
+            shift = self._body_visual_shift(text, physical_row)
+            layout.draw(painter, QPoint(round(code_left - shift), rect.top() + self.editor._text_top))
         painter.restore()
 
     def _paint_parameter_marker(self, painter, rect, physical_row):
@@ -379,20 +432,32 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         row = self.editor._flow_layout.rows[physical_row]
         if row.role == "body" and not row.active_lanes and not row.ends:
             return
-        # 流程线沿源码缩进向右进入代码区的空白位置；正文起点仍由
-        # 原生代码列决定，不通过增加 viewport 边距来推动整段文本。
+        # 轨道由流程头的缩进决定，跨空行和尾部时不改变横坐标。
         left = rect.left() + self.editor.line_number_width()
         code_left = rect.left() + self.editor.code_left()
-        # 编辑层覆盖在正文起点之后，流程线必须停在其左侧，避免点击
-        # 进入编辑后被覆盖；代码自身的缩进仍负责把命令放到轨道右侧。
-        code_end = code_left - 4
+        leading = len(text) - len(text.lstrip())
+        space_width = QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
+        target_indent = self._flow_visual_indent(physical_row, row)
+        actual_indent = len(text[:leading].expandtabs(4))
+        # 连接线收口到视觉文本起点；若仍使用源码缩进列，正文左移后
+        # 横线会跨过一整层空白，看起来像缩进异常变宽。
+        # 横向入口和尾部出口比轨道多延伸几像素，但仍留出文字间隙。
+        code_end = code_left + target_indent * space_width - 2
+        # 正文视觉上左移到所属判断命令列后，连接线也要在同一列收口，
+        # 否则箭头会仍然停在源码缩进位置，造成命令和正文错位。
+        # 流程连接线仍按源码首字符边界收口；正文视觉左移只影响文字，
+        # 不能让嵌套轨道在空行或尾部被裁短。
         lane_start = left + 10
         lane_map = dict(row.lane_indents)
-        indent_unit = max(1, self.editor.fontMetrics().horizontalAdvance("    "))
+        indent_unit = max(1, self.editor.fontMetrics().horizontalAdvance(" "))
         painter.save()
-        # 流程线固定绘制在正文起点及缩进空白内，编辑层覆盖正文时仍然
-        # 可见，同时保证块内代码不会越过当前行流程线。
-        painter.setClipRect(QRect(left, rect.top(), max(1, code_end - left + 1), rect.height()),
+        # 空行没有文字，允许各层竖线穿过；有文字时仅裁剪到首字符之前，
+        # 不能把被裁剪的轨道挪到边界，否则会形成假的合流线。
+        # 裁剪边界按源码首字符保留所有嵌套轨道；横线终点则单独使用
+        # 视觉起始列，避免紧凑缩进时把更深层竖线一并裁掉。
+        clip_right = (max(code_end, code_left + actual_indent * space_width - 4)
+                      if text.strip() else rect.right())
+        painter.setClipRect(QRect(left, rect.top(), max(1, clip_right - left + 1), rect.height()),
                             Qt.ClipOperation.IntersectClip)
         pen = painter.pen()
         dark = self.editor.palette().base().color().lightness() < 128
@@ -405,9 +470,7 @@ class StructuredBodyDelegate(QStyledItemDelegate):
 
         def lane_x(level):
             indent = lane_map.get(level, level * 4)
-            # 轨道随缩进向右排列，但始终停在正文起点左侧，避免被
-            # 覆盖编辑层遮住，也避免代码文字穿过流程线。
-            return min(code_end, lane_start + round(indent_unit * (indent / 4) * 0.7))
+            return lane_start + round(indent_unit * visual_indent_columns(indent))
 
         collapsed = physical_row in self.editor._collapsed_flow_starts
         segments = set()
@@ -446,7 +509,28 @@ class StructuredBodyDelegate(QStyledItemDelegate):
             else:
                 painter.drawLine(x, middle, code_end, middle)
                 self._arrow(painter, code_end, middle)
+        # 条件路径元数据由布局层提供；基础轨道绘制仍负责稳定的可见
+        # 连线，避免在折叠头部把隐藏区间重复画回视口。
+        self._paint_conditional(painter, rect, row, physical_row, lane_x, code_end, middle)
         painter.restore()
+
+    def _paint_conditional(self, painter, rect, row, physical_row, lane_x, code_end, middle):
+        """绘制条件失败跳转、成立分支出口和公共汇合箭头。"""
+        if any(stroke.owner in self.editor._collapsed_flow_starts for stroke in row.conditional_strokes):
+            return
+        for stroke in row.conditional_strokes:
+            # 失败路径沿主轨道，成立分支出口使用右侧辅助轨道，
+            # 形成“进入否则”和“越过否则后汇合”两条平行路径。
+            x = lane_x(stroke.level) + (
+                0 if stroke.route == "false"
+                else max(4, self.editor.fontMetrics().horizontalAdvance(" "))
+            )
+            top = middle if stroke.top == "middle" else rect.top()
+            bottom = middle if stroke.bottom == "middle" else rect.bottom()
+            painter.drawLine(x, top, x, bottom)
+            if stroke.arrow == "right" or stroke.arrow == "merge":
+                painter.drawLine(x, middle, code_end, middle)
+                self._arrow(painter, code_end, middle)
 
     @staticmethod
     def _arrow(painter, x, y):
@@ -581,6 +665,7 @@ class InlineBodyEditor(QWidget):
         return QMargins(self.line_number_width() + self.flow_guide_width(), 0, 0, 0)
 
     def _set_text(self, text: str, *, reset_folds=False):
+        text = trim_nonblank_line_ends(text)
         if reset_folds:
             self._collapsed_flow_starts.clear()
             self._hidden_flow_rows.clear()
@@ -1134,7 +1219,9 @@ class InlineBodyEditor(QWidget):
         if text == self._baseline:
             return
         self._set_text(text, reset_folds=True)
-        self._baseline = text
+        # 基线记录编辑器实际载入的规范文本；非空行尾随空白会在
+        # ``_set_text`` 中清理，避免刷新后立即被判定为未保存草稿。
+        self._baseline = self.toPlainText()
         self._refresh_flow_guides(immediate=True)
         self.fit_content()
 

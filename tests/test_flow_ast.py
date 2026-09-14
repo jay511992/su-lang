@@ -34,11 +34,11 @@ def test_reports_unclosed_flow():
     assert tree.diagnostics[0].code == "unclosed_flow"
 
 
-def test_explicit_if_requires_end_if():
+def test_if_without_end_if_is_valid():
     tree = build_flow_ast(statements("如果（条件）", "打印输出（条件成立）"))
 
-    assert not tree.valid
-    assert tree.diagnostics[0].code == "unclosed_flow"
+    assert tree.valid
+    assert not tree.diagnostics
 
 
 def test_indented_if_can_end_without_explicit_tail():
@@ -54,7 +54,25 @@ def test_indented_if_can_end_without_explicit_tail():
     assert len(tree.nodes) == 2
 
 
-def test_incomplete_if_still_builds_else_branch_before_reporting_missing_end():
+def test_nested_indented_ifs_can_end_without_any_explicit_tail():
+    tree = build_flow_ast(statements(
+        "如果（外层）",
+        "    如果（内层）",
+        "        内层代码（）",
+        "    外层后续（）",
+        "外层之后（）",
+    ))
+
+    assert tree.valid
+    outer = tree.nodes[0]
+    assert isinstance(outer, FlowIf)
+    assert isinstance(outer.then_body[0], FlowIf)
+    assert outer.then_body[0].then_body[0].text == "        内层代码（）"
+    assert outer.then_body[1].text == "    外层后续（）"
+    assert tree.nodes[1].text == "外层之后（）"
+
+
+def test_if_without_end_if_still_builds_else_branch():
     tree = build_flow_ast(statements(
         "如果（条件）",
         "打印输出（真）",
@@ -62,11 +80,11 @@ def test_incomplete_if_still_builds_else_branch_before_reporting_missing_end():
         "打印输出（假）",
     ))
 
-    assert not tree.valid
+    assert tree.valid
     assert isinstance(tree.nodes[0], FlowIf)
     assert tree.nodes[0].has_else
     assert tree.nodes[0].else_body
-    assert tree.diagnostics[0].code == "unclosed_flow"
+    assert not tree.diagnostics
 
 
 def test_english_flow_aliases_build_same_structure():

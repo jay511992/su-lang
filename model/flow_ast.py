@@ -49,6 +49,9 @@ class FlowIf(FlowNode):
     # rendered and must be closed by its own ``结束如果``.
     is_else_if: bool = False
     requires_end: bool = False
+    # “如果真”在未缩进的旧式流程中表示单行条件；一旦出现缩进正文，
+    # 仍按普通条件块处理。
+    legacy_arrow: bool = False
 
 
 @dataclass(slots=True)
@@ -165,10 +168,6 @@ class FlowAstBuilder:
         current = result.nodes
         stack: list[_Frame] = []
         statements = list(statements)
-        structured_conditions = any(
-            self._canonical(self._command(item.text or "")[0]) == "结束如果"
-            for item in statements
-        )
         for statement in statements:
             raw = statement.text or ""
             command, args = self._command(raw)
@@ -180,10 +179,10 @@ class FlowAstBuilder:
                 stack[-1].indented_body = True
             # 无显式“结束如果”时，条件块由缩进结束。必须在处理分支
             # 之前判断，这样同级“否则”仍能接到当前条件块上。
-            if canonical not in {"否则", "否则如果"}:
+            if canonical not in {"否则", "否则如果", "结束如果"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end
-                       and stack[-1].indented_body
+                       and (stack[-1].indented_body or stack[-1].node.legacy_arrow)
                        and indent <= stack[-1].indent):
                     stack[-1].node.requires_end = False
                     stack.pop()
@@ -215,7 +214,6 @@ class FlowAstBuilder:
                         statement.source_position,
                         args,
                         is_else_if=True,
-                        requires_end=True,
                     )
                     frame.node.else_body.append(nested)
                     stack.append(_Frame(
@@ -247,14 +245,10 @@ class FlowAstBuilder:
             # ``如果真`` spelling remains available when a routine contains
             # no explicit condition blocks.
             if canonical in {"如果", "如果真"}:
-                # ``如果`` is the explicit modern form and always owns a
-                # matching ``结束如果``.  ``如果真`` remains accepted as a
-                # legacy, arrow-style condition when no explicit block exists.
-                if canonical == "如果真" and not structured_conditions:
-                    current.append(FlowIf(statement.id, statement.source_position, args))
-                    continue
+                # 条件块默认按缩进和下一个同级命令自动结束；
+                # ``结束如果`` 仍可作为兼容写法显式关闭整条条件链。
                 node = FlowIf(statement.id, statement.source_position, args)
-                node.requires_end = structured_conditions
+                node.legacy_arrow = canonical == "如果真"
                 current.append(node)
                 stack.append(_Frame(
                     node,
@@ -299,10 +293,8 @@ class FlowAstBuilder:
             current.append(FlowInstruction(statement.id, statement.source_position, raw))
 
         for frame in reversed(stack):
-            # Historical SuLang source permits an implicit end for legacy
-            # conditions.  Modern ``如果`` blocks require the explicit tail;
-            # the editor inserts it when a block is selected.
-            if isinstance(frame.node, FlowIf) and not frame.node.requires_end and frame.indented_body:
+            # 条件块使用缩进确定隐式尾部；显式“结束如果”仅是兼容写法。
+            if isinstance(frame.node, FlowIf) and not frame.node.requires_end:
                 continue
             result.diagnostics.append(FlowDiagnostic(
                 "error", "unclosed_flow", f"流程命令未找到对应尾部：{self._node_label(frame.node)}", frame.node.statement_id,

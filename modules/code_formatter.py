@@ -74,6 +74,54 @@ def format_lines(lines: Iterable[str], options: FormatOptions | None = None) -> 
     return format_code("\n".join(lines), options).split("\n")
 
 
+def leading_columns(text: str, tab_width: int = 4) -> int:
+    """返回一行前导空白的显示列数。"""
+    columns = 0
+    for char in text:
+        if char == " ":
+            columns += 1
+        elif char == "\t":
+            columns += tab_width - columns % tab_width
+        else:
+            break
+    return columns
+
+
+def normalize_blank_line(text: str, indent: int = 0) -> str:
+    """将空行规范为指定缩进，去除多余空格和制表符。"""
+    if text.strip():
+        return text
+    return " " * max(0, int(indent))
+
+
+def trim_nonblank_line_ends(source: str) -> str:
+    """清理非空代码行的尾随空白，保留空行中的结构缩进占位符。"""
+    if not isinstance(source, str):
+        raise TypeError("代码必须是字符串")
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line if not line.strip() else line.rstrip() for line in normalized.split("\n"))
+
+
+def normalize_line_indent(text: str, indent: int = 0) -> str:
+    """把代码行首空白规范到目标列。"""
+    target = " " * max(0, int(indent))
+    if not text.strip():
+        return target
+    return target + text.lstrip()
+
+
+def newline_indent(*, role: str, active: bool, minimum_indent: int = 0,
+                   current_indent: int = 0, next_indent: int = 0) -> int:
+    """计算回车后新行缩进，普通代码行始终从零列开始。"""
+    if role == "tail":
+        return max(0, int(minimum_indent))
+    if role in {"start", "branch"}:
+        return max(0, int(minimum_indent) + 4)
+    if active:
+        return max(0, int(next_indent or minimum_indent))
+    return 0
+
+
 def _is_command(name: str) -> bool:
     return name.casefold() in _COMMAND_NAMES
 

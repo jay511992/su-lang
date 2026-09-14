@@ -52,8 +52,22 @@ class SyntaxRegistry:
         for entry in entries:
             self.register(entry)
 
-    def names(self, category: str) -> tuple[str, ...]:
-        return tuple(name for entry in self.entries.get(category, ()) for name in entry.names)
+    def names(
+        self,
+        category: str,
+        *,
+        source_prefix: str = "",
+        exclude_source_prefix: str = "",
+    ) -> tuple[str, ...]:
+        """按类别和来源筛选语法名称，供高亮器拆分流程命令与系统函数。"""
+        entries = self.entries.get(category, ())
+        return tuple(
+            name
+            for entry in entries
+            if (not source_prefix or entry.source.startswith(source_prefix))
+            and (not exclude_source_prefix or not entry.source.startswith(exclude_source_prefix))
+            for name in entry.names
+        )
 
     def all_names(self) -> tuple[str, ...]:
         return tuple(name for values in self.entries.values() for entry in values for name in entry.names)

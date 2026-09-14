@@ -20,3 +20,4 @@ test_output.txt
 .docs/
 .ruff_cache/
 .pytest_cache/
+tests/

@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from modules.core_syntax import CORE_SYNTAX
+from ui.conditional_guides import ConditionalGuide, ConditionalJump, ConditionalStroke, build_conditional_strokes
 
 _ALIASES = {item.english_name.casefold(): item.name for item in CORE_SYNTAX if item.category == "流程控制"}
 _STARTS = {
@@ -22,6 +23,16 @@ _EXTRA_ALIASES = {
 }
 _COMMAND = re.compile(r"^\s*\.?\s*([\w\u4e00-\u9fff]+)(?=\s|[（(]|$)")
 
+# 源码仍按四个空格解析和格式化；流程装饰与正文只使用两列视觉缩进，
+# 让嵌套层级接近主流 IDE 的紧凑显示，避免中文字体下每层间距过宽。
+SOURCE_INDENT_COLUMNS = 4
+VISUAL_INDENT_COLUMNS = 2
+
+
+def visual_indent_columns(source_indent: float) -> float:
+    """把源码缩进列映射到流程编辑区的视觉缩进列。"""
+    return max(0.0, float(source_indent) * VISUAL_INDENT_COLUMNS / SOURCE_INDENT_COLUMNS)
+
 
 @dataclass(slots=True)
 class FlowGuideRow:
@@ -35,10 +46,17 @@ class FlowGuideRow:
     # 每条活动/结束轨道对应的源码缩进，供表格模式把流程线绘制到
     # 代码块内部的空白区域，而不是固定占用行号栏右侧。
     lane_indents: tuple[tuple[int, int], ...] = ()
+    # 编辑边界独立于可见轨道；尾随空行即使不画线，也要保留块内缩进。
+    minimum_indent: int = 0
+    next_indent: int = 0
     # 当前行是某个流程块正文的入口时，绘制从轨道指向代码的横向箭头。
     entries: tuple[int, ...] = ()
     # 条件块按缩进自动结束时，当前普通代码行承接的主流程轨道。
     continuations: tuple[int, ...] = ()
+    # 条件路径独立于循环等旧轨道，避免把父条件入口重复画到子条件头。
+    conditional_lanes: tuple[int, ...] = ()
+    conditional_strokes: tuple[ConditionalStroke, ...] = ()
+    lane_levels: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(slots=True)
@@ -46,6 +64,9 @@ class FlowGuideLayout:
     rows: list[FlowGuideRow] = field(default_factory=list)
     depth: int = 0
     fold_ranges: dict[int, int] = field(default_factory=dict)
+    conditionals: dict[int, ConditionalGuide] = field(default_factory=dict)
+    conditional_jumps: tuple[ConditionalJump, ...] = ()
+    visual_depth: int = 0
 
 
 @dataclass(slots=True)
@@ -55,20 +76,27 @@ class _Frame:
     lane: int
     start_row: int
     indented_body: bool = False
+    level: int = 0
 
 
 def _register_fold_range(layout: FlowGuideLayout, frame: _Frame, end_row: int) -> None:
     """记录包含正文或尾部的可折叠流程范围。"""
     if end_row > frame.start_row:
         layout.fold_ranges[frame.start_row] = end_row
+    if frame.start_row in layout.conditionals:
+        layout.conditionals[frame.start_row].end = max(frame.start_row, end_row)
 
 
 def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
-    """Pair explicit tails and use indentation for conditional draft blocks.
+    """构建流程线布局，配对显式尾部并按缩进处理未完成条件块。
 
-    Indentation can close a conditional only after an indented body has been
-    seen. Flat, incomplete source keeps an open guide instead of inventing a
-    branch destination. Compiler validation remains responsible for semantics.
+    参数：
+        lines: 按源码顺序排列的代码行。
+    返回：
+        包含每行流程线元数据和折叠范围的布局对象。
+
+    缩进只有在看到缩进正文后才能结束条件块；平铺的未完成源码保留
+    打开的流程线，语义校验仍由编译器负责。
     """
     source_lines = lines if isinstance(lines, list) else list(lines)
     # 从后向前缓存每个空行之后的第一条非空命令，避免连续空行时反复
@@ -85,7 +113,9 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         candidate_match = _COMMAND.match(candidate_code)
         token = candidate_match.group(1).casefold() if candidate_match else ""
         next_command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
-        next_indent = len(candidate.expandtabs(4)) - len(candidate.expandtabs(4).lstrip())
+        next_indent = len(candidate.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
+            candidate.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
+        )
     layout = FlowGuideLayout()
     stack: list[_Frame] = []
     embedded = False
@@ -96,6 +126,8 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         pending_indent_map: dict[int, int] = {}
         pending_entries: list[int] = []
         auto_closed: list[int] = []
+        closed_conditionals: set[int] = set()
+        closed_levels: dict[int, int] = {}
         stripped = text.strip()
         if stripped in {"#嵌入C开始", ".嵌入C++ 开始"}:
             embedded = True
@@ -106,7 +138,9 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         match = _COMMAND.match(code) if not in_embed else None
         token = match.group(1).casefold() if match else ""
         command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
-        indent = len(text.expandtabs(4)) - len(text.expandtabs(4).lstrip())
+        indent = len(text.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
+            text.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
+        )
 
         # 子程序或程序集边界不能继承前一段未闭合的流程。
         if command in {"子程序", "程序集", "版本", "项目"}:
@@ -127,6 +161,9 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             )
             if next_command and not is_continuation:
                 for open_frame in stack:
+                    closed_levels[open_frame.lane] = open_frame.level
+                    if open_frame.command in {"如果", "如果真"}:
+                        closed_conditionals.add(open_frame.lane)
                     if open_frame.lane not in pending_ends:
                         pending_ends.append(open_frame.lane)
                         pending_indent_map[open_frame.lane] = open_frame.indent
@@ -161,16 +198,29 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         row = FlowGuideRow(depth=len(stack))
         if stack and _is_branch(command, stack[-1], indent):
             row.role, row.lane = "branch", stack[-1].lane
+            if stack[-1].start_row in layout.conditionals:
+                layout.conditionals[stack[-1].start_row].branches.append((line_index, command))
+            # 新分支重新等待首条正文，以便每个分支都有独立入口箭头。
+            stack[-1].indented_body = False
         elif command in _STARTS:
             # 有实际缩进时优先使用缩进层级，使流程线与代码的嵌套视觉
             # 对齐；未缩进或缩进不完整的编辑中仍使用打开块数量兜底。
             row.role, row.lane = "start", _visual_lane(indent, len(stack))
-            stack.append(_Frame(command, indent, row.lane, line_index))
+            level = len(stack)
+            stack.append(_Frame(command, indent, row.lane, line_index, level=level))
+            if command in {"如果", "如果真"}:
+                layout.conditionals[line_index] = ConditionalGuide(line_index, level, line_index)
+            layout.visual_depth = max(layout.visual_depth, len(stack))
         elif stack and command in {"否则", "否则如果"} and stack[-1].command in _CONDITIONALS:
             row.role, row.lane = "branch", stack[-1].lane
         elif stack and _matches_tail(command, stack[-1]):
             frame = stack.pop()
             row.role, row.lane = "tail", frame.lane
+            # 编辑中的尾部缩进可能尚未对齐，轨道仍沿用对应头部的位置。
+            pending_indent_map[frame.lane] = frame.indent
+            closed_levels[frame.lane] = frame.level
+            if frame.command in {"如果", "如果真"}:
+                closed_conditionals.add(frame.lane)
             _register_fold_range(layout, frame, line_index)
             # A paired tail closes the current lane and returns execution to
             # the surrounding block.  Retain the lane on this row so the
@@ -180,6 +230,10 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         row.entries = tuple(dict.fromkeys(pending_entries))
         row.continuations = tuple(dict.fromkeys(auto_closed))
         row.active_lanes = tuple(frame.lane for frame in stack)
+        row.conditional_lanes = tuple(sorted(closed_conditionals | {
+            frame.lane for frame in stack if frame.command in {"如果", "如果真"}
+        }))
+        row.lane_levels = tuple(sorted({**closed_levels, **{frame.lane: frame.level for frame in stack}}.items()))
         # 尾部行需要包含刚刚关闭的轨道，但不能继续按关闭前的栈深度
         # 多画一条无效竖线。深度由当前有效轨道和本行结束轨道共同决定。
         visible_lanes = set(row.active_lanes) | set(row.ends)
@@ -193,11 +247,16 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
                 pass
             elif command in _STARTS:
                 indent_map[row.lane] = indent
-            elif row.role == "tail" and row.ends:
-                # 尾部弹出的 frame 已从 stack 移除，使用本行缩进作为
-                # 轨道位置；显式尾部通常与对应头部保持同级缩进。
-                indent_map[row.lane] = indent
         row.lane_indents = tuple(sorted(indent_map.items()))
+        row.next_indent = indent
+        if row.role in {"start", "branch", "tail"}:
+            row.minimum_indent = indent_map.get(row.lane, indent)
+            row.next_indent = row.minimum_indent + (
+                0 if row.role == "tail" else SOURCE_INDENT_COLUMNS
+            )
+        elif stack and not in_embed:
+            row.minimum_indent = stack[-1].indent + SOURCE_INDENT_COLUMNS
+            row.next_indent = max(indent, row.minimum_indent)
         layout.rows.append(row)
         layout.depth = max(layout.depth, row.depth, len(stack))
     # An editor often contains several trailing empty blocks.  Close open
@@ -214,6 +273,9 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     if last_meaningful >= 0:
         for row in layout.rows[last_meaningful + 1:]:
             row.active_lanes = ()
+    strokes, layout.conditional_jumps = build_conditional_strokes(layout.conditionals, len(layout.rows))
+    for row, row_strokes in zip(layout.rows, strokes):
+        row.conditional_strokes = tuple(row_strokes)
     return layout
 
 
@@ -223,7 +285,7 @@ def _matches_tail(command: str, frame: _Frame) -> bool:
 
 def _visual_lane(indent: int, stack_depth: int) -> int:
     """根据源码缩进计算流程线轨道，兼容尚未补齐缩进的草稿。"""
-    indent_level = indent // 4
+    indent_level = indent // SOURCE_INDENT_COLUMNS
     return max(stack_depth, indent_level)
 
 

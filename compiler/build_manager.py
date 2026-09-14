@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import os
-from pathlib import Path
-import subprocess
 import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
 
+from compiler.connector import CompilerConnector, ConnectorResult
 from compiler.cpp_generator import CppGenerator, CppProject
-from compiler.connector import CompilerConnector, ConnectorRequest
-from compiler.environment import process_environment, resolve_executable, tool_environment, resolve_toolchain_configuration
+from compiler.environment import (
+    process_environment,
+    resolve_executable,
+    resolve_toolchain_configuration,
+    tool_environment,
+)
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 
@@ -125,8 +130,26 @@ class BuildManager:
 
     def build(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
               dry_run: bool = False, operation: str = "build") -> BuildResult:
+        """构建项目或返回预演计划。
+
+        参数：
+            program: 待生成和编译的项目 AST。
+            project_root: 项目根目录。
+            configuration: 构建配置；为空时使用默认配置。
+            dry_run: 仅生成构建计划，不写入文件、不删除产物、不启动编译器。
+            operation: build、rebuild 或 clean。
+        返回：
+            包含命令、生成文件和输出目标的构建结果。
+        """
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
+        if operation not in {"build", "rebuild", "clean"}:
+            raise ValueError(f"不支持的构建操作：{operation}")
+        if dry_run:
+            plan = self.plan(root, config, operation)
+            return BuildResult(True, True, plan.commands[-1] if plan.commands else [],
+                               "预演模式：未写入、删除或编译任何文件。", [], plan.commands,
+                               output_path=plan.build_dir, source_files=[])
         if operation == "clean":
             _source_dir, build_dir = config.resolve_directories(root)
             if build_dir.exists():
@@ -136,7 +159,7 @@ class BuildManager:
                 cache_dir = root / config.IDE_DIRECTORY / "build" / bitness / config.name
                 if cache_dir.exists():
                     shutil.rmtree(cache_dir)
-            return BuildResult(True, dry_run, [], "", [], [], output_path=build_dir, source_files=[])
+            return BuildResult(True, False, [], "", [], [], output_path=build_dir, source_files=[])
         project, generated = self.generate(program, root, config)
         source_dir, build_dir = config.resolve_directories(root)
         if project.diagnostics:
@@ -247,7 +270,8 @@ class BuildManager:
             completed = None
             for command in commands:
                 completed = subprocess.run(command, cwd=compile_root, env=environment, capture_output=True,
-                                           text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout)
+                                           text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout,
+                                           check=False)
                 if completed.returncode != 0:
                     break
             assert completed is not None
@@ -257,8 +281,12 @@ class BuildManager:
         except OSError as error:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[0], f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
-        connector_result = type("Result", (), {"success": completed.returncode == 0,
-            "output": (completed.stdout + "\n" + completed.stderr).strip(), "diagnostics": []})()
+        build_output = (completed.stdout + "\n" + completed.stderr).strip()
+        connector_result = ConnectorResult(
+            success=completed.returncode == 0,
+            commands=commands,
+            output=build_output,
+        )
         build_output = connector_result.output
         if completed.returncode == 0 and compile_output.exists():
             output_path.parent.mkdir(parents=True, exist_ok=True)

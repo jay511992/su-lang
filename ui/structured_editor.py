@@ -3,24 +3,100 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 from math import ceil
 
-from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QTextCursor
-from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QLayout, QScrollArea, QVBoxLayout, QWidget
 
+from model.editor_settings import EditorSettings
+from model.editor_symbols import EditorSymbolSet
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, SubroutineEditor
 from ui.code_editor import CodeEditor
-from ui.inline_parameters import (
-    InlineParameterPanel,
-    format_parameter_invocation,
-    parse_parameter_invocation,
-)
-from ui.structured_body import InlineBodyEditor
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
 
 DECLARATION_TABLE_SPACING = 6
+
+
+class StructuredLineNumberArea(QWidget):
+    """表格模式共享的行号、断点和折叠栏。"""
+
+    def __init__(self, owner: StructuredCodeEditor):
+        super().__init__(owner.content)
+        self.owner = owner
+        self.setObjectName("StructuredLineNumberArea")
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.hide()
+
+    def refresh(self) -> None:
+        """让共享栏覆盖内容区左侧的统一行号槽位。"""
+        width = self.owner._gutter_width
+        left = self.owner.content_layout.contentsMargins().left()
+        # 共享栏是内容页的直接子控件，正文则位于子程序块内部；让共享栏
+        # 主动跟随正文字体和配色，行号的字号、基线和正文保持一致。
+        blocks = self.owner._ordered_routine_blocks()
+        if blocks:
+            body = blocks[0].body
+            self.setFont(body.font())
+            self.setPalette(body.palette())
+        self.setGeometry(QRect(left, 0, width, self.owner.content.height()))
+        self.setVisible(width > 0)
+        self.raise_()
+        self.update()
+
+    def body_viewport_origin(self, body: CodeEditor) -> QPoint:
+        """返回正文 viewport 左上角在共享栏中的可靠坐标。"""
+        # QWidget.mapTo() 对非直接父子控件的行为依赖平台；Windows 原生
+        # 后端会把结果保留在窗口坐标中，导致 y 偏移远超共享栏高度。
+        # 使用全局坐标往返可正确处理两者共同祖先及外层滚动偏移。
+        return self.mapFromGlobal(body.viewport().mapToGlobal(QPoint(0, 0)))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), self.owner.content.palette().base())
+        width = self.owner._gutter_width
+        if width <= 0:
+            painter.end()
+            return
+        for block in self.owner._ordered_routine_blocks():
+            body = block.body
+            top_left = self.body_viewport_origin(body)
+            y_offset = top_left.y()
+            clip = event.rect().intersected(
+                QRect(0, y_offset, width, body.viewport().height())
+            )
+            if clip.isValid():
+                # ``paint_line_numbers_at`` 使用正文的字体度量计算基线，
+                # 共享 painter 也必须切换到同一个字体。
+                painter.save()
+                painter.setFont(body.font())
+                body.paint_line_numbers_at(painter, clip, width, y_offset)
+                painter.restore()
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        point = event.position().toPoint()
+        for block in self.owner._ordered_routine_blocks():
+            body = block.body
+            top_left = self.body_viewport_origin(body)
+            local_y = point.y() - top_left.y()
+            if local_y < 0 or local_y >= body.viewport().height():
+                continue
+            row = body.block_number_at_y(local_y)
+            if row < 0:
+                continue
+            if body.flow_folding_enabled() and point.x() >= self.width() - body.fold_marker_gutter_width():
+                body.toggle_flow_fold(row)
+            elif body._show_breakpoint_gutter:
+                body.breakpoint_requested.emit(body.display_line_number(row))
+            event.accept()
+            return
+        event.accept()
 
 
 def remap_line_numbers(original: str, current: str, lines: set[int]) -> set[int]:
@@ -42,234 +118,102 @@ def remap_line_numbers(original: str, current: str, lines: set[int]) -> set[int]
     return mapped
 
 
-class LegacyInlineBodyEditor(CodeEditor):
+class PlainBodyEditor(CodeEditor):
+    """子程序正文的普通代码编辑框，声明区仍由表格控件负责。"""
+
     activated = Signal()
     draft_changed = Signal()
     committed = Signal()
     validation_failed = Signal(str)
 
-    def __init__(self, commands: SubroutineEditor, syntax_registry: SyntaxRegistry | None = None):
+    def __init__(
+        self,
+        commands: SubroutineEditor,
+        syntax_registry: SyntaxRegistry | None = None,
+        *,
+        embedded: bool = False,
+    ):
+        # 正文仍使用普通文本编辑交互，但保留轻量代码块连接线和折叠标记。
         super().__init__(syntax_registry, show_flow_guides=True)
         self.commands = commands
-        # 行内正文编辑器也必须使用完整语法注册表；此前只有源码页注入
-        # 候选，导致表格模式输入命令时没有下拉提示。
+        self._embedded_in_structured_editor = bool(embedded)
         self.set_completion_entries((syntax_registry or build_syntax_registry()).completion_entries())
         self.delegate_history = True
-        self.setObjectName("InlineBodyEditor")
+        self.setObjectName("PlainBodyEditor")
         self.setAccessibleName("子程序代码正文")
-        self._parameter_panel = InlineParameterPanel(self)
-        self._parameter_panel.applied.connect(self._apply_parameter_values)
-        self.setPlaceholderText("")
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._baseline = self._document_text()
-        self._longest_line_width = 0
-        self._longest_line_number = -1
-        self._width_scan_required = True
+        self._fitting_embedded_content = False
+        # 表格模式正文按全部可见代码行增高，内部不产生滚动；超出窗口的
+        # 整个代码页统一由外层滚动，行号、声明表格和正文保持同一位置。
+        if self._embedded_in_structured_editor:
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._baseline = commands.read_body()
         self.setPlainText(self._baseline)
-        self._refresh_flow_guides(immediate=True)
         self.document().setModified(False)
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.setInterval(500)
-        self.timer.timeout.connect(self.try_sync)
-        self._fit_timer = QTimer(self)
-        self._fit_timer.setSingleShot(True)
-        self._fit_timer.setInterval(45)
-        self._fit_timer.timeout.connect(self.fit_content)
+        self.blockCountChanged.connect(self.fit_embedded_content)
+        self.flow_layout_changed.connect(self.fit_embedded_content)
         self.textChanged.connect(self._on_text_changed)
-        # 行数变化会直接改变编辑框高度，立即刷新避免换行后短暂裁剪正文。
-        self.blockCountChanged.connect(self._fit_on_block_count_changed)
-        self.flow_layout_changed.connect(self._fit_after_flow_layout_changed)
-        self.fit_content()
 
-    def _document_text(self) -> str:
-        return self.commands.read_body()
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        super().apply_editor_settings(settings)
+        self.fit_embedded_content()
+
+    def _visible_visual_line_count(self) -> int:
+        """返回折叠和自动换行之后实际需要显示的文本行数。"""
+        count = 0
+        block = self.document().firstBlock()
+        while block.isValid():
+            if block.isVisible():
+                count += max(1, block.layout().lineCount())
+            block = block.next()
+        return max(1, count)
+
+    def fit_embedded_content(self, *_args) -> None:
+        """让表格正文完整容纳所有可见代码行，不保留内部滚动范围。"""
+        if not self._embedded_in_structured_editor or self._fitting_embedded_content:
+            return
+        self._fitting_embedded_content = True
+        try:
+            document_margin = self.document().documentMargin()
+            margins = self.contentsMargins()
+            target_height = ceil(
+                self._visible_visual_line_count() * self.fontMetrics().lineSpacing()
+                + document_margin * 2
+                + margins.top() + margins.bottom() + 2
+            )
+            if self.height() != target_height:
+                self.setFixedHeight(target_height)
+            if self.verticalScrollBar().value():
+                self.verticalScrollBar().setValue(0)
+        finally:
+            self._fitting_embedded_content = False
+
+    def setPlainText(self, text: str) -> None:
+        super().setPlainText(text)
+        self.fit_embedded_content()
+
+    def resizeEvent(self, event) -> None:
+        width_changed = event.oldSize().width() != event.size().width()
+        super().resizeEvent(event)
+        if width_changed:
+            self.fit_embedded_content()
 
     @property
     def pending(self) -> bool:
         return self.toPlainText() != self._baseline
 
-    def fit_content(self) -> None:
-        # QPlainTextDocumentLayout 的 documentSize().height() 是块数量，
-        # 不是像素值；使用编辑器行高计算正文所需的实际像素高度。
-        document_margin = self.document().documentMargin()
-        height = self.visible_block_count() * self.fontMetrics().lineSpacing() + document_margin * 2
-        margins = self.contentsMargins()
-        target_height = ceil(height) + margins.top() + margins.bottom() + 2
-        if self.height() != target_height:
-            self.setFixedHeight(target_height)
-        if self._width_scan_required:
-            self._recalculate_longest_line()
-        target_width = max(0, self._longest_line_width + self.line_number_width() + 30)
-        if self.minimumWidth() != target_width:
-            self.setMinimumWidth(target_width)
-
-    def _recalculate_longest_line(self) -> None:
-        """完整扫描正文，更新最长行缓存；仅在缓存失效时调用。"""
-        longest_width = 0
-        longest_number = -1
-        block = self.document().firstBlock()
-        while block.isValid():
-            width = self.fontMetrics().horizontalAdvance(block.text().expandtabs(4))
-            if width >= longest_width:
-                longest_width = width
-                longest_number = block.blockNumber()
-            block = block.next()
-        self._longest_line_width = longest_width
-        self._longest_line_number = longest_number
-        self._width_scan_required = False
-
-    def _update_longest_line_cache(self) -> None:
-        """根据当前光标所在行增量更新宽度，必要时标记完整重算。"""
-        if self._width_scan_required:
-            return
-        block = self.textCursor().block()
-        block_number = block.blockNumber()
-        width = self.fontMetrics().horizontalAdvance(block.text().expandtabs(4))
-        if block_number == self._longest_line_number and width < self._longest_line_width:
-            self._width_scan_required = True
-        elif width >= self._longest_line_width:
-            self._longest_line_width = width
-            self._longest_line_number = block_number
-
-    def _fit_on_block_count_changed(self, _count: int) -> None:
-        """换行或删除整行后立即重新计算编辑框高度。"""
-        self._width_scan_required = True
-        self._fit_timer.stop()
-        self.fit_content()
-
-    def setPlainText(self, text: str) -> None:
-        """程序化载入正文后同步刷新尺寸，避免等待延迟定时器。"""
-        self._width_scan_required = True
-        self._parameter_panel.hide()
-        self._parameter_panel_row = -1
-        super().setPlainText(text)
-        if hasattr(self, "_fit_timer"):
-            self._fit_timer.stop()
-            self.fit_content()
-
-    def _schedule_fit_content(self) -> None:
-        self._fit_timer.start()
-
-    def _fit_after_flow_layout_changed(self) -> None:
-        """折叠状态变化后立即收紧编辑框，避免短暂保留旧高度。"""
-        self._fit_timer.stop()
-        self.fit_content()
-
-    def toggle_parameter_panel(self, row: int) -> bool:
-        """切换指定代码行的函数参数填写面板。"""
-        invocation = self._parameter_invocations.get(row)
-        if invocation is None:
-            return False
-        if self._parameter_panel.isVisible() and self._parameter_panel_row == row:
-            self._parameter_panel.hide()
-            self._parameter_panel_row = -1
-            self.parameter_marker_area.update()
-            return True
-        block = self.document().findBlockByNumber(row)
-        if not block.isValid():
-            return False
-        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
-        anchor = self.mapToGlobal(QPoint(
-            self.line_number_width() + self.flow_guide_width() + 8,
-            max(0, top + self.fontMetrics().lineSpacing()),
-        ))
-        self._parameter_panel_row = row
-        self._parameter_panel.open_for(invocation, row, anchor)
-        self.parameter_marker_area.update()
-        return True
-
-    def _apply_parameter_values(self, payload, values) -> None:
-        row, _invocation = payload
-        block = self.document().findBlockByNumber(row)
-        if not block.isValid():
-            return
-        current = parse_parameter_invocation(block.text())
-        if current is None:
-            return
-        cursor = QTextCursor(block)
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        self._completion_input = True
-        try:
-            cursor.insertText(format_parameter_invocation(current, values))
-        finally:
-            self._completion_input = False
-        self.setTextCursor(cursor)
-        self._parameter_panel_row = -1
-        self.parameter_marker_area.update()
-        self._refresh_flow_guides(immediate=True)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.fit_content()
-
     def _on_text_changed(self) -> None:
-        self._update_longest_line_cache()
-        self._schedule_fit_content()
-        self.timer.start()
         self.draft_changed.emit()
 
-    def stop_deferred_updates(self) -> None:
-        super().stop_deferred_updates()
-        self._fit_timer.stop()
-        self.timer.stop()
-
-    def focusInEvent(self, event):
-        super().focusInEvent(event)
-        self.activated.emit()
-        self.highlight_current_line()
-        self.line_number_area.update()
-
-    def focusOutEvent(self, event):
-        super().focusOutEvent(event)
-        self.highlight_current_line()
-        self.line_number_area.update()
-
-    def highlight_current_line(self):
-        if self.hasFocus() and self.toPlainText():
-            super().highlight_current_line()
-        else:
-            self._refresh_extra_selections(include_current=False)
-
-    def paint_line_numbers(self, event):
-        painter = QPainter(self.line_number_area)
-        painter.fillRect(event.rect(), QColor("#1e1e1e"))
-        width = self.line_number_area.width()
-        painter.setPen(QColor("#39393c"))
-        painter.drawLine(width - 1, event.rect().top(), width - 1, event.rect().bottom())
-        block = self.firstVisibleBlock()
-        block_number = block.blockNumber()
-        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
-        while block.isValid() and top <= event.rect().bottom():
-            if block.isVisible():
-                painter.setPen(QColor("#707074"))
-                if self.display_line_number(block_number) in self._breakpoint_lines:
-                    painter.setBrush(QColor("#e51400"))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.drawEllipse(5, top + 4, 10, 10)
-                    painter.setPen(QColor("#707074"))
-                text_left, text_width = self.line_number_text_geometry()
-                painter.drawText(text_left, top, text_width, self.fontMetrics().height(),
-                                 Qt.AlignmentFlag.AlignRight,
-                                 str(self.display_line_number(block.blockNumber())))
-                if block_number in self._flow_layout.fold_ranges:
-                    self._paint_fold_marker(
-                        painter,
-                        width - 4,
-                        top + self.fontMetrics().height() // 2,
-                        block_number in self._collapsed_flow_starts,
-                    )
-            top += round(self.blockBoundingRect(block).height())
-            block = block.next()
-            block_number += 1
-
     def sync(self) -> bool:
-        self.timer.stop()
+        # 编辑时允许先输入行尾空格；提交时再清理未形成代码内容的空格。
+        trimmed = self.trim_trailing_whitespace()
         if not self.pending:
+            if trimmed:
+                self.document().clearUndoRedoStacks()
+                self.document().setModified(False)
             return False
-        if self._document_text() != self._baseline:
+        if self.commands.read_body() != self._baseline:
             raise ValueError("代码正文已被其他操作修改，当前草稿仍保留；请先复制草稿再重新载入")
         changed = self.commands.replace_body(self.toPlainText())
         self._baseline = self.toPlainText()
@@ -279,30 +223,27 @@ class LegacyInlineBodyEditor(CodeEditor):
             self.committed.emit()
         return changed
 
-    def try_sync(self) -> bool:
-        try:
-            self.sync()
-        except (ValueError, KeyError) as error:
-            self.validation_failed.emit(str(error))
-            return False
-        return True
-
     def refresh(self) -> None:
         if self.pending:
             return
-        text = self._document_text()
+        text = self.commands.read_body()
         if text == self._baseline:
             return
         position = self.textCursor().position()
-        with QSignalBlocker(self):
-            self.setPlainText(text)
-            cursor = self.textCursor()
-            cursor.setPosition(min(position, self.document().characterCount() - 1))
-            self.setTextCursor(cursor)
-            self.document().setModified(False)
-        self._baseline = text
-        self._refresh_flow_guides(immediate=True)
-        self.fit_content()
+        self.setPlainText(text)
+        cursor = self.textCursor()
+        cursor.setPosition(min(position, self.document().characterCount() - 1))
+        self.setTextCursor(cursor)
+        self.document().setModified(False)
+        # ``setPlainText`` 会清理非空行尾随空白，基线必须跟随实际文本。
+        self._baseline = self.toPlainText()
+
+    def stop_deferred_updates(self) -> None:
+        super().stop_deferred_updates()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.activated.emit()
 
 
 class RoutineBlock(QWidget):
@@ -314,6 +255,7 @@ class RoutineBlock(QWidget):
         self.setObjectName("RoutineBlock")
         self.tables: dict[str, StructureTableView] = {}
         layout = QVBoxLayout(self)
+        self.block_layout = layout
         layout.setContentsMargins(0, 0, 0, 8)
         layout.setSpacing(0)
         declarations = QWidget(self)
@@ -333,7 +275,8 @@ class RoutineBlock(QWidget):
             self.tables[section] = table
             declarations_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(declarations)
-        self.body = InlineBodyEditor(self.commands, syntax_registry)
+        self.body = PlainBodyEditor(self.commands, syntax_registry, embedded=True)
+        self.body.apply_editor_settings(owner.editor_settings)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
         self.body.history_requested.connect(owner.history_requested)
         self.body.breakpoint_requested.connect(
@@ -343,6 +286,8 @@ class RoutineBlock(QWidget):
         )
         self.body.cursorPositionChanged.connect(lambda: owner.body_cursor_changed(self.body))
         self.body.blockCountChanged.connect(owner.refresh_line_numbers)
+        self.body.updateRequest.connect(lambda *_args: owner.shared_line_number_area.update())
+        self.body.flow_layout_changed.connect(owner.shared_line_number_area.update)
         self.body.draft_changed.connect(owner._refresh_breakpoint_markers)
         self.body.draft_changed.connect(owner.draft_changed)
         self.body.committed.connect(owner.document_changed)
@@ -389,16 +334,21 @@ class StructuredCodeEditor(QScrollArea):
     history_requested = Signal(bool)
     breakpoint_requested = Signal(str, int)
 
-    def __init__(self, document: ProjectDocument, assembly_id: str, parent=None, syntax_registry: SyntaxRegistry | None = None):
+    def __init__(self, document: ProjectDocument, assembly_id: str, parent=None,
+                 syntax_registry: SyntaxRegistry | None = None,
+                 editor_settings: EditorSettings | None = None):
         super().__init__(parent)
         self.document = document
         self.syntax_registry = syntax_registry or build_syntax_registry()
+        self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.assembly_id = assembly_id
         self.commands = AssemblyEditor(document, assembly_id)
         self.active_id = ""
         self.last_table = None
         self.blocks: dict[str, RoutineBlock] = {}
         self._statement_breakpoint_offsets: dict[str, set[int]] = {}
+        self._completion_entries = tuple(self.syntax_registry.completion_entries())
+        self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
         self.setObjectName("StructuredCodeEditor")
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -410,6 +360,9 @@ class StructuredCodeEditor(QScrollArea):
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(8, 10, 24, 30)
         self.content_layout.setSpacing(0)
+        self.content_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self._gutter_width = 0
+        self.shared_line_number_area = StructuredLineNumberArea(self)
         assembly_header = QWidget(self.content)
         header_layout = QVBoxLayout(assembly_header)
         self.header_layout = header_layout
@@ -428,7 +381,6 @@ class StructuredCodeEditor(QScrollArea):
             self.tables[section] = table
             header_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         self.content_layout.addWidget(assembly_header)
-        self.content_layout.addStretch(1)
         self.setWidget(self.content)
         self.refresh()
 
@@ -436,6 +388,25 @@ class StructuredCodeEditor(QScrollArea):
     def pending(self) -> bool:
         tables = list(self.tables.values()) + [table for block in self.blocks.values() for table in block.tables.values()]
         return any(block.body.pending for block in self.blocks.values()) or any(table.cell_delegate.pending for table in tables)
+
+    def set_completion_entries(self, entries) -> None:
+        """把统一候选项同步到所有子程序正文编辑框。"""
+        self._completion_entries = tuple(entries)
+        for block in self.blocks.values():
+            block.body.set_completion_entries(entries)
+
+    def set_project_symbols(self, symbols_by_routine: dict[str, EditorSymbolSet]) -> None:
+        """按子程序作用域同步参数、局部变量和其余项目符号。"""
+        self._project_symbols_by_routine = dict(symbols_by_routine)
+        for routine_id, block in self.blocks.items():
+            block.body.set_project_symbols(self._project_symbols_by_routine.get(routine_id))
+
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        """把全局编辑器设置同步到所有子程序正文。"""
+        self.editor_settings = settings.normalized()
+        for block in self.blocks.values():
+            block.body.apply_editor_settings(self.editor_settings)
+        self.refresh_line_numbers()
 
     def _assembly_selected(self, table: StructureTableView) -> None:
         index = table.currentIndex()
@@ -478,27 +449,59 @@ class StructuredCodeEditor(QScrollArea):
         table.setFocus()
         self.ensureWidgetVisible(table, 20, 30)
 
-    def body_cursor_changed(self, editor: InlineBodyEditor) -> None:
+    def body_cursor_changed(self, editor: PlainBodyEditor) -> None:
         if editor.hasFocus():
             position = editor.viewport().mapTo(self.content, editor.cursorRect().center())
             self.ensureVisible(position.x(), position.y(), 30, 45)
+            self.shared_line_number_area.update()
         self.cursor_changed.emit()
 
+    def _ordered_routine_blocks(self) -> list[RoutineBlock]:
+        """按内容布局顺序返回所有子程序块。"""
+        return [
+            widget for widget in (
+                self.content_layout.itemAt(index).widget()
+                for index in range(self.content_layout.count())
+            )
+            if isinstance(widget, RoutineBlock)
+        ]
+
+    def refresh_shared_line_numbers(self) -> None:
+        """刷新共享行号栏的覆盖位置和绘制内容。"""
+        self.shared_line_number_area.refresh()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.refresh_shared_line_numbers()
+
     def refresh_line_numbers(self) -> None:
-        ordered_blocks = [self.content_layout.itemAt(index).widget() for index in range(self.content_layout.count())]
-        ordered_blocks = [block for block in ordered_blocks if isinstance(block, RoutineBlock)]
+        ordered_blocks = self._ordered_routine_blocks()
         total_lines = sum(block.body.blockCount() for block in ordered_blocks)
-        gutter_width = max([36, *[
-            24 + block.body.fontMetrics().horizontalAdvance(str(total_lines))
-            + CodeEditor.fold_marker_gutter_width()
+        gutter_visible = any(
+            block.body._show_line_numbers
+            or block.body._show_breakpoint_gutter
+            or block.body.flow_folding_enabled()
             for block in ordered_blocks
-        ]])
+        )
+        widths = [
+            block.body.required_line_number_width(
+                max(0, total_lines - block.body.display_line_number(0))
+            )
+            for block in ordered_blocks
+        ]
+        gutter_width = max(widths, default=0) if gutter_visible else 0
+        self._gutter_width = gutter_width
         self.header_layout.setContentsMargins(gutter_width, 0, 0, 14)
         first_line = 1
         for block in ordered_blocks:
             block.body.set_line_number_origin(first_line, gutter_width)
-            block.declarations_layout.setContentsMargins(gutter_width, 0, 0, 0)
+            block.body.set_external_line_number_area(True, gutter_width)
+            # 共享行号栏占据子程序块的左侧；正文自身只保留流程线槽位，
+            # 避免正文再次叠加一段行号空白。
+            block.block_layout.setContentsMargins(gutter_width, 0, 0, 8)
+            block.declarations_layout.setContentsMargins(0, 0, 0, 0)
             first_line += block.body.blockCount()
+        self.refresh_shared_line_numbers()
         self._refresh_breakpoint_markers()
         self.cursor_changed.emit()
 
@@ -522,6 +525,7 @@ class StructuredCodeEditor(QScrollArea):
                 local_line += count
             draft_lines = remap_line_numbers(block.commands.read_body(), block.body.toPlainText(), lines)
             block.body.set_breakpoint_lines({block.body.display_line_number(line - 1) for line in draft_lines})
+        self.shared_line_number_area.update()
 
     def focus_statement(self, statement_id: str, source_line: int = 0) -> None:
         """Activate the routine and focus the structured body containing a statement."""
@@ -587,6 +591,8 @@ class StructuredCodeEditor(QScrollArea):
             if routine.id not in self.blocks:
                 self.blocks[routine.id] = RoutineBlock(self, routine.id, self.syntax_registry)
             block = self.blocks[routine.id]
+            block.body.set_completion_entries(self._completion_entries)
+            block.body.set_project_symbols(self._project_symbols_by_routine.get(routine.id))
             if self.content_layout.indexOf(block) != position:
                 self.content_layout.insertWidget(position, block)
             block.refresh()

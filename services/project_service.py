@@ -2,29 +2,76 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from state.document import ProjectDocument
+from model.ast import Program
+from project_formats import is_source_path, project_path
 from services.recovery_service import RecoveryService
+from state.document import ProjectDocument
+from storage.source_serializer import SourceSerializer
 
 
 class ProjectService:
-    """Project lifecycle operations used by UI and future non-Qt frontends."""
+    """项目生命周期用例，供 UI 和未来非 Qt 前端复用。"""
 
-    def create(self) -> ProjectDocument:
-        return ProjectDocument.create_default()
+    def __init__(self, recovery: RecoveryService | None = None, serializer: SourceSerializer | None = None):
+        """初始化项目服务。
+
+        参数：
+            recovery: 可选的自动恢复服务。
+            serializer: 可选的源码序列化器。
+        """
+        self.recovery = recovery or RecoveryService()
+        self.serializer = serializer or SourceSerializer()
+
+    def create(self, program: Program | None = None) -> ProjectDocument:
+        """创建默认项目文档。
+
+        参数：
+            program: 可选的项目 AST；未提供时创建默认项目。
+        返回：
+            新的项目文档。
+        """
+        return ProjectDocument(program) if program is not None else ProjectDocument.create_default()
 
     def open(self, path: str | Path) -> ProjectDocument:
-        return ProjectDocument.load(path)
+        """打开项目文件或项目源码。
 
-    def save(self, document: ProjectDocument, path: str | Path | None = None) -> Path:
+        参数：
+            path: 项目文件或源码文件路径。
+        返回：
+            已加载的项目文档。
+        """
+        source_path = Path(path)
+        if is_source_path(source_path):
+            document = ProjectDocument(
+                self.serializer.deserialize(source_path.read_text(encoding="utf-8"))
+            )
+            document.path = project_path(source_path)
+            return document
+        return ProjectDocument.load(source_path)
+
+    def save(
+        self,
+        document: ProjectDocument,
+        path: str | Path | None = None,
+    ) -> Path:
+        """保存项目文档。
+
+        参数：
+            document: 待保存的项目文档。
+            path: 可选的目标项目路径。
+        返回：
+            实际保存的项目路径。
+        """
         return document.save(path)
 
     def autosave(self, document: ProjectDocument) -> Path | None:
+        """保存项目恢复副本。"""
         return self.recovery.save(document)
 
     def recover(self, document: ProjectDocument) -> bool:
+        """从恢复副本恢复项目文档。"""
         return self.recovery.recover(document)
 
     def discard_recovery(self, document: ProjectDocument) -> None:
+        """删除项目恢复副本。"""
         self.recovery.discard(document)
-    def __init__(self, recovery: RecoveryService | None = None):
-        self.recovery = recovery or RecoveryService()

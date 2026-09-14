@@ -1,19 +1,26 @@
 import os
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QTextCursor
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from model.ast import Program
+from model.ast import Program, Statement, Subroutine
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
 from ui.code_editor import CodeEditor
+from ui.flow_guides import visual_indent_columns
 from ui.inline_parameters import parse_parameter_invocation
-from ui.structured_editor import InlineBodyEditor, StructuredCodeEditor
+from ui.structured_body import InlineBodyEditor
+from ui.structured_editor import (
+    PlainBodyEditor,
+    StructuredCodeEditor,
+    StructuredLineNumberArea,
+)
 
 
 class _Commands:
@@ -31,7 +38,16 @@ class _Commands:
 
 @pytest.fixture(scope="session")
 def qapp():
-    return QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])
+    # Windows 的 offscreen 插件不会自动枚举系统字体；加载已有中文
+    # 字体以避免把缩进空格画成方框，影响文字与流程线的遮挡验证。
+    font_path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyh.ttc"
+    if os.name == "nt" and not QFontDatabase.families() and font_path.exists():
+        font_id = QFontDatabase.addApplicationFont(str(font_path))
+        families = QFontDatabase.applicationFontFamilies(font_id)
+        if families:
+            app.setFont(QFont(families[0], 9))
+    return app
 
 
 def _expected_height(editor: InlineBodyEditor) -> int:
@@ -87,6 +103,16 @@ def test_inline_body_editor_keeps_flow_guides_outside_line_numbers(qapp):
     assert text_left + text_width <= editor.line_number_area.width() - editor.fold_marker_gutter_width()
 
 
+def test_if_completion_inserts_matching_end_marker(qapp):
+    """验证补全“如果”后会自动插入对应的“结束如果”。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor.setPlainText("如果")
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    editor._insert_completion("如果")
+
+    assert editor.toPlainText() == "如果（）\n    \n结束如果（）"
+
+
 def test_inline_body_editor_nested_flow_guides_do_not_shift_text_start(qapp):
     editor = InlineBodyEditor(_Commands(
         "如果（）\n    如果（）\n        如果（）\n            普通代码（）\n        结束如果（）\n    结束如果（）\n结束如果（）"
@@ -100,6 +126,55 @@ def test_inline_body_editor_nested_flow_guides_do_not_shift_text_start(qapp):
     assert editor.flow_guide_width() == editor.flow_guide_gutter_width()
     assert editor.code_left() == editor.line_number_width() + 20
     assert editor.flow_guide_area.width() == 1
+
+
+def test_nested_flow_commands_and_body_share_visual_start_column(qapp):
+    """同一块普通代码与嵌套判断命令对齐，块内正文再缩进一级。"""
+    lines = [
+        "如果（条件）",
+        "    外层代码块",
+        "    如果（条件）",
+        "        内层代码块",
+        "        如果（条件）",
+        "            深层代码块",
+        "        结束如果（条件）",
+        "    结束如果（条件）",
+        "结束如果（条件）",
+    ]
+    editor = InlineBodyEditor(_Commands("\n".join(lines)))
+    editor.show()
+    qapp.processEvents()
+
+    space_width = editor.fontMetrics().horizontalAdvance(" ")
+
+    def visual_start(index, text):
+        leading = len(text) - len(text.lstrip())
+        shift = editor.delegate._body_visual_shift(text, index)
+        return editor.code_left() + leading * space_width - round(shift)
+
+    for index, text in enumerate(lines):
+        row = editor._flow_layout.rows[index]
+        if row.role == "start" and len(row.active_lanes) > 1:
+            parent_lane = row.active_lanes[-2]
+            previous_body = next(
+                previous_index for previous_index in range(index - 1, -1, -1)
+                if editor._flow_layout.rows[previous_index].role == "body"
+                and parent_lane in editor._flow_layout.rows[previous_index].active_lanes
+            )
+            assert visual_start(index, text) == visual_start(previous_body, lines[previous_body])
+        elif row.role == "body" and row.active_lanes:
+            parent_start = next(
+                previous_index for previous_index in range(index - 1, -1, -1)
+                if editor._flow_layout.rows[previous_index].role == "start"
+                and editor._flow_layout.rows[previous_index].lane == row.active_lanes[-1]
+            )
+            assert visual_start(index, text) == visual_start(
+                parent_start, lines[parent_start]
+            ) + round(visual_indent_columns(4) * space_width)
+
+    # 视觉对齐不应改写嵌套正文的源码缩进。
+    assert editor.toPlainText() == "\n".join(lines)
+    editor.close()
 
 
 def test_parameter_marker_area_does_not_extend_into_code_text(qapp):
@@ -252,6 +327,189 @@ def test_structured_editor_hides_horizontal_scrollbar_for_narrow_pages(qapp):
     assert not editor.horizontalScrollBar().isVisible()
 
 
+def test_plain_body_expands_to_show_all_code_without_internal_scroll(qapp):
+    """表格正文完整显示代码，超出窗口时只由外层代码页滚动。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text=f"代码{i}") for i in range(30)]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(520, 300)
+    editor.show()
+    qapp.processEvents()
+
+    body = next(iter(editor.blocks.values())).body
+    body_height = body.height()
+    table_bottom = body.parentWidget().layout().itemAt(0).widget().geometry().bottom()
+    assert body.geometry().top() == table_bottom + 1
+    assert body_height >= body.blockCount() * body.fontMetrics().lineSpacing()
+    assert body.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert body.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert not body.verticalScrollBar().isVisible()
+    assert not body.horizontalScrollBar().isVisible()
+    assert body.verticalScrollBar().maximum() == 0
+    assert body.verticalScrollBar().value() == 0
+    assert editor.verticalScrollBar().maximum() > 0
+    cursor = QTextCursor(body.document().lastBlock())
+    body.setTextCursor(cursor)
+    body.ensureCursorVisible()
+    qapp.processEvents()
+    assert body.verticalScrollBar().value() == 0
+    assert body.height() == body_height
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_uses_one_shared_line_number_area(qapp):
+    """多个子程序共用一个行号栏，正文不再各自显示独立侧栏。"""
+    document = ProjectDocument(Program.create_default())
+    assembly = document.program.assemblies[0]
+    first = assembly.subroutines[0]
+    first.statements = [Statement(text="第一行"), Statement(text="第二行")]
+    second = Subroutine(
+        name="第二个子程序",
+        statements=[Statement(text="第三行"), Statement(text="第四行")],
+    )
+    assembly.subroutines.append(second)
+
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(620, 420)
+    editor.show()
+    qapp.processEvents()
+
+    blocks = editor._ordered_routine_blocks()
+    assert editor.findChildren(StructuredLineNumberArea) == [editor.shared_line_number_area]
+    assert editor.shared_line_number_area.isVisible()
+    assert all(not block.body.line_number_area.isVisible() for block in blocks)
+    assert blocks[0].body.display_line_number(0) == 1
+    assert blocks[1].body.display_line_number(0) == blocks[0].body.blockCount() + 1
+    assert all(block.body.viewportMargins().left() == 0 for block in blocks)
+
+    gutter_right = editor.shared_line_number_area.geometry().right()
+    for block in blocks:
+        body_left = block.body.mapTo(editor.content, QPoint(0, 0)).x()
+        table_left = block.tables["declaration"].mapTo(editor.content, QPoint(0, 0)).x()
+        assert body_left == gutter_right + 1
+        assert table_left == body_left
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_shared_line_number_area_renders_visible_numbers(qapp):
+    """共享栏必须在正文对应位置实际绘制行号数字。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text="第一行"), Statement(text="第二行")]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(620, 420)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    gutter = editor.shared_line_number_area
+    body_origin = gutter.body_viewport_origin(body)
+    # 正文和共享栏不是直接父子控件；映射后的纵坐标仍应位于共享栏内。
+    assert 0 <= body_origin.y() < gutter.height()
+
+    first = body.document().firstBlock()
+    first_top = round(body.blockBoundingGeometry(first).translated(body.contentOffset()).top())
+    first_bottom = first_top + round(body.blockBoundingRect(first).height())
+    text_left, text_width = body.line_number_text_geometry_for_width(gutter.width())
+    image = gutter.grab().toImage()
+    assert any(
+        image.pixelColor(x, y) != QColor("#252526")
+        for y in range(body_origin.y() + first_top, body_origin.y() + first_bottom)
+        for x in range(text_left, text_left + text_width)
+    )
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_shared_line_number_area_routes_breakpoints_and_folds(qapp):
+    """共享栏点击能准确映射到对应子程序的断点和折叠行。"""
+    document = ProjectDocument(Program.create_default())
+    assembly = document.program.assemblies[0]
+    assembly.subroutines[0].statements = [Statement(text="第一行")]
+    second = Subroutine(
+        name="第二个子程序",
+        statements=[
+            Statement(text="如果（）"),
+            Statement(text="    信息框（1）"),
+            Statement(text="结束如果（）"),
+        ],
+    )
+    assembly.subroutines.append(second)
+
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(620, 440)
+    editor.show()
+    qapp.processEvents()
+    second_block = editor.blocks[second.id]
+    body = second_block.body
+    gutter = editor.shared_line_number_area
+    body_top = gutter.body_viewport_origin(body).y()
+
+    requested = []
+    editor.breakpoint_requested.connect(lambda routine_id, line: requested.append((routine_id, line)))
+    second_row = body.document().findBlockByNumber(1)
+    second_top = round(body.blockBoundingGeometry(second_row).translated(body.contentOffset()).top())
+    QTest.mouseClick(
+        gutter,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(8, body_top + second_top + body.fontMetrics().height() // 2),
+    )
+    assert requested == [(second.id, 2)]
+
+    first_row = body.document().firstBlock()
+    first_top = round(body.blockBoundingGeometry(first_row).translated(body.contentOffset()).top())
+    QTest.mouseClick(
+        gutter,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(gutter.width() - 4, body_top + first_top + body.fontMetrics().height() // 2),
+    )
+    assert body.visible_block_count() == 1
+    assert body.height() < 3 * body.fontMetrics().lineSpacing() + 40
+    assert body.verticalScrollBar().maximum() == 0
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_shared_line_number_area_follows_outer_page_scroll(qapp):
+    """正文完整展开后，共享栏随外层页面滚动并保持行号点击映射。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text=f"代码{i}") for i in range(40)]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(540, 300)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    assert body.verticalScrollBar().maximum() == 0
+    assert editor.verticalScrollBar().maximum() > 0
+    editor.verticalScrollBar().setValue(editor.verticalScrollBar().maximum())
+    qapp.processEvents()
+
+    requested = []
+    editor.breakpoint_requested.connect(lambda routine_id, line: requested.append((routine_id, line)))
+    gutter = editor.shared_line_number_area
+    body_top = gutter.body_viewport_origin(body).y()
+    target_row = 35
+    target_block = body.document().findBlockByNumber(target_row)
+    row_top = round(body.blockBoundingGeometry(target_block).translated(body.contentOffset()).top())
+    QTest.mouseClick(
+        gutter,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(8, body_top + row_top + body.fontMetrics().height() // 2),
+    )
+    assert requested == [(routine.id, target_row + 1)]
+
+    editor.stop_timers()
+    editor.close()
+
+
 def test_structured_body_double_click_opens_editor_at_click_position(qapp):
     editor = InlineBodyEditor(_Commands("abcdef\nsecond"))
     editor.resize(500, 80)
@@ -402,7 +660,10 @@ def test_structured_body_insert_key_adds_row_after_current(qapp):
 def _flow_image(editor):
     """独立栅格化真实流程绘制，检测首尾断线、越界和折叠残线。"""
     height = editor.model.rowCount() * editor._line_height
-    result = QImage(editor.code_left() + 30, height, QImage.Format.Format_ARGB32)
+    # 图像必须包含最深层缩进，否则越界轨道根本没有被测试覆盖。
+    text_width = max(editor.fontMetrics().horizontalAdvance(line.expandtabs(4))
+                     for line in editor.model.rows)
+    result = QImage(editor.code_left() + text_width + 30, height, QImage.Format.Format_ARGB32)
     result.fill(QColor("#1e1e1e"))
     painter = QPainter(result)
     for view_row in range(editor.model.rowCount()):
@@ -426,10 +687,10 @@ def test_flow_pixels_connect_head_and_tail_without_protruding(qapp, head, tail):
     assert all(rendered.pixelColor(lane, y) == yellow for y in range(start, end + 1))
     assert all(rendered.pixelColor(lane, y) != yellow for y in range(start))
     assert all(rendered.pixelColor(lane, y) != yellow for y in range(end + 1, rendered.height()))
-    arrow_tip = editor.code_left() - 4
+    arrow_tip = editor.code_left() - 2
     assert rendered.pixelColor(arrow_tip, end) == yellow
-    assert rendered.pixelColor(arrow_tip - 3, end - 3) == yellow
-    assert rendered.pixelColor(arrow_tip - 3, end + 3) == yellow
+    assert any(rendered.pixelColor(x, end - 3) == yellow for x in range(arrow_tip - 6, arrow_tip))
+    assert any(rendered.pixelColor(x, end + 3) == yellow for x in range(arrow_tip - 6, arrow_tip))
 
 
 def test_branch_flow_stays_connected_and_collapsed_flow_stops_on_header(qapp):
@@ -475,9 +736,74 @@ def test_nested_flow_pixels_stay_between_parameter_marker_and_text(qapp, depth):
     assert points
     max_indent = max(len(line) - len(line.lstrip()) for line in lines)
     max_text_start = editor.code_left() + editor.fontMetrics().horizontalAdvance(
-        " " * max_indent
-    ) - 4
+        " " * round(visual_indent_columns(max_indent))
+    ) - 2
     assert all(editor.line_number_width() + 10 <= x <= max_text_start for x, _ in points)
+
+
+@pytest.mark.parametrize("depth", [1, 3, 8])
+@pytest.mark.parametrize("blank", ["", " ", "\t"])
+def test_nested_flow_blank_rows_keep_each_lane_position(qapp, depth, blank):
+    lines = []
+    for level in range(depth):
+        lines.extend(["    " * level + "如果（）", blank])
+    for level in reversed(range(depth)):
+        lines.extend(["    " * level + "结束如果（）", blank])
+    editor = InlineBodyEditor(_Commands("\n".join(lines)))
+    rendered = _flow_image(editor)
+    yellow = QColor("#ffb000")
+    step = editor.fontMetrics().horizontalAdvance(" ")
+
+    # 检查每层从头部到尾部的整条竖线，覆盖空行、内层头尾以及收口。
+    for level in range(depth):
+        x = editor.line_number_width() + 10 + round(
+            step * visual_indent_columns(level * 4)
+        )
+        start = 2 * level * editor._line_height + editor._line_height // 2
+        end = (4 * depth - 2 - 2 * level) * editor._line_height + editor._line_height // 2
+        assert all(rendered.pixelColor(x, y) == yellow for y in range(start, end + 1))
+        # 后续外层尾部的横线可能经过相同 x；只检查其空行中的竖线残留。
+        for row in range(4 * depth - 1 - 2 * level, len(lines), 2):
+            assert rendered.pixelColor(x, row * editor._line_height + 2) != yellow
+
+
+@pytest.mark.parametrize("depth", [3, 8])
+def test_nested_flow_pixels_survive_editing_selection_and_folding(qapp, depth):
+    lines = ["    " * level + "如果（）" for level in range(depth)]
+    lines += ["", "    " * depth + "内容", ""]
+    lines += ["    " * level + "结束如果（）" for level in reversed(range(depth))]
+    editor = InlineBodyEditor(_Commands("\n".join(lines)))
+    editor.resize(900, editor.height())
+    editor.show()
+    qapp.processEvents()
+
+    def flow_pixels():
+        """抓取完整控件，覆盖真实编辑层和选区背景的叠加效果。"""
+        rendered = editor.grab().toImage()
+        yellow = QColor("#ffb000")
+        return {(x, y) for y in range(rendered.height()) for x in range(rendered.width())
+                if rendered.pixelColor(x, y) == yellow}
+
+    before = flow_pixels()
+    assert before
+    editor._begin_text_edit(depth - 1, at_end=True)
+    qapp.processEvents()
+    assert flow_pixels() == before
+    editor._text_editor.selectAll()
+    qapp.processEvents()
+    assert flow_pixels() == before
+
+    assert editor.toggle_flow_fold(1)
+    qapp.processEvents()
+    folded_editing = flow_pixels()
+    editor._end_text_edit()
+    qapp.processEvents()
+    assert flow_pixels() == folded_editing
+    assert editor.toggle_flow_fold(1)
+    qapp.processEvents()
+    assert flow_pixels() == before
+    editor.stop_deferred_updates()
+    editor.close()
 
 
 def test_flow_header_only_shows_fold_marker_and_gutters_do_not_repaint(qapp):
@@ -567,3 +893,22 @@ def test_editor_recreated_from_saved_project_preserves_blank_rows(qapp, tmp_path
     assert reopened._flow_layout.fold_ranges == expected_folds
     reopened.stop_deferred_updates()
     reopened.close()
+
+
+def test_plain_body_sync_cleans_unused_line_end_space(qapp):
+    """正文提交时清理仍停留在行尾的空格。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(SubroutineEditor(document, routine.id))
+    editor.setPlainText("代码")
+    cursor = editor.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    editor.setTextCursor(cursor)
+    QTest.keyClick(editor, Qt.Key.Key_Space)
+    assert editor.toPlainText() == "代码 "
+
+    assert editor.sync()
+    assert editor.toPlainText() == "代码"
+    assert SubroutineEditor(document, routine.id).read_body() == "代码"
+    editor.stop_deferred_updates()
+    editor.close()

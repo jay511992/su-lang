@@ -1,7 +1,7 @@
 """表格正文的原生文本编辑层，列表负责行装饰，此层负责完整文本操作。"""
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPalette, QTextCursor
 from PySide6.QtWidgets import QFrame, QPlainTextEdit
 
 from ui.code_editor import CodeEditor
@@ -52,6 +52,84 @@ class StructuredTextEditor(CodeEditor):
     def update_line_number_area(self, _rect, _dy):
         # 行号、断点和流程线由列表绘制，无需更新原生编辑器的侧栏。
         pass
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.owner._active_editor is not self:
+            return
+        # 当前行和选区的背景由 Qt 在正文层绘制。流程正文的源码缩进
+        # 只用于解析和编辑，视觉上仍需与判断命令列对齐；先覆盖原始
+        # 位置，再按委托相同的偏移重绘，避免进入行编辑后出现错位。
+        painter = QPainter(self.viewport())
+        painter.setClipRect(event.rect())
+        self._paint_aligned_body_text(painter, event.rect())
+        painter.end()
+
+        # 之后复用同一委托补绘缩进空白里的流程线，避免背景擦掉内层
+        # 轨道；行号区仍由列表负责。
+        view = self.owner.view
+        offset = self.viewport().mapFrom(view.viewport(), QPoint(0, 0))
+        top = max(0, event.rect().top() - offset.y())
+        first = view.indexAt(QPoint(0, top))
+        if not first.isValid():
+            return
+        painter = QPainter(self.viewport())
+        painter.setClipRect(event.rect())
+        for row in range(first.row(), self.owner.model.rowCount()):
+            index = self.owner.model.index(row, 0)
+            rect = view.visualRect(index).translated(offset)
+            if rect.top() > event.rect().bottom():
+                break
+            physical_row = self.owner.model.physical_row(row)
+            self.owner.delegate._paint_flow(painter, rect, physical_row, index.data())
+        painter.end()
+
+    def _editor_flow_background(self, block) -> QColor:
+        """返回重绘流程正文时要恢复的表格行背景。"""
+        line = self.owner.display_line_number(block.blockNumber())
+        if line in self.owner._breakpoint_lines:
+            return QColor("#6b3030")
+        if block.blockNumber() == self.owner.current_row and self.owner.hasFocus():
+            return QColor("#2a2d2e")
+        return self.owner.view.palette().color(QPalette.ColorRole.Base)
+
+    def _paint_aligned_body_text(self, painter: QPainter, rect: QRect) -> None:
+        """编辑层中的流程正文沿用表格委托的视觉对齐。"""
+        block = self.firstVisibleBlock()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        palette = self.owner.view.palette()
+        while block.isValid() and top <= rect.bottom():
+            height = max(0, round(self.blockBoundingRect(block).height()))
+            number = block.blockNumber()
+            if height and rect.top() <= top + height and block.text().strip():
+                text = block.text()
+                shift = self.owner.delegate._body_visual_shift(text, number)
+                if shift > 0.5:
+                    leading_len = len(text) - len(text.lstrip())
+                    text_cursor = QTextCursor(block)
+                    text_cursor.setPosition(block.position() + leading_len)
+                    start = self.cursorRect(text_cursor).left()
+                    text_width = QFontMetricsF(self.font()).horizontalAdvance(text[leading_len:])
+                    visual_start = start - shift
+                    painter.fillRect(
+                        QRect(round(visual_start), top,
+                              max(0, round(max(shift, text_width) + shift) + 2), height),
+                        self._editor_flow_background(block),
+                    )
+                    layout = block.layout()
+                    line = layout.lineForTextPosition(leading_len)
+                    if not line.isValid():
+                        line = layout.lineAt(0)
+                    if line.isValid():
+                        draw_x = visual_start - line.cursorToX(leading_len)[0]
+                        painter.setPen(palette.color(QPalette.ColorRole.Text))
+                        layout.draw(
+                            painter,
+                            QPointF(round(draw_x), top),
+                            self._selection_format_ranges(block),
+                        )
+            top += height
+            block = block.next()
 
     def update_line_number_width(self, _count):
         self.setViewportMargins(0, 0, 0, 0)

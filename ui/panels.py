@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
-from time import monotonic
-from html import escape
 import json
+from collections.abc import Iterable
+from html import escape
+from time import monotonic
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor
@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPlainTextEdit,
-    QTextBrowser,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
     QToolBar,
     QToolButton,
     QTreeWidget,
@@ -27,13 +27,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from modules.core_syntax import CORE_SYNTAX
-from model.ast import Program
 from ui.breakpoint_panel import BreakpointPanel
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
-
 
 NODE_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = int(NODE_ROLE) + 1
@@ -229,6 +228,19 @@ class ProjectPanel(QWidget):
         if name:
             self.core_syntax_selected.emit(str(name))
 
+    def _parse_library_symbols(self, manifest):
+        """解析支持库符号并在失败时返回可展示的诊断信息。
+
+        参数：
+            manifest: 待解析的支持库清单。
+        返回：
+            符号集合和可选的解析异常。
+        """
+        try:
+            return manifest.parse_symbols(), None
+        except (OSError, ValueError) as error:
+            return None, error
+
     def set_support_libraries(self, manifests) -> None:
         """在支持库树中直接展示已发现的 .sulib 支持库列表。"""
         for index in range(self.library_tree.topLevelItemCount() - 1, -1, -1):
@@ -244,10 +256,13 @@ class ProjectPanel(QWidget):
             item.setToolTip(0, f"ID：{manifest.id}\n作者：{manifest.author or '未填写'}\n系统：{', '.join(manifest.systems)}\n目录：{manifest.root}")
             item.setData(0, NODE_ROLE, ("support_library", manifest.id))
             self.library_tree.addTopLevelItem(item)
-            try:
-                symbols = manifest.parse_symbols()
-            except Exception:
-                symbols = None
+            symbols, parse_error = self._parse_library_symbols(manifest)
+            if parse_error:
+                error_item = QTreeWidgetItem([f"符号解析失败：{parse_error}"])
+                error_item.setData(0, NODE_ROLE, ("support_library_error", manifest.id))
+                item.addChild(error_item)
+                item.setExpanded(True)
+                continue
             groups = (
                 ("函数", "library_function", getattr(symbols, "functions", ()),
                  lambda value: f"{value.label} 〔{value.name}〕"),
@@ -739,9 +754,7 @@ class SupportLibraryPage(QWidget):
     def _theme_css(self) -> str:
         palette = self.browser.palette()
         bg_color = palette.color(palette.ColorRole.Base)
-        text_color = palette.color(palette.ColorRole.Text)
         dark = bg_color.lightness() < 135
-        bg = bg_color.name()
         if dark:
             # 信息页所有区域与当前编辑标签保持同一背景，只使用文字、边框和强调线区分层次。
             text = QColor("#b3bdc9").name()
@@ -791,12 +804,17 @@ class SupportLibraryPage(QWidget):
         if manifest is None:
             self.show_empty()
             return
-        try:
-            symbols = manifest.parse_symbols()
-        except Exception as error:  # 详情页不能因单个头文件损坏而无法打开
-            symbols = type("Symbols", (), {"functions": [], "types": [], "diagnostics": [str(error)]})()
-        functions = list(symbols.functions)
-        types = list(symbols.types)
+        symbols, parse_error = self._parse_library_symbols(manifest)
+        if parse_error:
+            functions = []
+            types = []
+            constants = []
+            symbol_diagnostics = [str(parse_error)]
+        else:
+            functions = list(symbols.functions)
+            types = list(symbols.types)
+            constants = list(symbols.constants)
+            symbol_diagnostics = list(symbols.diagnostics)
         function_rows = "".join(
             f"<tr><td><code>{escape(item.signature)}</code></td>"
             f"<td>{self._value(', '.join(param.name + (': ' + param.type if param.type else '') for param in item.parameters))}</td>"
@@ -809,13 +827,12 @@ class SupportLibraryPage(QWidget):
             f"<td>{self._value(item.description)}</td></tr>"
             for item in types
         )
-        constants = list(getattr(symbols, "constants", ()))
         constant_rows = "".join(
             f"<tr><td><code>{escape(item.name)}</code></td><td>{self._value(item.type)}</td>"
             f"<td><code>{escape(item.value)}</code></td><td>{self._value(item.description)}</td></tr>"
             for item in constants
         )
-        diagnostics = "".join(f"<li>{escape(item)}</li>" for item in symbols.diagnostics)
+        diagnostics = "".join(f"<li>{escape(item)}</li>" for item in symbol_diagnostics)
         raw = escape(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2))
         homepage = manifest.homepage or "未填写"
         html = f"""
@@ -847,7 +864,10 @@ class SupportLibraryPage(QWidget):
         if manifest is None:
             self.show_empty()
             return
-        symbols = manifest.parse_symbols()
+        symbols, parse_error = self._parse_library_symbols(manifest)
+        if parse_error:
+            self.browser.setHtml(f"<p>符号解析失败：{escape(str(parse_error))}</p>")
+            return
         symbol = None
         title = "支持库符号"
         rows: list[tuple[str, object]] = [("所属支持库", manifest.name), ("支持库 ID", manifest.id),

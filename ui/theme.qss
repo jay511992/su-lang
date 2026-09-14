@@ -29,6 +29,20 @@ QToolBar QLabel { padding: 0 5px; }
 QDialog#BuildEnvironmentDialog { background: #252526; }
 QDialog#BuildEnvironmentDialog QPlainTextEdit { border: 1px solid #454549; }
 QDialog#BuildEnvironmentDialog QTabWidget::pane { border: 1px solid #3c3c3c; }
+QDialog#EditorOptionsDialog { background: #252526; }
+QLabel#OptionsHeading { color: #ffffff; font-size: 18px; font-weight: 600; }
+QLabel#OptionsPageTitle { color: #ffffff; font-size: 16px; font-weight: 600; padding-bottom: 2px; }
+QListWidget#OptionsCategories { background: #202024; border: 1px solid #3c3c40; outline: none; padding: 4px; }
+QListWidget#OptionsCategories::item { padding: 9px 10px; border-radius: 2px; }
+QListWidget#OptionsCategories::item:selected { background: #094771; color: #ffffff; }
+QListWidget#OptionsCategories::item:hover:!selected { background: #303035; }
+QDialog#EditorOptionsDialog QGroupBox { border: 1px solid #454549; margin-top: 12px; padding: 14px 10px 10px 10px; font-weight: 600; }
+QDialog#EditorOptionsDialog QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
+QTextEdit#EditorFontPreview { background: #1e1e1e; border: 1px solid #454549; padding: 6px; color: #d4d4d4; }
+QListWidget#SyntaxColorItems { background: #202024; border: 1px solid #454549; outline: none; }
+QListWidget#SyntaxColorItems::item { padding: 5px 8px; }
+QListWidget#SyntaxColorItems::item:selected { background: #094771; color: #ffffff; }
+QDialogButtonBox QPushButton { min-width: 72px; }
 QDockWidget { background: #252526; }
 QDockWidget::title { background: #2d2d30; padding: 6px 8px; border-bottom: 1px solid #3c3c3c; font-weight: 600; }
 QDockWidget::close-button, QDockWidget::float-button { padding: 3px; border: none; }

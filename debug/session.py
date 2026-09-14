@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import Enum
+import os
 import queue
 import re
 import subprocess
 import threading
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-import os
 
 
 class DebugState(str, Enum):
@@ -391,13 +391,20 @@ class MiDebuggerSession(DebugSession):
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     @staticmethod
-    def _debugger_path(value: str | Path, working_directory: str | Path) -> str:
-        """Prefer an ASCII relative path for MinGW GDB's MI parser.
+    def _relative_ascii_path(
+        value: str | Path,
+        working_directory: str | Path,
+        *,
+        normalize_fallback: bool = False,
+    ) -> str:
+        """将路径转换为调试器可接受的 ASCII 相对路径。
 
-        GDB for MinGW 17.x can reject UTF-8 absolute Windows paths in MI
-        commands even though the same path works from the CLI. A relative path
-        from the debugger cwd avoids that conversion while retaining Unicode
-        support for source locations when no ASCII spelling exists.
+        参数：
+            value: 待转换的文件路径。
+            working_directory: 调试器工作目录。
+            normalize_fallback: 无法相对化时是否统一使用正斜杠。
+        返回：
+            ASCII 相对路径，或保留语义的原始路径。
         """
         path = Path(value)
         cwd = Path(working_directory).resolve()
@@ -407,19 +414,18 @@ class MiDebuggerSession(DebugSession):
                 return relative.replace("\\", "/")
         except (OSError, ValueError):
             pass
-        return str(value)
+        fallback = str(value)
+        return fallback.replace("\\", "/") if normalize_fallback else fallback
+
+    @staticmethod
+    def _debugger_path(value: str | Path, working_directory: str | Path) -> str:
+        """为 MinGW GDB 的 MI 命令返回可用的调试目标路径。"""
+        return MiDebuggerSession._relative_ascii_path(value, working_directory)
 
     @staticmethod
     def _breakpoint_path(value: str | Path, working_directory: str | Path) -> str:
-        path = Path(value)
-        cwd = Path(working_directory).resolve()
-        try:
-            relative = os.path.relpath(path.resolve(), cwd)
-            if relative.isascii():
-                return relative.replace("\\", "/")
-        except (OSError, ValueError):
-            pass
-        return str(value).replace("\\", "/")
+        """为 GDB 断点命令返回统一使用正斜杠的源码路径。"""
+        return MiDebuggerSession._relative_ascii_path(value, working_directory, normalize_fallback=True)
 
     @staticmethod
     def _breakpoint_location(value: str | Path) -> str:

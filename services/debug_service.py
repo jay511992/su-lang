@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from compiler.environment import process_environment, resolve_executable, tool_environment
+from debug.session import DebugEvent, DebugSession, MiDebuggerSession
+from debug.source_map import SourceMap
+from model.ast import Program
+from model.build_configuration import BuildConfiguration
+from services.build_service import BuildService
+
+
+@dataclass(frozen=True, slots=True)
+class DebugTarget:
+    """描述一次原生调试启动所需的完整目标。"""
+
+    executable: str
+    debugger: str
+    arguments: list[str]
+    working_directory: Path
+    environment: dict[str, str]
+    source_map: SourceMap
+    breakpoints: list[tuple[str, int]]
+
+
+@dataclass(frozen=True, slots=True)
+class DebugLocation:
+    """描述生成代码位置映射回源代码后的结果。"""
+
+    source_file_id: str
+    source_line: int
+    generated_file: str
+    generated_line: int
+    node_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RunTarget:
+    """描述一次普通进程启动所需的纯服务层目标。"""
+
+    executable: str
+    arguments: list[str]
+    working_directory: Path
+    environment: dict[str, str]
+
+
+class DebugService:
+    """编排调试目标、调试会话、源码映射和运行进程委托。"""
+
+    def __init__(
+        self,
+        build_service: BuildService,
+        session_factory: Callable[[str], DebugSession] | None = None,
+        process_runner: Any | None = None,
+    ) -> None:
+        """初始化调试服务。
+
+        参数：
+            build_service: 用于生成代码和解析启动程序的构建服务。
+            session_factory: 接收调试器路径并创建调试会话的可选工厂。
+            process_runner: 提供 start/stop 方法的可选普通进程委托。
+        返回：
+            无。
+        """
+        self.build_service = build_service
+        self.session_factory = session_factory or MiDebuggerSession
+        self.process_runner = process_runner
+        self.session: DebugSession | None = None
+        self.source_map = SourceMap()
+        self.breakpoint_numbers: dict[tuple[str, int], str] = {}
+        self.target: DebugTarget | None = None
+        self._project_root: Path | None = None
+        self._output_root: Path | None = None
+
+    def prepare_target(
+        self,
+        program: Program,
+        project_root: str | Path,
+        configuration: BuildConfiguration,
+        breakpoints: Iterable[Any],
+        source_positions: dict[str, tuple[str, int]],
+        generated_project: Any | None = None,
+    ) -> DebugTarget:
+        """准备调试目标并完成环境、路径、源码映射和断点转换。
+
+        参数：
+            program: 待调试的项目 AST。
+            project_root: 项目根目录。
+            configuration: 当前有效构建配置。
+            breakpoints: 源码断点集合，元素需提供 file_id、line 和 enabled。
+            source_positions: 节点 ID 到源文件及行号的映射。
+            generated_project: 可复用的已生成 C++ 工程；省略时通过构建服务生成。
+        返回：
+            可直接用于 start 的调试目标。
+        """
+        root = Path(project_root).resolve()
+        environment = tool_environment(root, process_environment(configuration.environment))
+        debugger = resolve_executable(configuration.debugger, root, environment)
+        executable = self.build_service.launch_executable(program, root, configuration)
+        if not debugger:
+            raise ValueError("未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
+        if not executable:
+            raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
+        directory = self._prepare_working_directory(configuration, root, "调试")
+        if generated_project is None:
+            generated_project, _generated = self.build_service.generate(program, root, configuration)
+        source_map = SourceMap.from_generated(generated_project.files, source_positions)
+        output_root = (root / configuration.output_dir).resolve()
+        pairs: list[tuple[str, int]] = []
+        for item in breakpoints:
+            if not getattr(item, "enabled", True):
+                continue
+            matches = source_map.generated_for_source(item.file_id, item.line)
+            if matches:
+                match = matches[0]
+                pairs.append((str((output_root / match.generated_file).resolve()), match.generated_line))
+        target = DebugTarget(
+            executable=executable,
+            debugger=debugger,
+            arguments=list(configuration.arguments),
+            working_directory=directory,
+            environment=environment,
+            source_map=source_map,
+            breakpoints=pairs,
+        )
+        self.source_map = source_map
+        self.target = target
+        self._project_root = root
+        self._output_root = output_root
+        return target
+
+    def build_source_map(
+        self,
+        generated_project: Any,
+        source_positions: dict[str, tuple[str, int]],
+    ) -> SourceMap:
+        """根据生成工程和源位置构造调试源码映射。
+
+        参数：
+            generated_project: 构建服务生成的 C++ 工程。
+            source_positions: AST 节点到源文件及行号的映射。
+        返回：
+            生成代码与源代码之间的源码映射。
+        """
+        self.source_map = SourceMap.from_generated(generated_project.files, source_positions)
+        return self.source_map
+
+    @property
+    def loaded_breakpoint_count(self) -> int:
+        """返回当前会话已成功加载的调试器断点数量。"""
+        session = self.session
+        return len(getattr(session, "_breakpoint_numbers", {})) if session is not None else 0
+
+    @property
+    def breakpoint_errors(self) -> list[tuple[str, int, str]]:
+        """返回当前会话加载断点时产生的错误列表。"""
+        session = self.session
+        return list(getattr(session, "_breakpoint_errors", ())) if session is not None else []
+
+    def prepare_run_target(
+        self,
+        program: Program,
+        project_root: str | Path,
+        configuration: BuildConfiguration,
+    ) -> RunTarget:
+        """准备普通运行目标，不创建或启动 Qt 进程对象。
+
+        参数：
+            program: 待运行的项目 AST。
+            project_root: 项目根目录。
+            configuration: 当前有效构建配置。
+        返回：
+            可交给进程委托启动的运行目标。
+        """
+        root = Path(project_root).resolve()
+        environment = tool_environment(root, process_environment(configuration.environment))
+        executable = self.build_service.launch_executable(program, root, configuration)
+        if not executable:
+            raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标")
+        directory = self._prepare_working_directory(configuration, root, "")
+        return RunTarget(executable, list(configuration.arguments), directory, environment)
+
+
+    def start(self, target: DebugTarget) -> DebugSession:
+        """启动调试会话并记录源断点对应的调试器编号。
+
+        参数：
+            target: prepare_target 返回的调试目标。
+        返回：
+            已启动的调试会话。
+        """
+        if self.session is not None:
+            raise ValueError("调试会话已经启动")
+        session = self.session_factory(target.debugger)
+        self.session = session
+        self.target = target
+        self.source_map = target.source_map
+        try:
+            session.start(
+                target.executable,
+                target.arguments,
+                target.working_directory,
+                target.environment,
+                target.breakpoints,
+            )
+        except Exception:
+            self.session = None
+            raise
+        debugger_numbers = getattr(session, "_breakpoint_numbers", {})
+        self.breakpoint_numbers.clear()
+        for generated_path, generated_line in target.breakpoints:
+            number = debugger_numbers.get((generated_path, generated_line))
+            if not number:
+                continue
+            entry = self.map_location(generated_path, generated_line)
+            if entry is not None:
+                self.breakpoint_numbers[(entry.source_file_id, entry.source_line)] = number
+        return session
+
+    def stop(self) -> None:
+        """关闭当前调试会话并清理运行期断点编号；无参数，无返回值。"""
+        session, self.session = self.session, None
+        self.breakpoint_numbers.clear()
+        if session is not None:
+            session.close()
+
+    def poll_events(self) -> list[DebugEvent]:
+        """轮询当前会话事件；无会话时返回空列表。"""
+        return self.session.poll_events() if self.session is not None else []
+
+    def pause(self) -> None:
+        """暂停当前调试会话；无参数，无返回值。"""
+        if self.session is not None:
+            self.session.pause()
+
+    def step_over(self) -> None:
+        """在当前会话执行单步跳过；无参数，无返回值。"""
+        if self.session is not None:
+            self.session.step_over()
+
+    def step_into(self) -> None:
+        """在当前会话执行单步进入；无参数，无返回值。"""
+        if self.session is not None:
+            self.session.step_into()
+
+    def step_out(self) -> None:
+        """在当前会话执行跳出函数；无参数，无返回值。"""
+        if self.session is not None:
+            self.session.step_out()
+
+    def evaluate(self, expression: str) -> str:
+        """计算表达式；参数为表达式文本，返回调试器格式化后的值。"""
+        return self._require_session().evaluate(expression)
+
+    def set_value(self, expression: str, value: str) -> None:
+        """修改表达式的值；参数为表达式和新值，无返回值。"""
+        self._require_session().set_value(expression, value)
+
+    def list_variables(self) -> list[tuple[str, str]]:
+        """读取当前帧变量；无参数，返回名称和值的列表。"""
+        return self._require_session().list_variables()
+
+    def list_frames(self) -> list[dict[str, str]]:
+        """读取当前线程调用栈；无参数，返回调试帧字典列表。"""
+        session = self._require_session()
+        return session.list_frames()  # type: ignore[attr-defined]
+
+    def restart(self) -> None:
+        """重新启动当前调试会话并保留断点；无参数，无返回值。"""
+        self._require_session().restart()
+
+    def map_location(self, generated_file: str | Path, generated_line: int) -> DebugLocation | None:
+        """将生成代码位置映射为源代码位置。
+
+        参数：
+            generated_file: 调试器报告的生成文件路径或相对路径。
+            generated_line: 调试器报告的生成代码行号。
+        返回：
+            映射成功时返回 DebugLocation，否则返回 None。
+        """
+        path = Path(generated_file)
+        relative = str(generated_file).replace("\\", "/").lstrip("./")
+        if self._output_root is not None:
+            try:
+                relative = path.resolve().relative_to(self._output_root).as_posix()
+            except (OSError, ValueError):
+                pass
+        entry = self.source_map.by_generated(relative, generated_line)
+        if entry is None:
+            entry = next(
+                (
+                    item
+                    for item in self.source_map.entries
+                    if Path(item.generated_file).name == path.name and item.generated_line == generated_line
+                ),
+                None,
+            )
+        if entry is None:
+            return None
+        return DebugLocation(
+            entry.source_file_id,
+            entry.source_line,
+            entry.generated_file,
+            entry.generated_line,
+            entry.node_id,
+        )
+
+    def add_breakpoint(self, source_file_id: str, source_line: int) -> str:
+        """将源断点加入当前会话；参数为源文件 ID 和行号，返回调试器断点编号。"""
+        session = self._require_session()
+        matches = self.source_map.generated_for_source(source_file_id, source_line)
+        if not matches or self._output_root is None:
+            return ""
+        match = matches[0]
+        generated_path = str((self._output_root / match.generated_file).resolve())
+        number = session.add_breakpoint(generated_path, match.generated_line)  # type: ignore[attr-defined]
+        if number:
+            self.breakpoint_numbers[(source_file_id, source_line)] = number
+        return number
+
+    def remove_breakpoint(self, source_file_id: str, source_line: int) -> None:
+        """从当前会话删除源断点；参数为源文件 ID 和行号，无返回值。"""
+        number = self.breakpoint_numbers.pop((source_file_id, source_line), "")
+        if number:
+            self._require_session().remove_breakpoint(number)  # type: ignore[attr-defined]
+
+    def start_process(self, target: RunTarget) -> None:
+        """通过注入的进程委托启动普通运行目标；参数为运行目标，无返回值。"""
+        if self.process_runner is None:
+            raise ValueError("未配置普通运行进程委托")
+        self.process_runner.start(
+            [[target.executable, *target.arguments]],
+            target.working_directory,
+            target.environment,
+        )
+
+    def stop_process(self) -> None:
+        """通过注入的进程委托停止普通运行进程；无参数，无返回值。"""
+        if self.process_runner is not None:
+            self.process_runner.stop()
+
+    @staticmethod
+    def _prepare_working_directory(configuration: BuildConfiguration, root: Path, prefix: str) -> Path:
+        """解析并校验工作目录；参数为配置、根目录和错误前缀，返回目录路径。"""
+        directory = configuration.resolve_working_directory(root)
+        if not configuration.working_directory:
+            directory.mkdir(parents=True, exist_ok=True)
+        if not directory.is_dir():
+            label = f"{prefix}工作目录" if prefix else "工作目录"
+            raise ValueError(f"{label}不存在：{directory}")
+        return directory
+
+    def _require_session(self) -> DebugSession:
+        """返回当前会话；无参数，无会话时抛出 ValueError。"""
+        if self.session is None:
+            raise ValueError("调试会话未启动")
+        return self.session
+

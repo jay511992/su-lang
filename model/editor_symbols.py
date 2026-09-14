@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from model.ast import Program
+
+
+def _names(values: Iterable[str]) -> tuple[str, ...]:
+    """清理空名称并保持项目中的声明顺序。"""
+    return tuple(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+
+@dataclass(frozen=True, slots=True)
+class EditorSymbolSet:
+    """供编辑器高亮使用的项目符号分类。"""
+
+    assemblies: tuple[str, ...] = ()
+    user_functions: tuple[str, ...] = ()
+    user_types: tuple[str, ...] = ()
+    parameters: tuple[str, ...] = ()
+    local_variables: tuple[str, ...] = ()
+    global_variables: tuple[str, ...] = ()
+    member_variables: tuple[str, ...] = ()
+    library_functions: tuple[str, ...] = ()
+    library_types: tuple[str, ...] = ()
+    constants: tuple[str, ...] = ()
+
+
+def collect_editor_symbols(
+    program: Program,
+    *,
+    routine_ids: Iterable[str] | None = None,
+) -> EditorSymbolSet:
+    """收集项目符号；指定子程序后只收集这些子程序的局部作用域。"""
+    selected_routines = None if routine_ids is None else set(routine_ids)
+    routines = [
+        routine
+        for assembly in program.assemblies
+        for routine in assembly.subroutines
+        if selected_routines is None or routine.id in selected_routines
+    ]
+    return EditorSymbolSet(
+        assemblies=_names(assembly.name for assembly in program.assemblies),
+        user_functions=_names(
+            routine.name
+            for assembly in program.assemblies
+            for routine in assembly.subroutines
+        ),
+        user_types=_names(
+            type_definition.name
+            for assembly in program.assemblies
+            for type_definition in assembly.type_definitions
+        ),
+        parameters=_names(
+            parameter.name
+            for routine in routines
+            for parameter in routine.parameters
+        ),
+        local_variables=_names(
+            variable.name
+            for routine in routines
+            for variable in routine.variables
+        ),
+        global_variables=_names(
+            variable.name
+            for assembly in program.assemblies
+            for variable in assembly.global_variables
+        ),
+        member_variables=_names(
+            member.name
+            for assembly in program.assemblies
+            for type_definition in assembly.type_definitions
+            for member in type_definition.members
+        ),
+    )

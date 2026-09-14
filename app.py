@@ -54,6 +54,7 @@ def main():
     configure_logging()
     from PySide6.QtWidgets import QApplication
     app = QApplication(sys.argv)
+    app.setOrganizationName("SuLang")
     app.setApplicationName("SuLang IDE")
     app.setStyle("Fusion")
     arguments = _parse_startup_args(sys.argv)

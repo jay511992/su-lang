@@ -1,6 +1,71 @@
 from ui.flow_guides import build_flow_guides
 
 
+def test_nested_tail_keeps_its_head_lane_indent():
+    """尾部在编辑中缩进未对齐时，仍沿用流程头的轨道位置。"""
+    layout = build_flow_guides([
+        "  如果（）", "      如果（）", "          内容", "  结束如果（）", "   结束如果（）",
+    ])
+    assert dict(layout.rows[3].lane_indents)[1] == 6
+    assert dict(layout.rows[4].lane_indents)[0] == 2
+
+
+def test_conditional_jumps_route_false_branch_and_exit_around_else():
+    layout = build_flow_guides([
+        "如果（）", "    成立代码（）", "否则（）", "    失败代码（）", "结束如果（）",
+    ])
+    assert [(jump.source, jump.target, jump.kind) for jump in layout.conditional_jumps] == [
+        (0, 2, "false"), (0, 4, "exit"),
+    ]
+    assert {stroke.route for stroke in layout.rows[2].conditional_strokes} == {"false", "exit"}
+
+
+def test_explicit_condition_chain_keeps_main_lane_and_branch_entries():
+    """验证如果、否则如果、否则链共享主轨道且各分支正文有入口。"""
+    layout = build_flow_guides([
+        "如果（）",
+        "    真分支（）",
+        "否则如果（）",
+        "    中间分支（）",
+        "否则（）",
+        "    假分支（）",
+        "结束如果（）",
+    ])
+
+    assert [row.role for row in layout.rows] == [
+        "start", "body", "branch", "body", "branch", "body", "tail",
+    ]
+    assert [row.active_lanes for row in layout.rows] == [
+        (0,), (0,), (0,), (0,), (0,), (0,), (),
+    ]
+    assert layout.rows[1].entries == (0,)
+    assert layout.rows[3].entries == (0,)
+    assert layout.rows[5].entries == (0,)
+    assert layout.rows[6].ends == [0]
+
+
+def test_nested_explicit_condition_chains_use_independent_lanes():
+    """验证嵌套条件链使用独立轨道并按尾部顺序收束。"""
+    layout = build_flow_guides([
+        "如果（）",
+        "    如果（）",
+        "        真分支（）",
+        "    否则如果（）",
+        "        中间分支（）",
+        "    否则（）",
+        "        假分支（）",
+        "    结束如果（）",
+        "结束如果（）",
+    ])
+
+    assert [row.lane for row in layout.rows if row.role == "start"] == [0, 1]
+    assert layout.rows[2].active_lanes == (0, 1)
+    assert layout.rows[3].lane == 1
+    assert layout.rows[3].active_lanes == (0, 1)
+    assert layout.rows[7].ends == [1]
+    assert layout.rows[8].ends == [0]
+
+
 def test_flow_guides_pair_nested_loop_and_branch():
     layout = build_flow_guides([
         ".如果（条件）",
