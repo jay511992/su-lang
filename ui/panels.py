@@ -367,6 +367,7 @@ class ProjectPanel(QWidget):
             request("new_subroutine", "新建子程序", "subroutine")
             menu.addSeparator()
             request("rename_code_file", "重命名…", "code_file")
+            request("move_code_file", "移动到文件夹…", "source_folder")
             request("remove_code_file", "从项目移除", "code_file")
         if kind in {"assembly", "subroutine"}:
             if menu.actions():

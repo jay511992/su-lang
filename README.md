@@ -123,6 +123,7 @@ ui/                     # Qt 界面层
     code_editor.py      # 源码输入、行号及语法高亮
     completion.py       # 补全过滤、候选绘制及行内插入
     text_input.py       # 粘贴、缩进与删除边界的纯文本规则
+    editor_geometry.py  # 流程线、箭头与折叠标记的纯几何规则
     code_page.py        # 程序集页、成员导航、表格/源码切换与读写接口
     structured_editor.py # 同一滚动区内的程序集表、子程序块与正文
     table_models.py     # AST 快照映射到 QAbstractTableModel

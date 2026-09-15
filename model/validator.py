@@ -69,7 +69,10 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
             else:
                 normalized_path = self._normalize_relative_path(code_file.relative_path)
-                if any(Path(part).stem.upper() in self._WINDOWS_RESERVED_NAMES for part in Path(normalized_path).parts):
+                if any(
+                    part.rstrip(" .").split(".", 1)[0].upper() in self._WINDOWS_RESERVED_NAMES
+                    for part in Path(normalized_path).parts
+                ):
                     issues.append(ValidationIssue("error", "reserved_path", f"代码文件路径包含 Windows 保留名称：{code_file.relative_path}", code_file.id))
                 self._check_unique(file_paths, normalized_path, "代码文件路径", code_file.id, issues)
             if not code_file.assembly_ids:

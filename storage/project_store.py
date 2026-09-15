@@ -125,10 +125,23 @@ class ProjectStore:
             version = int(payload.get("version", 1))
         except (TypeError, ValueError) as error:
             raise ValueError("项目清单 version 必须是整数") from error
-        if version <= self.VERSION and "program" in payload:
+        if version < 1:
+            raise ValueError("项目清单 version 必须是正整数")
+        # 早期恢复副本曾把完整项目错误标记成清单版本 4；只要仍在当前
+        # 可识别版本范围且含 program，就按完整项目读取并保持兼容。
+        if "program" in payload and version <= self.MANIFEST_VERSION:
             return Program.from_dict(payload.get("program", payload)), False
         if version > self.MANIFEST_VERSION:
             raise ValueError(f"项目文件版本 {version} 高于当前支持版本 {self.MANIFEST_VERSION}")
+        # 最早期项目允许直接保存 Program 而没有外层 program 包装。
+        # assemblies 是完整项目的必要结构标记，避免普通损坏对象被
+        # 静默当作一个空项目迁移。
+        if "project" not in payload:
+            if "assemblies" not in payload:
+                raise ValueError("旧版项目缺少 program 或完整项目结构 assemblies")
+            program = Program.from_dict(payload)
+            program.ensure_code_files()
+            return program, False
         project = self._object(payload.get("project", {}), "项目清单 project")
         project_metadata = self._object(project.get("metadata", {}), "项目 metadata")
         module_references = self._object_list(project.get("module_references", []), "模块引用")
@@ -136,6 +149,9 @@ class ProjectStore:
         code_files = self._object_list(payload.get("code_files", []), "代码文件")
         for assembly in assemblies:
             self._validate_manifest_assembly(assembly)
+        required_sections = [key for key in ("assemblies", "code_files") if key not in payload]
+        if required_sections:
+            raise ValueError(f"项目清单缺少必需区段：{', '.join(required_sections)}")
         program = Program(
             id=str(project.get("id") or payload.get("id") or ""),
             name=str(project.get("name", payload.get("name", "未命名项目"))),

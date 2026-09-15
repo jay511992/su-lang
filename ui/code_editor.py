@@ -43,6 +43,13 @@ from modules.code_formatter import (
 )
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion import SmartCompleter, configure_line_edit_completion
+from ui.editor_geometry import (
+    FLOW_LANE_OFFSET,
+    FLOW_TEXT_GAP,
+    connector_segments,
+    flow_lane_x,
+    fold_marker_segments,
+)
 from ui.flow_guides import (
     FlowGuideLayout,
     FlowGuideRow,
@@ -85,14 +92,6 @@ _FLOW_PAIR_TAILS.update({"如果": "结束如果", "如果真": "结束如果", 
 _FLOW_HEADS = frozenset(_FLOW_PAIR_TAILS)
 _FLOW_TAILS = frozenset(_FLOW_PAIR_TAILS.values())
 FLOW_GUIDE_GUTTER_WIDTH = 36
-# 横向入口/出口稍长一些，便于识别流程方向。装饰栏总偏移固定，
-# 只改变横线终点，不把正文起始列再次向右推移。
-# 横向入口/出口比轨道多延伸少量像素，便于识别流程方向；轨道基准和
-# 正文起始列保持原坐标，文字与连接线仍留出固定间隙。
-_FLOW_CONNECTOR_LENGTH = 6
-_FLOW_TEXT_GAP = 8
-_FLOW_LANE_OFFSET = 12
-_FLOW_LANE_OFFSET = _FLOW_CONNECTOR_LENGTH + _FLOW_TEXT_GAP
 _EDITOR_CURSOR_COLOR = "#00e5ff"
 
 __all__ = ["CodeEditor", "CodeHighlighter", "SmartCompleter", "configure_line_edit_completion"]
@@ -329,7 +328,7 @@ class CodeEditor(QPlainTextEdit):
         self.setCursorWidth(0)
         # 给正文左侧保留流程装饰的窄空白；上下文坐标继续由 Qt 文档边距
         # 管理，流程线、文本和鼠标命中保持同一坐标系。
-        self.document().setDocumentMargin(_FLOW_LANE_OFFSET + 2 if show_flow_guides else 8)
+        self.document().setDocumentMargin(FLOW_LANE_OFFSET + 2 if show_flow_guides else 8)
         self.setTabStopDistance(4 * QFontMetricsF(self.font()).horizontalAdvance(" "))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setPlaceholderText("在此输入 SuLang / C++ 风格源码…")
@@ -396,7 +395,7 @@ class CodeEditor(QPlainTextEdit):
             flags &= ~QTextOption.Flag.ShowTabsAndSpaces
         text_options.setFlags(flags)
         self.document().setDefaultTextOption(text_options)
-        self.document().setDocumentMargin(_FLOW_LANE_OFFSET + 2 if self._show_flow_guides else 8)
+        self.document().setDocumentMargin(FLOW_LANE_OFFSET + 2 if self._show_flow_guides else 8)
         if not self._show_flow_guides:
             self._collapsed_flow_starts.clear()
             self._apply_flow_fold_visibility(emit_layout_change=False)
@@ -1103,7 +1102,7 @@ class CodeEditor(QPlainTextEdit):
         # 结构化编辑器的共享行号栏位于正文控件之外，正文内部只给流程线
         # 保留 viewport 边距；普通源码编辑器继续把自己的行号栏计入边距。
         if self._external_line_number_area:
-            desired_margin = _FLOW_LANE_OFFSET + 2 if self._show_flow_guides else 0
+            desired_margin = FLOW_LANE_OFFSET + 2 if self._show_flow_guides else 0
         else:
             desired_margin = line_width
         if self.viewportMargins().left() != desired_margin:
@@ -1364,16 +1363,17 @@ class CodeEditor(QPlainTextEdit):
         def lane_x(level: int, indent_map: dict[int, int]) -> int:
             """把流程轨道对齐到对应源码缩进的左侧。"""
             indent = indent_map.get(level, level * 4)
-            return round(text_origin + visual_indent_columns(indent) * space_width - _FLOW_LANE_OFFSET)
+            return flow_lane_x(text_origin, visual_indent_columns(indent), space_width)
 
         def draw_connector(x: int, y: int, *, arrow: bool) -> None:
             """绘制流程轨道到代码方向的短连接，可选右向箭头。"""
-            # 箭头与文字固定留白，横线长度不随层级增加。
-            tip = x + _FLOW_CONNECTOR_LENGTH
-            painter.drawLine(x, y, tip, y)
-            if arrow and self._flow_show_arrows:
-                painter.drawLine(tip - 3, y - 3, tip, y)
-                painter.drawLine(tip - 3, y + 3, tip, y)
+            for segment in connector_segments(
+                x,
+                y,
+                arrow=arrow,
+                show_arrows=self._flow_show_arrows,
+            ):
+                painter.drawLine(*segment)
 
         while block.isValid() and top <= rect.bottom():
             # 隐藏块的布局高度为零，不能人为加一，否则折叠后的后续
@@ -1400,7 +1400,7 @@ class CodeEditor(QPlainTextEdit):
                     text_cursor.setPosition(block.position() + len(text) - len(text.lstrip()))
                     # 流程线裁剪仍以源码首字符为边界；文字视觉左移只
                     # 影响正文重绘，不能缩短轨道的可绘制区域。
-                    right = self.cursorRect(text_cursor).left() - _FLOW_TEXT_GAP
+                    right = self.cursorRect(text_cursor).left() - FLOW_TEXT_GAP
                     painter.setClipRect(QRect(0, top, max(0, right + 1), height),
                                         Qt.ClipOperation.IntersectClip)
                 for level in set(row.active_lanes) | ends:
@@ -1436,12 +1436,8 @@ class CodeEditor(QPlainTextEdit):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if collapsed:
-            painter.drawLine(right - 7, middle - 4, right - 3, middle)
-            painter.drawLine(right - 3, middle, right - 7, middle + 4)
-        else:
-            painter.drawLine(right - 8, middle - 2, right - 4, middle + 2)
-            painter.drawLine(right - 4, middle + 2, right, middle - 2)
+        for segment in fold_marker_segments(right, middle, collapsed=collapsed):
+            painter.drawLine(*segment)
         painter.restore()
 
     def block_number_at_y(self, y: float) -> int:

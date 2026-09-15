@@ -37,6 +37,14 @@ def test_reserved_windows_path_is_rejected():
     assert any(issue.code == "reserved_path" for issue in issues)
 
 
+def test_reserved_windows_path_with_extra_suffix_is_rejected():
+    """Windows 设备名追加多个扩展名后仍不可作为普通源码路径。"""
+    program = _valid_program()
+    program.code_files[0].relative_path = "src/CON.backup.su"
+    issues = ModelValidator().validate(program)
+    assert any(issue.code == "reserved_path" for issue in issues)
+
+
 def test_missing_assembly_reference_is_rejected():
     program = _valid_program()
     program.code_files[0].assembly_ids = ["missing_assembly"]

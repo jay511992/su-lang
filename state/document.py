@@ -41,6 +41,13 @@ from storage.source_serializer import SourceSerializer
 class ProjectDocument:
     """AST 状态与编辑器持久化的唯一事实来源。"""
 
+    _WINDOWS_RESERVED_PATH_NAMES: ClassVar[frozenset[str]] = frozenset({
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    })
+    _INVALID_PATH_CHARACTERS: ClassVar[frozenset[str]] = frozenset('<>:"|?*\0\r\n')
+
     def __init__(self, program: Program | None = None):
         self.program = program or Program.create_default()
         self.program.ensure_code_files()
@@ -55,6 +62,8 @@ class ProjectDocument:
         # 打开项目时仅记录源码解析/流程诊断，不阻止项目进入编辑器。
         self.load_diagnostics: list[str] = []
         self._migrate_debug_breakpoints()
+        # 保存检查点独立于撤销栈；撤销回该状态时应恢复“已保存”标记。
+        self._clean_state = deepcopy(self.program.to_dict())
 
     @classmethod
     def create_default(cls) -> ProjectDocument:
@@ -79,11 +88,20 @@ class ProjectDocument:
         else:
             document.reload_all_code_files(project_file.parent, require_all=False, strict=False)
         document.history.clear()
-        document.dirty = False
+        document._mark_clean()
         return document
 
     def snapshot(self) -> Program:
         return Program.from_dict(self.program.to_dict())
+
+    def _mark_clean(self) -> None:
+        """把当前项目记为磁盘一致状态。"""
+        self._clean_state = deepcopy(self.program.to_dict())
+        self.dirty = False
+
+    def _refresh_dirty_state(self) -> None:
+        """根据保存检查点刷新修改标记。"""
+        self.dirty = self.program.to_dict() != self._clean_state
 
     def autosave_path(self) -> Path | None:
         """Return a sidecar used for crash recovery, when the project has a path."""
@@ -96,11 +114,9 @@ class ProjectDocument:
         target = self.autosave_path()
         if target is None or not self.dirty:
             return None
-        temporary = target.with_name(f".{target.name}.tmp")
-        payload = {"format": self.store.FORMAT, "version": self.store.MANIFEST_VERSION,
+        payload = {"format": self.store.FORMAT, "version": self.store.VERSION,
                    "program": self.program.to_dict()}
-        temporary.write_text(__import__("json").dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(target)
+        self._atomic_write(target, __import__("json").dumps(payload, ensure_ascii=False, indent=2))
         return target
 
     def clear_autosave(self) -> None:
@@ -110,11 +126,20 @@ class ProjectDocument:
 
     def has_autosave(self) -> bool:
         target = self.autosave_path()
-        return bool(target and target.is_file())
+        if not target or not target.is_file():
+            return False
+        # 保存已成功但旧恢复副本因占用无法删除时，不能在下次打开时
+        # 再次提示恢复。相同文件系统的纳秒时间可稳定识别先后顺序。
+        if self.path and self.path.is_file():
+            try:
+                return target.stat().st_mtime_ns > self.path.stat().st_mtime_ns
+            except OSError:
+                return True
+        return True
 
     def load_autosave(self) -> bool:
         target = self.autosave_path()
-        if not target or not target.is_file():
+        if not target or not self.has_autosave():
             return False
         restored, _ = self.store.load_manifest(target)
         self.program = restored
@@ -139,7 +164,7 @@ class ProjectDocument:
         self.program = after
         self.program.ensure_code_files()
         self.history.record(before, after, description)
-        self.dirty = True
+        self._refresh_dirty_state()
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
@@ -171,7 +196,7 @@ class ProjectDocument:
         self.program.ensure_code_files()
         self._normalize_debug_breakpoints(self.program)
         self.history.record(before, after, description)
-        self.dirty = True
+        self._refresh_dirty_state()
         return True
 
     def undo(self) -> bool:
@@ -181,7 +206,7 @@ class ProjectDocument:
         self.program = restored
         self.program.ensure_code_files()
         self._normalize_debug_breakpoints(self.program)
-        self.dirty = True
+        self._refresh_dirty_state()
         return True
 
     def redo(self) -> bool:
@@ -191,7 +216,7 @@ class ProjectDocument:
         self.program = restored
         self.program.ensure_code_files()
         self._normalize_debug_breakpoints(self.program)
-        self.dirty = True
+        self._refresh_dirty_state()
         return True
 
     def _normalize_debug_breakpoints(self, program: Program | None = None, *, source_program: Program | None = None) -> None:
@@ -321,6 +346,7 @@ class ProjectDocument:
         target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
         before = self.snapshot()
         previous_path = self.path
+        previous_autosave = self.autosave_path()
         previous_dirty = self.dirty
         try:
             self.program.ensure_code_files()
@@ -341,10 +367,17 @@ class ProjectDocument:
             raise
         self.path = target
         self._apply_source_format(target, self.program)
-        self.dirty = False
-        autosave = self.autosave_path()
-        if autosave and autosave.exists():
-            autosave.unlink()
+        self._mark_clean()
+        autosaves = {candidate for candidate in (previous_autosave, self.autosave_path()) if candidate is not None}
+        for autosave in autosaves:
+            if not autosave.exists():
+                continue
+            try:
+                autosave.unlink()
+            except OSError:
+                # 项目文件已经完整发布，恢复副本清理失败不能把成功保存
+                # 误报成失败；has_autosave 会忽略早于项目文件的旧副本。
+                pass
         return target
 
     def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
@@ -592,45 +625,29 @@ class ProjectDocument:
 
     def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
         names = {item.name.casefold() for item in self.program.code_files}
-        paths = {item.relative_path.replace("\\", "/").casefold() for item in self.program.code_files}
-        requested_path: PurePosixPath | None = None
-        if relative_path is not None:
-            raw_path = str(relative_path).replace("\\", "/").strip()
-            parsed_path = PurePosixPath(raw_path)
-            if not raw_path or parsed_path.is_absolute() or ".." in parsed_path.parts or "." in parsed_path.parts:
-                raise ValueError(f"代码文件路径必须位于项目目录内：{relative_path}")
-            if any(not part or any(char in part for char in '<>:"|?*') for part in parsed_path.parts):
-                raise ValueError(f"代码文件名包含非法字符：{relative_path}")
-            requested_path = parsed_path.with_suffix(SOURCE_SUFFIX)
-            normalized_requested = requested_path.as_posix().casefold()
-            if normalized_requested in paths:
-                raise ValueError(f"代码文件已存在，不能覆盖：{requested_path.as_posix()}")
-        base_name = (name or (requested_path.stem if requested_path else "代码文件")).strip()
-        base_name = base_name or "代码文件"
+        requested_path = self._normalized_code_file_path(relative_path) if relative_path is not None else None
+        if requested_path is not None:
+            self._ensure_unique_code_file_path(self.program, requested_path)
+
+        base_name = self._normalize_code_file_name(name or (requested_path.stem if requested_path else "代码文件"))
         candidate_name = base_name
-        suffix = 1 if not name and requested_path is None else 2
+        number = 1 if name is None and requested_path is None else 2
         while candidate_name.casefold() in names:
-            candidate_name = f"{base_name}{suffix}"
-            suffix += 1
-        name = candidate_name
-        if requested_path is None:
-            requested_path = PurePosixPath(f"{name}{SOURCE_SUFFIX}")
-        elif name != requested_path.stem:
-            requested_path = requested_path.with_name(f"{name}{SOURCE_SUFFIX}")
-        directory = requested_path.parent
-        candidate = requested_path.name
-        stem = requested_path.stem
-        candidate_path = str(directory / candidate) if str(directory) != "." else candidate
-        if candidate_path.replace("\\", "/").casefold() in paths:
-            raise ValueError(f"代码文件已存在，不能覆盖：{candidate_path}")
-        path_suffix = 2
-        while candidate_path.replace("\\", "/").casefold() in paths:
-            candidate = f"{stem}{path_suffix}{SOURCE_SUFFIX}"
-            path_suffix += 1
-            candidate_path = str(directory / candidate) if str(directory) != "." else candidate
-        relative_path = candidate_path
+            if name is not None or requested_path is not None:
+                raise ValueError(f"代码文件名称重复：{candidate_name}")
+            candidate_name = f"{base_name}{number}"
+            number += 1
+        normalized_path = requested_path or PurePosixPath(f"{candidate_name}{SOURCE_SUFFIX}")
+        if normalized_path.stem != candidate_name:
+            normalized_path = normalized_path.with_name(f"{candidate_name}{SOURCE_SUFFIX}")
+        self._ensure_unique_code_file_path(self.program, normalized_path)
+
         assembly = Assembly(name=self._next_assembly_name())
-        code_file = CodeFile(name=name, relative_path=relative_path, assembly_ids=[assembly.id])
+        code_file = CodeFile(
+            name=candidate_name,
+            relative_path=normalized_path.as_posix(),
+            assembly_ids=[assembly.id],
+        )
 
         def operation(program: Program) -> None:
             program.assemblies.append(assembly)
@@ -657,32 +674,110 @@ class ProjectDocument:
         return normalized
 
     @staticmethod
-    def _normalize_source_folder(value: str) -> str:
-        normalized = value.replace("\\", "/").strip().strip("/")
-        path = PurePosixPath(normalized)
-        if not normalized or path.is_absolute() or ".." in path.parts or "." in path.parts:
-            raise ValueError("源码目录必须是项目内的相对目录")
-        if any(not part or any(character in part for character in ':*?"<>|\0\r\n') for part in path.parts):
-            raise ValueError("源码目录名称包含非法字符")
+    def _path_key(value: str | PurePosixPath) -> str:
+        return str(value).replace("\\", "/").casefold()
+
+    @classmethod
+    def _normalize_relative_path(cls, value: str, label: str, *, allow_empty: bool = False) -> str:
+        """按跨平台项目清单规则规范化相对路径，并提前拒绝 Windows 无法落盘的名称。"""
+        normalized = str(value).replace("\\", "/").strip()
+        if not normalized:
+            if allow_empty:
+                return ""
+            raise ValueError(f"{label}必须是项目内的相对路径")
+        if normalized.startswith("/"):
+            raise ValueError(f"{label}必须是项目内的相对路径")
+        parts = normalized.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            raise ValueError(f"{label}必须是项目内的相对路径")
+        for part in parts:
+            if any(character in cls._INVALID_PATH_CHARACTERS for character in part):
+                raise ValueError(f"{label}包含非法字符：{part}")
+            if part.endswith((" ", ".")):
+                raise ValueError(f"{label}不能以空格或句点结尾：{part}")
+            windows_device_name = part.rstrip(" .").split(".", 1)[0].upper()
+            if windows_device_name in cls._WINDOWS_RESERVED_PATH_NAMES:
+                raise ValueError(f"{label}包含 Windows 保留名称：{part}")
+        path = PurePosixPath(*parts)
+        if path.is_absolute():
+            raise ValueError(f"{label}必须是项目内的相对路径")
         return path.as_posix()
 
-    def rename_code_file(self, code_file_id: str, name: str) -> bool:
-        new_name = name.strip()
-        if new_name.lower().endswith(SOURCE_SUFFIX):
+    @classmethod
+    def _normalize_source_folder(cls, value: str, *, allow_empty: bool = False) -> str:
+        return cls._normalize_relative_path(value, "源码目录", allow_empty=allow_empty)
+
+    @classmethod
+    def _normalize_code_file_name(cls, value: str) -> str:
+        new_name = str(value).strip()
+        if new_name.casefold().endswith(SOURCE_SUFFIX.casefold()):
             new_name = new_name[:-len(SOURCE_SUFFIX)].rstrip()
-        elif new_name.lower().endswith(".e"):
-            new_name = new_name[:-2].rstrip()
+        elif new_name.casefold().endswith(LEGACY_SOURCE_SUFFIX.casefold()):
+            new_name = new_name[:-len(LEGACY_SOURCE_SUFFIX)].rstrip()
         if not new_name or new_name in {".", ".."} or any(separator in new_name for separator in ("/", "\\")):
-            raise ValueError("代码文件名不能包含目录分隔符")
+            raise ValueError("代码文件名不能为空或包含目录分隔符")
+        if new_name.endswith((" ", ".")):
+            raise ValueError("代码文件名不能以空格或句点结尾")
+        cls._normalize_relative_path(f"{new_name}{SOURCE_SUFFIX}", "代码文件名")
+        return new_name
+
+    @classmethod
+    def _normalized_code_file_path(cls, value: str) -> PurePosixPath:
+        normalized = cls._normalize_relative_path(value, "代码文件路径")
+        return PurePosixPath(normalized).with_suffix(SOURCE_SUFFIX)
+
+    @classmethod
+    def _ensure_unique_code_file_path(
+        cls,
+        program: Program,
+        relative_path: str | PurePosixPath,
+        *,
+        excluding_id: str | None = None,
+    ) -> None:
+        candidate = cls._path_key(relative_path)
+        conflict = next((
+            item for item in program.code_files
+            if item.id != excluding_id and cls._path_key(item.relative_path) == candidate
+        ), None)
+        if conflict is not None:
+            raise ValueError(f"代码文件路径重复：{PurePosixPath(relative_path).as_posix()}")
+
+    def rename_code_file(self, code_file_id: str, name: str) -> bool:
+        new_name = self._normalize_code_file_name(name)
 
         def operation(program: Program) -> None:
             target = program.find_code_file(code_file_id)
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
+            if any(item.id != code_file_id and item.name.casefold() == new_name.casefold()
+                   for item in program.code_files):
+                raise ValueError(f"代码文件名称重复：{new_name}")
+            current_path = self._normalized_code_file_path(target.relative_path)
+            renamed_path = current_path.with_name(f"{new_name}{SOURCE_SUFFIX}")
+            self._ensure_unique_code_file_path(program, renamed_path, excluding_id=code_file_id)
             target.name = new_name
-            target.relative_path = str(Path(target.relative_path).with_name(f"{new_name}{SOURCE_SUFFIX}"))
+            target.relative_path = renamed_path.as_posix()
 
         return self.commit_validated("重命名代码文件", operation)
+
+    def move_code_file(self, code_file_id: str, target_folder: str) -> bool:
+        """把代码文件移动到项目内目录；仅更新清单关系，不直接删除或移动磁盘旧文件。"""
+        normalized_folder = self._normalize_source_folder(target_folder, allow_empty=True)
+
+        def operation(program: Program) -> None:
+            target = program.find_code_file(code_file_id)
+            if target is None:
+                raise KeyError(f"找不到代码文件：{code_file_id}")
+            current_path = self._normalized_code_file_path(target.relative_path)
+            moved_path = (
+                PurePosixPath(normalized_folder, current_path.name)
+                if normalized_folder
+                else PurePosixPath(current_path.name)
+            )
+            self._ensure_unique_code_file_path(program, moved_path, excluding_id=code_file_id)
+            target.relative_path = moved_path.as_posix()
+
+        return self.commit_validated("移动代码文件", operation)
 
     def remove_code_file(self, code_file_id: str) -> bool:
         def operation(program: Program) -> None:
@@ -858,9 +953,13 @@ class ProjectDocument:
     @staticmethod
     def _atomic_write(target: Path, content: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".tmp")
-        temporary.write_text(content, encoding="utf-8")
-        temporary.replace(target)
+        temporary = target.with_name(f"{target.name}.tmp-{uuid4().hex}")
+        try:
+            temporary.write_text(content, encoding="utf-8")
+            temporary.replace(target)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
 
     def validate(self) -> list[ValidationIssue]:
         return self.validator.validate(self.program)

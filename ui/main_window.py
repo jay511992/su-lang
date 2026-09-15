@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer
@@ -737,6 +737,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.add_declaration_for_node(kind, node_id, section)
             elif command == "rename_code_file":
                 self.rename_code_file(node_id)
+            elif command == "move_code_file":
+                self.move_code_file(node_id)
             elif command == "remove_code_file":
                 self.remove_code_file(node_id)
             elif command == "delete_subroutine":
@@ -850,6 +852,29 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.refresh_project_tree()
         self.refresh_open_pages()
         self._update_window_title()
+
+    def move_code_file(self, code_file_id: str) -> None:
+        code_file = self.document.get_code_file(code_file_id)
+        current_folder = PurePosixPath(code_file.relative_path.replace("\\", "/")).parent
+        default_folder = "" if current_folder == PurePosixPath(".") else current_folder.as_posix()
+        folder, accepted = QInputDialog.getText(
+            self,
+            "移动代码文件",
+            "项目内目标文件夹（留空表示项目根目录）：",
+            text=default_folder,
+        )
+        if not accepted:
+            return
+        self.sync_all_pages()
+        if not self.document.move_code_file(code_file_id, folder):
+            return
+        moved = self.document.get_code_file(code_file_id)
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+        self._update_window_title()
+        self.output_message(
+            f"已更新代码文件路径：{moved.relative_path}；原磁盘源码不会自动删除，将在下次保存时写入新路径。"
+        )
 
     def remove_code_file(self, code_file_id: str) -> None:
         code_file = self.document.get_code_file(code_file_id)
