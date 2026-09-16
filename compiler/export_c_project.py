@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from compiler.cpp_generator import CppGenerator
+from compiler.mfc_generator import MfcProjectGenerator
 from model.ast import Program
 
 
@@ -38,7 +39,11 @@ class CProjectExporter:
             raise ValueError(f"导出目录必须是文件夹：{output}")
         export_program = deepcopy(program)
         export_program.metadata["target_kind"] = target_kind
-        project = CppGenerator().generate(export_program, output.parent, output)
+        generator = CppGenerator()
+        if export_program.metadata.get("ui_framework") == "mfc":
+            project = MfcProjectGenerator(generator).generate(export_program, output.parent, output)
+        else:
+            project = generator.generate(export_program, output.parent, output)
         artifacts: list[tuple[Path, str]] = []
         for generated in project.files:
             relative = self._safe_relative_path(generated.relative_path)

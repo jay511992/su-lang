@@ -18,7 +18,9 @@ from model.ast import (
     TypeDefinition,
     Variable,
 )
+from model.window_form import WindowForm
 from project_formats import project_path
+from storage.atomic_file import atomic_write_text
 
 
 class ProjectStore:
@@ -27,7 +29,7 @@ class ProjectStore:
     FORMAT = "sulang-project"
     LEGACY_FORMAT = "eide-project"
     VERSION = 2
-    MANIFEST_VERSION = 4
+    MANIFEST_VERSION = 5
 
     @staticmethod
     def _object(value: object, label: str) -> dict:
@@ -66,10 +68,10 @@ class ProjectStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         self._backup(target)
         payload = {"format": self.FORMAT, "version": self.VERSION, "program": program.to_dict()}
-        temporary = target.with_suffix(target.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(target)
-        return target
+        return atomic_write_text(
+            target,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
 
     def load_json(self, path: str | Path) -> Program:
         source = Path(path)
@@ -106,11 +108,12 @@ class ProjectStore:
             },
             "assemblies": [self._assembly_manifest_entry(assembly) for assembly in program.assemblies],
             "code_files": [item.to_dict() for item in program.code_files],
+            "forms": [item.to_dict() for item in program.forms],
         }
-        temporary = target.with_suffix(target.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(target)
-        return target
+        return atomic_write_text(
+            target,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
 
     def load_manifest(self, path: str | Path) -> tuple[Program, bool]:
         """Load metadata and report whether the project uses the new manifest."""
@@ -147,6 +150,7 @@ class ProjectStore:
         module_references = self._object_list(project.get("module_references", []), "模块引用")
         assemblies = self._object_list(payload.get("assemblies", []), "程序集")
         code_files = self._object_list(payload.get("code_files", []), "代码文件")
+        forms = self._object_list(payload.get("forms", []), "窗体")
         for assembly in assemblies:
             self._validate_manifest_assembly(assembly)
         required_sections = [key for key in ("assemblies", "code_files") if key not in payload]
@@ -221,6 +225,7 @@ class ProjectStore:
                 for item in assemblies
             ],
             code_files=[CodeFile.from_dict(item) for item in code_files],
+            forms=[WindowForm.from_dict(item) for item in forms],
         )
         if not program.id:
             program.id = Program().id

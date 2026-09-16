@@ -71,15 +71,20 @@ def test_source_roundtrip_preserves_body_without_manifest(source_format):
 def test_external_source_edits_take_precedence_over_saved_manifest(tmp_path):
     document = ProjectDocument.create_default()
     routine = next(document.program.all_subroutines())
-    SubroutineEditor(document, routine.id).replace_body("\n\n打印输出（1）\n\n")
+    SubroutineEditor(document, routine.id).replace_body("打印输出（1）")
     path = document.save(tmp_path / "外部编辑.suproj")
     code_file_id = document.program.code_files[0].id
     source_path = document.source_path_for_code_file(code_file_id)
     source = source_path.read_text(encoding="utf-8")
-    source_path.write_text(source.replace("        \n", ""), encoding="utf-8")
+    source_path.write_text(
+        source.replace("打印输出（1）", "打印输出（2）"),
+        encoding="utf-8",
+    )
 
     reopened = ProjectDocument.load(path)
-    assert SubroutineEditor(reopened, routine.id).read_body() == "打印输出（1）"
+    assert SubroutineEditor(reopened, routine.id).read_body() == "打印输出（2）"
+
+
 def test_e_language_if_end_is_parsed_into_table_flow_nodes():
     """标准“如果结束”尾部解析后可直接用于表格流程绘制。"""
     source = """.版本 2

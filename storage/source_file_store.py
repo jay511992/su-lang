@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
+
+from storage.atomic_file import atomic_write_text
 
 
 class SourceFileStore:
@@ -13,9 +14,4 @@ class SourceFileStore:
         return Path(path).read_text(encoding=self.encoding)
 
     def write(self, path: str | Path, content: str) -> Path:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f".{target.name}.tmp")
-        temporary.write_text(content, encoding=self.encoding)
-        os.replace(temporary, target)
-        return target
+        return atomic_write_text(path, content, encoding=self.encoding)

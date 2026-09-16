@@ -17,7 +17,6 @@ from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor
 from ui.editor_geometry import (
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
-    FLOW_END_STEM_LENGTH,
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
 )
@@ -255,6 +254,7 @@ def test_switching_lines_and_losing_focus_clean_unused_line_end_space(editor, qa
 
 @pytest.mark.parametrize("depth", [1, 3, 8])
 def test_nested_block_pixels_have_no_head_stub_or_clipped_lanes(editor, qapp, depth):
+    editor._flow_line_style = "solid"
     lines = ["", *["    " * level + ".如果（）" for level in range(depth)], "",
              "    " * depth + "内容", "",
              *["    " * level + "如果结束（）" for level in reversed(range(depth))], "后续代码"]
@@ -266,10 +266,20 @@ def test_nested_block_pixels_have_no_head_stub_or_clipped_lanes(editor, qapp, de
     assert len(lanes) == depth
     for level, x in enumerate(lanes):
         first_y = _middle(editor, level + 1)
-        last_y = _middle(editor, 2 * depth + 3 - level)
-        assert all((x, y) in pixels for y in range(first_y, last_y + 1))
+        tail_row = 2 * depth + 3 - level
+        tail = editor.document().findBlockByNumber(tail_row)
+        tail_top = round(
+            editor.blockBoundingGeometry(tail).translated(editor.contentOffset()).top()
+        )
+        tail_middle = _middle(editor, tail_row)
+        tail_bottom = tail_top + round(editor.blockBoundingRect(tail).height())
+        # 主轨道只延伸到尾部行边界；“如果结束”改由横线有效段中心的
+        # 独立纵线和箭头收止，不能再要求旧主轨道穿过尾部行中心。
+        assert all((x, y) in pixels for y in range(first_y, tail_top))
         assert (x, first_y - 2) not in pixels
-        assert (x, last_y + 2) not in pixels
+        assert (x, tail_middle) not in pixels
+        stem_x = x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+        assert any((stem_x, y) in pixels for y in range(tail_middle, tail_bottom))
     assert not _yellow_pixels(editor.line_number_area.grab().toImage())
     before = pixels
     editor.selectAll()
@@ -344,17 +354,19 @@ def test_nested_flow_text_uses_fixed_parent_aligned_columns(editor, qapp):
 
 
 def test_branch_connectors_are_short_and_folding_clears_the_block(editor, qapp):
+    editor._flow_line_style = "solid"
     editor.setPlainText(".如果（）\n    内容\n否则如果（）\n    内容\n否则（）\n    内容\n如果结束（）\n后续代码")
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
-    # 流程头保留短横向入口线；正文行只保留单条竖向轨道。
-    # 入口横线已加长，且尾部箭头为实心三角形；像素数随几何常量变化，
-    # 只要求至少覆盖完整连接长度。
+    # 流程头保留短横向入口线。条件结束路径会从分支前一条正文开始
+    # 收束，因此正文中心可以同时出现主轨道和受控的横向收束段。
     assert sum(y == _middle(editor, 0) for _, y in pixels) >= FLOW_CONNECTOR_LENGTH + 1
     for row in (1, 3, 5):
-        assert sum(y == _middle(editor, row) for _, y in pixels) == 1
-    # 分支和尾部以短横线加右向箭头收口，横向像素数保持受控。
-    for row in (2, 4, 6):
+        xs = [x for x, y in pixels if y == _middle(editor, row)]
+        assert xs
+        assert max(xs) <= FLOW_CONNECTOR_LENGTH + 2
+    # 分支以短横线加右向箭头进入假分支。
+    for row in (2, 4):
         xs = [x for x, y in pixels if y == _middle(editor, row)]
         assert len(xs) > 1
         middle = _middle(editor, row)
@@ -363,6 +375,18 @@ def test_branch_connectors_are_short_and_folding_clears_the_block(editor, qapp):
         # 抗锯齿边缘不是纯色像素；只检查箭头内部仍有上下实心填充。
         assert any((x, middle - 1) in pixels for x in range(tip - 8, tip))
         assert any((x, middle + 1) in pixels for x in range(tip - 8, tip))
+    # 尾部不再绘制横向箭头，只保留位于横线有效段中心的向下箭头。
+    tail_middle = _middle(editor, 6)
+    tail_xs = [x for x, y in pixels if y == tail_middle]
+    flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
+    text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
+    lane_x = text_origin - FLOW_LANE_OFFSET
+    expected_tail_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    assert tail_xs == [expected_tail_x]
+    assert any(
+        y > tail_middle and x in range(tail_xs[0] - 5, tail_xs[0] + 6)
+        for x, y in pixels
+    )
     assert editor.toggle_flow_fold(0)
     qapp.processEvents()
     assert not _yellow_pixels(editor.viewport().grab().toImage())
@@ -909,7 +933,7 @@ def test_invalid_embedded_flow_head_removes_structure_after_cursor_leaves(qapp):
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
 
     # 当前行仍有光标时只编辑文本，不提前删除流程或显示隐藏结构行。
-    assert head.text() == ".如果（条件"
+    assert head.text() == "如果（条件"
     assert editor.blockCount() == 6
     assert not editor.document().findBlockByNumber(2).isVisible()
     assert not editor.document().findBlockByNumber(4).isVisible()
@@ -1263,6 +1287,7 @@ def test_enter_replaces_selection_using_its_start_block(editor):
 
 @pytest.mark.parametrize("font_size", [10, 13])
 def test_arrows_leave_clear_gap_at_deep_indents(editor, qapp, font_size):
+    editor._flow_line_style = "solid"
     editor.setFont(QFont("Consolas", font_size))
     lines = ["    " * level + ".如果（）" for level in range(8)]
     lines += ["                                内容"]
@@ -1284,9 +1309,16 @@ def test_arrows_leave_clear_gap_at_deep_indents(editor, qapp, font_size):
         xs = [x for x, y in pixels if y == _middle(editor, row)]
         assert xs
         assert text_x - max(xs) >= max(2, FLOW_TEXT_GAP - 2)
-        if row != 8:
-            # 字宽修正必须保留完整短连接，不能仅靠裁剪把它截掉。
-            assert set(range(max(xs) - 4, max(xs) + 1)) <= set(xs)
+        if row_layout.role == "start":
+            # 每层流程头都必须保留完整横向连接；父轨道和尾部纵线可能
+            # 同时出现在本行，因此不能用本行最右像素反推连接区间。
+            lane_level = dict(row_layout.lane_visual_levels)[row_layout.lane]
+            text_origin = (
+                editor.cursorRect(QTextCursor(editor.document().firstBlock())).left()
+                + flow_offset
+            )
+            lane_x = text_origin + (lane_level - 1) * FLOW_LANE_OFFSET
+            assert set(range(lane_x, lane_x + FLOW_CONNECTOR_LENGTH + 1)) <= set(xs)
 
 
 def test_gutter_clicks_and_scrolling_preserve_line_mapping(editor, qapp):
@@ -1323,7 +1355,8 @@ def test_gutter_clicks_and_scrolling_preserve_line_mapping(editor, qapp):
 
 
 def test_end_if_connector_has_centered_vertical_stem(editor, qapp):
-    """如果结束横线中心应有一根跨出当前行的向下纵线。"""
+    """如果结束横线中心应在当前行内绘制向下纵线和箭头。"""
+    editor._flow_line_style = "solid"
     editor.setPlainText(".如果（）\n    内容\n.如果结束（）")
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
@@ -1338,17 +1371,20 @@ def test_end_if_connector_has_centered_vertical_stem(editor, qapp):
     lane_x = text_origin - FLOW_LANE_OFFSET
     stem_x = round((lane_x + lane_x + FLOW_CONNECTOR_LENGTH) / 2)
 
+    tail_bottom = tail_top + round(editor.blockBoundingRect(tail).height())
+    assert any((stem_x, y) in pixels for y in range(tail_middle, tail_bottom))
     assert all(
-        (stem_x, y) in pixels
-        for y in range(tail_middle, tail_middle + FLOW_END_STEM_LENGTH + 1)
+        (stem_x, y) not in pixels
+        for y in range(tail_bottom, min(tail_bottom + 4, editor.height()))
     )
     assert (stem_x, tail_middle - 2) not in pixels
     assert (stem_x - 1, tail_middle + 2) not in pixels
     assert (stem_x + 1, tail_middle + 2) not in pixels
 
 
-def test_flow_head_vertical_line_crosses_horizontal_connector(editor, qapp):
-    """如果头部竖线应穿过横线中心，而不是只从交点向下。"""
+def test_flow_head_vertical_line_starts_at_horizontal_connector(editor, qapp):
+    """如果头部竖线从横线中心开始，不能向头部上方冒出线头。"""
+    editor._flow_line_style = "solid"
     editor.setPlainText(".如果（）\n    内容\n.如果结束（）")
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
@@ -1357,7 +1393,7 @@ def test_flow_head_vertical_line_crosses_horizontal_connector(editor, qapp):
     text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
     lane_x = text_origin - FLOW_LANE_OFFSET
 
-    assert (lane_x, head_middle - 1) in pixels
+    assert (lane_x, head_middle - 1) not in pixels
     assert (lane_x, head_middle) in pixels
     assert (lane_x, head_middle + 1) in pixels
 

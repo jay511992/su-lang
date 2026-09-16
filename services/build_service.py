@@ -6,6 +6,9 @@ from time import monotonic
 
 from compiler.build_manager import BuildManager, BuildResult
 from compiler.environment import (
+    detect_msvc_environment as _detect_msvc_environment,
+)
+from compiler.environment import (
     environment_report as _environment_report,
 )
 from compiler.environment import (
@@ -14,6 +17,7 @@ from compiler.environment import (
 from compiler.environment import (
     inspect_bundled_toolchain as _inspect_bundled_toolchain,
 )
+from compiler.environment import mfc_environment_report as _mfc_environment_report
 from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
@@ -103,11 +107,16 @@ class BuildService:
         except (OSError, TypeError, ValueError):
             return configuration
 
-    def environment_report(self, configuration: BuildConfiguration, root: str | Path) -> list[str]:
+    def environment_report(self, configuration: BuildConfiguration, root: str | Path,
+                           program: Program | None = None) -> list[str]:
         """生成项目构建环境诊断报告。"""
-        return _environment_report(configuration, root)
+        report = _environment_report(configuration, root)
+        if program is not None and program.metadata.get("ui_framework") == "mfc":
+            report.extend(_mfc_environment_report(configuration, root))
+        return report
 
-    def inspect_toolchain(self, configuration: BuildConfiguration, *, require_debugger: bool = False) -> tuple[bool, str]:
+    def inspect_toolchain(self, configuration: BuildConfiguration, *, require_debugger: bool = False,
+                          program: Program | None = None, project_root: str | Path = ".") -> tuple[bool, str]:
         """检查自动托管工具链是否包含构建或调试所需工具。
 
         参数：
@@ -116,6 +125,16 @@ class BuildService:
         返回：
             `(是否可用, 诊断信息)`。
         """
+        if program is not None and program.metadata.get("ui_framework") == "mfc":
+            msvc = _detect_msvc_environment(project_root, configuration)
+            if msvc["error"]:
+                return False, msvc["error"]
+            if require_debugger:
+                return False, (
+                    "MFC 项目已可使用 MSVC 编译和运行；当前调试后端是 GDB/MI，"
+                    "不能可靠读取 MSVC PDB。请先使用“不调试运行”，后续接入 MSVC 调试适配器。"
+                )
+            return True, ""
         if not configuration.auto_toolchain:
             return True, ""
         tools_root = _ide_tools_root().resolve()

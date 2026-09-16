@@ -13,6 +13,7 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.window_form import COMPONENT_DEFINITION_BY_KEY
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
@@ -44,6 +45,18 @@ class ModelValidator:
         except ValueError as error:
             issues.append(ValidationIssue("error", "invalid_build_configuration", str(error), program.id))
         self._check_name(program.name, "项目", program.id, issues)
+        ui_framework = program.metadata.get("ui_framework", "")
+        if not isinstance(ui_framework, str):
+            issues.append(ValidationIssue("error", "invalid_ui_framework", "UI 框架必须是文本", program.id))
+        elif ui_framework not in {"", "mfc"}:
+            issues.append(ValidationIssue("error", "invalid_ui_framework", f"不支持的 UI 框架：{ui_framework}", program.id))
+        elif ui_framework == "mfc":
+            if program.metadata.get("target_kind", "executable") != "executable" or program.metadata.get("subsystem") != "windows":
+                issues.append(ValidationIssue("error", "invalid_mfc_target", "MFC 项目必须是 Windows 可执行目标", program.id))
+            if not program.forms:
+                issues.append(ValidationIssue("error", "missing_form", "MFC 项目至少需要一个窗体", program.id))
+            elif len(program.forms) > 1:
+                issues.append(ValidationIssue("error", "multiple_forms", "当前 MFC 生成器暂只支持一个主窗体", program.id))
         source_folders = program.metadata.get("source_folders", [])
         if not isinstance(source_folders, list):
             issues.append(ValidationIssue("error", "invalid_source_folders", "源码目录必须是字符串列表", program.id))
@@ -141,6 +154,35 @@ class ModelValidator:
                 issues.append(ValidationIssue(
                     "error", "invalid_reference_build_field", str(error), reference.id,
                 ))
+        form_names: set[str] = set()
+        subroutine_ids = {item.id for item in program.all_subroutines()}
+        for form in program.forms:
+            check_id(form.id, "窗体")
+            self._check_name(form.name, "窗体", form.id, issues)
+            self._check_unique(form_names, form.name, "窗体", form.id, issues)
+            if not isinstance(form.title, str):
+                issues.append(ValidationIssue("error", "invalid_form_title", "窗体标题必须是文本", form.id))
+            if form.width < form.MIN_WIDTH or form.height < form.MIN_HEIGHT:
+                issues.append(ValidationIssue("error", "invalid_form_size", "窗体尺寸小于设计器允许的最小值", form.id))
+            component_names: set[str] = set()
+            component_ids = {item.id for item in form.components}
+            for component in form.components:
+                check_id(component.id, "窗体组件")
+                self._check_name(component.name, "窗体组件", component.id, issues)
+                self._check_unique(component_names, component.name, "窗体组件", component.id, issues)
+                component_definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
+                if component_definition is None:
+                    issues.append(ValidationIssue("error", "invalid_component_kind", f"不支持的组件类型：{component.kind}", component.id))
+                if min(component.x, component.y) < 0 or component.width < 8 or component.height < 8:
+                    issues.append(ValidationIssue("error", "invalid_component_geometry", f"组件位置或尺寸无效：{component.name}", component.id))
+                if component.parent_id and component.parent_id not in component_ids:
+                    issues.append(ValidationIssue("error", "missing_component_parent", f"组件父级不存在：{component.name}", component.id))
+                supported_events = set(component_definition.events) if component_definition is not None else set()
+                for event_name, target_id in component.events.items():
+                    if event_name not in supported_events:
+                        issues.append(ValidationIssue("error", "invalid_component_event", f"组件 {component.name} 不支持事件 {event_name}", component.id))
+                    elif target_id and target_id not in subroutine_ids:
+                        issues.append(ValidationIssue("error", "missing_event_target", f"组件事件目标子程序不存在：{component.name}", component.id))
         assembly_names: set[str] = set()
         referenced_assemblies: set[str] = set()
         for code_file in program.code_files:

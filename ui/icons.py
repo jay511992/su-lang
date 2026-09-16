@@ -26,6 +26,17 @@ _GLYPHS = {
     "settings": ('#b8c5d1', '<circle cx="8" cy="8" r="3"/><path d="M6 1h4l1 3 3 1 1 4-3 2-1 3-4 1-2-3-3-1-1-4 3-2z"/>'),
     "watch": ('#9cdcfe', '<path d="M1 8q7-10 14 0-7 10-14 0z"/><circle cx="8" cy="8" r="2"/>'),
     "program": ('#c5a5ee', '<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 6h12M6 6v8"/>'),
+    "form": ('#7fc98d', '<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 5h12M4 3.5h.5M6 3.5h.5M4 8h3v3H4zM9 8h3"/>'),
+    "component": ('#9cdcfe', '<rect x="2.5" y="3" width="11" height="10"/><path d="M5 6h6M5 9h4"/><path d="M1 1h3v3H1zM12 1h3v3h-3zM1 12h3v3H1zM12 12h3v3h-3z"/>'),
+    "component_label": ('#dcdcaa', '<path d="M2 3h12M8 3v10M5.5 13h5"/>'),
+    "component_button": ('#9cdcfe', '<rect x="1.5" y="4" width="13" height="8" rx="2"/><path d="M5 8h6"/>'),
+    "component_edit": ('#c5c5cc', '<rect x="1.5" y="3.5" width="13" height="9"/><path d="M4 8h6M11.5 5.5v5"/>'),
+    "component_multiline_edit": ('#75bfff', '<rect x="1.5" y="2" width="13" height="12"/><path d="M4 5h8M4 8h8M4 11h5"/>'),
+    "component_checkbox": ('#7fc98d', '<rect x="1.5" y="3" width="10" height="10" rx="1"/><path stroke-width="1.5" d="m3.5 8 2.2 2.2L10 5.5M13 5h2M13 8h2M13 11h2"/>'),
+    "component_radio": ('#c5a5ee', '<circle cx="8" cy="8" r="5.5"/><circle fill="#c5a5ee" cx="8" cy="8" r="2"/>'),
+    "component_combo": ('#e4b179', '<rect x="1.5" y="3.5" width="13" height="9"/><path d="M10.5 3.5v9m1.5-5.5 1.2 1.5L14.4 7M4 8h4"/>'),
+    "component_listbox": ('#b8c5d1', '<rect x="1.5" y="2" width="13" height="12"/><path d="M5 5h7M5 8h7M5 11h7M3 5h.2M3 8h.2M3 11h.2"/>'),
+    "component_picture": ('#96c6a1', '<rect x="1.5" y="2.5" width="13" height="11"/><circle cx="11" cy="5.5" r="1.5"/><path d="m3.5 11 3-3 2 2 1.5-1.5 2.5 2.5"/>'),
     "source_folder": ('#d7ba7d', '<path d="M1.5 4h5l1.5 2h6.5v7H1.5z"/><path d="M1.5 4V2.5h5L8 4h5.5v2"/>'),
     "sources_root": ('#d7ba7d', '<path d="M1.5 4h5l1.5 2h6.5v7H1.5z"/><path stroke="#75bfff" d="m6 8-2 1.5L6 11m4-3 2 1.5-2 1.5"/>'),
     "code_file": ('#75bfff', '<path d="M3 1.5h6L13 5v9.5H3zM9 1.5V5h4"/><path stroke="#a8d9ed" d="M10 7H6v5h4M6 9.5h3"/>'),
@@ -57,6 +68,7 @@ _ALIASES = {
     "parameters": "parameter", "variables": "variable",
     "module_reference": "references_root", "reference_group": "references_root",
     "generated_cpp": "source_folder", "build_config": "build_root",
+    "form_component": "component",
 }
 
 

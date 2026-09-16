@@ -35,6 +35,7 @@ from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
 from model.ast import Assembly, Program
 from model.editor_settings import EditorSettings
+from model.window_form import COMPONENT_DEFINITION_BY_KEY
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
 from modules.syntax_registry import build_syntax_registry
@@ -42,6 +43,7 @@ from project_formats import SOURCE_SUFFIX
 from services.build_service import BuildService
 from services.debug_service import DebugService
 from services.project_service import ProjectService
+from state.form_editor import FormEditor
 from state.structure_editor import AssemblyEditor
 from storage.editor_settings import EditorSettingsStore
 from storage.recent_projects import RecentProjects
@@ -49,6 +51,7 @@ from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.debug_mixin import DebugMixin
+from ui.form_designer import FormDesignerPage
 from ui.icons import SolutionIcons
 from ui.module_reference_mixin import ModuleReferenceMixin
 from ui.new_code_file_dialog import NewCodeFileDialog
@@ -194,6 +197,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.project_dock = self._make_dock("解决方案资源管理器", "ProjectDock", self.project_panel)
 
         self.property_panel = PropertyPanel()
+        self.property_panel.form_property_changed.connect(self._on_form_property_changed)
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
@@ -293,6 +297,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.property_panel.show_node(self.document.program, *selection)
         else:
             self.property_panel.show_node(self.document.program, "program", self.document.program.id)
+        designer = self.current_form_designer()
+        if designer is not None:
+            kind = "form_component" if designer.selected_component_id else "form"
+            node_id = designer.selected_component_id or designer.form_id
+            self.property_panel.show_node(self.document.program, kind, node_id)
+            self.property_panel.set_pending(False)
+            return
         page = self.current_page()
         if page and self.property_panel.selection == ("subroutine", page.subroutine_id):
             self.property_panel.set_pending(page.has_pending)
@@ -714,6 +725,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.open_code_page(node_id)
             elif command == "open_symbol":
                 self.open_symbol_from_tree(kind, node_id)
+            elif command == "open_form_designer":
+                self.open_form_designer(node_id)
             elif command == "show_properties":
                 self.property_dock.show()
                 self.property_dock.raise_()
@@ -906,6 +919,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.open_code_page(node_id)
         elif kind == "module_reference":
             self.property_panel.show_node(self.document.program, kind, node_id)
+        elif kind in {"form", "form_component"}:
+            self.open_form_designer(node_id)
         elif kind in {"parameter", "variable"}:
             for routine in self.document.program.all_subroutines():
                 found_parameter = any(node.id == node_id for node in routine.parameters)
@@ -931,6 +946,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         """Open the editor or the relevant designer for an activated tree node."""
         if kind in {"code_file", "assembly", "subroutine"}:
             self.open_code_page(node_id)
+            return
+        if kind in {"form", "form_component"}:
+            self.open_form_designer(node_id)
             return
         if kind == "fixed_file":
             self._open_fixed_file(node_id)
@@ -1028,6 +1046,43 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.refresh_project_tree()
         self.refresh_open_pages()
 
+    def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
+        """通过文档事务提交右侧属性面板中的窗体修改。"""
+        try:
+            form = self.document.program.find_form(node_id) if kind == "form" else next(
+                (item for item in self.document.program.forms if item.find_component(node_id)),
+                None,
+            )
+            if form is None:
+                raise KeyError(f"找不到窗体属性对象：{node_id}")
+            editor = FormEditor(self.document, form.id)
+            if kind == "form":
+                mapped_field = "title" if field == "text" else field
+                changed = editor.update_form(**{mapped_field: value})
+            elif kind == "form_component":
+                if field == "default_event":
+                    component = form.find_component(node_id)
+                    if component is None:
+                        raise KeyError(f"找不到窗体组件：{node_id}")
+                    events = dict(component.events)
+                    supported_events = COMPONENT_DEFINITION_BY_KEY[component.kind].events
+                    if supported_events:
+                        if value:
+                            events[supported_events[0]] = str(value)
+                        else:
+                            events.pop(supported_events[0], None)
+                    changed = editor.update_component(node_id, events=events)
+                else:
+                    changed = editor.update_component(node_id, **{field: value})
+            else:
+                return
+        except (KeyError, TypeError, ValueError) as error:
+            self.property_panel.show_node(self.document.program, kind, node_id)
+            self.statusBar().showMessage(str(error), 7000)
+            return
+        if changed:
+            self._on_document_changed()
+
     def open_code_file(self, code_file_id: str):
         try:
             code_file = self.document.get_code_file(code_file_id)
@@ -1041,6 +1096,32 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.on_code_tab_changed(index)
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "打开代码页失败", str(error))
+
+    def open_form_designer(self, node_id: str) -> None:
+        """打开窗体或组件所属的独立设计页。"""
+        form = self.document.program.find_form(node_id)
+        component_id = ""
+        if form is None:
+            form = next((item for item in self.document.program.forms if item.find_component(node_id)), None)
+            component_id = node_id if form is not None else ""
+        if form is None:
+            return
+        page = next((
+            widget for index in range(self.code_tabs.count())
+            if isinstance((widget := self.code_tabs.widget(index)), FormDesignerPage)
+            and widget.form_id == form.id
+        ), None)
+        if page is None:
+            page = FormDesignerPage(self.document, form.id, self)
+            page.document_changed.connect(self._on_document_changed)
+            page.selection_changed.connect(self._on_editor_selection)
+            page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
+            index = self.code_tabs.addTab(page, page.page_name)
+            self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {form.title}")
+        self.code_tabs.setCurrentWidget(page)
+        if component_id:
+            page.select_component(component_id)
+        self.on_code_tab_changed(self.code_tabs.indexOf(page))
 
     def _open_diagnostic_location(self, file_name: str, line: int) -> None:
         candidate = Path(file_name)
@@ -1139,8 +1220,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def on_code_tab_changed(self, _index):
         page = self.current_page()
+        designer = self.current_form_designer()
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)
-        self.editor_stack.setCurrentWidget(self.code_tabs if page or is_support_info else
+        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or is_support_info else
                                           self.empty_editor if self.has_open_project else self.startup_page)
         # 支持库信息标签在工作区初始化阶段创建，项目面板可能尚未建立。
         if not hasattr(self, "project_panel"):
@@ -1153,19 +1235,30 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.project_panel.select_node("code_file", page.code_file_id)
             self.property_panel.show_node(self.document.program, kind, node_id)
             self.property_panel.set_pending(page.has_pending)
+        elif designer is not None:
+            kind = "form_component" if designer.selected_component_id else "form"
+            node_id = designer.selected_component_id or designer.form_id
+            self.project_panel.select_node(kind, node_id)
+            self.property_panel.show_node(self.document.program, kind, node_id)
+            self.property_panel.set_pending(False)
         elif not is_support_info:
             self._refresh_properties()
         if hasattr(self, "close_page_action"):
             for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
                            self.cut_action, self.copy_action, self.paste_action, self.rename_action):
-                action.setEnabled(page is not None)
+                action.setEnabled(page is not None or designer is not None)
         self._update_cursor_status()
 
     def _update_cursor_status(self) -> None:
         if not hasattr(self, "cursor_status"):
             return
         page = self.current_page()
-        self.cursor_status.setText(page.cursor_text() if page else "未打开代码页")
+        designer = self.current_form_designer()
+        self.cursor_status.setText(
+            page.cursor_text() if page else
+            f"窗体设计 · {designer.editor.form.name}" if designer else
+            "未打开代码页"
+        )
         self._update_debug_actions()
 
     def on_page_modified(self, page: CodePage, changed: bool):
@@ -1179,6 +1272,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def current_page(self) -> CodePage | None:
         page = self.code_tabs.currentWidget()
         return page if isinstance(page, CodePage) else None
+
+    def current_form_designer(self) -> FormDesignerPage | None:
+        page = self.code_tabs.currentWidget()
+        return page if isinstance(page, FormDesignerPage) else None
 
     def current_editor(self) -> CodeEditor | None:
         page = self.current_page()
@@ -1244,6 +1341,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
                 self.code_tabs.setTabToolTip(index, page.page_name)
                 page.refresh_navigation()
+            elif isinstance(page, FormDesignerPage):
+                self.code_tabs.setTabText(index, page.page_name)
+                self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {page.editor.form.title}")
         self._refresh_properties()
 
     def _local_history(self, redo: bool) -> bool:
@@ -1301,6 +1401,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if isinstance(page, CodePage):
                 if page.code_file_id not in code_file_ids:
                     page.shutdown()
+                    self.code_tabs.removeTab(index)
+                    page.deleteLater()
+                else:
+                    page.refresh_from_document()
+            elif isinstance(page, FormDesignerPage):
+                if self.document.program.find_form(page.form_id) is None:
                     self.code_tabs.removeTab(index)
                     page.deleteLater()
                 else:
@@ -1385,11 +1491,15 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_page()
         if page:
             page.clipboard_action("cut")
+        elif (designer := self.current_form_designer()) is not None:
+            designer.delete_selected()
 
     def copy_current(self):
         page = self.current_page()
         if page:
             page.clipboard_action("copy")
+        elif (designer := self.current_form_designer()) is not None:
+            designer.duplicate_selected()
 
     def paste_current(self):
         page = self.current_page()
@@ -1400,6 +1510,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_page()
         if page:
             page.rename_at_cursor()
+        elif self.current_form_designer() is not None:
+            self.property_dock.show()
+            self.property_dock.raise_()
+            self.property_panel.focus_form_name()
 
     def _update_window_title(self):
         name = (self.current_file.name if self.current_file else self.document.program.name) if self.has_open_project else "未打开项目"

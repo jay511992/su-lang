@@ -42,12 +42,22 @@ from .project_templates import (
     validate_project_name,
 )
 from .validator import ModelValidator, ValidationIssue
+from .window_form import (
+    COMPONENT_DEFINITION_BY_KEY,
+    COMPONENT_DEFINITIONS,
+    ComponentDefinition,
+    WindowComponent,
+    WindowForm,
+)
 
 __all__ = [
+    "COMPONENT_DEFINITIONS",
+    "COMPONENT_DEFINITION_BY_KEY",
     "PROJECT_METADATA_KEYS",
     "PROJECT_TEMPLATES",
     "Assembly",
     "CodeFile",
+    "ComponentDefinition",
     "CppEmbed",
     "DataType",
     "FlowAst",
@@ -76,6 +86,8 @@ __all__ = [
     "TypeDefinition",
     "ValidationIssue",
     "Variable",
+    "WindowComponent",
+    "WindowForm",
     "build_flow_ast",
     "create_project",
     "load_templates",

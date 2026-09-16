@@ -23,6 +23,13 @@ def test_portable_packaging_script_copies_runtime_resources():
     for resource in ("docs", "templates", "lib"):
         assert resource in script
     assert "0x7CFB" in script and "0x6CD5" in script
+    for tool in (
+        "cmake/bin/cmake.exe",
+        "ninja/ninja.exe",
+        "mingw64/bin/g++.exe",
+        "mingw64/bin/gdb.exe",
+    ):
+        assert tool in script
 
 
 def _isolated_packaging_script(tmp_path: Path) -> tuple[Path, Path]:

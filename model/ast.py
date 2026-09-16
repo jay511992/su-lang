@@ -3,12 +3,15 @@ from __future__ import annotations
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from project_formats import SOURCE_SUFFIX
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+if TYPE_CHECKING:
+    from model.window_form import WindowForm
 
 
 def new_id(prefix: str) -> str:
@@ -407,6 +410,7 @@ class Program:
     metadata: dict[str, Any] = field(default_factory=dict)
     code_files: list[CodeFile] = field(default_factory=list)
     module_references: list[ModuleReference] = field(default_factory=list)
+    forms: list[WindowForm] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -418,10 +422,13 @@ class Program:
             "metadata": deepcopy(self.metadata),
             "code_files": [item.to_dict() for item in self.code_files],
             "module_references": [item.to_dict() for item in self.module_references],
+            "forms": [item.to_dict() for item in self.forms],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Program:
+        from model.window_form import WindowForm
+
         data = _mapping(data, "项目")
         try:
             version = int(data.get("schema_version", 1))
@@ -442,6 +449,7 @@ class Program:
             code_files=[CodeFile.from_dict(item) for item in _mapping_list(
                 {"items": data.get("code_files", data.get("files", []))}, "items", "代码文件")],
             module_references=[ModuleReference.from_dict(item) for item in _mapping_list(data, "module_references", "模块引用")],
+            forms=[WindowForm.from_dict(item) for item in _mapping_list(data, "forms", "窗体")],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:
@@ -454,6 +462,9 @@ class Program:
     def all_subroutines(self) -> Iterable[Subroutine]:
         for assembly in self.assemblies:
             yield from assembly.subroutines
+
+    def find_form(self, form_id: str) -> WindowForm | None:
+        return next((item for item in self.forms if item.id == form_id), None)
 
     def find_code_file(self, code_file_id: str) -> CodeFile | None:
         return next((item for item in self.code_files if item.id == code_file_id), None)

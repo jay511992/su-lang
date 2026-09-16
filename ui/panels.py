@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPlainTextEdit,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -32,6 +33,7 @@ from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from modules.core_syntax import CORE_SYNTAX
 from ui.breakpoint_panel import BreakpointPanel
+from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
 
@@ -370,6 +372,8 @@ class ProjectPanel(QWidget):
             request("rename_code_file", "重命名…", "code_file")
             request("move_code_file", "移动到文件夹…", "source_folder")
             request("remove_code_file", "从项目移除", "code_file")
+        if kind in {"form", "form_component"}:
+            request("open_form_designer", "打开窗体设计器", "form")
         if kind in {"assembly", "subroutine"}:
             if menu.actions():
                 menu.addSeparator()
@@ -550,6 +554,8 @@ class ProjectPanel(QWidget):
 
 
 class PropertyPanel(QWidget):
+    form_property_changed = Signal(str, str, str, object)
+
     def __init__(self):
         super().__init__()
         self.setObjectName("PropertyPanel")
@@ -560,23 +566,30 @@ class PropertyPanel(QWidget):
         self.table = QTableWidget()
         configure_table(self.table, ["属性", "值"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.form_editor = FormPropertyEditor()
+        self.form_editor.property_changed.connect(self.form_property_changed.emit)
+        self.content = QStackedWidget()
+        self.content.addWidget(self.table)
+        self.content.addWidget(self.form_editor)
         self.notice = QLabel()
         self.notice.setObjectName("PendingNotice")
         self.notice.setWordWrap(True)
-        hint = QLabel("只读预览 · 声明请在代码区表格中编辑；保存项目后写入文件。")
-        hint.setObjectName("PanelHint")
-        hint.setWordWrap(True)
+        self.hint = QLabel("只读预览 · 声明请在代码区表格中编辑；保存项目后写入文件。")
+        self.hint.setObjectName("PanelHint")
+        self.hint.setWordWrap(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 8)
         layout.setSpacing(8)
         layout.addWidget(self.title)
-        layout.addWidget(self.table, 1)
+        layout.addWidget(self.content, 1)
         layout.addWidget(self.notice)
-        layout.addWidget(hint)
+        layout.addWidget(self.hint)
         self.selection: tuple[str, str] | None = None
 
     def display(self, title: str, rows: list[tuple[str, object]]) -> None:
         self.title.setText(title)
+        self.content.setCurrentWidget(self.table)
+        self.hint.setVisible(True)
         self.table.setRowCount(len(rows))
         for row_index, (label, value) in enumerate(rows):
             for column_index, text in enumerate((label, str(value))):
@@ -601,6 +614,7 @@ class PropertyPanel(QWidget):
         if kind == "program":
             self.display("项目", [("名称", program.name), ("代码文件", len(program.code_files)),
                                   ("程序集", len(program.assemblies)), ("子程序", len(list(program.all_subroutines()))),
+                                  ("窗体", len(program.forms)),
                                   ("版本", program.schema_version)])
             return
         if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config",
@@ -616,7 +630,7 @@ class PropertyPanel(QWidget):
                     ("编译器", configuration.compiler or "自动"),
                     ("符号名称", "稳定 ID 哈希" if configuration.hash_build_symbols else "可读源码名称"),
                 ]),
-                "resources_root": ("资源", [("数量", 0), ("类型", "图标、图片和其他工程资源"), ("状态", "资源设计器尚未配置")]),
+                "resources_root": ("资源", [("窗体", len(program.forms)), ("类型", "MFC 窗体和工程资源"), ("状态", "窗体设计器可用")]),
                 "resource_files": ("资源文件", [("数量", 0), ("状态", "当前项目暂无资源文件")]),
                 "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
                 "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
@@ -663,6 +677,21 @@ class PropertyPanel(QWidget):
                                            ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies)),
                                            ("源码内嵌 C++", len(code_file.cpp_embeds)), ("源码权威", ".su 纯文本")])
                 return
+        if kind == "form":
+            form = program.find_form(node_id)
+            if form is not None:
+                self.title.setText(self.form_editor.show_node(program, kind, node_id))
+                self.content.setCurrentWidget(self.form_editor)
+                self.hint.setVisible(False)
+                return
+        if kind == "form_component":
+            for form in program.forms:
+                component = form.find_component(node_id)
+                if component is not None:
+                    self.title.setText(self.form_editor.show_node(program, kind, node_id))
+                    self.content.setCurrentWidget(self.form_editor)
+                    self.hint.setVisible(False)
+                    return
         if kind == "module_reference":
             reference = next((item for item in program.module_references if item.id == node_id), None)
             if reference is not None:
@@ -721,6 +750,10 @@ class PropertyPanel(QWidget):
     def set_pending(self, pending: bool) -> None:
         self.notice.setText("当前代码有未同步编辑；此处显示文档属性。" if pending else "")
         self.notice.setVisible(pending)
+
+    def focus_form_name(self) -> None:
+        if self.content.currentWidget() is self.form_editor:
+            self.form_editor.focus_name()
 
 
 class SupportLibraryPage(QWidget):

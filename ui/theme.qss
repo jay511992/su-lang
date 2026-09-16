@@ -136,5 +136,4 @@ QTableView#StructureTable { background: #1e1e1e; color: #d4d4d4; border: 1px sol
 QTableView#StructureTable QHeaderView::section, QTableView#StructureTable QHeaderView::section:hover, QTableView#StructureTable QHeaderView::section:pressed, QTableView#StructureTable QHeaderView::section:checked { background: #252526; color: #9e9ea2; font-weight: normal; padding: 3px 6px; border-right: 1px solid #515154; border-bottom: 1px solid #515154; }
 QTableView#StructureTable QHeaderView::section:last, QTableView#StructureTable QHeaderView::section:only-one { border-right: 0; }
 QTableView#StructureTable QLineEdit, QTableView#StructureTable QComboBox { background: #1e1e1e; border: 0; border-radius: 0; padding: 0; min-height: 0; }
-QPlainTextEdit#InlineBodyEditor { background: #1e1e1e; border: 0; padding: 5px 0; }
 QLabel#EditorError { color: #f0b5a8; background: #402b29; padding: 6px 10px; }

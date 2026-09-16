@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from compiler.cpp_generator import CppGenerator, CppProject, GeneratedCppFile
+from compiler.mfc_generator import MfcProjectGenerator
 from model.ast import (
     Assembly,
     CodeFile,
@@ -409,15 +410,15 @@ def test_multiple_startup_subroutines_block_automatic_entry():
 
 
 def test_window_template_uses_startup_entry_without_builtin_message_box():
-    """窗口模板通过 _启动子程序 调用窗口循环，不依赖内置信息框。"""
+    """窗口模板由 MFC 封装入口，不再把旧 Win32 消息循环嵌入 .su。"""
     program = create_project("window", "窗口示例")
 
-    project = CppGenerator().generate(program)
-    source = next(item.content for item in project.files if item.source_id)
+    project = MfcProjectGenerator().generate(program)
+    source = next(item.content for item in project.files if item.relative_path == "SuMfcApplication.cpp")
 
     assert project.diagnostics == []
-    assert "int WINAPI WinMain" in source
-    assert "EideRunWindow();" in source
+    assert "class SuApplication final : public CWinApp" in source
+    assert "SuFrame_" in source
     assert "信息框(" not in source
 
 

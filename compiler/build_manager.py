@@ -10,11 +10,13 @@ from uuid import uuid4
 
 from compiler.cpp_generator import CppGenerator, CppProject
 from compiler.environment import (
+    detect_msvc_environment,
     process_environment,
     resolve_executable,
     resolve_toolchain_configuration,
     tool_environment,
 )
+from compiler.mfc_generator import MfcProjectGenerator
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.module_fields import (
@@ -59,7 +61,12 @@ class BuildManager:
                 raise ValueError("生成目录不能包含项目源码")
         # 编译和调试共用项目配置中的符号策略；代码页单文件预览始终保留可读名称。
         symbol_mode = "hashed" if config.hash_build_symbols else "readable"
-        project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
+        if program.metadata.get("ui_framework") == "mfc":
+            project = MfcProjectGenerator(self.generator).generate(
+                program, root, source_dir, symbol_mode=symbol_mode,
+            )
+        else:
+            project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
         generated = project.write_to(source_dir, include_cmake=False)
         return project, generated
 
@@ -189,7 +196,25 @@ class BuildManager:
                 False, False, [], dependency_error, generated, [],
                 output_path=self.executable_path(program, root, config), source_files=[],
             )
-        compiler = resolve_executable(config.compiler or "c++", root, tool_environment(root, process_environment(config.environment)))
+        environment = tool_environment(root, process_environment(config.environment))
+        if program.metadata.get("ui_framework") == "mfc":
+            msvc = detect_msvc_environment(root, config)
+            compiler = msvc["compiler"]
+            environment = msvc["environment"]
+        else:
+            msvc = None
+            compiler = resolve_executable(config.compiler or "c++", root, environment)
+        if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
+            return BuildResult(
+                False,
+                False,
+                [],
+                msvc["error"] or "MFC 项目必须使用安装了 C++ MFC 组件的 cl.exe。",
+                generated,
+                [],
+                output_path=self.executable_path(program, root, config),
+                source_files=[],
+            )
         target_kind = str(program.metadata.get("target_kind", "executable"))
         target_name = self.generator._target_name(program)
         output_path = self._output_path(target_kind, target_name, build_dir)
@@ -198,7 +223,10 @@ class BuildManager:
         compile_root, compile_sources = self._prepare_compile_workspace(config, root, build_dir, generated, sources)
         compile_output = compile_root / output_path.name
         definitions = self._module_build_flags(program, root)[3]
-        commands = self._build_commands(program, root, config, source_dir, compiler, target_kind, compile_root, compile_sources, compile_output, definitions)
+        commands = self._build_commands(
+            program, root, config, source_dir, compiler, target_kind, compile_root,
+            compile_sources, compile_output, definitions, environment,
+        )
         if not compiler:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
@@ -213,6 +241,7 @@ class BuildManager:
             compile_output,
             sources,
             runtime_files,
+            environment=environment,
         )
 
     def _output_path(self, target_kind: str, target_name: str, build_dir: Path) -> Path:
@@ -262,16 +291,22 @@ class BuildManager:
             shutil.copy2(source, target)
             compile_sources.append(target)
         for generated_file in generated:
-            if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}:
+            if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
                 shutil.copy2(generated_file, compile_root / generated_file.name)
         return compile_root, compile_sources
 
     def _build_commands(self, program: Program, project_root: Path, config: BuildConfiguration, source_dir: Path,
                         compiler: str, target_kind: str, compile_root: Path, compile_sources: list[Path],
-                        output_path: Path, definitions: list[str]) -> list[list[str]]:
+                        output_path: Path, definitions: list[str],
+                        environment: dict[str, str] | None = None) -> list[list[str]]:
         """组装 static/shared/executable 目标的直接编译命令。"""
         if not compiler:
             return [[config.compiler or "c++"]]
+        if program.metadata.get("ui_framework") == "mfc":
+            return self._build_msvc_mfc_commands(
+                program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
+                environment,
+            )
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
         # 共享库/模块通过 API 宏切换 dllimport 与 dllexport。直接编译不会收到
         # CMake 的目标定义，因此编译库时显式加入 BUILDING 宏。
@@ -288,7 +323,17 @@ class BuildManager:
                 source_argument = self._compile_source_argument(source, compile_root)
                 commands.append([compiler, "-std=c++20", *definitions, "-I.", *include_dirs,
                                  "-c", source_argument, "-o", object_path.name])
-            archive_tool = shutil.which("ar") or "ar"
+            # 静态库归档器必须与当前编译器成套；优先使用 IDE 随附的
+            # MinGW bin，避免 PATH 中的系统 ar 与 g++ ABI 不匹配。
+            compile_environment = environment or tool_environment(
+                project_root,
+                process_environment(config.environment),
+            )
+            archive_tool = (
+                resolve_executable("ar.exe", project_root, compile_environment)
+                or resolve_executable("ar", project_root, compile_environment)
+                or "ar"
+            )
             commands.append([archive_tool, "rcs", output_path.name, *[item.name for item in objects]])
         else:
             source_arguments = [self._compile_source_argument(path, compile_root) for path in compile_sources]
@@ -316,6 +361,77 @@ class BuildManager:
         return commands
 
     @staticmethod
+    def _is_msvc_compiler(compiler: str) -> bool:
+        return bool(compiler) and Path(compiler).name.casefold() == "cl.exe"
+
+    def _build_msvc_mfc_commands(
+        self,
+        program: Program,
+        project_root: Path,
+        config: BuildConfiguration,
+        compiler: str,
+        compile_root: Path,
+        compile_sources: list[Path],
+        output_path: Path,
+        definitions: list[str],
+        environment: dict[str, str] | None = None,
+    ) -> list[list[str]]:
+        """构造 MFC 共享 DLL 模式的 MSVC 单步编译链接命令。"""
+        if not self._is_msvc_compiler(compiler):
+            return [[compiler or "cl.exe"]]
+        include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
+        translated_definitions = [f"/D{item[2:]}" for item in definitions if item.startswith("-D")]
+        translated_includes = [f"/I{item[2:]}" for item in include_dirs if item.startswith("-I")]
+        translated_library_dirs = [f"/LIBPATH:{item[2:]}" for item in library_dirs if item.startswith("-L")]
+        translated_libraries = [
+            f"{item[2:]}.lib" if item.startswith("-l") else item
+            for item in libraries
+        ]
+        sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
+        resource_source = compile_root / "SuMfcApplication.rc"
+        resource_object = compile_root / "SuMfcApplication.res"
+        commands: list[list[str]] = []
+        if resource_source.is_file():
+            compile_environment = environment or tool_environment(project_root, process_environment(config.environment))
+            rc_executable = resolve_executable("rc.exe", project_root, compile_environment) or shutil.which("rc.exe") or "rc.exe"
+            commands.append([
+                rc_executable,
+                "/nologo",
+                "/dUNICODE",
+                "/d_UNICODE",
+                f"/fo{resource_object.name}",
+                resource_source.name,
+            ])
+        command = [
+            compiler,
+            "/nologo",
+            "/std:c++20",
+            "/EHsc",
+            "/utf-8",
+            "/MDd" if config.name == "Debug" else "/MD",
+            "/D_AFXDLL",
+            "/DUNICODE",
+            "/D_UNICODE",
+            *translated_definitions,
+            "/I.",
+            *translated_includes,
+            *sources,
+            f"/Fe:{output_path.name}",
+            "/link",
+            "/SUBSYSTEM:WINDOWS",
+            *([resource_object.name] if resource_source.is_file() else []),
+            *translated_library_dirs,
+            *translated_libraries,
+        ]
+        if config.name == "Debug":
+            command[1:1] = ["/Zi", "/Od"]
+            command.extend(["/DEBUG", f"/PDB:{output_path.stem}.pdb"])
+        else:
+            command[1:1] = ["/O2"]
+        commands.append(command)
+        return commands
+
+    @staticmethod
     def _compile_source_argument(source: Path, compile_root: Path) -> str:
         """返回编译工作区内的相对源码路径，并兼容调用方传入相对路径。"""
         if not source.is_absolute():
@@ -328,9 +444,10 @@ class BuildManager:
     def _run_compile(self, config: BuildConfiguration, root: Path, build_dir: Path, compile_root: Path,
                      commands: list[list[str]], generated: list[Path], output_path: Path,
                      compile_output: Path, sources: list[Path],
-                     runtime_files: list[tuple[Path, str]] | None = None) -> BuildResult:
+                     runtime_files: list[tuple[Path, str]] | None = None,
+                     environment: dict[str, str] | None = None) -> BuildResult:
         """顺序执行编译命令并处理超时、启动失败与产物发布。"""
-        environment = tool_environment(root, process_environment(config.environment))
+        environment = environment or tool_environment(root, process_environment(config.environment))
         if not commands:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(

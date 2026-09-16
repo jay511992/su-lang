@@ -704,6 +704,8 @@ class TableCodeEditor(CodeEditor):
         tail_suffix = flow_command_table_name(tail) + "（）"
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.beginEditBlock()
+        body_rows: tuple[int, ...]
+        structure_rows: tuple[int, ...]
         if flow_command_key(text) in {"if_start", "if_true"}:
             cursor.insertText(
                 head_suffix

@@ -6,6 +6,13 @@ $OutputPath = if ([IO.Path]::IsPathRooted($Output)) {
 } else {
     [IO.Path]::GetFullPath((Join-Path (Get-Location) $Output))
 }
+$ToolSource = Join-Path $ProjectRoot "tools"
+$RequiredTools = @(
+    "cmake/bin/cmake.exe",
+    "ninja/ninja.exe",
+    "mingw64/bin/g++.exe",
+    "mingw64/bin/gdb.exe"
+)
 $ForbiddenTargets = @(
     $ProjectRoot,
     [IO.Path]::GetPathRoot($OutputPath),
@@ -13,6 +20,20 @@ $ForbiddenTargets = @(
 ) | ForEach-Object { $_.TrimEnd('\', '/') }
 if ($ForbiddenTargets -contains $OutputPath.TrimEnd('\', '/')) {
     throw "Refusing unsafe portable package output: $OutputPath"
+}
+# 输出目录不能位于工具源目录内部，否则复制整个 tools 时会递归复制正在生成的包。
+$ToolSourcePrefix = $ToolSource.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+if ($OutputPath.StartsWith($ToolSourcePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing portable package output inside IDE tool directory: $OutputPath"
+}
+if (-not (Test-Path -LiteralPath $ToolSource -PathType Container)) {
+    throw "IDE build/debug tool directory was not found: $ToolSource"
+}
+foreach ($RelativeTool in $RequiredTools) {
+    $ToolPath = Join-Path $ToolSource $RelativeTool
+    if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
+        throw "IDE build/debug tool is missing: $ToolPath"
+    }
 }
 # 脚本须保留 UTF-8 BOM 供 Windows PowerShell 5.1 识别；码点写法避免资源名受编辑器编码影响。
 $SyntaxDirectory = ([char]0x7CFB).ToString() + ([char]0x7EDF).ToString() + ([char]0x8BED).ToString() + ([char]0x6CD5).ToString()
@@ -43,7 +64,7 @@ $Files = "app.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyp
     foreach ($Item in $Files) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath
     }
-    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "docs", "templates", "lib"
+    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "docs", "templates", "lib", "tools"
     foreach ($Item in $Directories) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath -Recurse
     }

@@ -37,6 +37,36 @@ tests/       模型、存储、转换、构建和 Qt 回归测试
 - 新支持库：提供任意名称的 `.sulib` 清单，由 `ModuleLoader` 发现并注册。发现优先级为“项目 > 用户 > 内置”，同 ID 保留高优先级来源。清单中的 `include_dirs`、`library_dirs`、`libraries`、`compile_definitions`、`headers`、`sources` 和 `dependencies` 会在工程引用后参与头文件解析、代码补全和直接编译/CMake 构建；支持库可放在 IDE `lib/`、项目 `modules/` 或用户 `.sulang/modules/` 目录。项目候选只包含当前项目已启用的稳定 `module_id` 引用。
 - 新插件：通过稳定节点 ID、命令服务和事件接口访问工程，不直接修改控件内部状态。
 
+## 表格正文编辑边界
+
+表格代码页面只使用一条生产链：`StructuredCodeEditor` 负责页面组合和共享行号，
+`PlainBodyEditor` 只负责子程序读写及语句 ID 映射，`TableCodeEditor` 负责表格按键、逻辑缩进、
+结构行隐藏和流程头校验，通用 `CodeEditor` 负责文本编辑、流程布局和绘制。新调用方应直接复用
+`TableCodeEditor`，不要在页面或数据适配层复制按键和流程绘制规则。
+
+`storage.atomic_file.atomic_write_text()` 是低层文本文件的统一原子写入口；项目级多文件保存继续由
+`ProjectDocument` 的暂存、发布和回滚事务负责。两者分别处理单文件替换与多文件一致性，不能相互替代。
+
+## MFC 窗体设计与转换边界
+
+窗口项目通过项目元数据 `ui_framework=mfc` 明确选择 MFC，不能通过项目名称或 `subsystem=windows`
+推断。普通控制台和已有 Win32 项目仍使用原转换及 MinGW 构建路径；MFC 项目必须使用 MSVC 和已安装
+的 MFC 组件。
+
+- `model/window_form.py` 是窗体和基础组件的稳定模型，包含组件 ID、类型、名称、几何、父子关系、
+  Z 顺序、扩展属性和事件目标。窗体写入 `.suproj` 的 `forms` 区段，不进入 `.su` 正文。
+- `state/form_editor.py` 是设计器唯一写入口；拖入、移动、缩放、属性修改、复制和删除均提交
+  `ProjectDocument` 事务，因此与代码编辑共用撤销、重做、脏状态和保存检查点。
+- `ui/form_designer.py` 只负责 Qt 设计期预览和交互，不生成 C++ 文本。组件工具箱和画布使用稳定
+  `kind`，显示名称可以后续调整而不破坏项目文件。
+- `compiler/mfc_generator.py` 在通用 `CppGenerator` 结果上增加 `CWinApp`、`CFrameWnd`、控件创建、
+  消息映射、`resource.h` 和 `.rc`。支持库、流程 AST、符号哈希和 `_启动子程序` 仍复用通用转换链。
+- `compiler.environment.detect_msvc_environment()` 通过当前开发人员环境或 `vswhere`/`vcvarsall.bat`
+  定位 MSVC，并以 `afxwin.h` 验证 MFC 组件。直接构建使用 `cl.exe`/`rc.exe`；缺少工作负载时返回中文诊断，
+  不回退到 MinGW。
+- 当前调试后端是 GDB/MI，不能可靠读取 MSVC PDB；MFC 项目现阶段支持编译和不调试运行，调试入口会
+  明确报告需接入 MSVC 调试适配器。
+
 ## 可维护性审查记录
 
 ### 审查结论

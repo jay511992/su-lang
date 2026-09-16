@@ -1113,6 +1113,8 @@ class ProjectDocument:
         new.id = old.id
         if not new.module_references:
             new.module_references = deepcopy(old.module_references)
+        if not new.forms:
+            new.forms = deepcopy(old.forms)
         assembly_pairs = list(ProjectDocument._match_nodes(old.assemblies, new.assemblies, lambda item: item.name))
         assembly_id_map: dict[str, str] = {}
         for old_assembly, new_assembly in assembly_pairs:

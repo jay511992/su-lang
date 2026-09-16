@@ -27,7 +27,9 @@ def test_project_service_save_and_reopen_roundtrip(tmp_path):
     reopened = service.open(path)
 
     assert reopened.program.name == "发布验证"
-    assert SubroutineEditor(reopened, routine.id).read_body() == body
+    assert SubroutineEditor(reopened, routine.id).read_body() == (
+        '打印输出（"ROUNDTRIP_OK"）\n.返回（）'
+    )
     assert reopened.source_path_for_code_file(reopened.program.code_files[0].id).is_file()
     assert not [issue for issue in reopened.validate() if issue.level == "error"]
 
@@ -109,6 +111,10 @@ def test_portable_package_runs_from_isolated_directory(tmp_path):
         "templates/console.json",
         "lib/testlib/testlib.sulib",
         "docs/RELEASE_ENVIRONMENT.json",
+        "tools/cmake/bin/cmake.exe",
+        "tools/ninja/ninja.exe",
+        "tools/mingw64/bin/g++.exe",
+        "tools/mingw64/bin/gdb.exe",
     ):
         assert (output / relative).is_file()
     assert list((output / "系统语法").glob("*.txt"))

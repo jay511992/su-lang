@@ -8,20 +8,7 @@ from modules.code_formatter import (
     trim_nonblank_line_ends,
 )
 from ui.code_editor import CodeEditor
-from ui.structured_body import InlineBodyEditor
-
-
-class _Commands:
-    def __init__(self, text):
-        self.text = text
-
-    def read_body(self):
-        return self.text
-
-    def replace_body(self, text):
-        changed = self.text != text
-        self.text = text
-        return changed
+from ui.table_code_editor import TableCodeEditor
 
 
 def test_formatter_removes_leading_whitespace_from_command_lines():
@@ -83,9 +70,11 @@ def test_code_editor_formats_text_as_one_undoable_edit(qapp):
     editor.close()
 
 
-def test_table_body_formatter_updates_shared_document_and_model():
-    editor = InlineBodyEditor(_Commands("    信息框（）\n"))
-    assert editor.format_code()
+def test_table_body_formatter_keeps_logical_indent_out_of_document():
+    editor = TableCodeEditor()
+    editor.setPlainText("    信息框（）\n")
+    # 表格文档只保存可见文本，源码缩进由逐行逻辑状态维护。
     assert editor.toPlainText() == "信息框（）\n"
-    assert editor.model.rows == ["信息框（）", ""]
+    assert editor.to_source_text() == "    信息框（）\n"
+    assert not editor.format_code()
     editor.close()

@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Protocol
 
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import type_label
@@ -35,6 +35,13 @@ from model.module_fields import (
 )
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from storage.source_serializer import SourceSerializer
+
+
+class _NamedNode(Protocol):
+    """符号命名阶段只依赖稳定 ID 和源码名称。"""
+
+    id: str
+    name: str
 
 
 @dataclass(slots=True)
@@ -142,6 +149,7 @@ class CppGenerator:
         self._current_source_lines: dict[str, tuple[int, int]] = {}
         self._target_kind = "executable"
         self._subsystem = "console"
+        self._ui_framework = ""
         self._api_macro = ""
         self._building_macro = ""
         self._current_return_type: DataType | None = None
@@ -189,6 +197,7 @@ class CppGenerator:
                 output_root,
                 include_startup=(
                     self._target_kind == "executable"
+                    and self._ui_framework != "mfc"
                     and startup is not None
                     and startup[0] in assemblies
                     and not has_embedded_main
@@ -252,6 +261,7 @@ class CppGenerator:
         self._library_diagnostics = []
         self._target_kind = str(program.metadata.get("target_kind", "executable"))
         self._subsystem = str(program.metadata.get("subsystem", "console"))
+        self._ui_framework = str(program.metadata.get("ui_framework", ""))
         if self._target_kind not in {"executable", "static", "shared", "module"}:
             raise ValueError(f"不支持的 C++ 目标类型：{self._target_kind}")
         self._api_macro = f"{self._target_name(program).upper()}_API"
@@ -306,7 +316,12 @@ class CppGenerator:
                 assembly_scope,
             )
             namespace_scope: set[str] = set()
-            for node in (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines):
+            namespace_nodes: list[_NamedNode] = [
+                *assembly.global_variables,
+                *assembly.type_definitions,
+                *assembly.subroutines,
+            ]
+            for node in namespace_nodes:
                 self._symbol_names[node.id] = self._readable_identifier(
                     node.name,
                     "符号",
@@ -344,7 +359,12 @@ class CppGenerator:
         }
         self._symbol_names = {}
         for assembly in program.assemblies:
-            for node in (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines):
+            namespace_nodes: list[_NamedNode] = [
+                *assembly.global_variables,
+                *assembly.type_definitions,
+                *assembly.subroutines,
+            ]
+            for node in namespace_nodes:
                 self._symbol_names[node.id] = self._short_symbol(node.id, used_symbols)
             for subroutine in assembly.subroutines:
                 for parameter in subroutine.parameters:
@@ -381,11 +401,12 @@ class CppGenerator:
         self._current_source_lines = SourceSerializer().statement_line_ranges(program, code_file.id)
         content = self._render_code_file(program, code_file, assemblies, root, output_root)
         startup = self._find_startup(program)
-        startup_in_file = startup is not None and startup[0] in assemblies
         if (
-            include_startup
+            startup is not None
+            and include_startup
             and self._target_kind == "executable"
-            and startup_in_file
+            and self._ui_framework != "mfc"
+            and startup[0] in assemblies
             and not self._has_embedded_main(program, root)
         ):
             content = content.rstrip() + "\n\n" + self._render_main(*startup)
@@ -970,7 +991,7 @@ class CppGenerator:
         source_files = "\n    ".join(
             file.relative_path.replace("\\", "/")
             for file in files
-            if Path(file.relative_path).suffix.casefold() in {".c", ".cc", ".cpp", ".cxx"}
+            if Path(file.relative_path).suffix.casefold() in {".c", ".cc", ".cpp", ".cxx", ".rc"}
         )
         target_line = "add_executable(${PROJECT_NAME}"
         if self._target_kind in {"static", "shared", "module"}:
@@ -980,9 +1001,10 @@ class CppGenerator:
             target_line = "add_executable(${PROJECT_NAME} WIN32"
         lines = [
             "cmake_minimum_required(VERSION 3.20)",
-            f"project({self._target_name(program)} LANGUAGES CXX)",
+            f"project({self._target_name(program)} LANGUAGES CXX{' RC' if self._ui_framework == 'mfc' else ''})",
             "set(CMAKE_CXX_STANDARD 20)",
             "set(CMAKE_CXX_STANDARD_REQUIRED ON)",
+            *( ["set(CMAKE_MFC_FLAG 2)"] if self._ui_framework == "mfc" else [] ),
             "if(MSVC)",
             "    add_compile_options(/utf-8)",
             "endif()",
@@ -1000,6 +1022,13 @@ class CppGenerator:
                 '    message(FATAL_ERROR "This project requires a Windows target toolchain")',
                 "endif()",
                 "target_link_libraries(${PROJECT_NAME} PRIVATE user32)",
+            ])
+        if self._ui_framework == "mfc":
+            lines.extend([
+                "if(NOT MSVC)",
+                '    message(FATAL_ERROR "MFC projects require the MSVC toolchain")',
+                "endif()",
+                "target_compile_definitions(${PROJECT_NAME} PRIVATE _AFXDLL UNICODE _UNICODE)",
             ])
         if project_root and generated_root:
             try:

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from storage.atomic_file import atomic_write_text
+
 
 class RecentProjects:
     """Small user-level history store; project files remain pure project data."""
@@ -25,10 +27,10 @@ class RecentProjects:
         return sorted(result, key=lambda item: not bool(item.get("pinned", False)))[:self.limit]
 
     def _save(self, items: list[dict[str, object]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(json.dumps(items[:self.limit], ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(self.path)
+        atomic_write_text(
+            self.path,
+            json.dumps(items[:self.limit], ensure_ascii=False, indent=2),
+        )
 
     def add(self, project_path: str | Path) -> None:
         path = str(Path(project_path).resolve())

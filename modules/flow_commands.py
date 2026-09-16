@@ -328,9 +328,16 @@ def customize_flow_command(
     *,
     canonical_name: str | None = None,
     aliases: Iterable[str] | None = None,
-    **changes: object,
+    role: FlowRole | None = None,
+    paint_type: FlowPaintType | None = None,
+    pair_key: str | None = None,
+    hidden_in_table: bool | None = None,
+    starts_block: bool | None = None,
+    closes_block: bool | None = None,
+    is_conditional: bool | None = None,
+    is_branch: bool | None = None,
 ) -> FlowCommandSpec:
-    """便捷修改命令显示名或绘制配置，保持原 key 不变。"""
+    """按显式类型修改命令显示名或绘制配置，保持稳定 key 不变。"""
     current = FLOW_COMMAND_REGISTRY.by_key(key)
     if current is None:
         raise KeyError(key)
@@ -338,6 +345,17 @@ def customize_flow_command(
         current,
         canonical_name=canonical_name if canonical_name is not None else current.canonical_name,
         aliases=tuple(aliases) if aliases is not None else current.aliases,
-        **changes,
+        role=role if role is not None else current.role,
+        paint_type=paint_type if paint_type is not None else current.paint_type,
+        pair_key=pair_key if pair_key is not None else current.pair_key,
+        hidden_in_table=(
+            hidden_in_table if hidden_in_table is not None else current.hidden_in_table
+        ),
+        starts_block=starts_block if starts_block is not None else current.starts_block,
+        closes_block=closes_block if closes_block is not None else current.closes_block,
+        is_conditional=(
+            is_conditional if is_conditional is not None else current.is_conditional
+        ),
+        is_branch=is_branch if is_branch is not None else current.is_branch,
     )
     return FLOW_COMMAND_REGISTRY.register(updated, replace=True)

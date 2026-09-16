@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from compiler.cpp_generator import CppGenerator, CppProject
+from compiler.mfc_generator import MfcProjectGenerator
 from model.ast import Program
 from model.validator import ModelValidator
 from storage.source_serializer import SourceSerializer
@@ -59,10 +60,11 @@ class SourceConverter:
             return ConversionResult(False, diagnostics=[ConversionDiagnostic(
                 "error", "invalid_source", "源码必须是字符串")])
         try:
-            deserialize = getattr(self.serializer, "deserialize_code_file", None)
-            if deserialize is None:
-                deserialize = self.serializer.deserialize
-            program = deserialize(source, file_name) if file_name else deserialize(source)
+            deserialize_code_file = getattr(self.serializer, "deserialize_code_file", None)
+            if file_name and callable(deserialize_code_file):
+                program = deserialize_code_file(source, file_name)
+            else:
+                program = self.serializer.deserialize(source)
         except (ValueError, TypeError, UnicodeError) as error:
             return ConversionResult(False, diagnostics=[ConversionDiagnostic("error", "parse_failed", str(error))])
         issues = ModelValidator().validate(program)
@@ -100,7 +102,10 @@ class SourceConverter:
         if any(item.level == "error" for item in diagnostics):
             return ConversionResult(False, program, diagnostics=diagnostics)
         try:
-            project = self.generator.generate(program, project_root, generated_root)
+            if program.metadata.get("ui_framework") == "mfc":
+                project = MfcProjectGenerator(self.generator).generate(program, project_root, generated_root)
+            else:
+                project = self.generator.generate(program, project_root, generated_root)
         except (ValueError, TypeError, OSError) as error:
             diagnostics.append(ConversionDiagnostic("error", "generation_failed", str(error)))
             return ConversionResult(False, program, diagnostics=diagnostics)

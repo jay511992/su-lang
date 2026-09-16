@@ -141,7 +141,9 @@ class BuildMixin:
     def detect_build_environment(self: MainWindowProtocol) -> None:
         self.show_output_tab("输出")
         self.output_message(f"[IDE] Python {sys.version.split()[0]} · {sys.executable}")
-        for line in self.build_service.environment_report(self.document.get_build_configuration(), self._project_root()):
+        for line in self.build_service.environment_report(
+            self.document.get_build_configuration(), self._project_root(), self.document.program,
+        ):
             self.output_message(f"[环境] {line}")
 
     def check_project(self: MainWindowProtocol) -> bool:
@@ -278,7 +280,10 @@ class BuildMixin:
         手动配置模式保留原有的 PATH/自定义工具行为。
         """
         available, message = self.build_service.inspect_toolchain(
-            configuration, require_debugger=require_debugger
+            configuration,
+            require_debugger=require_debugger,
+            program=self.document.program,
+            project_root=self._project_root(),
         )
         if not available:
             self._report_execution_error(

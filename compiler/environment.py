@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import locale
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -34,6 +36,13 @@ class ManagedToolchainStatus(TypedDict):
     ready: bool
     detected: dict[str, str]
     missing: tuple[str, ...]
+
+
+class MsvcEnvironment(TypedDict):
+    compiler: str
+    environment: dict[str, str]
+    vcvarsall: str
+    error: str
 
 
 def ide_tools_root() -> Path:
@@ -193,6 +202,112 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
     return config
 
 
+def detect_msvc_environment(
+    project_root: str | Path,
+    configuration: BuildConfiguration,
+) -> MsvcEnvironment:
+    """定位 MSVC 并加载对应平台的开发人员环境，同时验证 MFC 头文件。"""
+    config = replace(configuration, environment=dict(configuration.environment), arguments=list(configuration.arguments))
+    base_environment = tool_environment(project_root, process_environment(config.environment))
+    configured = resolve_executable(config.compiler, project_root, base_environment) if config.compiler else ""
+    compiler = configured or resolve_executable("cl.exe", project_root, base_environment)
+    if compiler and Path(compiler).name.casefold() == "cl.exe" and _has_mfc_headers(base_environment):
+        return {"compiler": compiler, "environment": base_environment, "vcvarsall": "", "error": ""}
+    if config.compiler and configured and Path(configured).name.casefold() != "cl.exe" and not config.auto_toolchain:
+        return {"compiler": configured, "environment": base_environment, "vcvarsall": "",
+                "error": "MFC 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
+    if os.name != "nt":
+        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+                "error": "MFC 只能在 Windows 上使用 MSVC 构建。"}
+
+    vswhere = _find_vswhere(base_environment)
+    if not vswhere:
+        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+                "error": "未找到 Visual Studio Installer 的 vswhere.exe；请安装 Visual Studio 2022 C++ 桌面开发。"}
+    try:
+        completed = subprocess.run(
+            [
+                vswhere, "-latest", "-products", "*",
+                "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property", "installationPath",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+                "error": f"无法检测 Visual Studio：{error}"}
+    installation = Path((completed.stdout or "").strip().splitlines()[0]) if completed.stdout.strip() else None
+    vcvarsall = installation / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat" if installation else None
+    if vcvarsall is None or not vcvarsall.is_file():
+        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+                "error": "Visual Studio 未安装 MSVC C++ 生成工具；请添加“使用 C++ 的桌面开发”工作负载。"}
+    architecture = {"Win32": "x86", "ARM64": "amd64_arm64"}.get(config.platform, "amd64")
+    # 将 /c 后的命令拆成独立参数。若把整段 `call "路径" ...` 作为一个
+    # 参数传入 subprocess，Windows 的命令行重组会把内部引号变成 `\"`，
+    # cmd.exe 随后会把它当作路径字符，导致带空格的 VS 安装路径无法执行。
+    command = ["cmd.exe", "/d", "/s", "/c", "call", str(vcvarsall), architecture, ">", "nul", "&&", "set"]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"compiler": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
+                "error": f"无法加载 Visual Studio 开发人员环境：{error}"}
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "未知错误").strip()
+        return {"compiler": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
+                "error": f"Visual Studio 开发人员环境初始化失败：{detail}"}
+    environment = dict(base_environment)
+    for line in completed.stdout.splitlines():
+        if "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        if name:
+            environment[name] = value
+    compiler = resolve_executable("cl.exe", project_root, environment)
+    if not compiler:
+        return {"compiler": "", "environment": environment, "vcvarsall": str(vcvarsall),
+                "error": "Visual Studio 环境已加载，但没有找到 cl.exe。"}
+    if not _has_mfc_headers(environment):
+        return {"compiler": compiler, "environment": environment, "vcvarsall": str(vcvarsall),
+                "error": "当前 Visual Studio 未安装 MFC。请在安装器中添加“适用于最新 v143 生成工具的 C++ MFC”。"}
+    return {"compiler": compiler, "environment": environment, "vcvarsall": str(vcvarsall), "error": ""}
+
+
+def _find_vswhere(environment: dict[str, str]) -> str:
+    def environment_value(name: str) -> str:
+        return next((value for key, value in environment.items() if key.casefold() == name.casefold()), "")
+
+    resolved = shutil.which("vswhere.exe", path=environment_value("PATH"))
+    if resolved:
+        return resolved
+    roots = [
+        environment_value("ProgramFiles(x86)"),
+        environment_value("ProgramFiles"),
+    ]
+    for root in roots:
+        candidate = Path(root) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        if root and candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def _has_mfc_headers(environment: dict[str, str]) -> bool:
+    include = next((value for name, value in environment.items() if name.casefold() == "include"), "")
+    return any((Path(entry) / "afxwin.h").is_file() for entry in include.split(os.pathsep) if entry)
+
+
 def environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
     config = resolve_toolchain_configuration(configuration, project_root)
     environment = tool_environment(project_root, process_environment(config.environment))
@@ -221,3 +336,14 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
             f"生成目录：{source}", f"构建目录：{build}",
             f"运行工作目录：{config.resolve_working_directory(project_root)}",
             "断点/单步/变量：GDB 或 lldb-mi；环境仅用于子进程，不修改系统 PATH。"]
+
+
+def mfc_environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
+    """返回 MFC/MSVC 专用诊断，供窗口项目环境页显示。"""
+    status = detect_msvc_environment(project_root, configuration)
+    return [
+        f"MFC 编译器：{status['compiler'] or '未找到'}",
+        f"Visual Studio 环境脚本：{status['vcvarsall'] or '已由当前进程提供/未找到'}",
+        f"MFC 组件：{'可用' if not status['error'] else status['error']}",
+        "MFC 调试：当前 GDB/MI 后端不读取 MSVC PDB；可编译并不调试运行。",
+    ]

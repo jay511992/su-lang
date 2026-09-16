@@ -8,6 +8,7 @@
 - `name`、`description`：新建项目界面显示文本。
 - `target_kind`：`executable`、`static`、`shared` 或 `module`。
 - `subsystem`：`console`、`windows` 或 `library`。
+- `ui_framework`：可选 UI 框架；`mfc` 表示项目使用 MFC 窗体模型和 MSVC 构建链。
 - `has_startup`：是否生成“_启动子程序”子程序。
 - `startup_statements`：启动子程序中的速语言语句数组。
 - `sample_statements`：库项目示例函数中的语句数组。
