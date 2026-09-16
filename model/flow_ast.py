@@ -10,9 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import ClassVar
 
 from model.ast import SourcePosition, Statement
+from modules.flow_commands import (
+    canonical_flow_command,
+    flow_command_key,
+    flow_command_spec,
+    flow_pair_tail,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +63,8 @@ class FlowIf(FlowNode):
 class FlowSwitch(FlowNode):
     condition: str = ""
     body: list[FlowNode] = field(default_factory=list)
+    # 同层后续“判断”属于同一个判断块，生成 C++ 时展开为 else if 链。
+    branches: list[FlowSwitch] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -122,7 +129,7 @@ class FlowAst:
         def visit(nodes: Iterable[FlowNode]):
             for node in nodes:
                 yield node
-                body_fields = ("then_body", "else_body", "body")
+                body_fields = ("then_body", "else_body", "body", "branches")
                 for field_name in body_fields:
                     children = getattr(node, field_name, None)
                     if children:
@@ -146,23 +153,6 @@ class _Frame:
 class FlowAstBuilder:
     """把 ``Statement`` 列表构建为系统流程 AST。"""
 
-    _STARTS: ClassVar[dict[str, tuple[type[FlowNode], frozenset[str]]]] = {
-        "如果": (FlowIf, frozenset({"如果结束"})),
-        "如果真": (FlowIf, frozenset({"如果结束"})),
-        "判断循环首": (FlowWhile, frozenset({"判断循环尾"})),
-        "循环判断首": (FlowDoWhile, frozenset({"循环判断尾"})),
-        "计次循环首": (FlowCountLoop, frozenset({"计次循环尾"})),
-        "变量循环首": (FlowForLoop, frozenset({"变量循环尾"})),
-    }
-    _TAIL_ALIASES: ClassVar[dict[str, str]] = {
-        "判断循环尾": "判断循环尾", "wend": "判断循环尾",
-        "循环判断尾": "循环判断尾", "loop": "循环判断尾",
-        "计次循环尾": "计次循环尾", "CounterLoop": "计次循环尾",
-        "变量循环尾": "变量循环尾", "next": "变量循环尾",
-        "如果结束": "如果结束", "如果尾": "如果结束", "如果真尾": "如果结束", "endif": "如果结束",
-        "判断尾": "判断尾",
-    }
-
     def build(self, statements: Iterable[Statement]) -> FlowAst:
         result = FlowAst()
         current = result.nodes
@@ -170,16 +160,22 @@ class FlowAstBuilder:
         statements = list(statements)
         for statement in statements:
             raw = statement.text or ""
+            # 子程序内嵌 C++ 可能没有易源码命令文本，但仍是可执行语句。
+            # 在解析命令前保留为普通指令，生成器再按 Statement 元数据展开正文。
+            if statement.kind == "cpp_embed":
+                current.append(FlowInstruction(statement.id, statement.source_position, raw))
+                continue
             command, args = self._command(raw)
             if not command:
                 continue
             canonical = self._canonical(command)
+            command_key = flow_command_key(canonical)
             indent = self._indent(raw)
             if stack and indent > stack[-1].indent:
                 stack[-1].indented_body = True
             # 无显式“如果结束”时，条件块由缩进结束。必须在处理分支
             # 之前判断，这样同级“否则”仍能接到当前条件块上。
-            if canonical not in {"否则", "否则如果", "如果结束"}:
+            if command_key not in {"else", "else_if", "if_end"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end
                        and (stack[-1].indented_body or stack[-1].node.legacy_arrow)
@@ -187,15 +183,27 @@ class FlowAstBuilder:
                     stack[-1].node.requires_end = False
                     stack.pop()
                     current = self._parent_body(stack) if stack else result.nodes
+            # “判断”允许省略“判断尾”：同层后续判断仍是当前分支链，
+            # 其余同层命令或更外层命令会按缩进结束当前判断块。
+            while (stack and isinstance(stack[-1].node, FlowSwitch)
+                   and indent <= stack[-1].indent):
+                frame = stack[-1]
+                same_level_branch = command_key == "switch" and indent == frame.indent
+                explicit_tail = command_key == "judge_end" and indent == frame.indent
+                if same_level_branch or explicit_tail:
+                    break
+                stack.pop()
+                current = self._parent_body(stack) if stack else result.nodes
             # Legacy arrow-style conditions do not have a stack frame.  Keep
             # this guard for callers that construct a non-required FlowIf
             # directly, but never hide a missing standard ``如果结束`` in modern code.
-            if canonical in {"判断循环尾", "循环判断尾", "计次循环尾", "变量循环尾"}:
+            tail_spec = flow_command_spec(command_key)
+            if tail_spec and tail_spec.closes_block and command_key != "if_end":
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end):
                     stack.pop()
                     current = self._parent_body(stack) if stack else result.nodes
-            if canonical in {"否则", "否则如果"}:
+            if command_key in {"else", "else_if"}:
                 if not stack or not isinstance(stack[-1].node, FlowIf):
                     result.diagnostics.append(self._error("unexpected_branch", f"分支“{command}”没有对应的如果", statement))
                     continue
@@ -210,7 +218,7 @@ class FlowAstBuilder:
                     ))
                     continue
                 frame.node.has_else = True
-                if canonical == "否则如果":
+                if command_key == "else_if":
                     nested = FlowIf(
                         statement.id,
                         statement.source_position,
@@ -221,7 +229,7 @@ class FlowAstBuilder:
                     stack.append(_Frame(
                         nested,
                         nested.then_body,
-                        frozenset({"如果结束"}),
+                        frozenset({flow_pair_tail("if_start")}),
                         indent=indent,
                         condition_chain=frame.condition_chain,
                     ))
@@ -229,44 +237,62 @@ class FlowAstBuilder:
                 else:
                     current = frame.node.else_body
                 continue
-            if canonical in {"到循环尾", "跳出循环"}:
+            if command_key in {"continue", "break"}:
                 loop_control: FlowNode = (FlowContinue(statement.id, statement.source_position)
-                                          if canonical == "到循环尾"
+                                          if command_key == "continue"
                                           else FlowBreak(statement.id, statement.source_position))
-                if canonical == "到循环尾" and not any(self._is_loop(frame.node) for frame in stack):
+                if command_key == "continue" and not any(self._is_loop(frame.node) for frame in stack):
                     result.diagnostics.append(self._error("continue_outside_loop", "“到循环尾”必须位于循环内", statement))
-                if canonical == "跳出循环" and not any(self._is_loop(frame.node) for frame in stack):
+                if command_key == "break" and not any(self._is_loop(frame.node) for frame in stack):
                     result.diagnostics.append(self._error("break_outside_loop", "“跳出循环”必须位于循环内", statement))
                 current.append(loop_control)
                 continue
-            if canonical == "返回":
+            if command_key == "return":
                 current.append(FlowReturn(statement.id, statement.source_position, args))
                 continue
-            if canonical == "结束":
+            if command_key == "end":
                 current.append(FlowEnd(statement.id, statement.source_position))
                 continue
             # ``如果`` is the structured conditional form.  The legacy
             # ``如果真`` spelling remains available when a routine contains
             # no explicit condition blocks.
-            if canonical in {"如果", "如果真"}:
+            if command_key in {"if_start", "if_true"}:
                 # 条件块默认按缩进和下一个同级命令自动结束；标准命令
                 # ``如果结束`` 可显式关闭整条条件链。
                 conditional = FlowIf(statement.id, statement.source_position, args)
-                conditional.legacy_arrow = canonical == "如果真"
+                conditional.legacy_arrow = flow_command_key(canonical) == "if_true"
                 current.append(conditional)
                 stack.append(_Frame(
                     conditional,
                     conditional.then_body,
-                    frozenset({"如果结束"}),
+                    frozenset({flow_pair_tail(command_key)}),
                     indent=indent,
                     condition_chain=conditional,
                 ))
                 current = conditional.then_body
                 continue
-            if canonical == "判断":
-                current.append(FlowSwitch(statement.id, statement.source_position, args))
+            if command_key == "switch":
+                if (
+                    stack
+                    and isinstance(stack[-1].node, FlowSwitch)
+                    and indent == stack[-1].indent
+                ):
+                    branch = FlowSwitch(statement.id, statement.source_position, args)
+                    stack[-1].node.branches.append(branch)
+                    stack[-1].body = branch.body
+                    current = branch.body
+                    continue
+                switch = FlowSwitch(statement.id, statement.source_position, args)
+                current.append(switch)
+                stack.append(_Frame(
+                    switch,
+                    switch.body,
+                    frozenset({flow_pair_tail(command_key)}),
+                    indent=indent,
+                ))
+                current = switch.body
                 continue
-            tail = self._TAIL_ALIASES.get(canonical)
+            tail = tail_spec.canonical_name if tail_spec and tail_spec.closes_block else ""
             if tail:
                 if not stack:
                     result.diagnostics.append(self._error("unexpected_flow_tail", f"没有对应首部的流程尾：{command}", statement))
@@ -277,7 +303,7 @@ class FlowAstBuilder:
                     continue
                 if isinstance(frame.node, FlowDoWhile):
                     frame.node.condition = args
-                if isinstance(frame.node, FlowIf) and tail == "如果结束":
+                if isinstance(frame.node, FlowIf) and command_key == "if_end":
                     chain = frame.condition_chain
                     while stack and isinstance(stack[-1].node, FlowIf) and stack[-1].condition_chain is chain:
                         stack.pop()
@@ -285,7 +311,7 @@ class FlowAstBuilder:
                     stack.pop()
                 current = self._parent_body(stack) if stack else result.nodes
                 continue
-            start_info = self._STARTS.get(canonical)
+            start_info = self._start_info(canonical)
             if start_info:
                 node_type, tails = start_info
                 start_node = self._make_start(node_type, statement, args)
@@ -297,8 +323,9 @@ class FlowAstBuilder:
             current.append(FlowInstruction(statement.id, statement.source_position, raw))
 
         for frame in reversed(stack):
-            # 条件块使用缩进确定隐式尾部；也支持标准的显式“如果结束”。
-            if isinstance(frame.node, FlowIf) and not frame.node.requires_end:
+            # 条件块和判断块可按缩进或子程序结尾隐式结束，同时保留显式尾部支持。
+            if ((isinstance(frame.node, FlowIf) and not frame.node.requires_end)
+                    or isinstance(frame.node, FlowSwitch)):
                 continue
             result.diagnostics.append(FlowDiagnostic(
                 "error", "unclosed_flow", f"流程命令未找到对应尾部：{self._node_label(frame.node)}", frame.node.statement_id,
@@ -330,15 +357,26 @@ class FlowAstBuilder:
 
     @staticmethod
     def _canonical(command: str) -> str:
-        aliases = {
-            "ife": "如果", "if": "如果真", "switch": "判断", "while": "判断循环首",
-            "else if": "否则如果", "elseif": "否则如果", "endif": "如果结束",
-            "如果尾": "如果结束", "如果真尾": "如果结束",
-            "dowhile": "循环判断首", "counter": "计次循环首", "for": "变量循环首",
-            "continue": "到循环尾", "break": "跳出循环", "return": "返回", "end": "结束",
-            "wend": "判断循环尾", "loop": "循环判断尾", "counterloop": "计次循环尾", "next": "变量循环尾",
+        return canonical_flow_command(command) or command
+
+    @classmethod
+    def _start_info(cls, command: str):
+        """根据注册表取得流程节点类型和配对尾部。"""
+        spec = flow_command_spec(command)
+        if spec is None or not spec.starts_block:
+            return None
+        node_types = {
+            "if_start": FlowIf,
+            "if_true": FlowIf,
+            "switch": FlowSwitch,
+            "while_start": FlowWhile,
+            "do_start": FlowDoWhile,
+            "count_start": FlowCountLoop,
+            "for_start": FlowForLoop,
         }
-        return aliases.get(command.casefold(), command)
+        node_type = node_types.get(spec.key)
+        tail = flow_pair_tail(spec.key)
+        return (node_type, frozenset({tail})) if node_type and tail else None
 
     @staticmethod
     def _split_args(args: str) -> list[str]:

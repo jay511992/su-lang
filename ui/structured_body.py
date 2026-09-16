@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from modules.code_formatter import format_code, trim_nonblank_line_ends
+from modules.flow_commands import FlowPaintType, is_flow_only_table_command
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.code_editor import FLOW_GUIDE_GUTTER_WIDTH
 from ui.editor_geometry import (
@@ -278,7 +279,7 @@ class _StructuredBodyView(QListView):
                 painter.drawLine(stem_x, start_y, lane_x + FLOW_CONNECTOR_LENGTH, start_y)
                 painter.drawLine(stem_x, start_y, stem_x, end_y)
         for physical_row, row in enumerate(rows):
-            if row.role != "tail" or row.command != "如果结束":
+            if row.paint_type != FlowPaintType.CONDITIONAL_TAIL:
                 continue
             view_row = self.editor.model.view_row(physical_row)
             if view_row < 0:
@@ -457,7 +458,7 @@ class StructuredBodyDelegate(QStyledItemDelegate):
     @staticmethod
     def _show_flow_command_text(row) -> bool:
         """表格模式仅显示条件头，分支和结束节点由流程线表达。"""
-        return row.command not in {"否则", "否则如果", "如果结束"}
+        return not is_flow_only_table_command(row.command)
 
     def _show_row_text(self, physical_row: int, row) -> bool:
         """根据统一源码行映射决定正文文字是否可见。"""
@@ -571,7 +572,7 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         lane_start = left + 10
         middle = rect.top() + self.editor._line_height // 2
         end_if_stem_to = rect.bottom()
-        if row.role == "tail" and row.command == "如果结束":
+        if row.paint_type == FlowPaintType.CONDITIONAL_TAIL:
             next_row = physical_row + 1
             # 出口线只穿过连续空白行；遇到下一条真实代码立即收止，
             # 用户按回车增加空白行时，流程线会跟随空白区域延伸。
@@ -635,7 +636,7 @@ class StructuredBodyDelegate(QStyledItemDelegate):
                 row.role == "branch" and level == row.lane
             ):
                 continue
-            if row.role == "tail" and row.command == "如果结束" and level == row.lane:
+            if row.paint_type == FlowPaintType.CONDITIONAL_TAIL and level == row.lane:
                 continue
             # 流程头的主竖线从行顶开始，完整穿过横向入口线。
             top = middle if row.role == "start" and level == row.lane else rect.top()
@@ -654,12 +655,12 @@ class StructuredBodyDelegate(QStyledItemDelegate):
             x = lane_x(row.lane)
             draw_connector(
                 x,
-                arrow=row.command != "如果结束",
-                draw_shaft=row.command != "如果结束",
+                arrow=row.paint_type != FlowPaintType.CONDITIONAL_TAIL,
+                draw_shaft=row.paint_type != FlowPaintType.CONDITIONAL_TAIL,
                 stem_x=lane_x(row.lane) + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2),
                 down_stem_to=(
                     end_if_stem_to
-                    if row.role == "tail" and row.command == "如果结束"
+                    if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                     else None
                 ),
             )

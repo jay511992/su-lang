@@ -54,6 +54,10 @@ class StructuredTextEditor(CodeEditor):
         # 行号、断点和流程线由列表绘制，无需更新原生编辑器的侧栏。
         pass
 
+    def _flow_only_text_fallback(self, text: str) -> bool:
+        """兼容旧表格正文覆盖层，在布局刷新前继续隐藏结构命令文本。"""
+        return is_flow_only_text(text)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if self.owner._active_editor is not self:

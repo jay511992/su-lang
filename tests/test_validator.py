@@ -1,6 +1,6 @@
 """model.validator 的模型校验边界测试。"""
 
-from model.ast import Assembly, Program, Subroutine
+from model.ast import Assembly, Program, Statement, Subroutine
 from model.validator import ModelValidator
 
 
@@ -58,3 +58,17 @@ def test_missing_assembly_reference_is_rejected():
     program.code_files[0].assembly_ids = ["missing_assembly"]
     issues = ModelValidator().validate(program)
     assert any(issue.code == "missing_assembly" for issue in issues)
+
+
+def test_switch_without_explicit_tail_passes_debug_preflight_validation():
+    """调试前模型检查应接受按子程序结尾隐式闭合的判断流程。"""
+    program = _valid_program()
+    program.assemblies[0].subroutines[0].statements = [
+        Statement(text=".判断（真）"),
+        Statement(text="    打印输出（“命中”）"),
+    ]
+
+    issues = ModelValidator().validate(program)
+
+    assert not any(issue.code == "flow_unclosed_flow" for issue in issues)
+    assert not any("FlowSwitch" in issue.message for issue in issues)

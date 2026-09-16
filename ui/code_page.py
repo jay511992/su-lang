@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
@@ -17,15 +18,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from compiler.cpp_generator import CppGenerator
 from model.ast import Assembly
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
-from modules.code_formatter import (
-    FormatOptions,
-    format_code,
-    is_sulang_source,
-    trim_nonblank_line_ends,
-)
+from modules.code_formatter import trim_nonblank_line_ends
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from ui.code_editor import KEYWORDS, CodeEditor
@@ -70,6 +67,7 @@ class CodePage(QWidget):
         self.source_editor = CodeEditor(self.syntax_registry)
         self.source_editor.set_source_mapping_context(self.code_file_id)
         self.source_editor.apply_editor_settings(self.editor_settings)
+        self.source_editor.setReadOnly(True)
         self.source_editor.delegate_history = True
         self.source_editor.history_requested.connect(self.history_requested)
         self.source_editor.setAccessibleName("当前代码文件源码")
@@ -178,6 +176,17 @@ class CodePage(QWidget):
         self.structured.history_requested.connect(self.history_requested)
         self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
         self.refresh_navigation()
+        self._refresh_completion_words()
+
+    def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
+        """替换项目语法范围，并刷新高亮和补全数据。"""
+        if registry is self.syntax_registry:
+            return
+        self.syntax_registry = registry
+        self.source_editor.set_syntax_registry(registry)
+        self.cpp_source_editor.set_syntax_registry(registry)
+        self.structured.set_syntax_registry(registry)
+        self._completion_source_key = None
         self._refresh_completion_words()
 
     def _refresh_completion_words(self) -> None:
@@ -298,14 +307,17 @@ class CodePage(QWidget):
             for routine_id, symbols in structured_symbols.items()
         })
         words.discard("")
-        entries = list(self.syntax_registry.completion_entries())
-        registered = {item[0] for item in entries}
-        entries.extend(
+        source_entries = list(self.syntax_registry.completion_entries())
+        table_entries = list(
+            self.syntax_registry.completion_entries(flow_source_prefix=False)
+        )
+        registered = {item[0] for item in source_entries}
+        project_entries = [
             (word, word, "项目符号", "", (), True, "项目符号")
             for word in sorted(words - registered, key=str.casefold)
-        )
-        self.source_editor.set_completion_entries(entries)
-        self.structured.set_completion_entries(entries)
+        ]
+        self.source_editor.set_completion_entries([*source_entries, *project_entries])
+        self.structured.set_completion_entries([*table_entries, *project_entries])
 
     def _breakpoint_requested(self, line: int) -> None:
         if line > 0:
@@ -385,16 +397,17 @@ class CodePage(QWidget):
 
     @property
     def has_source_drafts(self) -> bool:
-        return self.source_editor.toPlainText() != self.source_baseline
+        # 易源码由结构化正文实时生成，只作为映射和编译结果查看。
+        return False
 
     @property
     def has_pending(self) -> bool:
-        return self.has_source_drafts or self.structured.pending
+        return self.structured.pending
 
     @property
     def is_modified(self) -> bool:
         assembly = self.structured.commands.snapshot()
-        return self.has_pending or assembly.to_dict() != self._saved_assembly or self.source_editor.toPlainText() != self._saved_source
+        return self.has_pending or assembly.to_dict() != self._saved_assembly
 
     def mark_saved(self) -> None:
         self._saved_assembly = self.structured.commands.snapshot().to_dict()
@@ -413,8 +426,7 @@ class CodePage(QWidget):
 
     def _on_structure_changed(self) -> None:
         self.clear_error()
-        if not self.has_source_drafts:
-            self._load_source(self._serialize_for_mode("e_source"))
+        self._load_source(self._serialize_for_mode("e_source"))
         self.refresh_navigation()
         self.document_changed.emit()
 
@@ -499,7 +511,7 @@ class CodePage(QWidget):
         self.cpp_source_button.setChecked(mode == "cpp_source")
         for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
             button.setEnabled(mode == "table")
-        self.hint.setText({"table": "声明表格 · 正文代码编辑器", "e_source": "易语言源码 · 切换时校验", "cpp_source": "C源码查看 · 由结构生成"}[mode])
+        self.hint.setText({"table": "声明表格 · 正文代码编辑器", "e_source": "易语言源码查看 · 由结构生成", "cpp_source": "C源码查看 · 由结构生成"}[mode])
         if mode == "e_source":
             self.source_stack.setCurrentWidget(self.source_editor)
             self.source_editor.setFocus()
@@ -517,14 +529,24 @@ class CodePage(QWidget):
 
     def _serialize_for_mode(self, mode: str) -> str:
         program = self.document.snapshot()
-        if mode == "cpp_source":
-            program.metadata["source_format"] = "cpp"
-        else:
-            program.metadata.pop("source_format", None)
         return self.document.serializer.serialize_code_file(program, self.code_file_id)
 
+    def _generate_cpp_source(self) -> str:
+        """生成当前代码文件对应的真实 C++ 编译源码，不写入磁盘。"""
+        program = self.document.snapshot()
+        root = self.document.path.parent.resolve() if self.document.path else Path.cwd().resolve()
+        configuration = self.document.get_build_configuration()
+        output_root, _build_root = configuration.resolve_directories(root)
+        generated = CppGenerator().generate_code_file(
+            program,
+            self.code_file_id,
+            root,
+            output_root,
+        )
+        return generated.content
+
     def _refresh_cpp_source(self) -> None:
-        text = self._serialize_for_mode("cpp_source")
+        text = self._generate_cpp_source()
         self.cpp_source_editor.setPlainText(text)
         self.cpp_source_editor.document().setModified(False)
 
@@ -540,36 +562,14 @@ class CodePage(QWidget):
         if self.mode == "table":
             editor = self.current_editor()
             return bool(editor and editor.format_code())
-        if self.mode == "cpp_source":
-            return False
-        source = self.source_editor.toPlainText()
-        options = FormatOptions(strip_command_leading_whitespace=is_sulang_source(source))
-        formatted = format_code(source, options)
-        if formatted == source:
-            return False
-        cursor_position = self.source_editor.textCursor().position()
-        self.source_editor.setPlainText(formatted)
-        cursor = self.source_editor.textCursor()
-        cursor.setPosition(min(cursor_position, self.source_editor.document().characterCount() - 1))
-        self.source_editor.setTextCursor(cursor)
-        return True
+        return False
 
     def sync(self, *, validate: bool = True) -> None:
         before = self.document.snapshot().to_dict()
-        if self.mode == "e_source":
-            # 源码模式是当前编辑面的唯一权威来源；不能先提交表格正文的旧
-            # 快照，否则从源码切换到表格时会短暂覆盖最新源码结构。
-            self.source_editor.trim_trailing_whitespace()
-            source = self.source_editor.toPlainText()
-            if source != self.source_baseline:
-                current = self._serialize_for_mode("e_source")
-                if current != self.source_baseline:
-                    raise ValueError("源码对应的结构已变化；草稿仍保留，请先核对后再同步")
-                self.document.write_code_file_source(self.code_file_id, source, validate=validate)
-        else:
-            # 表格模式由声明表格和正文编辑器组成；提交后再从文档序列化出
-            # 源码，保证“表格 -> 源码”转换不会把源码编辑器旧内容写回去。
-            self.structured.submit()
+        # 参数为公共保存接口兼容项；表格提交自身已执行字段和正文校验。
+        _ = validate
+        # 表格声明和正文是唯一编辑来源；两种源码页都只显示结构序列化结果。
+        self.structured.submit()
         canonical = self._serialize_for_mode("e_source")
         self._load_source(canonical)
         self._refresh_cpp_source()
@@ -606,8 +606,7 @@ class CodePage(QWidget):
                 self.assembly_id = assembly.id
         if self.subroutine_id and self.document.program.find_subroutine(self.subroutine_id) is None:
             self.subroutine_id = assembly.subroutines[0].id if assembly and assembly.subroutines else ""
-        if not self.has_source_drafts:
-            self._load_source(self._serialize_for_mode("e_source"))
+        self._load_source(self._serialize_for_mode("e_source"))
         self.structured.active_id = self.subroutine_id
         if self.mode in {"e_source", "cpp_source"}:
             self.source_stack.setCurrentWidget(
@@ -682,7 +681,7 @@ class CodePage(QWidget):
     def rename_at_cursor(self) -> None:
         """重命名光标处的标识符，替换源码中所有出现。"""
         editor = self.current_editor()
-        if editor is None:
+        if editor is None or editor.isReadOnly():
             return
         old = editor.word_at_cursor()
         if not old:

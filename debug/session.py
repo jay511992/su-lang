@@ -123,28 +123,24 @@ class MiDebuggerSession(DebugSession):
         self._command(f"-file-exec-and-symbols {self._quote(executable_path)}")
         self._breakpoint_numbers.clear()
         self._breakpoint_errors.clear()
-        # Generated sources are copied to a temporary ASCII compile directory
-        # and mapped back into the project by the debug information. Tell GDB
-        # where those real source files live, then use their basename for
-        # breakpoint lookup. This avoids cwd-relative path identity mismatches
-        # in MinGW GDB, especially when the project path contains non-ASCII
-        # characters.
+        # 绝对源码路径由外部调用方直接传入时，补充其目录供 GDB 查找。IDE
+        # 自身传入的是 DWARF 中登记的 ASCII 相对路径，无需按进程目录展开。
         source_directories: list[str] = []
         for source_file, _line in breakpoints:
-            parent = str(Path(source_file).resolve().parent)
-            if parent not in source_directories:
-                source_directories.append(parent)
+            source_path = Path(source_file)
+            if source_path.is_absolute():
+                parent = str(source_path.parent)
+                if parent not in source_directories:
+                    source_directories.append(parent)
         if source_directories:
             try:
                 self._command(f"-environment-directory {self._quote(os.pathsep.join(source_directories))}")
             except (ValueError, TimeoutError):
                 pass
         for source_file, line in breakpoints:
-            # Resolve generated sources relative to GDB's cwd. This also keeps
-            # MinGW MI commands ASCII when the project path contains Chinese.
             try:
-                path = self._breakpoint_location(source_file)
-                response = self._command(f"-break-insert -f {self._quote(f'{path}:{line}')}")
+                path = self._breakpoint_location(source_file, self.working_directory)
+                response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
                 for line_text in response:
                     number = self._mi_field(line_text, "number")
                     if number:
@@ -292,8 +288,8 @@ class MiDebuggerSession(DebugSession):
 
     def add_breakpoint(self, source_file: str, line: int) -> str:
         """向运行中的调试器插入断点，返回 GDB 分配的断点编号。"""
-        path = self._breakpoint_location(source_file)
-        response = self._command(f"-break-insert -f {self._quote(f'{path}:{line}')}")
+        path = self._breakpoint_location(source_file, self.working_directory)
+        response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
         for line_text in response:
             number = self._mi_field(line_text, "number")
             if number:
@@ -436,13 +432,14 @@ class MiDebuggerSession(DebugSession):
 
     @staticmethod
     def _breakpoint_path(value: str | Path, working_directory: str | Path) -> str:
-        """为 GDB 断点命令返回统一使用正斜杠的源码路径。"""
-        return MiDebuggerSession._relative_ascii_path(value, working_directory, normalize_fallback=True)
+        """返回 DWARF 可识别的源码身份，并统一使用正斜杠。"""
+        del working_directory
+        return str(value).replace("\\", "/")
 
     @staticmethod
-    def _breakpoint_location(value: str | Path) -> str:
-        """Return a stable source identity for GDB's DWARF lookup."""
-        return Path(value).name
+    def _breakpoint_location(value: str | Path, working_directory: str | Path = ".") -> str:
+        """返回保留相对目录的 GDB 源文件身份，避免同名文件断点冲突。"""
+        return MiDebuggerSession._breakpoint_path(value, working_directory)
 
     @staticmethod
     def _mi_field(line: str, name: str) -> str:

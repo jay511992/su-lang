@@ -10,6 +10,7 @@ from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -400,10 +401,7 @@ class ProjectPanel(QWidget):
                 label = "禁用模块引用" if reference.enabled else "启用模块引用"
                 request("toggle_module_reference", label, "references_root")
             request("remove_module_reference", "移除模块引用…", "references_root")
-        if kind in {"generated_root", "generated_cpp"}:
-            request("generate_cpp", "生成 C++ 工程", "generated_root")
         if kind in {"build_root", "build_config"}:
-            request("generate_cpp", "生成 C++ 工程", "generated_root")
             request("build_cpp", "编译", "build_root")
             request("configure_environment", "项目环境…", "settings")
 
@@ -612,12 +610,17 @@ class PropertyPanel(QWidget):
                 "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
                 "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
-                "build_root": ("构建配置", [("配置", configuration.name), ("平台", configuration.platform), ("编译器", configuration.compiler or "自动")]),
+                "build_root": ("构建配置", [
+                    ("配置", configuration.name),
+                    ("平台", configuration.platform),
+                    ("编译器", configuration.compiler or "自动"),
+                    ("符号名称", "稳定 ID 哈希" if configuration.hash_build_symbols else "可读源码名称"),
+                ]),
                 "resources_root": ("资源", [("数量", 0), ("类型", "图标、图片和其他工程资源"), ("状态", "资源设计器尚未配置")]),
                 "resource_files": ("资源文件", [("数量", 0), ("状态", "当前项目暂无资源文件")]),
                 "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
                 "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
-                "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
+                "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "module_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
             }
             title, rows = root_details[
                 {"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)
@@ -723,10 +726,27 @@ class PropertyPanel(QWidget):
 class SupportLibraryPage(QWidget):
     """在中央编辑区展示支持库的完整清单和解析结果。"""
 
+    add_to_project_requested = Signal(str)
+
     def __init__(self, registry=None, parent=None):
         super().__init__(parent)
         self.setObjectName("SupportLibraryPage")
         self.registry = registry
+        self._current_module_id = ""
+        self._has_open_project = False
+        self._project_module_states: dict[str, bool] = {}
+        self.add_button = QToolButton()
+        self.add_button.setText("添加到当前项目")
+        self.add_button.setToolTip("将当前支持库及其依赖加入项目")
+        self.add_button.clicked.connect(self._request_add_to_project)
+        self.project_status = QLabel()
+        self.project_status.setObjectName("MutedLabel")
+        self.action_bar = QWidget()
+        action_layout = QHBoxLayout(self.action_bar)
+        action_layout.setContentsMargins(0, 0, 0, 4)
+        action_layout.addWidget(self.add_button)
+        action_layout.addWidget(self.project_status)
+        action_layout.addStretch(1)
         self.browser = QTextBrowser()
         self.browser.setOpenExternalLinks(True)
         self.browser.setReadOnly(True)
@@ -738,17 +758,65 @@ class SupportLibraryPage(QWidget):
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 14, 18, 14)
+        layout.addWidget(self.action_bar)
         layout.addWidget(self.browser)
         self.show_empty()
+
+    def set_project_state(
+        self,
+        has_open_project: bool,
+        module_states: dict[str, bool] | set[str],
+    ) -> None:
+        """更新详情页按钮，区分未加入、已启用和已禁用状态。"""
+        self._has_open_project = has_open_project
+        self._project_module_states = (
+            {module_id: True for module_id in module_states}
+            if isinstance(module_states, set)
+            else dict(module_states)
+        )
+        self._update_add_action()
+
+    def _update_add_action(self) -> None:
+        joined = self._current_module_id in self._project_module_states
+        enabled = self._project_module_states.get(self._current_module_id, False)
+        self.add_button.setEnabled(
+            bool(self._current_module_id) and self._has_open_project and not joined
+        )
+        if joined:
+            self.add_button.setText(
+                "已加入当前项目" if enabled else "已加入（已禁用）"
+            )
+            self.project_status.setText("")
+        else:
+            self.add_button.setText("添加到当前项目")
+            self.project_status.setText("请先打开项目" if not self._has_open_project else "")
+
+    def _request_add_to_project(self) -> None:
+        if self._current_module_id and self.add_button.isEnabled():
+            self.add_to_project_requested.emit(self._current_module_id)
 
     def shutdown(self) -> None:
         """与代码页保持兼容的关闭接口；详情页没有后台资源需要释放。"""
         self.browser.clear()
 
+    @staticmethod
+    def _parse_library_symbols(manifest):
+        """解析详情页符号，并把可恢复异常交给页面显示。"""
+        try:
+            return manifest.parse_symbols(), None
+        except (OSError, ValueError) as error:
+            return None, error
+
     def show_empty(self) -> None:
+        self._current_module_id = ""
+        self.action_bar.hide()
+        self._update_add_action()
         self.browser.setHtml(f"<style>{self._theme_css()}</style><h2>支持库信息</h2><p class='muted'>从左侧“支持库”树选择项目，查看清单、文件、平台、依赖和导出符号。</p>")
 
     def show_syntax(self, syntax) -> None:
+        self._current_module_id = ""
+        self.action_bar.hide()
+        self._update_add_action()
         if syntax is None:
             self.show_empty()
             return
@@ -833,6 +901,9 @@ class SupportLibraryPage(QWidget):
         if manifest is None:
             self.show_empty()
             return
+        self._current_module_id = manifest.id
+        self.action_bar.show()
+        self._update_add_action()
         symbols, parse_error = self._parse_library_symbols(manifest)
         if parse_error:
             functions = []
@@ -876,7 +947,7 @@ class SupportLibraryPage(QWidget):
             ('库目录', manifest.library_dirs), ('链接库', manifest.libraries), ('编译宏', manifest.compile_definitions),
             ('依赖', manifest.dependencies),
         ])}
-        <h2>文件清单</h2>{self._table([('头文件', manifest.headers), ('全部文件', manifest.files), ('运行时文件', manifest.runtime_files)])}
+        <h2>文件清单</h2>{self._table([('头文件', manifest.headers), ('源码文件', manifest.sources), ('全部文件', manifest.files), ('运行时文件', manifest.runtime_files)])}
         <h2>导出函数 ({len(functions)})</h2>
         {('<table class="symbols"><tr><th>签名</th><th>参数</th><th>说明</th></tr>' + function_rows + '</table>') if functions else '<p class="muted">未从头文件解析到函数。</p>'}
         <h2>导出类型 ({len(types)})</h2>
@@ -893,6 +964,9 @@ class SupportLibraryPage(QWidget):
         if manifest is None:
             self.show_empty()
             return
+        self._current_module_id = manifest.id
+        self.action_bar.show()
+        self._update_add_action()
         symbols, parse_error = self._parse_library_symbols(manifest)
         if parse_error:
             self.browser.setHtml(f"<p>符号解析失败：{escape(str(parse_error))}</p>")
@@ -995,7 +1069,7 @@ class OutputPanel(QWidget):
         self.breakpoints = BreakpointPanel()
         self.tabs.addTab(self.breakpoints, "断点")
         self.hints = self.tabs.widget(0)
-        self.output.setPlainText("就绪。Ctrl+F7 生成 C++，Ctrl+Shift+B 编译，Ctrl+Alt+F7 检查项目。\nF5 自动编译并启动调试；Ctrl+F5 运行已有程序。")
+        self.output.setPlainText("就绪。Ctrl+Shift+B 编译，Ctrl+Alt+F7 检查项目。\nF5 自动编译并启动调试；Ctrl+F5 运行已有程序。")
         for table in (self.call_stack, self.variables):
             table.setToolTip("调试适配器尚未接入，无运行时数据；不会用 AST 声明值模拟调试结果")
         self.clear_button = QToolButton()

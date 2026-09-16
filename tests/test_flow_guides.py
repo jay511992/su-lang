@@ -1,4 +1,18 @@
-from ui.flow_guides import build_flow_guides
+from modules.flow_commands import FlowPaintType
+from ui.flow_guides import build_flow_guides, refresh_flow_guide_rows
+
+
+def test_rows_expose_stable_command_key_and_paint_type():
+    layout = build_flow_guides([
+        "如果（）", "    正文（）", "否则（）", "    假分支（）", "如果结束（）",
+    ])
+
+    assert [row.command_key for row in layout.rows] == [
+        "if_start", "", "else", "", "if_end",
+    ]
+    assert layout.rows[0].paint_type is FlowPaintType.START
+    assert layout.rows[2].paint_type is FlowPaintType.BRANCH
+    assert layout.rows[4].paint_type is FlowPaintType.CONDITIONAL_TAIL
 
 
 def test_nested_tail_keeps_its_head_lane_indent():
@@ -145,6 +159,34 @@ def test_flow_guides_ignore_comments_and_embedded_cpp():
     assert not layout.rows[5].in_embedded_code
     assert layout.rows[5].role == "start"
     assert layout.rows[6].role == "tail"
+
+
+def test_plain_body_edit_can_reuse_existing_flow_layout():
+    lines = ["如果（）", "    原内容", "如果结束（）"]
+    layout = build_flow_guides(lines)
+    lines[1] = "    新内容"
+
+    assert refresh_flow_guide_rows(lines, layout, 1, 1)
+
+
+def test_structural_edit_requires_full_flow_layout_rebuild():
+    lines = ["如果（）", "    内容", "如果结束（）"]
+    layout = build_flow_guides(lines)
+    lines[1] = "    否则（）"
+
+    assert not refresh_flow_guide_rows(lines, layout, 1, 1)
+
+
+def test_embed_boundary_and_block_comment_edits_require_full_rebuild():
+    embedded_lines = ["#嵌入C开始", "if (ready) {", "#嵌入C结束"]
+    embedded_layout = build_flow_guides(embedded_lines)
+    embedded_lines[0] = "普通代码"
+    assert not refresh_flow_guide_rows(embedded_lines, embedded_layout, 0, 0)
+
+    comment_lines = ["/* 注释开始", "如果（）", "*/"]
+    comment_layout = build_flow_guides(comment_lines)
+    comment_lines[0] = "普通代码"
+    assert not refresh_flow_guide_rows(comment_lines, comment_layout, 0, 0)
 
 
 def test_flow_tail_exposes_exit_to_following_code():

@@ -27,8 +27,24 @@ from model.flow_ast import (
     FlowWhile,
     build_flow_ast,
 )
+from model.module_fields import (
+    is_library_path,
+    normalize_compile_definition,
+    validate_library_name,
+    validate_package_name,
+)
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from storage.source_serializer import SourceSerializer
+
+
+@dataclass(slots=True)
+class GeneratedSourceMapping:
+    """记录生成代码行与易源码语句的对应关系，不写入 C++ 正文。"""
+
+    generated_line: int
+    source_file_id: str
+    source_line: int
+    node_id: str = ""
 
 
 @dataclass(slots=True)
@@ -37,6 +53,7 @@ class GeneratedCppFile:
     content: str
     source_id: str = ""
     source_path: str = ""
+    source_mappings: list[GeneratedSourceMapping] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -77,7 +94,24 @@ class CppProject:
 
 
 class CppGenerator:
-    """Generate a readable, intentionally conservative C++ project from the E AST."""
+    """按预览或构建用途生成结构一致的 C++ 项目。"""
+
+    STARTUP_SUBROUTINE_NAME: ClassVar[str] = "_启动子程序"
+
+    CPP_KEYWORDS: ClassVar[set[str]] = {
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+        "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
+        "class", "compl", "concept", "const", "consteval", "constexpr", "constinit",
+        "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype",
+        "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+        "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline",
+        "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+        "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+        "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+        "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
+        "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+    }
 
     TYPE_MAP: ClassVar[dict[str, str]] = {
         "无返回值": "void",
@@ -113,46 +147,121 @@ class CppGenerator:
         self._current_return_type: DataType | None = None
         self._flow_statement_map: dict[str, Statement] = {}
         self._flow_ast_cache: dict[str, FlowAst] = {}
+        self._library_symbol_map: dict[str, str] = {}
+        self._library_header_symbols: dict[str, set[str]] = {}
+        self._library_diagnostics: list[str] = []
+        self._source_marker_counter = 0
+        self._source_marker_data: dict[str, tuple[str, int, str]] = {}
 
     def generate(
         self,
         program: Program,
         project_root: str | Path | None = None,
         generated_root: str | Path | None = None,
+        *,
+        symbol_mode: str = "readable",
     ) -> CppProject:
+        root, output_root = self._prepare_generation(
+            program,
+            project_root,
+            generated_root,
+            symbol_mode=symbol_mode,
+        )
+        diagnostics = list(self._library_diagnostics)
+        diagnostics.extend(self._build_flow_cache(program.assemblies))
+        files: list[GeneratedCppFile] = []
+        generated_paths: set[str] = set()
+        has_embedded_main = self._has_embedded_main(program, root)
+        startup_candidates = self._find_startups(program)
+        startup = startup_candidates[0] if len(startup_candidates) == 1 else None
+        if self._shared_header_name:
+            files.append(GeneratedCppFile(self._shared_header_name, self._render_shared_header(program)))
+        for code_file in program.code_files:
+            assemblies = [assembly for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
+            if not assemblies:
+                diagnostics.append(f"代码文件没有对应程序集：{code_file.name}")
+                continue
+            generated = self._generate_prepared_code_file(
+                program,
+                code_file,
+                assemblies,
+                root,
+                output_root,
+                include_startup=(
+                    self._target_kind == "executable"
+                    and startup is not None
+                    and startup[0] in assemblies
+                    and not has_embedded_main
+                ),
+            )
+            generated.relative_path = self._deduplicate_generated_path(
+                generated.relative_path,
+                code_file.id,
+                generated_paths,
+            )
+            files.append(generated)
+        if self._target_kind == "executable" and not has_embedded_main:
+            if len(startup_candidates) > 1:
+                diagnostics.append("项目存在多个“_启动子程序”，可执行项目只能有一个默认入口")
+            elif startup is None:
+                diagnostics.append("项目没有名为“_启动子程序”的默认入口，也没有嵌入 C++ main() 入口")
+        cmake = self._render_cmake(program, files, root, output_root)
+        return CppProject(program.name, files, cmake, diagnostics)
+
+    def generate_code_file(
+        self,
+        program: Program,
+        code_file_id: str,
+        project_root: str | Path | None = None,
+        generated_root: str | Path | None = None,
+    ) -> GeneratedCppFile:
+        """只在内存中生成一个 ``.su`` 文件对应的 C++ 预览。"""
+        root, output_root = self._prepare_generation(
+            program,
+            project_root,
+            generated_root,
+            symbol_mode="readable",
+        )
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise ValueError(f"找不到代码文件：{code_file_id}")
+        assemblies = [assembly for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
+        if not assemblies:
+            raise ValueError(f"代码文件没有对应程序集：{code_file.name}")
+        self._build_flow_cache(assemblies)
+        return self._generate_prepared_code_file(
+            program,
+            code_file,
+            assemblies,
+            root,
+            output_root,
+            include_startup=True,
+        )
+
+    def _prepare_generation(
+        self,
+        program: Program,
+        project_root: str | Path | None,
+        generated_root: str | Path | None,
+        *,
+        symbol_mode: str,
+    ) -> tuple[Path | None, Path | None]:
+        """初始化生成上下文，并按用途选择可读或哈希符号。"""
         program.ensure_code_files()
         self._flow_ast_cache = {}
+        self._library_diagnostics = []
         self._target_kind = str(program.metadata.get("target_kind", "executable"))
         self._subsystem = str(program.metadata.get("subsystem", "console"))
         if self._target_kind not in {"executable", "static", "shared", "module"}:
             raise ValueError(f"不支持的 C++ 目标类型：{self._target_kind}")
         self._api_macro = f"{self._target_name(program).upper()}_API"
         self._building_macro = f"{self._target_name(program).upper()}_BUILDING"
-        used_symbols: set[str] = set()
-        self._assembly_names = {
-            assembly.id: self._short_symbol(assembly.id, used_symbols)
-            for assembly in program.assemblies
-        }
-        top_level_nodes: Iterable[Variable | TypeDefinition | Subroutine] = chain.from_iterable(
-            (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines)
-            for assembly in program.assemblies
-        )
-        self._symbol_names = {
-            node.id: self._short_symbol(node.id, used_symbols)
-            for node in top_level_nodes
-        }
-        self._symbol_names.update({
-            parameter.id: self._short_symbol(parameter.id, used_symbols)
-            for assembly in program.assemblies
-            for subroutine in assembly.subroutines
-            for parameter in subroutine.parameters
-        })
-        self._symbol_names.update({
-            variable.id: self._short_symbol(variable.id, used_symbols)
-            for assembly in program.assemblies
-            for subroutine in assembly.subroutines
-            for variable in subroutine.variables
-        })
+        if symbol_mode == "readable":
+            self._build_readable_symbols(program)
+        elif symbol_mode == "hashed":
+            self._build_hashed_symbols(program)
+        else:
+            raise ValueError(f"不支持的 C++ 符号模式：{symbol_mode}")
         self._assembly_symbol_maps = {
             assembly.id: {
                 variable.name: self._symbol(variable)
@@ -172,23 +281,81 @@ class CppGenerator:
             for assembly in program.assemblies
             for subroutine in assembly.subroutines
         }
-        # 支持库在 SuLang 中以中文显示名称调用，生成 C++ 时转换为头文件中的英文代码名称。
-        self._library_symbol_map = self._build_library_symbol_map(program)
-        self._custom_type_map = self._build_custom_type_map(program)
         root = Path(project_root).resolve() if project_root else None
         output_root = Path(generated_root).resolve() if generated_root else None
+        # 支持库在 SuLang 中以显示名称调用，生成 C++ 时转换为头文件中的代码名称。
+        self._library_symbol_map = self._build_library_symbol_map(program, root)
+        self._custom_type_map = self._build_custom_type_map(program)
         self._shared_header_name = (
             "eide_generated_types.hpp"
             if self._target_kind != "executable" or len(program.assemblies) > 1
             or any(assembly.type_definitions for assembly in program.assemblies)
             else ""
         )
-        files: list[GeneratedCppFile] = []
-        generated_paths: set[str] = set()
-        diagnostics: list[str] = []
-        # Build the derived flow AST up front so malformed/unsupported flow
-        # commands are reported even when the source can still be emitted.
+        return root, output_root
+
+    def _build_readable_symbols(self, program: Program) -> None:
+        """按 C++ 作用域保留源码名称，仅在同一作用域冲突时追加序号。"""
+        self._assembly_names = {}
+        self._symbol_names = {}
+        assembly_scope: set[str] = set()
         for assembly in program.assemblies:
+            self._assembly_names[assembly.id] = self._readable_identifier(
+                assembly.name,
+                "程序集",
+                assembly_scope,
+            )
+            namespace_scope: set[str] = set()
+            for node in (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines):
+                self._symbol_names[node.id] = self._readable_identifier(
+                    node.name,
+                    "符号",
+                    namespace_scope,
+                )
+            for type_definition in assembly.type_definitions:
+                member_scope: set[str] = set()
+                for member in type_definition.members:
+                    self._symbol_names[member.id] = self._readable_identifier(
+                        member.name,
+                        "成员",
+                        member_scope,
+                    )
+            for subroutine in assembly.subroutines:
+                local_scope: set[str] = set()
+                for parameter in subroutine.parameters:
+                    self._symbol_names[parameter.id] = self._readable_identifier(
+                        parameter.name,
+                        "参数",
+                        local_scope,
+                    )
+                for variable in subroutine.variables:
+                    self._symbol_names[variable.id] = self._readable_identifier(
+                        variable.name,
+                        "变量",
+                        local_scope,
+                    )
+
+    def _build_hashed_symbols(self, program: Program) -> None:
+        """按稳定节点 ID 生成构建符号，避免在二进制中保留源码名称。"""
+        used_symbols: set[str] = set()
+        self._assembly_names = {
+            assembly.id: self._short_symbol(assembly.id, used_symbols)
+            for assembly in program.assemblies
+        }
+        self._symbol_names = {}
+        for assembly in program.assemblies:
+            for node in (*assembly.global_variables, *assembly.type_definitions, *assembly.subroutines):
+                self._symbol_names[node.id] = self._short_symbol(node.id, used_symbols)
+            for subroutine in assembly.subroutines:
+                for parameter in subroutine.parameters:
+                    self._symbol_names[parameter.id] = self._short_symbol(parameter.id, used_symbols)
+                for variable in subroutine.variables:
+                    self._symbol_names[variable.id] = self._short_symbol(variable.id, used_symbols)
+
+    def _build_flow_cache(self, assemblies: Iterable[Assembly]) -> list[str]:
+        """只解析本次生成范围内的流程 AST，并返回诊断。"""
+        diagnostics: list[str] = []
+        for assembly in assemblies:
             for subroutine in assembly.subroutines:
                 flow = build_flow_ast(subroutine.statements)
                 self._flow_ast_cache[subroutine.id] = flow
@@ -196,41 +363,40 @@ class CppGenerator:
                     f"流程诊断[{item.code}]：{item.message}"
                     for item in flow.diagnostics
                 )
-                for node in flow.walk():
-                    if isinstance(node, FlowSwitch):
-                        diagnostics.append(
-                            f"流程诊断[unsupported_flow]：命令“{self._flow_command(node)}”"
-                            "缺少可确定的分支边界，已保留为注释"
-                        )
-        if self._shared_header_name:
-            files.append(GeneratedCppFile(self._shared_header_name, self._render_shared_header(program)))
-        serializer = SourceSerializer()
-        for code_file in program.code_files:
-            assemblies = [assembly for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
-            if not assemblies:
-                diagnostics.append(f"代码文件没有对应程序集：{code_file.name}")
-                continue
-            relative = self._safe_generated_path(code_file)
-            relative = self._deduplicate_generated_path(relative, code_file.id, generated_paths)
-            self._current_source_file_id = code_file.id
-            self._current_source_lines = serializer.statement_line_ranges(program, code_file.id)
-            files.append(GeneratedCppFile(
-                relative,
-                self._render_code_file(program, code_file, assemblies, root, output_root),
-                code_file.id,
-                code_file.relative_path,
-            ))
-        has_embedded_main = self._has_embedded_main(program, root)
+        return diagnostics
+
+    def _generate_prepared_code_file(
+        self,
+        program: Program,
+        code_file: CodeFile,
+        assemblies: list[Assembly],
+        root: Path | None,
+        output_root: Path | None,
+        *,
+        include_startup: bool,
+    ) -> GeneratedCppFile:
+        self._source_marker_counter = 0
+        self._source_marker_data = {}
+        self._current_source_file_id = code_file.id
+        self._current_source_lines = SourceSerializer().statement_line_ranges(program, code_file.id)
+        content = self._render_code_file(program, code_file, assemblies, root, output_root)
         startup = self._find_startup(program)
-        if self._target_kind == "executable" and startup is None and not has_embedded_main:
-            diagnostics.append("项目没有名为“_启动子程序”的通用入口，也没有嵌入 C++ main() 入口")
-        elif self._target_kind == "executable" and startup is not None and not has_embedded_main and files:
-            assembly, subroutine = startup
-            target_file = next((item for item in files if item.source_id in self._code_file_ids_for_assembly(program, assembly.id)), None)
-            target_file = target_file or files[0]
-            target_file.content = target_file.content.rstrip() + "\n\n" + self._render_main(assembly, subroutine)
-        cmake = self._render_cmake(program, files, root, output_root)
-        return CppProject(program.name, files, cmake, diagnostics)
+        startup_in_file = startup is not None and startup[0] in assemblies
+        if (
+            include_startup
+            and self._target_kind == "executable"
+            and startup_in_file
+            and not self._has_embedded_main(program, root)
+        ):
+            content = content.rstrip() + "\n\n" + self._render_main(*startup)
+        content, source_mappings = self._finalize_code_file_content(content)
+        return GeneratedCppFile(
+            self._safe_generated_path(code_file),
+            content,
+            code_file.id,
+            code_file.relative_path,
+            source_mappings,
+        )
 
     @staticmethod
     def _deduplicate_generated_path(relative_path: str, source_id: str, used: set[str]) -> str:
@@ -289,62 +455,8 @@ class CppGenerator:
         lines = [
             "// Generated by EIDE. Do not edit generated files directly.",
             f"// Source: {code_file.relative_path}",
-            "#include <any>",
-            "#include <chrono>",
-            "#include <cmath>",
-            "#include <cstdint>",
-            "#include <cstdlib>",
-            "#include <functional>",
-            "#include <iostream>",
-            "#include <limits>",
-            "#if defined(_WIN32)",
-            "#include <windows.h>",
-            "#endif",
-            "#include <string>",
-            "#include <vector>",
             "",
         ]
-        # MessageBox 使用系统语言显示按钮。通过线程级 CBT 钩子把标准按钮替换为
-        # SuLang 中文文案，避免用户看到英文按钮，同时不需要额外资源文件。
-        lines.extend([
-            "#if defined(_WIN32)",
-            "static HHOOK suLangMessageBoxHook = nullptr;",
-            "static LRESULT CALLBACK suLangMessageBoxHookProc(int code, WPARAM wParam, LPARAM) {",
-            "    if (code == HCBT_ACTIVATE) {",
-            "        HWND dialog = reinterpret_cast<HWND>(wParam);",
-            "        SetDlgItemTextW(dialog, IDOK, L\"确定\");",
-            "        SetDlgItemTextW(dialog, IDCANCEL, L\"取消\");",
-            "        SetDlgItemTextW(dialog, IDYES, L\"是\");",
-            "        SetDlgItemTextW(dialog, IDNO, L\"否\");",
-            "        if (suLangMessageBoxHook) {",
-            "            UnhookWindowsHookEx(suLangMessageBoxHook);",
-            "            suLangMessageBoxHook = nullptr;",
-            "        }",
-            "    }",
-            "    return CallNextHookEx(nullptr, code, wParam, 0);",
-            "}",
-            "static int suLangMessageBox(const wchar_t* text, const wchar_t* title) {",
-            "    suLangMessageBoxHook = SetWindowsHookExW(WH_CBT, suLangMessageBoxHookProc, nullptr, GetCurrentThreadId());",
-            "    int result = MessageBoxW(nullptr, text, title, MB_OK);",
-            "    if (suLangMessageBoxHook) { UnhookWindowsHookEx(suLangMessageBoxHook); suLangMessageBoxHook = nullptr; }",
-            "    return result;",
-            "}",
-            "#endif",
-            "",
-        ])
-        if self._shared_header_name:
-            lines.insert(8, f'#include "{self._shared_header_name}"')
-        for reference in program.module_references:
-            if not reference.enabled:
-                continue
-            for header in reference.headers:
-                include_name = self._module_header_include(reference, header, root)
-                if include_name:
-                    lines.append(f'#include "{include_name}"')
-            for include in reference.include_dirs:
-                lines.append(f'// include directory: {include}')
-            for library in reference.libraries:
-                lines.append(f'// library: {library}')
         for embed in code_file.cpp_embeds:
             if not embed.enabled:
                 continue
@@ -358,17 +470,124 @@ class CppGenerator:
             lines.extend(self._render_assembly(assembly, include_types=not bool(self._shared_header_name)))
         return "\n".join(lines).rstrip() + "\n"
 
+    def _finalize_code_file_content(
+        self,
+        content: str,
+    ) -> tuple[str, list[GeneratedSourceMapping]]:
+        """补齐头文件并提取调试映射，避免在 C++ 正文中生成批量注释。"""
+        searchable = self._strip_cpp_literals_and_comments(content)
+        existing_includes = {
+            line.strip()
+            for line in content.splitlines()
+            if line.strip().startswith("#include ")
+        }
+        includes: list[str] = []
+        standard_headers = (
+            ("any", ("std::any",)),
+            ("chrono", ("std::chrono::",)),
+            ("cmath", (
+                "std::abs", "std::floor", "std::trunc", "std::pow", "std::sqrt",
+                "std::sin", "std::cos", "std::tan", "std::atan", "std::log",
+                "std::exp", "std::round", "std::isfinite", "std::fmod",
+            )),
+            ("cstdint", ("std::uint", "std::int8_t", "std::int16_t", "std::int32_t", "std::int64_t")),
+            ("cstdlib", ("std::rand",)),
+            ("functional", ("std::function",)),
+            ("iostream", ("std::cout", "std::cin", "std::cerr", "std::clog", "std::endl")),
+            ("string", ("std::string",)),
+            ("vector", ("std::vector",)),
+        )
+        for header, tokens in standard_headers:
+            if any(token in searchable for token in tokens):
+                includes.append(f"#include <{header}>")
+        windows_tokens = (
+            "SetConsoleOutputCP", "SetConsoleCP", "WinMain", "HINSTANCE",
+        )
+        if (
+            any(token in searchable for token in windows_tokens)
+            and "#include <windows.h>" not in existing_includes
+        ):
+            includes.extend(["#if defined(_WIN32)", "#include <windows.h>", "#endif"])
+        if self._shared_header_name:
+            includes.append(f'#include "{self._shared_header_name}"')
+        for include_name, symbols in self._library_header_symbols.items():
+            if any(self._contains_cpp_symbol(searchable, symbol) for symbol in symbols):
+                includes.append(f'#include "{include_name}"')
+
+        includes = list(dict.fromkeys(item for item in includes if item not in existing_includes))
+
+        lines = content.splitlines()
+        insertion = min(2, len(lines))
+        if includes:
+            lines[insertion:insertion] = [*includes, ""]
+        clean_lines: list[str] = []
+        source_mappings: list[GeneratedSourceMapping] = []
+        for line in lines:
+            marker = line.strip()
+            source = self._source_marker_data.get(marker)
+            if source is None:
+                clean_lines.append(line)
+                continue
+            source_mappings.append(GeneratedSourceMapping(
+                generated_line=len(clean_lines) + 1,
+                source_file_id=source[0],
+                source_line=source[1],
+                node_id=source[2],
+            ))
+        return "\n".join(clean_lines).rstrip() + "\n", source_mappings
+
+    def _source_marker(self, statement: Statement, indent: str) -> str:
+        """生成只在内存渲染阶段存在的源码映射占位行。"""
+        source_line = (
+            statement.source_position.line
+            if statement.source_position
+            else self._current_source_lines.get(statement.id, (0, 0))[0]
+        )
+        marker = f"__EIDE_INTERNAL_SOURCE_MARKER_{self._source_marker_counter}__"
+        self._source_marker_counter += 1
+        self._source_marker_data[marker] = (
+            self._current_source_file_id,
+            source_line,
+            statement.id,
+        )
+        return f"{indent}{marker}"
+
+    @staticmethod
+    def _contains_cpp_symbol(content: str, symbol: str) -> bool:
+        return re.search(rf"(?<![\w]){re.escape(symbol)}(?![\w])", content, flags=re.UNICODE) is not None
+
+    @staticmethod
+    def _strip_cpp_literals_and_comments(content: str) -> str:
+        """清除注释和字面量，避免注释文字误触发自动头文件。"""
+        pattern = re.compile(
+            r'//[^\n]*|/\*.*?\*/|L?"(?:\\.|[^"\\])*"|L?\'(?:\\.|[^\'\\])*\'',
+            flags=re.DOTALL,
+        )
+        return pattern.sub(" ", content)
+
     @staticmethod
     def _module_header_include(reference, header: str, project_root: Path | None) -> str:
         """Return a portable include spelling for a project module header."""
         value = str(header).strip().replace("\\", "/")
         if not value:
             return ""
+        module_root = CppGenerator._resolve_module_path(reference.path, project_root)
+        if module_root is not None and (module_root.is_file() or (not module_root.exists() and module_root.suffix)):
+            module_root = module_root.parent
         header_path = Path(value)
-        module_root = Path(str(reference.path)) if reference.path else None
-        if module_root is not None and project_root is not None and not module_root.is_absolute():
-            module_root = project_root / module_root
+        if not header_path.is_absolute() and module_root is not None:
+            header_path = module_root / header_path
         if header_path.is_absolute() and module_root is not None:
+            for include in reference.include_dirs:
+                include_root = CppGenerator._resolve_module_path(include, project_root, module_root)
+                if include_root is None:
+                    continue
+                try:
+                    return header_path.resolve().relative_to(
+                        include_root.resolve()
+                    ).as_posix()
+                except (OSError, ValueError):
+                    continue
             try:
                 return header_path.resolve().relative_to(module_root.resolve()).as_posix()
             except (OSError, ValueError):
@@ -376,6 +595,84 @@ class CppGenerator:
         if header_path.is_absolute():
             return header_path.name
         return value
+
+    @staticmethod
+    def _resolve_module_path(
+        value: str | Path,
+        project_root: Path | None,
+        base: Path | None = None,
+    ) -> Path | None:
+        """按项目目录解析支持库清单中的相对路径。"""
+        text = str(value).strip()
+        if not text:
+            return base
+        path = Path(text)
+        if path.is_absolute():
+            return path
+        parent = base or project_root
+        return parent / path if parent is not None else path
+
+    @staticmethod
+    def _cmake_path(value: str | Path) -> str:
+        """将本机路径转换为 CMake 可稳定解析的正斜杠形式。"""
+        return (
+            str(value)
+            .replace("\\", "/")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace(";", "\\;")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+
+    @staticmethod
+    def _cmake_argument(value: str) -> str:
+        """把已校验的普通值编码为单个 CMake 引号参数。"""
+        escaped = (
+            str(value)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace(";", "\\;")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+        return f'"{escaped}"'
+
+    @classmethod
+    def _cmake_library(
+        cls,
+        reference,
+        value: str,
+        project_root: Path | None = None,
+    ) -> str:
+        """解析支持库链接项；文件路径相对于支持库根目录。"""
+        token = str(value).strip()
+        path = Path(token)
+        if not is_library_path(token):
+            return validate_library_name(token)
+        module_root = cls._resolve_module_path(reference.path, project_root)
+        if module_root is not None and (module_root.is_file() or (not module_root.exists() and module_root.suffix)):
+            module_root = module_root.parent
+        if not path.is_absolute() and module_root is not None:
+            path = module_root / path
+        return f'"{cls._cmake_path(path)}"'
+
+    @classmethod
+    def _cmake_module_path(
+        cls,
+        reference,
+        value: str | Path,
+        project_root: Path | None,
+    ) -> str:
+        """解析支持库字段路径，避免相对生成目录导致构建找不到文件。"""
+        module_root = cls._resolve_module_path(reference.path, project_root)
+        # 支持库根路径本身不能再次拼接到自身；没有项目根时保留清单中的相对写法。
+        if str(value).strip() == str(reference.path).strip():
+            path = module_root
+        else:
+            path = cls._resolve_module_path(value, project_root, module_root)
+        return cls._cmake_path(path if path is not None else value)
 
     def _render_shared_header(self, program: Program) -> str:
         lines = [
@@ -494,15 +791,13 @@ class CppGenerator:
         return lines
 
     def _render_flow_nodes(self, nodes: Iterable[FlowNode], indent: int = 1) -> list[str]:
-        """Render structured flow nodes while preserving source trace markers."""
+        """渲染结构化流程，并在内存中记录源码行映射。"""
         result: list[str] = []
         pad = "    " * indent
         for node in nodes:
             statement = self._flow_statement_map.get(node.statement_id)
             if statement is not None:
-                source_line = (statement.source_position.line if statement.source_position else
-                               self._current_source_lines.get(statement.id, (0, 0))[0])
-                result.append(f"{pad}// EIDE_SOURCE {self._current_source_file_id} {source_line} {statement.id}")
+                result.append(self._source_marker(statement, pad))
             if isinstance(node, FlowInstruction):
                 # FlowInstruction keeps the original Statement id/text for
                 # source mapping.  Pass the Statement object through so
@@ -551,8 +846,24 @@ class CppGenerator:
             elif isinstance(node, FlowIf):
                 result.extend(self._render_if_chain(node, indent))
             elif isinstance(node, FlowSwitch):
-                command = self._flow_command(node)
-                result.append(f"{pad}// EIDE_FLOW_UNSUPPORTED: {command}（{getattr(node, 'condition', '')}）")
+                result.extend(self._render_switch_chain(node, indent))
+        return result
+
+    def _render_switch_chain(self, node: FlowSwitch, indent: int) -> list[str]:
+        """将“判断 → 判断 → 判断尾”转换为互斥的 C++ 条件分支链。"""
+        result: list[str] = []
+        pad = "    " * indent
+        branches = (node, *node.branches)
+        for index, branch in enumerate(branches):
+            if index:
+                statement = self._flow_statement_map.get(branch.statement_id)
+                if statement is not None:
+                    result.append(self._source_marker(statement, pad))
+            condition = self._expression(branch.condition) or "true"
+            keyword = "if" if index == 0 else "else if"
+            result.append(f"{pad}{keyword} ({condition}) {{")
+            result.extend(self._render_flow_nodes(branch.body, indent + 1))
+            result.append(f"{pad}}}")
         return result
 
     def _render_if_chain(self, node: FlowIf, indent: int) -> list[str]:
@@ -572,9 +883,7 @@ class CppGenerator:
             if not first:
                 statement = self._flow_statement_map.get(current.statement_id)
                 if statement is not None:
-                    source_line = (statement.source_position.line if statement.source_position else
-                                   self._current_source_lines.get(statement.id, (0, 0))[0])
-                    result.append(f"{pad}// EIDE_SOURCE {self._current_source_file_id} {source_line} {statement.id}")
+                    result.append(self._source_marker(statement, pad))
                 result.append(f"{pad}}} else if ({condition}) {{")
             else:
                 result.append(f"{pad}if ({condition}) {{")
@@ -633,7 +942,6 @@ class CppGenerator:
         call = f"    {namespace}::{name}({', '.join(arguments)});"
         if self._subsystem == "windows":
             return "\n".join([
-                "#include <windows.h>",
                 "int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {",
                 *declarations,
                 call,
@@ -694,10 +1002,17 @@ class CppGenerator:
                 "target_link_libraries(${PROJECT_NAME} PRIVATE user32)",
             ])
         if project_root and generated_root:
-            relative_project_root = Path(os.path.relpath(project_root, generated_root)).as_posix()
-            include_root = "${CMAKE_CURRENT_SOURCE_DIR}"
-            if relative_project_root != ".":
-                include_root += f"/{relative_project_root}"
+            try:
+                relative_project_root = Path(
+                    os.path.relpath(project_root, generated_root)
+                ).as_posix()
+            except ValueError:
+                # Windows 跨盘符导出无法计算相对路径，使用绝对项目根仍可稳定构建。
+                include_root = self._cmake_path(project_root)
+            else:
+                include_root = "${CMAKE_CURRENT_SOURCE_DIR}"
+                if relative_project_root != ".":
+                    include_root += f"/{relative_project_root}"
             lines.append(
                 f'target_include_directories(${{PROJECT_NAME}} PRIVATE "{include_root}")'
             )
@@ -705,24 +1020,61 @@ class CppGenerator:
             if not reference.enabled:
                 continue
             if reference.kind == "project" and reference.path:
-                lines.append(f'add_subdirectory("{reference.path}")')
+                lines.append(f'add_subdirectory("{self._cmake_module_path(reference, reference.path, project_root)}")')
             elif reference.kind == "package" and reference.path:
-                lines.append(f"find_package({self._ascii_token(reference.path)} CONFIG REQUIRED)")
+                package = validate_package_name(reference.path)
+                lines.append(f"find_package({package} CONFIG REQUIRED)")
             elif reference.kind == "include_directory" and reference.path:
-                lines.append(f'target_include_directories(${{PROJECT_NAME}} PRIVATE "{reference.path}")')
+                lines.append(
+                    f'target_include_directories(${{PROJECT_NAME}} PRIVATE '
+                    f'"{self._cmake_module_path(reference, reference.path, project_root)}")'
+                )
             elif reference.kind == "source_directory" and reference.path:
-                lines.append(f'file(GLOB_RECURSE EIDE_{self._ascii_token(reference.id)}_SOURCES CONFIGURE_DEPENDS "{reference.path}/*.cpp")')
+                source_path = self._cmake_module_path(reference, reference.path, project_root)
+                lines.append(f'file(GLOB_RECURSE EIDE_{self._ascii_token(reference.id)}_SOURCES CONFIGURE_DEPENDS "{source_path}/*.cpp")')
                 lines.append(f'target_sources(${{PROJECT_NAME}} PRIVATE ${{EIDE_{self._ascii_token(reference.id)}_SOURCES}})')
-            elif reference.kind in {"static_library", "dynamic_library"} and reference.path:
-                lines.append(f'target_link_libraries(${{PROJECT_NAME}} PRIVATE "{reference.path}")')
+            elif reference.kind in {
+                "static_library", "dynamic_library", "module_library",
+            } and reference.path:
+                reference_path = Path(reference.path)
+                if reference_path.suffix.casefold() in {
+                    ".a", ".lib", ".dll", ".so", ".dylib",
+                }:
+                    lines.append(
+                        f'target_link_libraries(${{PROJECT_NAME}} PRIVATE '
+                        f'"{self._cmake_module_path(reference, reference.path, project_root)}")'
+                    )
+            if reference.sources:
+                source_paths = "\n    ".join(
+                    f'"{self._cmake_module_path(reference, source, project_root)}"'
+                    for source in reference.sources
+                )
+                lines.append(
+                    "target_sources(${PROJECT_NAME} PRIVATE\n"
+                    f"    {source_paths}\n"
+                    ")"
+                )
             for include_dir in reference.include_dirs:
-                lines.append(f'target_include_directories(${{PROJECT_NAME}} PRIVATE "{include_dir}")')
+                lines.append(
+                    f'target_include_directories(${{PROJECT_NAME}} PRIVATE '
+                    f'"{self._cmake_module_path(reference, include_dir, project_root)}")'
+                )
             for library_dir in reference.library_dirs:
-                lines.append(f'link_directories("{library_dir}")')
+                lines.append(
+                    f'target_link_directories(${{PROJECT_NAME}} PRIVATE '
+                    f'"{self._cmake_module_path(reference, library_dir, project_root)}")'
+                )
             for definition in reference.compile_definitions:
-                lines.append(f'target_compile_definitions(${{PROJECT_NAME}} PRIVATE {definition})')
+                normalized = normalize_compile_definition(definition)
+                lines.append(
+                    "target_compile_definitions(${PROJECT_NAME} PRIVATE "
+                    f"{self._cmake_argument(normalized)})"
+                )
             if reference.libraries:
-                libraries = " ".join(reference.libraries)
+                libraries = " ".join(
+                    self._cmake_library(reference, library, project_root)
+                    for library in reference.libraries
+                )
                 lines.append(f"target_link_libraries(${{PROJECT_NAME}} PRIVATE {libraries})")
         return "\n".join(lines).rstrip() + "\n"
 
@@ -781,20 +1133,20 @@ class CppGenerator:
                 return f"{function} << {self._expression(value)} << std::endl;"
         if stripped.startswith("等待输入"):
             return 'std::cout << "按 Enter 键退出..." << std::endl; std::cin.get();'
-        if stripped.startswith("信息框"):
-            value = self._unwrap_parentheses(stripped[len("信息框"):].strip())
-            expression = self._expression(value)
-            if expression.startswith('"') and expression.endswith('"'):
-                expression = 'L' + expression
-            return (f"#if defined(_WIN32)\n"
-                    f"suLangMessageBox({expression}, L\"SuLang\");\n"
-                    f"#else\n"
-                    f"std::cout << {expression} << std::endl;\n"
-                    f"#endif")
         if "＝" in stripped or "=" in stripped:
             value = stripped.replace("＝", "=")
             return f"{self._expression(value)};"
+        if self._looks_like_expression_statement(stripped):
+            return f"{self._expression(stripped)};"
         return f"// E: {text}"
+
+    @staticmethod
+    def _looks_like_expression_statement(value: str) -> bool:
+        """判断一行是否为普通函数调用，避免把支持库调用降级为注释。"""
+        return re.match(
+            r"^[\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z0-9_.]*\s*[（(]",
+            value,
+        ) is not None
 
     def _expression(self, value: str) -> str:
         # SuLang string literals may use Chinese quotation marks. Normalize
@@ -813,8 +1165,61 @@ class CppGenerator:
             .replace(chr(0x2018), "'")
             .replace(chr(0x2019), "'")
         )
+        # 参数分隔符只在字符串外规范化，保留字符串中的原始中文标点。
+        converted = self._normalize_expression_punctuation(converted)
         converted = self._translate_system_calls(converted)
-        return self._replace_expression_symbols(converted)
+        converted = self._replace_expression_symbols(converted)
+        return self._normalize_argument_spacing(converted)
+
+    @staticmethod
+    def _normalize_expression_punctuation(value: str) -> str:
+        """把表达式中的全角逗号转换为 C++ 逗号，字符串内容保持不变。"""
+        result: list[str] = []
+        quote: str | None = None
+        escaped = False
+        for character in value:
+            if quote is not None:
+                result.append(character)
+                if escaped:
+                    escaped = False
+                elif character == "\\" and quote in {'"', "'"}:
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                continue
+            if character in {'"', "'"}:
+                quote = character
+            result.append("," if character == "，" else character)
+        return "".join(result)
+
+    @staticmethod
+    def _normalize_argument_spacing(value: str) -> str:
+        """统一生成代码中的逗号空格，字符串字面量内容保持不变。"""
+        result: list[str] = []
+        quote: str | None = None
+        escaped = False
+        for index, character in enumerate(value):
+            if quote is not None:
+                result.append(character)
+                if escaped:
+                    escaped = False
+                elif character == "\\" and quote in {'"', "'"}:
+                    escaped = True
+                elif character == quote:
+                    quote = None
+                continue
+            if character in {'"', "'"}:
+                quote = character
+                result.append(character)
+                continue
+            if character == ",":
+                result.append(",")
+                tail = value[index + 1:]
+                if tail and not tail[0].isspace() and tail[0] not in ")]}":
+                    result.append(" ")
+                continue
+            result.append(character)
+        return "".join(result)
 
     @staticmethod
     def _translate_system_calls(value: str) -> str:
@@ -948,23 +1353,46 @@ class CppGenerator:
         flush()
         return "".join(parts)
 
-    def _build_library_symbol_map(self, program: Program) -> dict[str, str]:
-        """将支持库中文显示名称映射到头文件英文代码名称。"""
+    def _build_library_symbol_map(self, program: Program, project_root: Path | None) -> dict[str, str]:
+        """将支持库显示名称、限定名称映射到头文件英文代码名称。"""
         result: dict[str, str] = {}
+        self._library_header_symbols = {}
         from modules.header_parser import HeaderParser
         parser = HeaderParser()
+
+        def register(alias: str, symbol: str) -> None:
+            alias = alias.strip()
+            if not alias or alias == symbol:
+                return
+            existing = result.get(alias)
+            if existing is not None and existing != symbol:
+                self._library_diagnostics.append(
+                    f"支持库函数名称冲突：{alias} -> {existing}/{symbol}"
+                )
+                return
+            result[alias] = symbol
+
         for reference in program.module_references:
             if not reference.enabled:
                 continue
+            module_root = self._resolve_module_path(reference.path, project_root)
+            if module_root is not None and (module_root.is_file() or (not module_root.exists() and module_root.suffix)):
+                module_root = module_root.parent
+            qualifiers = [item for item in (reference.name, reference.module_id) if item]
             for header in reference.headers:
-                path = Path(header)
-                if not path.is_absolute() and reference.path:
-                    path = Path(reference.path) / path
+                path = self._resolve_module_path(header, project_root, module_root)
+                include_name = self._module_header_include(reference, header, project_root)
+                if path is None:
+                    continue
                 if not path.is_file():
+                    self._library_diagnostics.append(f"支持库头文件不存在：{path}（{reference.name}）")
                     continue
                 try:
                     symbols = parser.parse_file(path)
-                except (OSError, ValueError):
+                except (OSError, ValueError, UnicodeError) as error:
+                    self._library_diagnostics.append(
+                        f"支持库头文件解析失败：{path}（{reference.name}）：{error}"
+                    )
                     continue
                 items: Iterable[LibraryFunction | LibraryType | LibraryConstant] = chain(
                     symbols.functions,
@@ -972,12 +1400,14 @@ class CppGenerator:
                     symbols.constants,
                 )
                 for item in items:
+                    if include_name:
+                        self._library_header_symbols.setdefault(include_name, set()).add(item.name)
                     if item.display_name and item.display_name != item.name:
-                        result[item.display_name] = item.name
-                    parameters = item.parameters if isinstance(item, LibraryFunction) else ()
-                    for parameter in parameters:
-                        if parameter.display_name and parameter.display_name != parameter.name:
-                            result[parameter.display_name] = parameter.name
+                        register(item.display_name, item.name)
+                    for qualifier in qualifiers:
+                        if item.display_name:
+                            register(f"{qualifier}.{item.display_name}", item.name)
+                        register(f"{qualifier}.{item.name}", item.name)
         return result
 
     @staticmethod
@@ -1012,12 +1442,21 @@ class CppGenerator:
                 result.setdefault(definition.name, f"{namespace}::{name}")
         return result
 
-    @staticmethod
-    def _find_startup(program: Program) -> tuple[Assembly, Subroutine] | None:
-        for assembly in program.assemblies:
-            for subroutine in assembly.subroutines:
-                if subroutine.name in {"_启动子程序", "启动"}:
-                    return assembly, subroutine
+    @classmethod
+    def _find_startups(cls, program: Program) -> list[tuple[Assembly, Subroutine]]:
+        """查找系统约定的默认入口，普通“启动”函数不参与入口推导。"""
+        return [
+            (assembly, subroutine)
+            for assembly in program.assemblies
+            for subroutine in assembly.subroutines
+            if subroutine.name == cls.STARTUP_SUBROUTINE_NAME
+        ]
+
+    @classmethod
+    def _find_startup(cls, program: Program) -> tuple[Assembly, Subroutine] | None:
+        startups = cls._find_startups(program)
+        if len(startups) == 1:
+            return startups[0]
         return None
 
     @staticmethod
@@ -1043,6 +1482,8 @@ class CppGenerator:
             return ""
 
     def _target_name(self, program: Program) -> str:
+        # 构建产物名继续使用稳定 ASCII 标识，避免 Windows 调试器处理中文路径失败；
+        # 预览与构建源码的内部符号策略由生成上下文分别决定。
         return self._short_symbol(program.id)
 
     @staticmethod
@@ -1054,10 +1495,10 @@ class CppGenerator:
         }
 
     def _assembly_symbol(self, assembly: Assembly) -> str:
-        return self._assembly_names.get(assembly.id, self._identifier(assembly.id, "assembly"))
+        return self._assembly_names.get(assembly.id, self._identifier(assembly.name, "程序集"))
 
     def _symbol(self, node) -> str:
-        return self._symbol_names.get(node.id, self._identifier(node.id, "symbol"))
+        return self._symbol_names.get(node.id, self._identifier(node.name, "符号"))
 
     @staticmethod
     def _ascii_token(value: str) -> str:
@@ -1078,10 +1519,26 @@ class CppGenerator:
 
     @staticmethod
     def _identifier(value: str, fallback: str) -> str:
-        cleaned = re.sub(r"[^0-9A-Za-z_]", "_", value.strip())
-        if not cleaned or cleaned[0].isdigit():
+        cleaned = "".join(character if (character == "_" or character.isalnum()) else "_" for character in value.strip())
+        if not cleaned:
+            cleaned = fallback
+        if cleaned[0].isdigit():
             cleaned = f"{fallback}_{cleaned}"
+        if cleaned in CppGenerator.CPP_KEYWORDS:
+            cleaned += "_"
         return cleaned
+
+    @classmethod
+    def _readable_identifier(cls, value: str, fallback: str, used: set[str]) -> str:
+        """返回可读且唯一的 C++ 标识符，不使用 ID 哈希。"""
+        base = cls._identifier(value, fallback)
+        candidate = base
+        index = 2
+        while candidate in used:
+            candidate = f"{base}_{index}"
+            index += 1
+        used.add(candidate)
+        return candidate
 
     @staticmethod
     def _short_symbol(value: str, used: set[str] | None = None) -> str:

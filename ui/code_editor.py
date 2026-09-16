@@ -41,6 +41,8 @@ from modules.code_formatter import (
     normalize_line_indent,
     trim_nonblank_line_ends,
 )
+from modules.core_syntax import canonical_flow_command, flow_command_source_name
+from modules.flow_commands import FlowPaintType, flow_command_key, flow_pair_tail
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion import SmartCompleter, configure_line_edit_completion
 from ui.editor_geometry import (
@@ -55,17 +57,14 @@ from ui.editor_geometry import (
 )
 from ui.editor_painting import paint_flow_connector
 from ui.flow_guides import (
-    IF_END_COMMAND,
     FlowGuideLayout,
     FlowGuideRow,
     build_flow_guides,
     flow_lane_visual_level,
+    refresh_flow_guide_rows,
 )
 from ui.source_line_map import (
-    FlowDisplayMode,
-    FlowEditPolicy,
     SourceLineMap,
-    is_flow_only_text,
 )
 from ui.text_input import normalize_paste_text, protected_indent_characters
 from ui.text_ranges import identifier_at, selection_in_block
@@ -87,21 +86,6 @@ KEYWORDS = [
     "全局变量",
 ]
 
-# Flow tails are implementation details of structured flow commands.  A
-# completion of a visible head inserts its matching tail as a small editable
-# block, which keeps the cursor in the body and prevents an unfinished block
-# from swallowing the rest of the routine.
-_FLOW_PAIR_TAILS = {
-    "如果": IF_END_COMMAND,
-    "如果真": IF_END_COMMAND,
-    "判断": "判断尾",
-    "判断循环首": "判断循环尾",
-    "循环判断首": "循环判断尾",
-    "计次循环首": "计次循环尾",
-    "变量循环首": "变量循环尾",
-}
-_FLOW_HEADS = frozenset(_FLOW_PAIR_TAILS)
-_FLOW_TAILS = frozenset(_FLOW_PAIR_TAILS.values())
 FLOW_GUIDE_GUTTER_WIDTH = 36
 _EDITOR_CURSOR_COLOR = "#00e5ff"
 
@@ -272,7 +256,7 @@ class LineNumberArea(QWidget):
                 return
             # 折叠图标左侧的行号区域用于设置断点。
             if self.editor._show_breakpoint_gutter:
-                self.editor.breakpoint_requested.emit(self.editor.display_line_number(block_number))
+                self.editor.breakpoint_requested.emit(self.editor.source_line_number(block_number))
             event.accept()
             return
         super().mousePressEvent(event)
@@ -310,6 +294,7 @@ class CodeEditor(QPlainTextEdit):
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         self.delegate_history = False
         self._first_line_number = 1
+        self._first_display_line_number = 1
         self._minimum_line_number_width = 36
         self._breakpoint_lines: set[int] = set()
         self._flow_layout = FlowGuideLayout()
@@ -323,6 +308,8 @@ class CodeEditor(QPlainTextEdit):
         self._structural_hidden_flow_rows: set[int] = set()
         self._hidden_flow_rows: set[int] = set()
         self._pending_flow_text: str | None = None
+        self._pending_flow_rows: tuple[int, int] | None = None
+        self._force_full_flow_refresh = False
         self._flow_timer = QTimer(self)
         self._flow_timer.setSingleShot(True)
         self._flow_timer.setInterval(45)
@@ -725,7 +712,7 @@ class CodeEditor(QPlainTextEdit):
         """编辑后同步流程布局、缩进边界和视觉光标。"""
         # textChanged 已保存最新文本；先统一提交一次布局，后续规范化直接
         # 读取当前缓存。普通字符、退格、Delete 和回车因此通常只解析一次全文。
-        self._flush_pending_flow_layout()
+        self._flush_pending_flow_layout(first_row=first_row, last_row=last_row)
         # 正在输入空格时始终保留它。用户需要先输入分隔空格，再继续
         # 输入表达式；只有回车、切换行、失焦或保存时才清理真正残留的尾部空白。
         is_space_input = preserve_whitespace or bool(
@@ -758,7 +745,7 @@ class CodeEditor(QPlainTextEdit):
             )
         self._clamp_cursor_to_indent()
         # 规范化可能再次改写空白，仅在确有新文本时补一次布局同步。
-        self._flush_pending_flow_layout()
+        self._flush_pending_flow_layout(first_row=first_row, last_row=last_row)
         self._reset_cursor_blink()
 
     def _prepare_cursor_for_edit(self, *, keep_trailing_whitespace: bool = False,
@@ -987,7 +974,16 @@ class CodeEditor(QPlainTextEdit):
         self._completer.set_completion_entries(entries)
 
     def display_line_number(self, block_number: int) -> int:
+        """返回左侧栏显示编号；普通源码模式与真实源码行一致。"""
+        return self._first_display_line_number + block_number
+
+    def source_line_number(self, block_number: int) -> int:
+        """返回文本块对应的真实源码行，用于断点和双向映射。"""
         return self._first_line_number + block_number
+
+    def line_number_span(self) -> int:
+        """返回当前编辑器在共享可见编号中占用的行数。"""
+        return self.blockCount()
 
     @property
     def source_line_map(self) -> SourceLineMap:
@@ -1019,24 +1015,85 @@ class CodeEditor(QPlainTextEdit):
 
     def _rebuild_source_line_map(self) -> None:
         """根据最新流程布局重建源码行到编辑器行的映射。"""
-        lines = self.toPlainText().split("\n")
+        lines = self._source_mapping_lines()
         layout = self._flow_layout
         self._source_line_map = SourceLineMap.from_flow_layout(
             lines,
             layout,
             file_id=self._source_file_id,
             first_source_line=self._first_line_number,
-            embedded=bool(getattr(self, "_embedded_in_structured_editor", False)),
+            embedded=self._source_mapping_embedded(),
             hidden_rows=self._hidden_flow_rows,
             statement_ids=self._source_statement_ids,
         )
 
-    def set_line_number_origin(self, first_line_number: int, minimum_width: int = 36) -> None:
+    def _source_mapping_lines(self) -> list[str]:
+        """返回行映射使用的源码文本；子类可提供逻辑缩进投影。"""
+        return self.toPlainText().split("\n")
+
+    def _source_mapping_embedded(self) -> bool:
+        """返回源码映射是否启用表格结构策略；基础编辑器始终关闭。"""
+        return False
+
+    def _structural_hidden_commands(self) -> frozenset[str]:
+        """返回需要实际隐藏的流程命令；由表格代码框按需提供。"""
+        return frozenset()
+
+    def _flow_only_text_fallback(self, text: str) -> bool:
+        """布局延迟时是否按源码文本隐藏结构行。"""
+        del text
+        return False
+
+    def _hold_flow_layout_during_edit(
+        self,
+        lines: list[str],
+        changed_rows: tuple[int, int] | None,
+    ) -> bool:
+        """允许子类在短暂编辑期间沿用旧流程布局。"""
+        del lines, changed_rows
+        return False
+
+    def _begin_structural_flow_head_edit(self) -> bool:
+        """开始编辑结构流程头；普通源码编辑器无需额外状态。"""
+        return False
+
+    def _structural_flow_head_delete_crosses_line(self, event) -> bool:
+        """返回当前删除是否会越过正在编辑的结构流程头。"""
+        del event
+        return False
+
+    def _cursor_on_protected_flow_command(self) -> bool:
+        """返回光标是否位于受保护的表格结构命令。"""
+        return False
+
+    def _delete_blank_flow_line_enabled(self) -> bool:
+        """返回是否启用块内纯缩进空行退格删除。"""
+        return False
+
+    def set_line_number_origin(
+        self,
+        first_line_number: int,
+        minimum_width: int = 36,
+        *,
+        display_first_line_number: int | None = None,
+    ) -> None:
         if first_line_number < 1:
             raise ValueError("起始行号必须大于零")
-        if (first_line_number, minimum_width) == (self._first_line_number, self._minimum_line_number_width):
+        display_first = (
+            first_line_number
+            if display_first_line_number is None
+            else int(display_first_line_number)
+        )
+        if display_first < 1:
+            raise ValueError("显示起始行号必须大于零")
+        if (first_line_number, display_first, minimum_width) == (
+            self._first_line_number,
+            self._first_display_line_number,
+            self._minimum_line_number_width,
+        ):
             return
         self._first_line_number = first_line_number
+        self._first_display_line_number = display_first
         self._minimum_line_number_width = minimum_width
         self._rebuild_source_line_map()
         self.update_line_number_width(0)
@@ -1048,9 +1105,15 @@ class CodeEditor(QPlainTextEdit):
 
     def required_line_number_width(self, last_block_number: int) -> int:
         """返回给定末行编号所需的边栏宽度，供组合编辑器统一对齐。"""
+        return self.required_line_number_width_for_line(
+            self.display_line_number(max(0, last_block_number))
+        )
+
+    def required_line_number_width_for_line(self, last_line_number: int) -> int:
+        """返回给定最终显示行号所需的边栏宽度。"""
         if not self._show_line_numbers and not self._show_breakpoint_gutter and not self.flow_folding_enabled():
             return 0
-        last_line = str(self.display_line_number(max(0, last_block_number)))
+        last_line = str(max(1, int(last_line_number)))
         fold_width = self.fold_marker_gutter_width() if self.flow_folding_enabled() else 0
         # 流程线绘制在正文缩进空白中，行号栏只容纳断点、数字和折叠标记。
         breakpoint_width = self.breakpoint_gutter_width()
@@ -1140,6 +1203,7 @@ class CodeEditor(QPlainTextEdit):
             # 文本行发生变化后，旧行号已经不能可靠对应原折叠块；
             # 自动展开，避免折叠状态错套到另一段代码。
             self._collapsed_flow_starts.clear()
+            self._force_full_flow_refresh = True
         if text == self._flow_text and self._pending_flow_text is None:
             return
         self._pending_flow_text = text
@@ -1153,11 +1217,24 @@ class CodeEditor(QPlainTextEdit):
         self._flow_timer.stop()
         self._apply_flow_guides()
 
-    def _flush_pending_flow_layout(self) -> None:
+    def _flush_pending_flow_layout(
+        self,
+        *,
+        first_row: int | None = None,
+        last_row: int | None = None,
+    ) -> None:
         """提交 textChanged 已捕获的最新文本，避免再次提取整篇源码。"""
         if self._pending_flow_text is None:
             return
         self._flow_timer.stop()
+        if first_row is not None and last_row is not None:
+            pending = self._pending_flow_rows
+            if pending is None:
+                self._pending_flow_rows = (first_row, last_row)
+            else:
+                self._pending_flow_rows = (
+                    min(pending[0], first_row), max(pending[1], last_row)
+                )
         self._apply_flow_guides()
 
     def _apply_flow_guides(self) -> None:
@@ -1165,11 +1242,32 @@ class CodeEditor(QPlainTextEdit):
         if text is None:
             return
         self._pending_flow_text = None
-        if text == self._flow_text:
+        if text == self._flow_text and not self._force_full_flow_refresh:
+            self._pending_flow_rows = None
             return
-        self._flow_text = text
         lines = text.split("\n")
-        self._flow_layout = build_flow_guides(lines)
+        changed_rows = self._pending_flow_rows
+        self._pending_flow_rows = None
+        # 流程头编辑期间只更新文本快照，暂时沿用编辑前的结构布局。
+        # 这样逐字退格不会让隐藏的“否则/如果结束”在校验前闪现。
+        if self._hold_flow_layout_during_edit(lines, changed_rows):
+            self._flow_text = text
+            self._force_full_flow_refresh = False
+            self._rebuild_source_line_map()
+            return
+        reused_layout = (
+            not self._force_full_flow_refresh
+            and changed_rows is not None
+            and refresh_flow_guide_rows(
+                lines, self._flow_layout, changed_rows[0], changed_rows[1]
+            )
+        )
+        self._force_full_flow_refresh = False
+        if not reused_layout:
+            self._flow_layout = build_flow_guides(lines)
+        self._flow_text = text
+        if reused_layout:
+            return
         if not self._show_flow_guides:
             return
         self._collapsed_flow_starts.intersection_update(self._flow_layout.fold_ranges)
@@ -1200,15 +1298,12 @@ class CodeEditor(QPlainTextEdit):
         for start_row in self._collapsed_flow_starts:
             end_row = self._flow_layout.fold_ranges.get(start_row, start_row)
             fold_hidden_rows.update(range(start_row + 1, end_row + 1))
-        structural_hidden_rows = (
-            {
-                index
-                for index, row in enumerate(self._flow_layout.rows)
-                if row.command in {"否则", "否则如果", IF_END_COMMAND}
-            }
-            if getattr(self, "_embedded_in_structured_editor", False)
-            else set()
-        )
+        hidden_commands = self._structural_hidden_commands()
+        structural_hidden_rows = {
+            index
+            for index, row in enumerate(self._flow_layout.rows)
+            if row.command in hidden_commands
+        }
         self._fold_hidden_flow_rows = fold_hidden_rows
         self._structural_hidden_flow_rows = structural_hidden_rows
         hidden_rows = fold_hidden_rows | structural_hidden_rows
@@ -1252,6 +1347,8 @@ class CodeEditor(QPlainTextEdit):
         self._flow_timer.stop()
         self._cursor_blink_timer.stop()
         self._pending_flow_text = None
+        self._pending_flow_rows = None
+        self._force_full_flow_refresh = False
 
     def update_line_number_width(self, _new_block_count):
         line_width = self.line_number_width()
@@ -1352,7 +1449,7 @@ class CodeEditor(QPlainTextEdit):
 
     def _flow_text_background(self, block, palette: QPalette) -> QColor:
         """返回擦除原始正文时需要恢复的行背景颜色。"""
-        line = self.display_line_number(block.blockNumber())
+        line = self.source_line_number(block.blockNumber())
         if line in self._breakpoint_lines:
             return QColor("#6b3030")
         if (
@@ -1366,76 +1463,14 @@ class CodeEditor(QPlainTextEdit):
     def _is_hidden_embedded_flow_row(self, block_number: int) -> bool:
         """判断表格正文中是否为仅显示流程线的条件节点行。"""
         block = self.document().findBlockByNumber(block_number)
-        if block.isValid() and is_flow_only_text(block.text()):
+        if block.isValid() and self._flow_only_text_fallback(block.text()):
             return True
         ref = self._source_line_map.editor_to_source(block_number)
         if ref is not None:
-            return ref.display_mode == FlowDisplayMode.FLOW_ONLY
+            return ref.display_mode.value == "flow_only"
         # 文本刚发生变化时流程布局可能仍在延迟刷新，直接读取源码行
         # 避免覆盖编辑层在这段时间把结构命令重新绘制出来。
-        return block.isValid() and is_flow_only_text(block.text())
-
-    def _hide_embedded_flow_command_text(self, row) -> bool:
-        """表格正文仅以流程线表示否则和如果结束，源码模式不隐藏文字。"""
-        return bool(getattr(self, "_embedded_in_structured_editor", False)) and row.command in {
-            "否则", "否则如果", IF_END_COMMAND,
-        }
-
-    def _cursor_on_embedded_flow_command(self) -> bool:
-        """判断光标是否落在表格模式的隐藏流程命令行。"""
-        if not getattr(self, "_embedded_in_structured_editor", False):
-            return False
-        cursor = self.textCursor()
-        first = self.document().findBlock(cursor.selectionStart())
-        last = self.document().findBlock(cursor.selectionEnd())
-        block = first
-        while block.isValid():
-            number = block.blockNumber()
-            ref = self._source_line_map.editor_to_source(number)
-            if ref and ref.edit_policy == FlowEditPolicy.STRUCTURAL:
-                return True
-            if block == last:
-                break
-            block = block.next()
-        return False
-
-    def _delete_embedded_flow_block_if_start(self) -> bool:
-        """表格模式删除 `.如果` 时连同完整判断块一起删除。"""
-        if not getattr(self, "_embedded_in_structured_editor", False):
-            return False
-        block = self.textCursor().block()
-        number = block.blockNumber()
-        row = self._flow_layout.rows[number] if number < len(self._flow_layout.rows) else None
-        end_number = self._flow_layout.fold_ranges.get(number)
-        if row is None or row.role != "start" or end_number is None:
-            return False
-        end_block = self.document().findBlockByNumber(end_number)
-        if not end_block.isValid():
-            return False
-        # 只删除判断结构行，保留块内普通代码；从后向前删除，避免
-        # 前面的行号变化影响后续位置。正文会自然提升为普通代码行。
-        command_rows = [
-            index
-            for index in range(number, end_number + 1)
-            if index < len(self._flow_layout.rows)
-            and self._flow_layout.rows[index].lane == row.lane
-            and self._flow_layout.rows[index].role in {"start", "branch", "tail"}
-        ]
-        for command_number in reversed(command_rows):
-            command_block = self.document().findBlockByNumber(command_number)
-            if not command_block.isValid():
-                continue
-            cursor = QTextCursor(self.document())
-            cursor.setPosition(command_block.position())
-            finish = (
-                command_block.next().position()
-                if command_block.next().isValid()
-                else command_block.position() + len(command_block.text())
-            )
-            cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
-            cursor.removeSelectedText()
-        self.setTextCursor(QTextCursor(self.document().findBlockByNumber(number)))
-        return True
+        return block.isValid() and self._flow_only_text_fallback(block.text())
 
     def _paint_aligned_flow_text(self, painter: QPainter, rect: QRect) -> None:
         """按流程布局的当前代码块列重绘文本，源码内容保持不变。"""
@@ -1584,7 +1619,7 @@ class CodeEditor(QPlainTextEdit):
         while block.isValid() and top <= clip_rect.bottom():
             if block.isVisible() and bottom >= clip_rect.top():
                 if (self._show_breakpoint_gutter
-                        and self.display_line_number(block_number) in self._breakpoint_lines):
+                        and self.source_line_number(block_number) in self._breakpoint_lines):
                     diameter = metrics.breakpoint_diameter
                     left = (breakpoint_width - diameter) // 2
                     middle = top + font_height // 2
@@ -1723,7 +1758,7 @@ class CodeEditor(QPlainTextEdit):
                 collapsed = number in self._collapsed_flow_starts
                 end_if_stem_to = paint_bottom
                 # 布局层和源码统一使用标准命令名“如果结束”。
-                if row.role == "tail" and row.command == "如果结束":
+                if row.paint_type == FlowPaintType.CONDITIONAL_TAIL:
                     # 尾部箭头的 down_stem_to 表示最后一个可见尖端像素；
                     # 隐藏尾部必须停在下一可见行边界之前。
                     end_if_stem_to = (
@@ -1857,7 +1892,7 @@ class CodeEditor(QPlainTextEdit):
                     # 如果结束的旧主轨道由 ends 带入会在左侧再画一条
                     # 尾线；结束纵向线已由分支状态线负责，跳过旧轨道。
                     skip_old_vertical = skip_old_vertical or (
-                        row.role == "tail" and row.command == "如果结束" and level == row.lane
+                        row.paint_type == FlowPaintType.CONDITIONAL_TAIL and level == row.lane
                     )
                     x = lane_x(level, row)
                     # 流程线绘制步骤 4：绘制竖向主轨道。流程头从行中心
@@ -1893,25 +1928,23 @@ class CodeEditor(QPlainTextEdit):
                             x,
                             middle,
                             arrow=not (
-                                row.role == "tail"
+                                row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
-                                and row.command == "如果结束"
                             ),
                             draw_shaft=not (
-                                row.role == "tail"
+                                row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
-                                and row.command == "如果结束"
                             ),
                             stem_x=(
                                 x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
-                                if row.role == "tail" and row.command == "如果结束"
+                                if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
+                                and level == row.lane
                                 else None
                             ),
                             down_stem_to=(
                                 end_if_stem_to
-                                if row.role == "tail"
+                                if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
-                                and row.command == "如果结束"
                                 and end_if_stem_to > middle
                                 else None
                             ),
@@ -2045,22 +2078,46 @@ class CodeEditor(QPlainTextEdit):
         """将选中的补全文本插入到光标位置，替换原有单词。"""
         if not text:
             return
+        flow_command = canonical_flow_command(text)
+        insertion = self._flow_completion_text(flow_command) if flow_command else text
         self._prepare_cursor_for_edit()
         cursor = self.textCursor()
         word, start = self._word_under_cursor()
         if word:
+            end = start + len(word)
+            if flow_command:
+                block = cursor.block()
+                column = start - block.position()
+                if (
+                    column > 0
+                    and block.text()[column - 1] == "."
+                    and not block.text()[: column - 1].strip()
+                ):
+                    start -= 1
             cursor.setPosition(start)
-            cursor.movePosition(QTextCursor.MoveOperation.Right,
-                                QTextCursor.MoveMode.KeepAnchor, len(word))
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             cursor.beginEditBlock()
             cursor.removeSelectedText()
-            cursor.insertText(text)
+            cursor.insertText(insertion)
             cursor.endEditBlock()
         else:
-            cursor.insertText(text)
+            if flow_command:
+                block = cursor.block()
+                column = cursor.positionInBlock()
+                if (
+                    column > 0
+                    and block.text()[column - 1] == "."
+                    and not block.text()[: column - 1].strip()
+                ):
+                    cursor.deletePreviousChar()
+            cursor.insertText(insertion)
         self.setTextCursor(cursor)
-        self._insert_flow_pair(text)
+        self._insert_flow_pair(flow_command or text)
         self._post_edit_cursor_sync()
+
+    def _flow_completion_text(self, command: str) -> str:
+        """返回流程候选的实际插入文本，源码编辑器使用点命令。"""
+        return flow_command_source_name(command)
 
     def _insert_flow_pair(self, text: str) -> None:
         """为独立流程头插入匹配尾部，并把光标留在可编辑正文中。
@@ -2068,7 +2125,7 @@ class CodeEditor(QPlainTextEdit):
         只有补全结果位于当前行末尾的独立流程头才会触发，避免用户在
         已带参数的调用或已有流程块中编辑时被意外改写。
         """
-        tail = _FLOW_PAIR_TAILS.get(text)
+        tail = flow_pair_tail(text)
         if tail is None:
             return
         cursor = self.textCursor()
@@ -2088,8 +2145,8 @@ class CodeEditor(QPlainTextEdit):
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.beginEditBlock()
         head_suffix = "（）"
-        tail_suffix = tail + "（）"
-        if text in {"如果", "如果真"}:
+        tail_suffix = flow_command_source_name(tail) + "（）"
+        if flow_command_key(text) in {"if_start", "if_true"}:
             # 条件命令一次生成完整的双分支骨架，光标停在真分支正文，
             # 用户可以直接输入代码；否则分支和结束标记均保持可编辑。
             cursor.insertText(
@@ -2098,7 +2155,8 @@ class CodeEditor(QPlainTextEdit):
                 + body_indent
                 + "\n"
                 + indent
-                + "否则（）\n"
+                + flow_command_source_name("否则")
+                + "（）\n"
                 + body_indent
                 + "\n"
                 + indent
@@ -2152,6 +2210,55 @@ class CodeEditor(QPlainTextEdit):
             if 0 <= block_number < len(self._flow_layout.rows)
             else FlowGuideRow()
         )
+
+    def _delete_blank_flow_line(self, event) -> bool:
+        """删除流程块内只有缩进占位的当前行，并移动到上一条可见行。"""
+        if (
+            not self._delete_blank_flow_line_enabled()
+            or self.isReadOnly()
+            or event.key() != Qt.Key.Key_Backspace
+            or event.modifiers() != Qt.KeyboardModifier.NoModifier
+        ):
+            return False
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return False
+        block = cursor.block()
+        if not block.isValid() or block.blockNumber() <= 0 or block.text().strip():
+            return False
+        row = self._flow_row_for_block(block.blockNumber())
+        if row.role != "body" or row.minimum_indent <= 0:
+            return False
+
+        # 上一物理行可能是表格模式实际隐藏的“否则”；光标应落到用户看到的
+        # 上一行，不能进入行高为 0 的结构节点。
+        previous_visible = block.previous()
+        while previous_visible.isValid() and not previous_visible.isVisible():
+            previous_visible = previous_visible.previous()
+        if not previous_visible.isValid():
+            return False
+        target_row = previous_visible.blockNumber()
+
+        edit = QTextCursor(self.document())
+        edit.beginEditBlock()
+        if block.next().isValid():
+            # 删除当前段落及其后的换行，下一条源码行保持独立段落。
+            edit.setPosition(block.position())
+            edit.setPosition(block.next().position(), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            # 末行没有后继换行，删除上一行末尾的段落分隔符和当前空白。
+            edit.setPosition(block.position() - 1)
+            edit.setPosition(block.position() + len(block.text()), QTextCursor.MoveMode.KeepAnchor)
+        edit.removeSelectedText()
+        edit.endEditBlock()
+
+        target = self.document().findBlockByNumber(target_row)
+        cursor = QTextCursor(target)
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        event.accept()
+        return True
 
     def _delete_with_flow_boundary(self, event) -> bool:
         """限制字符删除范围，保留当前块的缩进；整段选区仍可正常删除。"""
@@ -2283,6 +2390,17 @@ class CodeEditor(QPlainTextEdit):
         if event.matches(QKeySequence.StandardKey.Redo) and self.delegate_history:
             self.history_requested.emit(True)
             return
+        changes_text = bool(event.text()) or event.key() in {
+            Qt.Key.Key_Backspace,
+            Qt.Key.Key_Delete,
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Tab,
+        }
+        editable_flow_head = changes_text and self._begin_structural_flow_head_edit()
+        if editable_flow_head and self._structural_flow_head_delete_crosses_line(event):
+            event.accept()
+            return
         before_start, before_end = self._cursor_row_span()
         if event.key() == Qt.Key.Key_Tab and not popup.isVisible():
             tab_block = self.textCursor().block()
@@ -2310,21 +2428,46 @@ class CodeEditor(QPlainTextEdit):
                 self._completion_input = False
             return
         if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            if self._delete_embedded_flow_block_if_start():
+            if self.textCursor().hasSelection():
+                # 显式选区删除与删除后的缩进整理必须属于同一个撤销事务；
+                # 否则第一次撤销只会还原空行缩进，选中的多行仍处于删除状态。
+                edit = self.textCursor()
+                edit.beginEditBlock()
+                self._completion_input = True
+                try:
+                    edit.removeSelectedText()
+                    self.setTextCursor(edit)
+                    after_start, after_end = self._cursor_row_span()
+                    self._post_edit_cursor_sync(
+                        event,
+                        first_row=min(before_start, after_start),
+                        last_row=max(before_end, after_end),
+                    )
+                finally:
+                    self._completion_input = False
+                    edit.endEditBlock()
+                event.accept()
+                return
+            # 可见流程头允许在当前行内编辑；隐藏分支和尾部仍由结构保护。
+            # 用户明确建立选区时按标准文本编辑语义处理；多行选区可能跨过
+            # 行高为 0 的结构节点，不能因为源码范围包含隐藏行而吞掉按键。
+            if (
+                self._cursor_on_protected_flow_command()
+                and not editable_flow_head
+                and not self.textCursor().hasSelection()
+            ):
+                event.accept()
+                return
+            if self._delete_blank_flow_line(event):
                 self._completion_input = True
                 try:
                     after_start, after_end = self._cursor_row_span()
                     self._post_edit_cursor_sync(
-                        event, first_row=before_start, last_row=max(before_end, after_end)
+                        event, first_row=min(before_start, after_start),
+                        last_row=max(before_end, after_end),
                     )
                 finally:
                     self._completion_input = False
-                event.accept()
-                return
-            # 表格模式的否则/如果结束是结构节点，文字仅作源码存储，
-            # 不允许通过退格或 Delete 破坏节点；源码模式仍可正常编辑。
-            if self._cursor_on_embedded_flow_command():
-                event.accept()
                 return
             self._prepare_cursor_for_edit()
             if self._delete_with_flow_boundary(event):
@@ -2368,7 +2511,7 @@ class CodeEditor(QPlainTextEdit):
         # 输入前不能把它清掉。删除、回车和结构操作仍走默认清理路径。
         cursor = self.textCursor()
         block = cursor.block()
-        if self._cursor_on_embedded_flow_command() and event.text():
+        if self._cursor_on_protected_flow_command() and event.text() and not editable_flow_head:
             # 同样禁止在隐藏结构行直接输入字符，避免命令被改写成普通文本。
             event.accept()
             return
@@ -2401,6 +2544,8 @@ class CodeEditor(QPlainTextEdit):
         """Treat paste as user input while keeping programmatic loads silent."""
         if not source.hasText():
             super().insertFromMimeData(source)
+            return
+        if self._cursor_on_protected_flow_command() and not self._begin_structural_flow_head_edit():
             return
         self._prepare_cursor_for_edit()
         before_start, before_end = self._cursor_row_span()

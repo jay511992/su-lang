@@ -28,9 +28,13 @@ tests/       模型、存储、转换、构建和 Qt 回归测试
 ## 扩展入口
 
 - 新语法：在 `converter` 增加解析/规范化/输出阶段，不把规则写进 Qt 控件。
+- 新流程命令：在 `modules/flow_commands.py` 注册稳定 key、显示名、别名、头尾配对、表格隐藏策略和
+  `FlowPaintType`。布局行只保存 key 与绘制类型，Qt 绘制器不比较中文命令文字；修改命令名称时应
+  保持 key 不变，并同步语法说明和候选文案。
+- 转换入口：`SourceConverter.convert_code_file()` 和代码页通过 `CppGenerator.generate_code_file()` 只在内存中生成当前 `.su`，使用可读源码名称；`BuildManager` 在编译和调试阶段调用完整生成入口写出全部 C++ 中间文件。项目构建配置 `hash_build_symbols` 默认开启，开启时按稳定节点 ID 哈希程序集、类型、函数、参数、全局变量和局部变量名称，关闭时使用可读名称。两条路径复用流程转换、表达式处理和头文件检测规则，仅在明确的符号命名策略上区分用途。支持库导出符号、C++ 嵌入内容和结构成员名称保持其调用约定，不参与内部节点哈希。
 - C++ 声明：`SourceSerializer` 负责 `namespace`、函数、参数、变量和 `struct/class` 的文本往返，表格编辑器不直接解析文本。
 - 新编译器：实现 `CompilerConnector` 兼容接口，保留 `BuildPlan` 和诊断格式。
-- 新支持库：提供任意名称的 `.sulib` 清单，由 `ModuleLoader` 发现并注册。清单中的 `include_dirs`、`library_dirs`、`libraries`、`headers` 和 `dependencies` 会在工程引用后参与头文件解析、代码补全和直接编译链接；支持库可放在 IDE `lib/`、项目 `modules/` 或用户 `.sulang/modules/` 目录。
+- 新支持库：提供任意名称的 `.sulib` 清单，由 `ModuleLoader` 发现并注册。发现优先级为“项目 > 用户 > 内置”，同 ID 保留高优先级来源。清单中的 `include_dirs`、`library_dirs`、`libraries`、`compile_definitions`、`headers`、`sources` 和 `dependencies` 会在工程引用后参与头文件解析、代码补全和直接编译/CMake 构建；支持库可放在 IDE `lib/`、项目 `modules/` 或用户 `.sulang/modules/` 目录。项目候选只包含当前项目已启用的稳定 `module_id` 引用。
 - 新插件：通过稳定节点 ID、命令服务和事件接口访问工程，不直接修改控件内部状态。
 
 ## 可维护性审查记录

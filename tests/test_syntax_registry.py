@@ -33,6 +33,16 @@ def test_bundled_support_library_symbols_are_registered():
     assert "SU_TEST_ENABLED" in registry.names("library_constant")
 
 
+def test_project_registry_excludes_support_libraries_not_enabled_by_project():
+    modules = ModuleLoader().discover([Path("lib")])
+
+    registry = build_syntax_registry(modules, ())
+    enabled_registry = build_syntax_registry(modules, ("testlib",))
+
+    assert "SuTestAdd" not in registry.names("library_function")
+    assert "SuTestAdd" in enabled_registry.names("library_function")
+
+
 def test_default_editor_registry_contains_system_commands():
     # CodeEditor 之外的轻量编辑器也应默认加载系统语法注册表。
 
@@ -43,9 +53,43 @@ def test_completion_entries_include_display_and_insert_name():
     entries = build_syntax_registry().completion_entries()
     item = next(item for item in entries if item[0] == "ife")
 
-    # 英文别名仅用于检索，候选列表统一展示中文主名称和命令类别。
-    assert item[1] == "如果"
+    # 英文别名仅用于检索；流程候选展示并插入源码使用的点命令。
+    assert item[1] == ".如果"
     assert item[6] == "流程控制"
+    assert item[7] == ".如果"
+
+
+def test_all_flow_completion_entries_use_dotted_canonical_names():
+    entries = build_syntax_registry().completion_entries()
+    expected = {
+        "如果": ".如果",
+        "判断": ".判断",
+        "判断循环首": ".判断循环首",
+        "循环判断首": ".循环判断首",
+        "计次循环首": ".计次循环首",
+        "变量循环首": ".变量循环首",
+        "到循环尾": ".到循环尾",
+        "跳出循环": ".跳出循环",
+        "返回": ".返回",
+        "结束": ".结束",
+    }
+    for name, dotted in expected.items():
+        item = next(item for item in entries if item[0] == name)
+        assert item[1] == dotted
+        assert item[7] == dotted
+
+
+def test_table_completion_entries_hide_flow_source_prefix():
+    entries = build_syntax_registry().completion_entries(
+        flow_source_prefix=False
+    )
+    chinese = next(item for item in entries if item[0] == "如果")
+    english = next(item for item in entries if item[0] == "while")
+
+    assert chinese[1] == "如果"
+    assert chinese[7] == "如果"
+    assert english[1] == "判断循环首"
+    assert english[7] == "判断循环首"
 
 
 def test_chinese_completion_has_pinyin_search_keys():

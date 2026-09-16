@@ -47,6 +47,50 @@ class SourceConverter:
             return ConversionResult(False, diagnostics=[ConversionDiagnostic("error", "parse_failed", str(error))])
         return self.convert(program)
 
+    def convert_code_file(
+        self,
+        source: str,
+        file_name: str | None = None,
+        project_root: str | Path | None = None,
+        generated_root: str | Path | None = None,
+    ) -> ConversionResult:
+        """转换单个易源码文件，仅返回内存中的当前文件 C++ 结果。"""
+        if not isinstance(source, str):
+            return ConversionResult(False, diagnostics=[ConversionDiagnostic(
+                "error", "invalid_source", "源码必须是字符串")])
+        try:
+            deserialize = getattr(self.serializer, "deserialize_code_file", None)
+            if deserialize is None:
+                deserialize = self.serializer.deserialize
+            program = deserialize(source, file_name) if file_name else deserialize(source)
+        except (ValueError, TypeError, UnicodeError) as error:
+            return ConversionResult(False, diagnostics=[ConversionDiagnostic("error", "parse_failed", str(error))])
+        issues = ModelValidator().validate(program)
+        diagnostics = [ConversionDiagnostic(item.level, item.code, item.message, item.node_id) for item in issues]
+        if any(item.level == "error" for item in diagnostics):
+            return ConversionResult(False, program, diagnostics=diagnostics)
+        program.ensure_code_files()
+        code_file = program.code_files[0] if program.code_files else None
+        if code_file is None:
+            diagnostics.append(ConversionDiagnostic("error", "missing_code_file", "源码没有可转换的代码文件"))
+            return ConversionResult(False, program, diagnostics=diagnostics)
+        try:
+            generated = self.generator.generate_code_file(
+                program,
+                code_file.id,
+                project_root,
+                generated_root,
+            )
+        except (ValueError, TypeError, OSError) as error:
+            diagnostics.append(ConversionDiagnostic("error", "generation_failed", str(error)))
+            return ConversionResult(False, program, diagnostics=diagnostics)
+        return ConversionResult(
+            True,
+            program,
+            CppProject(program.name, [generated]),
+            diagnostics,
+        )
+
     def convert(self, program: Program, project_root: str | Path | None = None, generated_root: str | Path | None = None) -> ConversionResult:
         if not isinstance(program, Program):
             return ConversionResult(False, diagnostics=[ConversionDiagnostic(

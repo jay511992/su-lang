@@ -28,7 +28,7 @@ class ProjectTemplate:
     startup_embeds: tuple[dict[str, str], ...] = ()
 
 _DEFAULT_TEMPLATES = (
-    ProjectTemplate("window", "窗口程序", "Windows 桌面应用，包含可编辑的 Win32 窗口与消息循环。", "executable", "windows", True, ("信息框（“欢迎使用 **SuLang（速语言）**”）",), file_embeds=({"name": "NativeWindow", "content": WINDOW_SOURCE},), startup_embeds=({"name": "CreateWindow", "content": "EideRunWindow();"},)),
+    ProjectTemplate("window", "窗口程序", "Windows 桌面应用，包含可编辑的 Win32 窗口与消息循环。", "executable", "windows", True, (), file_embeds=({"name": "NativeWindow", "content": WINDOW_SOURCE},), startup_embeds=({"name": "CreateWindow", "content": "EideRunWindow();"},)),
     ProjectTemplate("console", "控制台程序", "生成带 main 入口的命令行程序。", "executable", "console", True, ("打印输出（“欢迎使用 **SuLang（速语言）**”）", "等待输入（）")),
     ProjectTemplate("dynamic_library", "动态库", "生成可被其他程序加载的 C++ 动态库，并提供示例公开函数。", "shared", "library", False),
     ProjectTemplate("static_library", "静态库", "生成可静态链接的 C++ 静态库，并提供示例公开函数。", "static", "library", False),

@@ -79,7 +79,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 application_root=ide_application_root()
             )
         )
-        self.syntax_registry = build_syntax_registry(self.module_registry)
+        self.syntax_registry = build_syntax_registry(self.module_registry, ())
         self.build_configuration = BuildConfiguration.from_dict(
             self.document.program.metadata.get("build_configuration")
         )
@@ -164,6 +164,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.editor_stack.addWidget(self.startup_page)
         self.editor_stack.addWidget(self.code_tabs)
         self.support_library_page = SupportLibraryPage(self.module_registry, self)
+        self.support_library_page.add_to_project_requested.connect(self.add_support_library)
+        self.support_library_page.set_project_state(False, {})
         self._support_library_tab_index = -1
         self._ensure_support_library_tab()
         self.home_tab_button = QToolButton(self.code_tabs)
@@ -314,7 +316,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.run_action = self._action("启动调试", self.run_project, "F5")
         self.start_without_debug_action = self._action("开始执行（不调试）", self.start_without_debug, "Ctrl+F5")
         self.check_action = self._action("检查项目", self.check_project, "Ctrl+Alt+F7")
-        self.generate_cpp_action = self._action("生成 C++ 工程", self.generate_cpp_project, "Ctrl+F7")
         self.export_cpp_action = self._action("导出 C++ 项目…", self.export_cpp_project)
         self.build_action = self._action("编译", self.build_cpp_project, "Ctrl+Shift+B")
         self.rebuild_action = self._action("重新构建", lambda: self.build_cpp_project("rebuild"))
@@ -361,7 +362,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             (self.run_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.start_without_debug_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.check_action, QStyle.StandardPixmap.SP_DialogApplyButton),
-            (self.generate_cpp_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.build_action, QStyle.StandardPixmap.SP_DialogApplyButton),
             (self.restart_debug_action, QStyle.StandardPixmap.SP_BrowserReload),
             (self.stop_action, QStyle.StandardPixmap.SP_DialogCancelButton),
@@ -370,7 +370,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         ):
             action.setIcon(self.style().standardIcon(standard_icon))
         for action in (self.new_action, self.open_action, self.save_action, self.new_file_action, self.new_page_action,
-                       self.generate_cpp_action, self.build_action, self.run_action, self.check_action):
+                       self.build_action, self.run_action, self.check_action):
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}")
         icons = SolutionIcons()
         for action, icon in (
@@ -385,7 +385,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             (self.breakpoint_action, "breakpoint"), (self.remove_breakpoints_action, "breakpoint"),
             (self.show_breakpoints_action, "breakpoint"),
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
-            (self.check_action, "check"), (self.generate_cpp_action, "generated_root"),
+            (self.check_action, "check"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
             (self.options_action, "settings"),
             (self.show_call_stack_action, "assembly"), (self.show_variables_action, "variable"),
@@ -462,7 +462,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         project_menu.addAction(self.environment_action)
 
         build_menu = self.menuBar().addMenu("构建(&B)")
-        build_menu.addAction(self.generate_cpp_action)
         build_menu.addAction(self.export_cpp_action)
         build_menu.addAction(self.build_action)
         build_menu.addAction(self.rebuild_action)
@@ -543,8 +542,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.platform_combo.setToolTip("目标系统位数")
         self.toolbar.addSeparator()
 
-        for action in (self.generate_cpp_action, self.build_action, self.rebuild_action,
-                       self.clean_action, self.check_action):
+        for action in (self.build_action, self.rebuild_action, self.clean_action, self.check_action):
             self.toolbar.addAction(action)
         self.toolbar.addSeparator()
         for action in (self.environment_action, self.detect_environment_action):
@@ -640,7 +638,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.stop_action.setEnabled(active)
         self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
-                       self.clean_action, self.generate_cpp_action, self.check_action, self.environment_action,
+                       self.clean_action, self.check_action, self.environment_action,
                        self.export_cpp_action, self.save_action, self.save_all_action,
                        self.save_as_action, self.save_source_action, self.new_file_action, self.new_page_action,
                        self.add_reference_action, self.undo_action, self.redo_action):
@@ -749,8 +747,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.toggle_module_reference(node_id)
             elif command == "remove_module_reference":
                 self.remove_module_reference(node_id)
-            elif command == "generate_cpp":
-                self.generate_cpp_project()
             elif command == "build_cpp":
                 self.build_cpp_project()
             elif command == "configure_environment":

@@ -116,7 +116,9 @@ class DebugService:
             matches = source_map.generated_for_source(item.file_id, item.line)
             if matches:
                 match = matches[0]
-                pairs.append((str((output_root / match.generated_file).resolve()), match.generated_line))
+                # GDB 的 DWARF 文件表记录的是生成目录内的相对路径。直接传入该
+                # 身份可区分不同目录下的同名文件，也不会把中文项目根路径带入 MI。
+                pairs.append((Path(match.generated_file).as_posix(), match.generated_line))
         target = DebugTarget(
             executable=executable,
             debugger=debugger,
@@ -320,7 +322,7 @@ class DebugService:
         if not matches or self._output_root is None:
             return ""
         match = matches[0]
-        generated_path = str((self._output_root / match.generated_file).resolve())
+        generated_path = Path(match.generated_file).as_posix()
         number = session.add_breakpoint(generated_path, match.generated_line)
         if number:
             self.breakpoint_numbers[(source_file_id, source_line)] = number

@@ -886,7 +886,8 @@ class ProjectDocument:
 
     _MODULE_REFERENCE_EDITABLE_FIELDS: ClassVar[set[str]] = {
         "name", "kind", "path", "include_dirs", "library_dirs", "libraries",
-        "compile_definitions", "headers", "runtime_files", "remark",
+        "compile_definitions", "headers", "sources", "runtime_files", "module_id",
+        "module_version", "remark",
     }
 
     def add_module_reference(
@@ -918,6 +919,41 @@ class ProjectDocument:
 
         self.commit_validated("添加模块引用", operation)
         return reference.id
+
+    def add_module_references(self, references: Iterable[ModuleReference]) -> list[str]:
+        """以单次历史事务加入多项支持库引用。"""
+        additions = [deepcopy(reference) for reference in references]
+        if not additions:
+            return []
+        existing_module_ids = {
+            item.module_id.casefold()
+            for item in self.program.module_references
+            if item.module_id.strip()
+        }
+        incoming_ids: set[str] = set()
+        for reference in additions:
+            module_id = reference.module_id.strip().casefold()
+            if module_id and (module_id in existing_module_ids or module_id in incoming_ids):
+                raise ValueError(f"支持库已经加入项目：{reference.module_id}")
+            if module_id:
+                incoming_ids.add(module_id)
+
+        used_names = {item.name.casefold() for item in self.program.module_references}
+        for reference in additions:
+            base = reference.name.strip() or reference.module_id or "支持库"
+            candidate = base
+            number = 2
+            while candidate.casefold() in used_names:
+                candidate = f"{base}{number}"
+                number += 1
+            reference.name = candidate
+            used_names.add(candidate.casefold())
+
+        def operation(program: Program) -> None:
+            program.module_references.extend(deepcopy(additions))
+
+        self.commit_validated("添加支持库引用", operation)
+        return [reference.id for reference in additions]
 
     def update_module_reference(self, reference_id: str, values: dict[str, object]) -> bool:
         unknown_fields = set(values) - self._MODULE_REFERENCE_EDITABLE_FIELDS

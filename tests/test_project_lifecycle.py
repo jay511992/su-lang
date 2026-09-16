@@ -106,3 +106,63 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
     assert messages == ["磁盘失败"]
 
     document.dirty = False
+
+
+@pytest.mark.ui
+def test_support_library_page_adds_to_project_and_refreshes_candidates(qtbot):
+    """验证详情页一键加入、停用引用和候选范围形成完整闭环。"""
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = window.project_service.create()
+    window._activate_project_document(document)
+    manifest = window.module_registry.get("testlib")
+    assert manifest is not None
+    window.support_library_page.show_manifest(manifest)
+
+    assert window.support_library_page.add_button.isEnabled() is True
+    assert "SuTestAdd" not in window.syntax_registry.names("library_function")
+
+    window.support_library_page.add_button.click()
+
+    reference = document.program.module_references[0]
+    assert reference.module_id == "testlib"
+    assert window.support_library_page.add_button.isEnabled() is False
+    assert window.support_library_page.add_button.text() == "已加入当前项目"
+    assert "SuTestAdd" in window.syntax_registry.names("library_function")
+
+    window.toggle_module_reference(reference.id)
+    assert "SuTestAdd" not in window.syntax_registry.names("library_function")
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_switching_projects_discards_previous_private_support_libraries(qtbot, tmp_path):
+    """验证项目支持库发现每次重建，不会把旧项目私有库带入新项目。"""
+    from ui.main_window import MainWindow
+
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    library_root = first_root / "modules" / "private_lib"
+    library_root.mkdir(parents=True)
+    second_root.mkdir()
+    (library_root / "private.sulib").write_text(
+        '{"id":"private_lib","name":"项目私有库","systems":["native"]}',
+        encoding="utf-8",
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+
+    window._activate_project_document(
+        window.project_service.create(),
+        discover_root=first_root,
+    )
+    assert window.module_registry.get("private_lib") is not None
+
+    window._activate_project_document(
+        window.project_service.create(),
+        discover_root=second_root,
+    )
+    assert window.module_registry.get("private_lib") is None
+    window.document.dirty = False

@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from modules.flow_commands import (
+    FLOW_COMMAND_REGISTRY,
+    is_flow_only_table_command,
+)
+
 if TYPE_CHECKING:
     from ui.flow_guides import FlowGuideLayout
 
@@ -27,7 +32,7 @@ class FlowEditPolicy(str, Enum):
     READ_ONLY = "readonly"
 
 
-_FLOW_ONLY_COMMANDS = frozenset({"否则", "否则如果", "如果结束"})
+FLOW_ONLY_COMMANDS = FLOW_COMMAND_REGISTRY.flow_only_table_commands()
 _FLOW_COMMAND_TOKEN = re.compile(r"^\s*\.?\s*([^\s（(]+)")
 
 
@@ -38,7 +43,7 @@ def is_flow_only_text(text: str) -> bool:
     因读取到旧布局而重新显示“否则/如果结束”源码。
     """
     match = _FLOW_COMMAND_TOKEN.match(str(text))
-    return bool(match and match.group(1) in _FLOW_ONLY_COMMANDS)
+    return bool(match and is_flow_only_table_command(match.group(1)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +73,15 @@ class SourceLineMap:
         self._by_statement = {
             item.statement_id: item for item in refs if item.statement_id
         }
+        # 表格可见编号只压缩永久隐藏的流程结构行。用户主动折叠的正文
+        # 仍保留编号跨度，展开前后不会导致后续代码整体改号。
+        self._display_rows: dict[int, int] = {}
+        structural_hidden = 0
+        for item in refs:
+            self._display_rows[item.physical_row] = item.physical_row - structural_hidden
+            if item.display_mode == FlowDisplayMode.FLOW_ONLY:
+                structural_hidden += 1
+        self._display_count = max(0, len(refs) - structural_hidden)
 
     @classmethod
     def from_flow_layout(
@@ -91,7 +105,7 @@ class SourceLineMap:
             command = row.command if row is not None else ""
             role = row.role if row is not None else "body"
             structural = role in {"start", "branch", "tail"}
-            flow_only = embedded and command in {"否则", "否则如果", "如果结束"}
+            flow_only = embedded and is_flow_only_table_command(command)
             hidden = physical_row in hidden_rows or flow_only
             display_mode = FlowDisplayMode.FLOW_ONLY if flow_only else FlowDisplayMode.NORMAL
             paired_row = None
@@ -139,3 +153,11 @@ class SourceLineMap:
     def visible_row(self, physical_row: int) -> int | None:
         ref = self.editor_to_source(physical_row)
         return ref.visual_row if ref else None
+
+    def display_row(self, physical_row: int) -> int | None:
+        """返回排除永久隐藏结构行后的稳定显示行序号。"""
+        return self._display_rows.get(int(physical_row))
+
+    def display_count(self) -> int:
+        """返回永久隐藏结构行不占号时的正文行数。"""
+        return self._display_count

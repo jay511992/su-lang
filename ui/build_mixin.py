@@ -164,33 +164,6 @@ class BuildMixin:
             self._report_execution_error(f"文档检查失败：{error}")
             return False
 
-    def generate_cpp_project(self: MainWindowProtocol) -> None:
-        if not self.has_open_project or self._execution_active():
-            return
-        self.show_output_tab("输出")
-        try:
-            self.sync_all_pages()
-            errors = [issue for issue in self.document.validate() if issue.level == "error"]
-            self.output.clear()
-            if errors:
-                self.output_message("转换前校验失败：")
-                for issue in errors:
-                    self.output_message(f"[错误] {issue.code}: {issue.message}")
-                self.statusBar().showMessage("C++ 转换未执行", 5000)
-                return
-            project, generated = self.build_service.generate(self.document.program, self._project_root(), self.build_configuration)
-            self.output.appendPlainText(f"项目：{project.name}")
-            for diagnostic in project.diagnostics:
-                self.output.appendPlainText(f"[警告] {diagnostic}")
-            for target in generated:
-                self.output.appendPlainText(f"[生成] {target}")
-            self.output.appendPlainText("[完成] C++ 源码已生成，可直接编译。")
-            self.refresh_project_tree()
-            self.statusBar().showMessage("C++ 工程生成完成", 5000)
-        except (OSError, KeyError, ValueError) as error:
-            self.output.appendPlainText(f"[错误] {error}")
-            self._report_execution_error(f"生成 C++ 工程失败：{error}", tab="输出")
-
     def export_cpp_project(self: MainWindowProtocol) -> None:
         if not self.has_open_project or self._execution_active():
             return

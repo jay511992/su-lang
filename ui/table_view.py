@@ -392,6 +392,19 @@ class StructureTableView(QTableView):
         self.horizontalHeader().update()
         self.viewport().update()
 
+    def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
+        """更新后续单元格编辑器及当前补全弹窗使用的语法注册表。"""
+        self.cell_delegate.syntax_registry = registry
+        editor = self.cell_delegate.active_editor
+        if editor is None:
+            return
+        line_editor = self.cell_delegate._line_editor(editor)
+        completer = line_editor.property("smart_completer")
+        if completer is not None:
+            completer.set_completion_entries(
+                registry.completion_entries(flow_source_prefix=False)
+            )
+
     def fit_height(self) -> None:
         # 24px 保持默认紧凑布局；大字号则按实际字形高度扩展，确保表头、
         # 参数、变量以及活动输入框中的文字都不会被上下裁切。

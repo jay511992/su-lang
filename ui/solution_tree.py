@@ -11,6 +11,7 @@ REFERENCE_CATEGORIES = {
     "project": ("项目引用", "program"),
     "static_library": ("静态库", "library"),
     "dynamic_library": ("动态库", "library"),
+    "module_library": ("模块库", "library"),
     "include_directory": ("包含目录", "source_folder"),
     "source_directory": ("源码目录", "sources_root"),
     "package": ("包引用", "references_root"),
@@ -162,17 +163,20 @@ def build_solution_tree(program: Program, configuration: BuildConfiguration | No
                 reference.name if reference.enabled else f"{reference.name}（禁用）",
                 "module_reference", reference.id, icon=icon, muted=not reference.enabled,
                 tooltip=f"{label}：{reference.name}\n{reference.path or '未配置路径'}\n"
-                        f"{'已启用' if reference.enabled else '已禁用'}\n{reference.remark}",
+                        f"{'已启用' if reference.enabled else '已禁用'}\n"
+                        f"{('支持库：' + reference.module_id + ' · ' + reference.module_version) if reference.module_id else ''}\n"
+                        f"{reference.remark}",
             ) for reference in members
         ], icon=icon))
     root.children.append(SolutionNode("生成文件", "generated_root", program.id,
-                                      tooltip="C++ 转换输出（只读视图，目录节点不表示文件已经生成）。", children=[
+                                      tooltip="构建时生成的 C++ 中间文件（只读）。", children=[
         SolutionNode(config.output_dir, "generated_cpp", program.id,
-                     tooltip=f"C++ 工程生成目标目录：{config.output_dir}\n使用“构建 → 生成 C++ 工程”生成。"),
+                     tooltip=f"C++ 中间文件目录：{config.output_dir}\n执行编译或重新构建时自动生成。"),
     ]))
     root.children.append(SolutionNode("构建配置", "build_root", program.id, children=[
         SolutionNode(f"{config.name} · {config.platform}", "build_config", program.id,
-                     tooltip=f"{config.name} · {config.platform} · 直接编译"),
+                     tooltip=f"{config.name} · {config.platform} · 直接编译\n"
+                             f"符号：{'稳定 ID 哈希' if config.hash_build_symbols else '可读源码名称'}"),
     ]))
     return root
 
@@ -186,7 +190,7 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
     code.tooltip = "速语言 .su 源代码文件，按工程目录归类。"
     references.children = [
         child for child in references.children
-        if child.node_id not in {"static_library", "dynamic_library", "package"}
+        if child.node_id not in {"static_library", "dynamic_library", "module_library", "package"}
     ]
     resources = SolutionNode(
         "资源 (0)", "resources_root", program.id, expanded=True,
@@ -227,10 +231,10 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
     types_root.children.insert(0, _fixed_file_node(
         program, "types", "数据类型.su", "项目固定数据类型文件入口；双击跳转到代码编辑区。"))
     module_items = [item for item in program.module_references
-                    if item.kind in {"static_library", "dynamic_library", "package"}]
+                    if item.kind in {"static_library", "dynamic_library", "module_library", "package"}]
     modules = SolutionNode(f"模块 ({len(module_items)})", "modules_root", program.id,
                            expanded=True, tooltip="C++ 支持库和模块引用。")
-    for kind in ("static_library", "dynamic_library", "package"):
+    for kind in ("static_library", "dynamic_library", "module_library", "package"):
         members = [item for item in module_items if item.kind == kind]
         if not members:
             continue

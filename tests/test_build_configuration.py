@@ -35,3 +35,21 @@ def test_validate_rejects_overlapping_directories():
     config = BuildConfiguration(build_dir="build", output_dir="build", debug_dir="debug")
     with pytest.raises(ValueError):
         config.validate()
+
+
+def test_hash_build_symbols_defaults_on_and_roundtrips():
+    assert BuildConfiguration().hash_build_symbols is True
+
+    restored = BuildConfiguration.from_dict(
+        BuildConfiguration(hash_build_symbols=False).to_dict()
+    )
+
+    assert restored.hash_build_symbols is False
+
+
+def test_validate_rejects_non_boolean_hash_build_symbols():
+    config = BuildConfiguration()
+    config.hash_build_symbols = "yes"  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match="构建符号哈希选项"):
+        config.validate()

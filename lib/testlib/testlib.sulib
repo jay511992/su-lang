@@ -9,6 +9,7 @@
   "systems": ["windows-x64", "windows-x86", "native"],
   "files": ["include/testlib.h", "src/testlib.cpp"],
   "headers": ["include/testlib.h"],
+  "sources": ["src/testlib.cpp"],
   "include_dirs": ["include"],
   "library_dirs": [],
   "libraries": [],

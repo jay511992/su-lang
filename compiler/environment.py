@@ -213,6 +213,7 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
         tools_status = f"缺少 {missing}，请使用“安装 IDE 构建与调试环境”"
     return [f"IDE 工具目录：{tools_root}（{tools_status}）",
             f"工具链模式：{'IDE 自动管理' if config.auto_toolchain else '项目自定义'}",
+            f"构建符号：{'稳定 ID 哈希' if config.hash_build_symbols else '可读源码名称'}",
             f"CMake：{detected['cmake_path'] or '未找到'}", f"生成器：{config.cmake_generator}",
             f"目标：{config.name} · {config.platform}",
             f"C++ 编译器：{detected['compiler'] or '由生成器选择'}",

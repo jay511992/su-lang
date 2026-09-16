@@ -25,10 +25,10 @@ from ui.inline_parameters import parse_parameter_invocation
 from ui.structured_body import InlineBodyEditor
 from ui.structured_editor import (
     ROUTINE_COLLAPSED_BOTTOM_SPACING,
-    PlainBodyEditor,
     StructuredCodeEditor,
     StructuredLineNumberArea,
 )
+from ui.subroutine_body_editor import PlainBodyEditor
 
 
 class _Commands:
@@ -151,7 +151,7 @@ def test_if_completion_inserts_matching_end_marker(qapp):
     editor.moveCursor(QTextCursor.MoveOperation.End)
     editor._insert_completion("如果")
 
-    assert editor.toPlainText() == "如果（）\n    \n否则（）\n    \n如果结束（）"
+    assert editor.toPlainText() == ".如果（）\n    \n.否则（）\n    \n.如果结束（）"
 
 
 def test_inline_body_editor_nested_flow_guides_do_not_shift_text_start(qapp):
@@ -498,11 +498,125 @@ def test_embedded_plain_body_physically_hides_structural_source_rows(qapp):
     assert body.visible_block_count() == 3
     assert body.toPlainText().splitlines() == [
         "如果（）",
-        "    真分支（）",
+        "真分支（）",
         "否则（）",
-        "    假分支（）",
+        "假分支（）",
         "如果结束（）",
     ]
+    assert body.to_source_text().splitlines() == [
+        ".如果（）",
+        "    真分支（）",
+        ".否则（）",
+        "    假分支（）",
+        ".如果结束（）",
+    ]
+    editor.stop_timers()
+    editor.close()
+
+
+def test_embedded_plain_body_visible_line_numbers_do_not_skip_hidden_structure(qapp):
+    """否则和如果结束实际隐藏后，左侧可见编号必须连续。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [
+        Statement(text="如果（）"),
+        Statement(text="    真分支（）"),
+        Statement(text="否则（）"),
+        Statement(text="    假分支（）"),
+        Statement(text="如果结束（）"),
+        Statement(text="后续代码（）"),
+    ]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(520, 300)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    first_display = body.display_line_number(0)
+    first_source = body.source_line_number(0)
+
+    assert body.display_line_number(1) == first_display + 1
+    assert body.display_line_number(3) == first_display + 2
+    assert body.display_line_number(5) == first_display + 3
+    assert body.source_line_number(3) == first_source + 3
+    assert body.source_line_number(5) == first_source + 5
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_hidden_structure_line_number_click_keeps_physical_breakpoint_line(qapp):
+    """连续显示编号不能改变假分支在源码中的真实断点行。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [
+        Statement(text="如果（）"),
+        Statement(text="    真分支（）"),
+        Statement(text="否则（）"),
+        Statement(text="    假分支（）"),
+        Statement(text="如果结束（）"),
+    ]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(520, 300)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    gutter = editor.shared_line_number_area
+    requested = []
+    editor.breakpoint_requested.connect(
+        lambda routine_id, line: requested.append((routine_id, line))
+    )
+    false_branch = body.document().findBlockByNumber(3)
+    false_top = round(
+        body.blockBoundingGeometry(false_branch).translated(body.contentOffset()).top()
+    )
+    body_top = gutter.body_viewport_origin(body).y()
+    QTest.mouseClick(
+        gutter,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(8, body_top + false_top + body.fontMetrics().height() // 2),
+    )
+
+    assert body.display_line_number(3) == body.display_line_number(0) + 2
+    assert requested == [(routine.id, 4)]
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_next_routine_line_numbers_follow_visible_flow_rows(qapp):
+    """前一函数隐藏流程结构行后，后一函数从下一可见编号继续。"""
+    document = ProjectDocument(Program.create_default())
+    assembly = document.program.assemblies[0]
+    first = assembly.subroutines[0]
+    first.statements = [
+        Statement(text="如果（）"),
+        Statement(text="    真分支（）"),
+        Statement(text="否则（）"),
+        Statement(text="    假分支（）"),
+        Statement(text="如果结束（）"),
+    ]
+    second = Subroutine(name="第二个子程序", statements=[Statement(text="后续代码（）")])
+    assembly.subroutines.append(second)
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(620, 420)
+    editor.show()
+    qapp.processEvents()
+
+    first_body = editor.blocks[first.id].body
+    second_body = editor.blocks[second.id].body
+    declaration_rows = sum(
+        editor.blocks[second.id].tables[section].model().rowCount()
+        for section in ("declaration", "parameters", "variables")
+    )
+    assert second_body.display_line_number(0) == (
+        first_body.display_line_number(0)
+        + first_body.line_number_span()
+        + declaration_rows
+    )
+    assert first_body.line_number_span() == 3
+
     editor.stop_timers()
     editor.close()
 

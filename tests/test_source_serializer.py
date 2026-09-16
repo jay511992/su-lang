@@ -16,6 +16,42 @@ from model.ast import (
 from storage.source_serializer import SourceSerializer
 
 
+def test_table_flow_normalization_adds_dot_to_all_flow_commands():
+    serializer = SourceSerializer()
+    source = """如果（）
+否则（）
+如果结束（）
+判断（）
+判断循环首（）
+判断循环尾（）
+循环判断首（）
+循环判断尾（）
+计次循环首（）
+计次循环尾（）
+变量循环首（）
+变量循环尾（）
+到循环尾（）
+跳出循环（）
+返回（）
+结束（）
+信息框（）"""
+
+    normalized = serializer.normalize_table_flow_source(source).splitlines()
+
+    assert all(line.startswith(".") for line in normalized[:-1])
+    assert normalized[-1] == "信息框（）"
+
+
+def test_statement_source_normalizes_flow_aliases_and_dot_prefix():
+    serializer = SourceSerializer()
+
+    assert serializer.statement_source(Statement(text="    while（条件）")) == (
+        "    .判断循环首（条件）"
+    )
+    assert serializer.statement_source(Statement(text="如果尾（）")) == ".如果结束（）"
+    assert serializer.statement_source(Statement(text="信息框（）")) == "信息框（）"
+
+
 def test_serialize_deserialize_roundtrip_sulang():
     serializer = SourceSerializer()
     program = Program(name="示例", assemblies=[Assembly(name="程序集1", subroutines=[Subroutine(name="子程序1")])])

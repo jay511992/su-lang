@@ -17,6 +17,14 @@ from model.ast import (
     Variable,
 )
 from model.data_types import type_label
+from modules.core_syntax import (
+    canonical_flow_command,
+    normalize_flow_command_line,
+)
+from modules.flow_commands import (
+    flow_command_key,
+    flow_command_spec,
+)
 
 
 class SourceSerializer:
@@ -29,9 +37,8 @@ class SourceSerializer:
     LEGACY_CPP_END = ".嵌入C++ 结束"
     CPP_BEGIN_MARKERS = (CPP_BEGIN, LEGACY_CPP_BEGIN)
     CPP_END_MARKERS = (CPP_END, LEGACY_CPP_END)
-    STATEMENT_DIRECTIVE_PREFIXES = (
-        ".如果", ".否则", ".如果结束", ".判断", ".判断尾", ".选择", ".计次循环", ".循环",
-        ".变量循环", ".数组循环", ".返回", ".跳出循环", ".继续循环",
+    LEGACY_STATEMENT_DIRECTIVE_PREFIXES = (
+        ".判断尾", ".选择", ".数组循环", ".继续循环",
     )
     CPP_HEADER = "// SuLang source v1"
     CPP_TO_SULANG_TYPES: ClassVar[dict[str, str]] = {
@@ -868,62 +875,50 @@ class SourceSerializer:
         return statements
 
     def _is_statement_directive(self, text: str) -> bool:
-        return any(text.startswith(prefix) for prefix in self.STATEMENT_DIRECTIVE_PREFIXES)
+        match = re.match(r"^\s*\.\s*([^\s（(]+)", text)
+        if match and flow_command_spec(match.group(1)) is not None:
+            return True
+        return any(text.startswith(prefix) for prefix in self.LEGACY_STATEMENT_DIRECTIVE_PREFIXES)
 
     def statement_source(self, statement: Statement) -> str:
         return "\n".join(self._statement_lines(statement))
 
     def _statement_kind(self, text: str) -> str:
-        if text.startswith((
-            "如果结束", ".如果结束",
-            "如果尾", ".如果尾", "如果真尾", ".如果真尾",
-        )):
+        match = re.match(
+            r"^\s*\.?\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)",
+            text,
+        )
+        command = canonical_flow_command(match.group(1)) if match else ""
+        command_key = flow_command_key(command)
+        if command_key == "if_end":
             return "if_end"
-        if text.startswith((".如果", ".如果真")):
+        if command_key in {"if_start", "if_true", "switch"}:
             return "if"
-        if text.startswith((".否则", ".否则如果")):
+        if command_key in {"else", "else_if"}:
             return "if_branch"
-        if text.startswith((".计次循环首", ".循环")):
+        if command_key in {
+            "while_start", "while_end", "do_start", "do_end",
+            "count_start", "count_end", "for_start", "for_end",
+        }:
             return "loop"
-        if text.startswith(("返回", ".返回")):
+        if command_key == "return":
             return "return"
-        if text.startswith("跳出循环"):
+        if command_key == "break":
             return "break"
+        if command_key == "continue":
+            return "continue"
+        if command_key == "end":
+            return "end"
         return "raw"
 
     def _statement_line(self, statement: Statement) -> str:
-        if statement.kind in {"if", "loop"} and not statement.text.lstrip().startswith("."):
-            indentation = statement.text[: len(statement.text) - len(statement.text.lstrip())]
-            return f"{indentation}.{statement.text.lstrip()}"
-        return statement.text
+        return normalize_flow_command_line(statement.text)
 
     def normalize_table_flow_source(self, source: str) -> str:
         """把表格编辑中的流程命令补回易语言前导点。"""
-        lines: list[str] = []
-        for line in source.split("\n"):
-            indentation = line[:len(line) - len(line.lstrip())]
-            command = line[len(indentation):]
-            command = command.lstrip(".").lstrip()
-            if command.startswith(("如果结束", "如果尾", "如果真尾")):
-                # 非标准历史别名在输出时统一规范为“如果结束”。
-                suffix = command
-                for marker in ("如果结束", "如果尾", "如果真尾"):
-                    if suffix.startswith(marker):
-                        suffix = suffix[len(marker):]
-                        break
-                line = f"{indentation}.如果结束{suffix}"
-                lines.append(line)
-                continue
-            elif command.startswith(("否则", "否则如果")):
-                kind = "if_branch"
-            elif command.startswith(("如果", "如果真")):
-                kind = "if"
-            else:
-                kind = self._statement_kind(line.strip())
-            if kind in {"if", "if_branch", "if_end", "loop"} and not line.lstrip().startswith("."):
-                line = f"{indentation}.{line[len(indentation):].lstrip()}"
-            lines.append(line)
-        return "\n".join(lines)
+        return "\n".join(
+            normalize_flow_command_line(line) for line in source.split("\n")
+        )
 
     def _statement_lines(self, statement: Statement) -> list[str]:
         embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None

@@ -1,5 +1,5 @@
 from model.ast import Statement
-from model.flow_ast import FlowBreak, FlowCountLoop, FlowForLoop, FlowIf, FlowWhile, build_flow_ast
+from model.flow_ast import FlowBreak, FlowCountLoop, FlowForLoop, FlowIf, FlowSwitch, FlowWhile, build_flow_ast
 
 
 def statements(*lines: str) -> list[Statement]:
@@ -25,6 +25,19 @@ def test_reports_loop_control_outside_loop():
 
     assert not tree.valid
     assert tree.diagnostics[0].code == "continue_outside_loop"
+
+
+def test_keeps_cpp_embed_without_command_text():
+    """无命令文本的子程序内嵌 C++ 仍应进入派生流程 AST。"""
+    statement = Statement(
+        kind="cpp_embed",
+        metadata={"cpp_embed": {"name": "入口调用", "content": "RunApplication();"}},
+    )
+
+    tree = build_flow_ast([statement])
+
+    assert tree.valid
+    assert tree.nodes[0].statement_id == statement.id
 
 
 def test_reports_unclosed_flow():
@@ -187,6 +200,98 @@ def test_nested_expression_commas_are_not_treated_as_loop_argument_separators():
     assert isinstance(tree.nodes[2], FlowForLoop)
     assert tree.nodes[2].start == "取随机数（1，3）"
     assert (tree.nodes[2].target, tree.nodes[2].step, tree.nodes[2].variable) == ("10", "1", "索引")
+
+
+def test_switch_commands_build_one_ordered_branch_chain():
+    """同层“判断”属于一个判断块，并由判断尾统一结束。"""
+    tree = build_flow_ast(statements(
+        "判断（条件1）",
+        "    分支1代码（）",
+        "判断（条件2）",
+        "    分支2代码（）",
+        "判断尾（）",
+        "后续代码（）",
+    ))
+
+    assert tree.valid
+    assert len(tree.nodes) == 2
+    switch = tree.nodes[0]
+    assert isinstance(switch, FlowSwitch)
+    assert switch.condition == "条件1"
+    assert switch.body[0].text.strip() == "分支1代码（）"
+    assert len(switch.branches) == 1
+    assert switch.branches[0].condition == "条件2"
+    assert switch.branches[0].body[0].text.strip() == "分支2代码（）"
+    assert tree.nodes[1].text == "后续代码（）"
+
+
+def test_switch_chain_implicitly_closes_before_same_indent_instruction():
+    """省略判断尾时，同层普通语句必须回到判断块外。"""
+    tree = build_flow_ast(statements(
+        "判断（条件1）",
+        "    分支1代码（）",
+        "判断（条件2）",
+        "    分支2代码（）",
+        "后续代码（）",
+    ))
+
+    assert tree.valid
+    assert len(tree.nodes) == 2
+    switch = tree.nodes[0]
+    assert isinstance(switch, FlowSwitch)
+    assert len(switch.branches) == 1
+    assert switch.branches[0].body[0].text.strip() == "分支2代码（）"
+    assert tree.nodes[1].text == "后续代码（）"
+
+
+def test_switch_at_subroutine_end_does_not_require_explicit_tail():
+    tree = build_flow_ast(statements(
+        "判断（条件）",
+        "    分支代码（）",
+    ))
+
+    assert tree.valid
+    assert isinstance(tree.nodes[0], FlowSwitch)
+    assert tree.nodes[0].body[0].text.strip() == "分支代码（）"
+
+
+def test_empty_switch_implicitly_closes_before_same_indent_instruction():
+    tree = build_flow_ast(statements(
+        "判断（条件）",
+        "后续代码（）",
+    ))
+
+    assert tree.valid
+    assert len(tree.nodes) == 2
+    assert isinstance(tree.nodes[0], FlowSwitch)
+    assert tree.nodes[0].body == []
+    assert tree.nodes[1].text == "后续代码（）"
+
+
+def test_nested_switch_chains_implicitly_close_by_indent():
+    """嵌套判断分别按自身缩进闭合，外层后续分支不能落入内层。"""
+    tree = build_flow_ast(statements(
+        "判断（外层条件1）",
+        "    外层分支1代码（）",
+        "    判断（内层条件1）",
+        "        内层分支1代码（）",
+        "    判断（内层条件2）",
+        "        内层分支2代码（）",
+        "判断（外层条件2）",
+        "    外层分支2代码（）",
+        "后续代码（）",
+    ))
+
+    assert tree.valid
+    assert len(tree.nodes) == 2
+    outer = tree.nodes[0]
+    assert isinstance(outer, FlowSwitch)
+    assert len(outer.branches) == 1
+    inner = outer.body[1]
+    assert isinstance(inner, FlowSwitch)
+    assert len(inner.branches) == 1
+    assert outer.branches[0].body[0].text.strip() == "外层分支2代码（）"
+    assert tree.nodes[1].text == "后续代码（）"
 
 
 def test_flow_argument_split_preserves_commas_inside_strings():

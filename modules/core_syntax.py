@@ -6,6 +6,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from modules.flow_commands import FLOW_COMMAND_REGISTRY
+from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
+from modules.flow_commands import flow_command_source_name as _registry_flow_command_source_name
+from modules.flow_commands import flow_command_table_name as _registry_flow_command_table_name
+
 
 @dataclass(frozen=True, slots=True)
 class CoreSyntax:
@@ -27,7 +32,7 @@ _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("否则", "else", "〈无返回值〉 否则（）", "当前面的条件不成立时执行此分支。必须位于如果块内部。", (), "else { ... }"),
     CoreSyntax("否则如果", "elseif", "〈无返回值〉 否则如果（逻辑型 条件）", "前面的条件不成立且本条件成立时执行此分支。", (("条件", "逻辑型（bool）", "决定是否执行此分支"),), "else if (condition) { ... }"),
     CoreSyntax("如果结束", "endif", "〈无返回值〉 如果结束（）", "结束当前如果条件块，继续执行块后的代码。", (), "}" , True, "如果"),
-    CoreSyntax("判断", "switch", "〈无返回值〉 判断（逻辑型 条件）", "按条件进入下一分支继续判断。", (("条件", "逻辑型（bool）", "决定下一分支"),), "switch (condition) { case ...: }") ,
+    CoreSyntax("判断", "switch", "〈无返回值〉 判断（逻辑型 条件）", "按顺序匹配条件，只执行第一个成立的判断分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... } else if (nextCondition) { ... }") ,
     CoreSyntax("判断循环首", "while", "〈无返回值〉 判断循环首（逻辑型 条件）", "条件为真时进入循环，否则跳到对应循环尾之后。", (("条件", "逻辑型（bool）", "决定是否进入循环"),), "while (condition) { ... }") ,
     CoreSyntax("判断循环尾", "wend", "〈无返回值〉 判断循环尾（）", "返回对应的判断循环首继续判断。", (), "}", True, "判断循环首"),
     CoreSyntax("循环判断首", "DoWhile", "〈无返回值〉 循环判断首（）", "先执行循环体，再由循环判断尾决定是否继续。", (), "do { ... } while (condition);"),
@@ -41,6 +46,58 @@ _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("返回", "return", "〈无返回值〉 返回（［通用型 返回到调用方的值］）", "结束当前子程序，可选地向调用方返回一个值。", (("返回到调用方的值", "通用型（all）", "可省略"),), "return value;"),
     CoreSyntax("结束", "end", "〈无返回值〉 结束（）", "结束当前程序运行。", (), "return 0;"),
 )
+
+FLOW_COMMAND_NAMES = frozenset(
+    spec.canonical_name for spec in FLOW_COMMAND_REGISTRY.all()
+)
+
+
+def canonical_flow_command(name: str) -> str:
+    """返回流程命令的标准中文名称，非流程命令返回空字符串。"""
+    return _registry_canonical_flow_command(name)
+
+
+def flow_command_source_name(name: str) -> str:
+    """返回源码模式使用的点前缀流程命令名。"""
+    return _registry_flow_command_source_name(name)
+
+
+def flow_command_table_name(name: str) -> str:
+    """返回表格模式使用的无点流程命令名。"""
+    return _registry_flow_command_table_name(name)
+
+
+_FLOW_SOURCE_HEAD = re.compile(
+    r"^(?P<indent>\s*)\.?\s*"
+    r"(?P<command>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)"
+    r"(?P<rest>.*)$"
+)
+
+
+def normalize_flow_command_line(line: str) -> str:
+    """把一行流程命令规范为“缩进 + 点 + 标准中文命令”。"""
+    match = _FLOW_SOURCE_HEAD.match(str(line))
+    if match is None:
+        return str(line)
+    command = canonical_flow_command(match.group("command"))
+    if not command:
+        return str(line)
+    return (
+        match.group("indent")
+        + flow_command_source_name(command)
+        + match.group("rest")
+    )
+
+
+def normalize_table_flow_command_line(line: str) -> str:
+    """把一行流程命令规范为表格显示使用的无点中文命令。"""
+    match = _FLOW_SOURCE_HEAD.match(str(line))
+    if match is None:
+        return str(line)
+    command = canonical_flow_command(match.group("command"))
+    if not command:
+        return str(line)
+    return match.group("indent") + command + match.group("rest")
 
 
 _COMMON_FUNCTION_SYNTAX: tuple[CoreSyntax, ...] = (

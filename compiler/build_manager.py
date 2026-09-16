@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -16,6 +17,12 @@ from compiler.environment import (
 )
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from model.module_fields import (
+    is_library_path,
+    normalize_compile_definition,
+    validate_library_name,
+    validate_package_name,
+)
 
 
 @dataclass(slots=True)
@@ -50,7 +57,9 @@ class BuildManager:
             source = (root / code_file.relative_path).resolve()
             if source.is_relative_to(source_dir):
                 raise ValueError("生成目录不能包含项目源码")
-        project = self.generator.generate(program, root, source_dir)
+        # 编译和调试共用项目配置中的符号策略；代码页单文件预览始终保留可读名称。
+        symbol_mode = "hashed" if config.hash_build_symbols else "readable"
+        project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
         generated = project.write_to(source_dir, include_cmake=False)
         return project, generated
 
@@ -173,9 +182,11 @@ class BuildManager:
             diagnostics = "\n".join(str(item) for item in project.diagnostics)
             return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
         runtime_files, runtime_error = self._module_runtime_files(program, root)
-        if runtime_error:
+        module_sources, source_error = self._module_source_files(program, root)
+        dependency_error = runtime_error or source_error
+        if dependency_error:
             return BuildResult(
-                False, False, [], runtime_error, generated, [],
+                False, False, [], dependency_error, generated, [],
                 output_path=self.executable_path(program, root, config), source_files=[],
             )
         compiler = resolve_executable(config.compiler or "c++", root, tool_environment(root, process_environment(config.environment)))
@@ -183,6 +194,7 @@ class BuildManager:
         target_name = self.generator._target_name(program)
         output_path = self._output_path(target_kind, target_name, build_dir)
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
+        sources.extend(module_sources)
         compile_root, compile_sources = self._prepare_compile_workspace(config, root, build_dir, generated, sources)
         compile_output = compile_root / output_path.name
         definitions = self._module_build_flags(program, root)[3]
@@ -214,10 +226,11 @@ class BuildManager:
 
     def _prepare_compile_workspace(self, config: BuildConfiguration, root: Path, build_dir: Path,
                                    generated: list[Path], sources: list[Path]) -> tuple[Path, list[Path]]:
-        """准备 ASCII 编译工作区并复制源文件与头文件。
+        """准备 ASCII 编译工作区，并保留生成源码的相对路径身份。
 
         MinGW 的链接器在最终输出路径包含非 ASCII 字符时会失败，因此先在
-        ASCII 临时工作区编译，成功后再发布到配置目录。
+        ASCII 临时工作区编译，成功后再发布到配置目录。生成源码必须保留
+        相对于输出目录的路径，否则不同目录下的同名文件会失去断点身份。
         """
         if config.name == "Debug":
             compile_root = build_dir / ".compile"
@@ -227,9 +240,25 @@ class BuildManager:
         if compile_root.exists():
             shutil.rmtree(compile_root, ignore_errors=True)
         compile_root.mkdir(parents=True, exist_ok=True)
+        source_dir, _resolved_build_dir = config.resolve_directories(root)
         compile_sources: list[Path] = []
+        used_targets: set[str] = set()
         for source in sources:
-            target = compile_root / source.name
+            resolved_source = source.resolve()
+            try:
+                relative = resolved_source.relative_to(source_dir)
+            except ValueError:
+                relative = Path("_external") / source.name
+            normalized = relative.as_posix().casefold()
+            if normalized in used_targets:
+                digest = hashlib.sha1(
+                    str(resolved_source).encode("utf-8", "surrogatepass")
+                ).hexdigest()[:8]
+                relative = relative.with_name(f"{relative.stem}_{digest}{relative.suffix}")
+                normalized = relative.as_posix().casefold()
+            used_targets.add(normalized)
+            target = compile_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
             compile_sources.append(target)
         for generated_file in generated:
@@ -256,13 +285,15 @@ class BuildManager:
             for index, source in enumerate(compile_sources):
                 object_path = compile_root / f"su_obj_{index}.o"
                 objects.append(object_path)
-                commands.append([compiler, "-std=c++20", *definitions, *include_dirs,
-                                 "-c", source.name, "-o", object_path.name])
+                source_argument = self._compile_source_argument(source, compile_root)
+                commands.append([compiler, "-std=c++20", *definitions, "-I.", *include_dirs,
+                                 "-c", source_argument, "-o", object_path.name])
             archive_tool = shutil.which("ar") or "ar"
             commands.append([archive_tool, "rcs", output_path.name, *[item.name for item in objects]])
         else:
+            source_arguments = [self._compile_source_argument(path, compile_root) for path in compile_sources]
             command = [compiler, "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
-                       *definitions, *include_dirs, *[path.name for path in compile_sources], "-o", output_path.name]
+                       *definitions, "-I.", *include_dirs, *source_arguments, "-o", output_path.name]
             # Debug 构建必须保留 DWARF 符号并关闭激进优化，否则 GDB 无法把
             # 源码断点稳定映射到生成语句。
             if config.name == "Debug":
@@ -275,9 +306,24 @@ class BuildManager:
                 command[1:1] = ["-O2"]
             if target_kind in {"shared", "module"}:
                 command.insert(1, "-shared")
+            # 窗口项目的自动入口是 WinMain，直接编译时同步选择 Windows GUI 子系统。
+            if target_kind == "executable" and program.metadata.get("subsystem", "console") == "windows":
+                command.append("-mwindows")
+                if "-luser32" not in libraries:
+                    command.append("-luser32")
             command.extend([*library_dirs, *libraries])
             commands.append(command)
         return commands
+
+    @staticmethod
+    def _compile_source_argument(source: Path, compile_root: Path) -> str:
+        """返回编译工作区内的相对源码路径，并兼容调用方传入相对路径。"""
+        if not source.is_absolute():
+            return source.as_posix()
+        try:
+            return source.relative_to(compile_root).as_posix()
+        except ValueError:
+            return source.name
 
     def _run_compile(self, config: BuildConfiguration, root: Path, build_dir: Path, compile_root: Path,
                      commands: list[list[str]], generated: list[Path], output_path: Path,
@@ -430,6 +476,36 @@ class BuildManager:
         ])
 
     @staticmethod
+    def _module_source_files(program: Program, project_root: Path) -> tuple[list[Path], str]:
+        """解析已启用支持库源码，并在编译前报告缺失或非法类型。"""
+        result: list[Path] = []
+        seen: set[str] = set()
+        for reference in program.module_references:
+            if not reference.enabled:
+                continue
+            base = Path(reference.path) if reference.path else project_root
+            if not base.is_absolute():
+                base = project_root / base
+            if base.is_file() or (not base.exists() and base.suffix):
+                base = base.parent
+            for value in reference.sources:
+                source = Path(value)
+                source = source if source.is_absolute() else base / source
+                try:
+                    source = source.resolve()
+                except OSError as error:
+                    return [], f"无法解析模块源码文件：{value}（{error}）"
+                if source.suffix.casefold() not in {".c", ".cc", ".cpp", ".cxx"}:
+                    return [], f"模块源码文件类型不受支持：{source}"
+                if not source.is_file():
+                    return [], f"模块源码文件不存在或不是文件：{source}"
+                normalized = str(source).casefold()
+                if normalized not in seen:
+                    seen.add(normalized)
+                    result.append(source)
+        return result, ""
+
+    @staticmethod
     def _module_build_flags(program: Program, project_root: Path) -> tuple[list[str], list[str], list[str], list[str]]:
         """把启用的模块引用解析为直接编译参数。"""
         include_flags: list[str] = []
@@ -445,8 +521,17 @@ class BuildManager:
         for reference in program.module_references:
             if not reference.enabled:
                 continue
+            if reference.kind == "package" and reference.path:
+                validate_package_name(reference.path)
             base = resolve(reference.path, project_root) if reference.path else project_root
-            if reference.path and (reference.headers or reference.kind in {"static_library", "dynamic_library", "package"}):
+            if base.is_file() or (not base.exists() and base.suffix):
+                base = base.parent
+            if reference.path and (
+                reference.headers
+                or reference.kind in {
+                    "static_library", "dynamic_library", "module_library", "package",
+                }
+            ):
                 if base.is_dir():
                     key = ("I", str(base))
                     if key not in seen:
@@ -470,12 +555,12 @@ class BuildManager:
                 token = str(value).strip()
                 if token and token not in libraries:
                     library_path = resolve(token, base)
-                    if Path(token).is_absolute() or Path(token).suffix.casefold() in {".a", ".lib", ".dll", ".so", ".dylib"}:
+                    if is_library_path(token):
                         libraries.append(str(library_path if not Path(token).is_absolute() else Path(token)))
                     else:
-                        libraries.append(token if token.startswith("-l") else f"-l{token}")
+                        libraries.append(f"-l{validate_library_name(token)}")
             for value in reference.compile_definitions:
                 token = str(value).strip()
                 if token:
-                    definitions.append(token if token.startswith("-D") else f"-D{token}")
+                    definitions.append(f"-D{normalize_compile_definition(token)}")
         return include_flags, library_flags, libraries, definitions

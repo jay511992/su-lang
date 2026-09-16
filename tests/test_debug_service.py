@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from compiler.cpp_generator import GeneratedCppFile, GeneratedSourceMapping
 from debug.breakpoints import Breakpoint
 from services.debug_service import DebugService
 
@@ -9,9 +10,11 @@ class FakeBuildService:
         return str(Path(root) / "app.exe")
 
     def generate(self, program, root, configuration):
-        generated = type("Generated", (), {})()
-        generated.relative_path = "main.cpp"
-        generated.content = "// EIDE_SOURCE file_a 3 node_a\nint main() {}"
+        generated = GeneratedCppFile(
+            "nested/main.cpp",
+            "int main() {}\n",
+            source_mappings=[GeneratedSourceMapping(1, "file_a", 3, "node_a")],
+        )
         project = type("Project", (), {"files": [generated]})()
         return project, []
 
@@ -20,6 +23,7 @@ class FakeSession:
     def __init__(self, debugger):
         self.debugger = debugger
         self.events = []
+        self.added_breakpoints = []
         self._breakpoint_numbers = {}
         self._breakpoint_errors = []
         self.closed = False
@@ -51,7 +55,9 @@ class FakeSession:
     def set_value(self, expression, value): pass
     def list_variables(self): return []
     def list_frames(self): return []
-    def add_breakpoint(self, source_file, line): return "2"
+    def add_breakpoint(self, source_file, line):
+        self.added_breakpoints.append((source_file, line))
+        return "2"
     def remove_breakpoint(self, number): pass
 
 
@@ -61,7 +67,7 @@ def test_prepare_target_maps_breakpoints(tmp_path, monkeypatch):
     monkeypatch.setattr("services.debug_service.resolve_executable", lambda *args: "gdb")
     service = DebugService(FakeBuildService(), session_factory=FakeSession)
     target = service.prepare_target(object(), tmp_path, configuration, [Breakpoint("file_a", 3)], {"node_a": ("file_a", 3)})
-    assert target.breakpoints == [(str((tmp_path / ".sulang" / "generated" / "cpp" / "main.cpp").resolve()), 2)]
+    assert target.breakpoints == [("nested/main.cpp", 1)]
     assert target.working_directory.is_dir()
 
 
@@ -73,7 +79,10 @@ def test_session_lifecycle_and_location_mapping(tmp_path, monkeypatch):
     target = service.prepare_target(object(), tmp_path, configuration, [Breakpoint("file_a", 3)], {"node_a": ("file_a", 3)})
     service.start(target)
     assert service.breakpoint_numbers[("file_a", 3)] == "1"
-    assert service.map_location("main.cpp", 2).source_file_id == "file_a"
+    generated_path = tmp_path / ".sulang" / "generated" / "cpp" / "nested" / "main.cpp"
+    assert service.map_location(generated_path, 1).source_file_id == "file_a"
+    assert service.add_breakpoint("file_a", 3) == "2"
+    assert service.session.added_breakpoints == [("nested/main.cpp", 1)]
     service.stop()
     assert service.session is None
 

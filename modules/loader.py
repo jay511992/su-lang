@@ -21,10 +21,11 @@ class ModuleRegistry:
 
     def load_for_platform(self, platform: str) -> list[ModuleManifest]:
         """Return libraries compatible with an IDE platform identifier."""
-        aliases = {platform.casefold(), platform.replace("x64", "windows-x64").casefold(),
-                   platform.replace("Win32", "windows-x86").casefold()}
-        return [manifest for manifest in self.modules.values()
-                if not manifest.systems or any(item.casefold() in aliases for item in manifest.systems)]
+        return [
+            manifest
+            for manifest in self.modules.values()
+            if manifest.supports_platform(platform)
+        ]
 
     def unregister(self, module_id: str) -> None:
         self.modules.pop(module_id, None)
@@ -64,23 +65,21 @@ class ModuleLoader:
     @staticmethod
     def default_directories(project_root: str | Path | None = None,
                             application_root: str | Path | None = None) -> list[Path]:
-        """Return standard user, project and bundled support-library roots."""
+        """按项目、用户、内置的覆盖优先级返回支持库目录。"""
         roots: list[Path] = []
+        if project_root:
+            roots.append(Path(project_root) / "modules")
+        roots.append(Path.home() / ".sulang" / "modules")
         if application_root:
             application_path = Path(application_root)
             roots.append(application_path / "lib")
-            roots.append(Path(application_root) / "modules")
-            # Frozen/packaged layouts may place support libraries beside the
-            # executable while development runs keep them beside the source.
-            if (Path(application_root) / "tools").is_dir():
-                roots.append(Path(application_root) / "tools" / "lib")
+            roots.append(application_path / "modules")
+            # 打包目录可能把支持库放在可执行程序旁，开发目录则保留源码布局。
+            if (application_path / "tools").is_dir():
+                roots.append(application_path / "tools" / "lib")
             installed_lib = Path(sys.prefix) / "share" / "sulang-ide" / "lib"
             if installed_lib.is_dir():
                 roots.append(installed_lib)
-        if project_root:
-            roots.append(Path(project_root) / "modules")
-        user_root = Path.home() / ".sulang" / "modules"
-        roots.append(user_root)
         result: list[Path] = []
         for root in roots:
             resolved = root.resolve()
@@ -119,7 +118,27 @@ class ModuleLoader:
             for manifest_path in sorted(manifest_paths):
                 try:
                     manifest = ModuleManifest.load(manifest_path)
+                    existing = registry.get(manifest.id)
+                    if existing is not None:
+                        registry.diagnostics.append(
+                            f"支持库 ID 重复：{manifest.id}；按目录优先级保留 "
+                            f"{existing.root}，忽略 {manifest.root}"
+                        )
+                        continue
                     registry.register(manifest)
-                except (OSError, ValueError) as error:
+                except (OSError, TypeError, ValueError) as error:
                     registry.diagnostics.append(str(error))
+        available_ids = set(registry.modules)
+        for manifest in registry.modules.values():
+            registry.diagnostics.extend(
+                f"支持库 {manifest.id}：{message}"
+                for message in manifest.diagnostics(available_ids)
+            )
+        for module_id in registry.modules:
+            try:
+                registry.resolve_dependencies(module_id)
+            except ValueError as error:
+                message = f"支持库 {module_id}：{error}"
+                if message not in registry.diagnostics:
+                    registry.diagnostics.append(message)
         return registry

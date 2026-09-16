@@ -44,6 +44,22 @@ def test_source_line_map_keeps_hidden_structural_rows_and_maps_both_directions()
     assert mapping.editor_to_source(2) == hidden
 
 
+def test_source_line_map_display_rows_skip_only_permanent_structure_lines():
+    """左侧可见编号跳过否则/尾部，但用户折叠的正文仍保留编号跨度。"""
+    lines = ["如果（）", "真分支（）", "否则（）", "假分支（）", "如果结束（）"]
+    layout = build_flow_guides(lines)
+    mapping = SourceLineMap.from_flow_layout(
+        lines,
+        layout,
+        first_source_line=6,
+        embedded=True,
+        hidden_rows={1, 2, 4},
+    )
+
+    assert [mapping.display_row(row) for row in range(len(lines))] == [0, 1, 2, 2, 3]
+    assert mapping.display_count() == 3
+
+
 def test_source_line_map_uses_stable_statement_id_and_pairs_flow_bounds():
     lines = ["如果（）", "    内容", "如果结束（）"]
     layout = build_flow_guides(lines)

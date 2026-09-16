@@ -7,6 +7,12 @@ from pathlib import Path
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.flow_ast import build_flow_ast
+from model.module_fields import (
+    is_library_path,
+    normalize_compile_definition,
+    validate_library_name,
+    validate_package_name,
+)
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
@@ -103,19 +109,38 @@ class ModelValidator:
             check_id(reference.id, "模块引用")
             self._check_name(reference.name, "模块引用", reference.id, issues)
             self._check_unique(reference_names, reference.name, "模块引用", reference.id, issues)
-            for field_name in ("path", "remark"):
+            for field_name in ("path", "module_id", "module_version", "remark"):
                 if not isinstance(getattr(reference, field_name), str):
                     issues.append(ValidationIssue("error", "invalid_reference_field",
                                                   f"模块引用字段 {field_name} 必须是文本", reference.id))
             for field_name in (
-                "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers", "runtime_files",
+                "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers", "sources",
+                "runtime_files",
             ):
                 values = getattr(reference, field_name)
                 if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
                     issues.append(ValidationIssue("error", "invalid_reference_field",
                                                   f"模块引用字段 {field_name} 必须是字符串列表", reference.id))
-            if reference.kind not in {"project", "static_library", "dynamic_library", "include_directory", "source_directory", "package"}:
+            if reference.kind not in {
+                "project", "static_library", "dynamic_library", "module_library",
+                "include_directory", "source_directory", "package",
+            }:
                 issues.append(ValidationIssue("error", "invalid_reference_kind", f"不支持的模块引用类型：{reference.kind}", reference.id))
+            try:
+                if isinstance(reference.compile_definitions, list):
+                    for definition in reference.compile_definitions:
+                        if isinstance(definition, str):
+                            normalize_compile_definition(definition)
+                if isinstance(reference.libraries, list):
+                    for library in reference.libraries:
+                        if isinstance(library, str) and not is_library_path(library):
+                            validate_library_name(library)
+                if reference.kind == "package" and isinstance(reference.path, str) and reference.path:
+                    validate_package_name(reference.path)
+            except ValueError as error:
+                issues.append(ValidationIssue(
+                    "error", "invalid_reference_build_field", str(error), reference.id,
+                ))
         assembly_names: set[str] = set()
         referenced_assemblies: set[str] = set()
         for code_file in program.code_files:

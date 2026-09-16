@@ -6,32 +6,89 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from modules.core_syntax import CORE_SYNTAX
+from modules.flow_commands import (
+    FLOW_COMMAND_REGISTRY,
+    FlowPaintType,
+    canonical_flow_command,
+    flow_command_key,
+    flow_command_spec,
+    flow_paint_type,
+    flow_pair_tail,
+    is_flow_branch,
+    is_flow_start,
+)
 from ui.conditional_guides import ConditionalGuide, ConditionalJump, ConditionalStroke, build_conditional_strokes
 
-_ALIASES = {item.english_name.casefold(): item.name for item in CORE_SYNTAX if item.category == "流程控制"}
-# 条件流程尾部在解析、布局和绘制层统一使用标准命令“如果结束”。
-IF_END_COMMAND = "如果结束"
-JUDGE_END_COMMAND = "判断尾"
-_STARTS = {
-    "如果": IF_END_COMMAND, "如果真": IF_END_COMMAND, "判断": JUDGE_END_COMMAND,
-    "判断循环首": "判断循环尾", "循环判断首": "循环判断尾",
-    "计次循环首": "计次循环尾", "变量循环首": "变量循环尾",
+FLOW_PAIR_TAILS = {
+    spec.canonical_name: flow_pair_tail(spec.key)
+    for spec in FLOW_COMMAND_REGISTRY.all()
+    if spec.starts_block and spec.pair_key
 }
+_STARTS = FLOW_PAIR_TAILS
 _TAILS = set(_STARTS.values())
-_CONDITIONALS = {"如果", "如果真", "判断"}
-_EXTRA_ALIASES = {
-    "如果尾": IF_END_COMMAND, "如果真尾": IF_END_COMMAND, IF_END_COMMAND: IF_END_COMMAND,
-    "endif": IF_END_COMMAND,
-    "else": "否则", "elseif": "否则如果", "else if": "否则如果",
+_CONDITIONALS = {
+    spec.canonical_name for spec in FLOW_COMMAND_REGISTRY.all()
+    if spec.is_conditional and spec.starts_block
 }
+_STRUCTURAL_COMMANDS = set(_STARTS) | _TAILS | {
+    spec.canonical_name for spec in FLOW_COMMAND_REGISTRY.all() if spec.is_branch
+} | {"子程序", "程序集", "版本", "项目"}
 _COMMAND = re.compile(r"^\s*\.?\s*([\w\u4e00-\u9fff]+)(?=\s|[（(]|$)")
+_REGISTRY_REVISION = -1
+
+
+def _refresh_registry_views() -> None:
+    """同步旧兼容常量，保证自定义命令名立即作用于布局。"""
+    global _REGISTRY_REVISION, _STARTS, _TAILS, _CONDITIONALS, _STRUCTURAL_COMMANDS
+    if _REGISTRY_REVISION == FLOW_COMMAND_REGISTRY.revision:
+        return
+    FLOW_PAIR_TAILS.clear()
+    FLOW_PAIR_TAILS.update(
+        {
+            spec.canonical_name: flow_pair_tail(spec.key)
+            for spec in FLOW_COMMAND_REGISTRY.all()
+            if spec.starts_block and spec.pair_key
+        }
+    )
+    _STARTS = FLOW_PAIR_TAILS
+    _TAILS = set(FLOW_PAIR_TAILS.values())
+    _CONDITIONALS = {
+        spec.canonical_name for spec in FLOW_COMMAND_REGISTRY.all()
+        if spec.is_conditional and spec.starts_block
+    }
+    _STRUCTURAL_COMMANDS = set(FLOW_PAIR_TAILS) | _TAILS | {
+        spec.canonical_name for spec in FLOW_COMMAND_REGISTRY.all() if spec.is_branch
+    } | {"子程序", "程序集", "版本", "项目"}
+    _REGISTRY_REVISION = FLOW_COMMAND_REGISTRY.revision
 
 
 def _command_token(code: str) -> str:
     """读取流程命令名。"""
     match = _COMMAND.match(code)
     return match.group(1).casefold() if match else ""
+
+
+def _canonical_command(token: str) -> str:
+    """将输入 token 映射为当前注册表的显示名称。"""
+    return canonical_flow_command(token) or token
+
+
+def _is_start(command: str) -> bool:
+    return is_flow_start(command)
+
+
+def _is_tail(command: str) -> bool:
+    spec = flow_command_spec(command)
+    return bool(spec and spec.closes_block)
+
+
+def _is_conditional(command: str) -> bool:
+    spec = flow_command_spec(command)
+    return bool(spec and spec.is_conditional and spec.starts_block)
+
+
+def _is_branch_command(command: str) -> bool:
+    return is_flow_branch(command)
 
 # 源码仍按四个空格解析和格式化；流程装饰与正文只使用两列视觉缩进，
 # 让嵌套层级接近主流 IDE 的紧凑显示，避免中文字体下每层间距过宽。
@@ -69,6 +126,9 @@ class FlowGuideRow:
     lane_levels: tuple[tuple[int, int], ...] = ()
     # 本行解析出的流程命令名，供视觉缩进层区分“判断”等特殊命令。
     command: str = ""
+    # 稳定语义 key 和绘制类型与显示名称分离，便于后续自定义命令文本。
+    command_key: str = ""
+    paint_type: FlowPaintType = FlowPaintType.NONE
     # 绘制使用的目标缩进列在布局阶段一次性计算，避免滚动时向前递归扫描。
     visual_indent: float = 0.0
     # 流程正文和命令所属的语义层级。绘制时每层固定移动一个完整流程槽，
@@ -83,6 +143,13 @@ class FlowGuideRow:
     # 编辑器热路径直接读取本行是否属于嵌入 C/C++ 段，避免每次按键
     # 都从文档首行扫描到当前行。
     in_embedded_code: bool = False
+    # 增量刷新用的轻量源码特征；只有这些特征不变时，普通字符编辑才
+    # 能安全复用已有流程结构。
+    is_meaningful: bool = False
+    source_indent: int = 0
+    is_embedded_boundary: bool = False
+    has_block_comment_marker: bool = False
+    in_block_comment: bool = False
 
 
 @dataclass(slots=True)
@@ -103,6 +170,8 @@ class _Frame:
     start_row: int
     indented_body: bool = False
     level: int = 0
+    # 语义缩进可能为了表格平铺显示归零，尾部轨道仍需回到源码头部列。
+    source_indent: int = 0
 
 
 def _register_fold_range(layout: FlowGuideLayout, frame: _Frame, end_row: int) -> None:
@@ -124,6 +193,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     缩进只有在看到缩进正文后才能结束条件块；平铺的未完成源码保留
     打开的流程线，语义校验仍由编译器负责。
     """
+    _refresh_registry_views()
     source_lines = lines if isinstance(lines, list) else list(lines)
     # 从后向前缓存每个空行之后的第一条非空命令，避免连续空行时反复
     # 扫描剩余文本造成平方级耗时。
@@ -137,7 +207,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             continue
         candidate_code, _ = _without_comments(candidate, False)
         token = _command_token(candidate_code)
-        next_command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
+        next_command = _canonical_command(token)
         next_indent = len(candidate.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
             candidate.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
         )
@@ -154,14 +224,18 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         closed_conditionals: set[int] = set()
         closed_levels: dict[int, int] = {}
         stripped = text.strip()
+        is_embedded_boundary = stripped in {
+            "#嵌入C开始", ".嵌入C++ 开始", "#嵌入C结束", ".嵌入C++ 结束",
+        }
         if stripped in {"#嵌入C开始", ".嵌入C++ 开始"}:
             embedded = True
         in_embed = embedded
         if stripped in {"#嵌入C结束", ".嵌入C++ 结束"}:
             embedded = False
+        in_block_comment = block_comment
         code, block_comment = _without_comments(text, block_comment)
         token = _command_token(code) if not in_embed else ""
-        command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
+        command = _canonical_command(token)
         indent = len(text.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
             text.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
         )
@@ -179,14 +253,14 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             next_command, next_indent = next_commands[line_index]
             frame = stack[-1]
             is_continuation = (
-                next_command in _TAILS
-                or next_command in {"否则", "否则如果"}
+                _is_tail(next_command)
+                or _is_branch_command(next_command)
                 or next_indent > frame.indent
             )
             if next_command and not is_continuation:
                 for open_frame in stack:
                     closed_levels[open_frame.lane] = open_frame.level
-                    if open_frame.command in {"如果", "如果真"}:
+                    if _is_conditional(open_frame.command):
                         closed_conditionals.add(open_frame.lane)
                     if open_frame.lane not in pending_ends:
                         pending_ends.append(open_frame.lane)
@@ -204,23 +278,23 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
                 first_frame = stack[-1]
                 is_indented_body = indent > first_frame.indent
                 is_flat_conditional_body = (
-                    first_frame.command in _CONDITIONALS
-                    and command not in _STARTS
-                    and command not in _TAILS
-                    and command not in {"否则", "否则如果"}
+                    _is_conditional(first_frame.command)
+                    and not _is_start(command)
+                    and not _is_tail(command)
+                    and not _is_branch_command(command)
                 )
                 if is_indented_body or is_flat_conditional_body:
                     pending_entries.append(first_frame.lane)
             while stack:
                 frame = stack[-1]
-                if _is_branch(command, frame, indent) or command in _TAILS:
+                if _is_branch(command, frame, indent) or _is_tail(command):
                     break
                 # 更深的语句仍属于当前流程正文。表格模式下用户有时
                 # 会先输入同级正文再补尾部，因此在没有空行边界前保留
                 # 这类内容，避免流程线在合法正文中途断开。
                 if (
                     indent > frame.indent
-                    or (command not in _STARTS and not frame.indented_body)
+                    or (not _is_start(command) and not frame.indented_body)
                     or frame.lane in pending_entries
                 ):
                     break
@@ -238,14 +312,25 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             ):
                 stack[-1].indented_body = True
 
-        row = FlowGuideRow(depth=len(stack), command=command, in_embedded_code=in_embed)
+        row = FlowGuideRow(
+            depth=len(stack),
+            command=command,
+            command_key=flow_command_key(command),
+            paint_type=flow_paint_type(command),
+            in_embedded_code=in_embed,
+            is_meaningful=meaningful,
+            source_indent=indent,
+            is_embedded_boundary=is_embedded_boundary,
+            has_block_comment_marker="/*" in text or "*/" in text,
+            in_block_comment=in_block_comment,
+        )
         if stack and _is_branch(command, stack[-1], indent):
             row.role, row.lane = "branch", stack[-1].lane
             if stack[-1].start_row in layout.conditionals:
                 layout.conditionals[stack[-1].start_row].branches.append((line_index, command))
             # 新分支重新等待首条正文，以便每个分支都有独立入口箭头。
             stack[-1].indented_body = False
-        elif command in _STARTS:
+        elif _is_start(command):
             # 有实际缩进时优先使用缩进层级，使流程线与代码的嵌套视觉
             # 对齐；未缩进或缩进不完整的编辑中仍使用打开块数量兜底。
             row.role, row.lane = "start", _visual_lane(indent, len(stack))
@@ -253,19 +338,28 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             # 没有父流程的顶层判断统一归零；表格编辑器可能把整段内容
             # 带上前导空格，不能让这些空格把首个流程头和命令一起右移。
             frame_indent = 0 if not stack else indent
-            stack.append(_Frame(command, frame_indent, row.lane, line_index, level=level))
-            if command in {"如果", "如果真"}:
+            stack.append(
+                _Frame(
+                    command,
+                    frame_indent,
+                    row.lane,
+                    line_index,
+                    level=level,
+                    source_indent=indent,
+                )
+            )
+            if _is_conditional(command):
                 layout.conditionals[line_index] = ConditionalGuide(line_index, level, line_index)
             layout.visual_depth = max(layout.visual_depth, len(stack))
-        elif stack and command in {"否则", "否则如果"} and stack[-1].command in _CONDITIONALS:
+        elif stack and _is_branch_command(command) and _is_conditional(stack[-1].command):
             row.role, row.lane = "branch", stack[-1].lane
         elif stack and _matches_tail(command, stack[-1]):
             frame = stack.pop()
             row.role, row.lane = "tail", frame.lane
             # 编辑中的尾部缩进可能尚未对齐，轨道仍沿用对应头部的位置。
-            pending_indent_map[frame.lane] = frame.indent
+            pending_indent_map[frame.lane] = frame.source_indent
             closed_levels[frame.lane] = frame.level
-            if frame.command in {"如果", "如果真"}:
+            if _is_conditional(frame.command):
                 closed_conditionals.add(frame.lane)
             _register_fold_range(layout, frame, line_index)
             # 已配对的尾部关闭当前轨道并回到外层代码块；本行仍保留该轨道，
@@ -276,7 +370,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         row.continuations = tuple(dict.fromkeys(auto_closed))
         row.active_lanes = tuple(frame.lane for frame in stack)
         row.conditional_lanes = tuple(sorted(closed_conditionals | {
-            frame.lane for frame in stack if frame.command in {"如果", "如果真"}
+            frame.lane for frame in stack if _is_conditional(frame.command)
         }))
         row.lane_levels = tuple(sorted({**closed_levels, **{frame.lane: frame.level for frame in stack}}.items()))
         # 尾部行需要包含刚刚关闭的轨道，但不能继续按关闭前的栈深度
@@ -290,7 +384,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         if row.lane >= 0:
             if row.lane in indent_map:
                 pass
-            elif command in _STARTS:
+            elif _is_start(command):
                 indent_map[row.lane] = indent
         row.lane_indents = tuple(sorted(indent_map.items()))
         row.next_indent = indent
@@ -324,6 +418,61 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     return layout
 
 
+def refresh_flow_guide_rows(
+    lines: list[str],
+    layout: FlowGuideLayout,
+    first_row: int,
+    last_row: int,
+) -> bool:
+    """仅刷新不影响流程结构的普通正文行，成功时避免重建全文布局。"""
+    _refresh_registry_views()
+    if len(lines) != len(layout.rows) or first_row < 0 or last_row < first_row:
+        return False
+    last_row = min(last_row, len(lines) - 1)
+    for row_number in range(first_row, last_row + 1):
+        previous = layout.rows[row_number]
+        text = lines[row_number]
+        code, _ = _without_comments(text, previous.in_block_comment)
+        token = _command_token(code) if not previous.in_embedded_code else ""
+        command = _canonical_command(token)
+        # 流程命令、嵌入边界和空白状态会改变相邻行布局，必须退回全文解析。
+        current_structural = command if command in _STRUCTURAL_COMMANDS else ""
+        previous_structural = (
+            previous.command if previous.command in _STRUCTURAL_COMMANDS else ""
+        )
+        if current_structural != previous_structural:
+            return False
+        is_embedded_boundary = text.strip() in {
+            "#嵌入C开始", ".嵌入C++ 开始", "#嵌入C结束", ".嵌入C++ 结束",
+        }
+        if is_embedded_boundary or previous.is_embedded_boundary:
+            return False
+        if "/*" in text or "*/" in text or previous.has_block_comment_marker:
+            return False
+        indent = len(text.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
+            text.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
+        )
+        meaningful = bool(code.strip()) and not previous.in_embedded_code
+        if meaningful != previous.is_meaningful:
+            return False
+        if previous.role in {"start", "branch", "tail"} and indent != previous.source_indent:
+            return False
+        expected_minimum = previous.minimum_indent
+        # 普通正文允许增加额外缩进，但减少到结构边界以下会触发流程收束。
+        if previous.role == "body" and previous.depth and indent < expected_minimum:
+            return False
+        if previous.role == "body" and not previous.depth and indent != 0:
+            return False
+        previous.command = command
+        previous.command_key = flow_command_key(command)
+        previous.paint_type = flow_paint_type(command)
+        previous.is_meaningful = meaningful
+        previous.source_indent = indent
+        if previous.role == "body":
+            previous.next_indent = max(indent, expected_minimum)
+    return True
+
+
 def flow_lane_visual_level(row: FlowGuideRow, lane: int) -> int:
     """返回轨道对应的语义层级，兼容缩进尚未整理的编辑中源码。"""
     return max(0, dict(row.lane_visual_levels).get(lane, int(lane)))
@@ -352,14 +501,14 @@ def _apply_visual_indents(rows: list[FlowGuideRow]) -> None:
             lane = -1
         row.visual_level = flow_lane_visual_level(row, lane) if lane >= 0 else 0
         row.visual_indent = row.visual_level * VISUAL_INDENT_COLUMNS
-        if row.role == "tail" and row.command == IF_END_COMMAND:
+        if row.paint_type == FlowPaintType.CONDITIONAL_TAIL:
             closing_lanes.discard(row.lane)
         if row.role == "branch" and row.lane >= 0:
             closing_lanes.add(row.lane)
 
 
 def _matches_tail(command: str, frame: _Frame) -> bool:
-    return command == _STARTS[frame.command]
+    return command == flow_pair_tail(frame.command)
 
 
 def _visual_lane(indent: int, stack_depth: int) -> int:
@@ -374,8 +523,12 @@ def _visual_lane(indent: int, stack_depth: int) -> int:
 
 def _is_branch(command: str, frame: _Frame, indent: int) -> bool:
     return (
-        command in {"否则", "否则如果"} and frame.command in {"如果", "如果真", "判断"}
-        or command == "判断" and frame.command == "判断" and indent == frame.indent
+        _is_branch_command(command) and _is_conditional(frame.command)
+        or (
+            flow_command_key(command) == "switch"
+            and flow_command_key(frame.command) == "switch"
+            and indent == frame.indent
+        )
     )
 
 

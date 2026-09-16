@@ -176,7 +176,10 @@ class ModuleReference:
     libraries: list[str] = field(default_factory=list)
     compile_definitions: list[str] = field(default_factory=list)
     headers: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
     runtime_files: list[str] = field(default_factory=list)
+    module_id: str = ""
+    module_version: str = ""
     enabled: bool = True
     remark: str = ""
 
@@ -191,7 +194,10 @@ class ModuleReference:
             "libraries": list(self.libraries),
             "compile_definitions": list(self.compile_definitions),
             "headers": list(self.headers),
+            "sources": list(self.sources),
             "runtime_files": list(self.runtime_files),
+            "module_id": self.module_id,
+            "module_version": self.module_version,
             "enabled": self.enabled,
             "remark": self.remark,
         }
@@ -210,7 +216,10 @@ class ModuleReference:
             libraries=_string_list(data, "libraries", "模块库"),
             compile_definitions=_string_list(data, "compile_definitions", "模块编译宏"),
             headers=_string_list(data, "headers", "模块头文件"),
+            sources=_string_list(data, "sources", "模块源码文件"),
             runtime_files=_string_list(data, "runtime_files", "模块运行时文件"),
+            module_id=str(data.get("module_id", "")),
+            module_version=str(data.get("module_version", "")),
             enabled=bool(data.get("enabled", True)),
             remark=str(data.get("remark", "")),
         )

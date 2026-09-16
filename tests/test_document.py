@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from model.ast import Assembly, Program
+from model.ast import Assembly, ModuleReference, Program
 from state.document import ProjectDocument
 
 
@@ -146,6 +146,10 @@ def test_module_reference_update_supports_runtime_files_and_is_atomic():
         document.update_module_reference(reference_id, {"name": "被修改", "enabled": False})
     assert document.snapshot().to_dict() == before
 
+    with pytest.raises(ValueError, match="字符串列表"):
+        document.update_module_reference(reference_id, {"runtime_files": "net.dll"})
+    assert document.snapshot().to_dict() == before
+
 
 def test_module_reference_add_with_all_values_is_atomic():
     """验证新增引用一次提交全部字段，非法输入不会留下占位引用。"""
@@ -178,8 +182,23 @@ def test_module_reference_add_with_all_values_is_atomic():
         document.add_module_reference("错误库", values={"runtime_files": "network.dll"})
     assert document.snapshot().to_dict() == before
 
-    with pytest.raises(ValueError, match="字符串列表"):
-        document.update_module_reference(reference_id, {"runtime_files": "net.dll"})
+
+def test_module_reference_batch_add_is_atomic_and_keeps_support_library_identity():
+    document = _document()
+    references = [
+        ModuleReference(name="基础库", module_id="base", module_version="1.0.0"),
+        ModuleReference(name="网络库", module_id="network", module_version="2.0.0"),
+    ]
+
+    ids = document.add_module_references(references)
+
+    assert len(ids) == 2
+    assert [item.module_id for item in document.program.module_references] == ["base", "network"]
+    before = document.snapshot().to_dict()
+    with pytest.raises(ValueError, match="已经加入项目"):
+        document.add_module_references([
+            ModuleReference(name="重复", module_id="base", module_version="1.0.0")
+        ])
     assert document.snapshot().to_dict() == before
 
 

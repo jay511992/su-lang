@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from model.ast import Program
+from model.build_configuration import BuildConfiguration
 from services.project_service import ProjectService
 from state.document import ProjectDocument
 
@@ -124,3 +125,15 @@ def test_recovery_operations_use_injected_recovery_service():
 
     assert [name for name, _document in recovery.calls] == ["save", "recover", "discard"]
     assert all(item is document for _name, item in recovery.calls)
+
+
+def test_hash_build_symbols_option_persists_with_project(tmp_path):
+    """构建符号开关应随 .suproj 保存并在重开后恢复。"""
+    service = ProjectService()
+    document = service.create(Program(name="符号配置项目"))
+    document.set_build_configuration(BuildConfiguration(hash_build_symbols=False))
+
+    path = service.save(document, tmp_path / "符号配置项目.suproj")
+    reopened = service.open(path)
+
+    assert reopened.get_build_configuration().hash_build_symbols is False

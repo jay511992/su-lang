@@ -72,6 +72,12 @@ class BuildConfigurationDialog(QDialog):
         self.compiler_field = self._path_field(self.compiler_edit)
         self.managed_toolchain_check = QCheckBox("使用 IDE 管理的工具链（推荐）")
         self.managed_toolchain_check.setChecked(configuration.auto_toolchain)
+        self.hash_build_symbols_check = QCheckBox("编译和调试时转换为哈希符号")
+        self.hash_build_symbols_check.setChecked(configuration.hash_build_symbols)
+        self.hash_build_symbols_check.setToolTip(
+            "开启后，程序集、类型、函数、参数和变量按稳定节点 ID 生成为 su_xxxxxx；"
+            "关闭后构建源码使用可读名称。C++ 预览不受此选项影响。"
+        )
         self._visual_studio_platform = configuration.platform if configuration.platform != "native" else "x64"
         self.build_dir_edit = QLineEdit(configuration.build_dir)
         self.build_dir_edit.setToolTip("发布产物位于项目根目录 build/32 或 build/64；Debug 缓存位于 .sulang")
@@ -84,6 +90,7 @@ class BuildConfigurationDialog(QDialog):
         build_form = QFormLayout(build_page)
         build_form.setSpacing(12)
         build_form.addRow(self.managed_toolchain_check)
+        build_form.addRow(self.hash_build_symbols_check)
         for label, editor in (("活动配置", self.name_edit), ("目标平台", self.platform_edit),
                               ("CMake 生成器", self.generator_edit), ("CMake 程序", self.cmake_field),
                               ("C++ 编译器", self.compiler_field), ("构建目录", self.build_dir_edit),
@@ -264,6 +271,7 @@ class BuildConfigurationDialog(QDialog):
             output_dir=self.output_dir_edit.text().strip(), debug_dir=self.debug_dir_edit.text().strip(),
             environment=environment,
             auto_toolchain=self.managed_toolchain_check.isChecked(),
+            hash_build_symbols=self.hash_build_symbols_check.isChecked(),
             debugger=self.debugger_edit.text().strip(),
             executable=self.executable_edit.text().strip(),
             working_directory=self.working_directory_edit.text().strip(),

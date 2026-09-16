@@ -9,7 +9,6 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from compiler.environment import ide_application_root
 from model.project_templates import create_project, template_by_id
-from modules.syntax_registry import build_syntax_registry
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
 from state.document import ProjectDocument
 from ui.code_page import CodePage
@@ -21,6 +20,50 @@ if TYPE_CHECKING:
 
 class ProjectLifecycleMixin:
     """项目生命周期相关界面用例，保持主窗口只负责控件编排。"""
+
+    def _reload_support_library_registry(
+        self: MainWindowProtocol,
+        project_root: Path | None,
+    ) -> None:
+        """按当前项目重新发现支持库，避免跨项目保留私有清单。"""
+        directories = self.module_loader.default_directories(
+            project_root=project_root,
+            application_root=ide_application_root(),
+        )
+        # 标准目录允许尚未创建；实际存在但内容有误时仍由加载器报告。
+        self.module_registry = self.module_loader.discover([
+            path for path in directories if path.is_dir()
+        ])
+        if hasattr(self, "support_library_page"):
+            self.support_library_page.registry = self.module_registry
+        if hasattr(self, "project_panel"):
+            self.project_panel.set_support_libraries(
+                list(self.module_registry.modules.values())
+            )
+
+    def _support_library_diagnostics(self: MainWindowProtocol) -> list[str]:
+        """汇总发现诊断以及项目引用和当前清单不一致的问题。"""
+        messages = list(self.module_registry.diagnostics)
+        target_platform = self.document.get_build_configuration().platform
+        for reference in self.document.program.module_references:
+            if not reference.module_id:
+                continue
+            manifest = self.module_registry.get(reference.module_id)
+            if manifest is None:
+                messages.append(
+                    f"项目引用的支持库不存在：{reference.module_id}"
+                )
+                continue
+            if reference.module_version and reference.module_version != manifest.version:
+                messages.append(
+                    f"支持库 {reference.module_id} 版本不一致："
+                    f"项目为 {reference.module_version}，当前为 {manifest.version}"
+                )
+            if reference.enabled and not manifest.supports_platform(target_platform):
+                messages.append(
+                    f"支持库 {reference.module_id} 不支持目标平台 {target_platform}"
+                )
+        return messages
 
     def _autosave_document(self: MainWindowProtocol) -> None:
         if not self.has_open_project or not self.document.dirty:
@@ -77,27 +120,20 @@ class ProjectLifecycleMixin:
         self._clear_pending_debug()
         self.document = document
         self.current_file = document.path
-        if document.load_diagnostics:
-            self.output_panel.errors.clear()
-            self.output_panel.errors.appendPlainText("项目打开时发现代码问题（未阻止打开）：")
-            self.output_panel.errors.appendPlainText("\n".join(
-                f"[代码] {message}" for message in document.load_diagnostics
-            ))
-        if discover_root is not None:
-            # 项目 modules/lib 与全局目录共同参与发现；全局同 ID 模块保持优先。
-            project_registry = self.module_loader.discover(
-                self.module_loader.default_directories(
-                    project_root=discover_root,
-                    application_root=ide_application_root(),
-                )
-            )
-            for module_id, manifest in project_registry.modules.items():
-                if self.module_registry.get(module_id) is None:
-                    self.module_registry.register(manifest)
-            self.syntax_registry = build_syntax_registry(self.module_registry)
-            if hasattr(self, "project_panel"):
-                self.project_panel.set_support_libraries(list(self.module_registry.modules.values()))
         self._close_all_tabs_without_prompt()
+        self._reload_support_library_registry(discover_root)
+        self._refresh_project_syntax_registry()
+        diagnostics = [
+            *(f"[代码] {message}" for message in document.load_diagnostics),
+            *(f"[支持库] {message}" for message in self._support_library_diagnostics()),
+        ]
+        self.output_panel.errors.clear()
+        if diagnostics:
+            self.output_panel.errors.appendPlainText(
+                "项目打开时发现以下问题（未阻止打开）："
+            )
+            self.output_panel.errors.appendPlainText("\n".join(diagnostics))
+            self.show_output_tab("错误列表")
         self.refresh_project_tree()
         first_file = next(iter(self.document.program.code_files), None)
         if first_file:
@@ -133,7 +169,11 @@ class ProjectLifecycleMixin:
                 return False
             if project_file is not None:
                 self.project_service.save(document, project_file)
-            self._activate_project_document(document, recent_path=project_file)
+            self._activate_project_document(
+                document,
+                recent_path=project_file,
+                discover_root=project_file.parent if project_file is not None else None,
+            )
             self.output_message(f"已新建项目：{name}（{template_by_id(template_id).name}）")
             return True
         except (OSError, ValueError) as error:
@@ -180,7 +220,11 @@ class ProjectLifecycleMixin:
         try:
             self.sync_all_pages(validate=validate)
             saved = self.document.save(path, validate=validate)
+            previous_root = self.current_file.parent if self.current_file is not None else None
             self.current_file = saved
+            if previous_root != saved.parent:
+                self._reload_support_library_registry(saved.parent)
+                self._refresh_project_syntax_registry()
             self.recent_projects.add(saved)
             self.startup_page.refresh()
             for index in range(self.code_tabs.count()):

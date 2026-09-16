@@ -25,3 +25,12 @@ def test_quote_escapes_backslash_and_quote():
 def test_relative_ascii_path_prefers_relative_ascii():
     path = MiDebuggerSession._relative_ascii_path("main.cpp", ".")
     assert path == "main.cpp"
+
+
+def test_breakpoint_location_keeps_dwarf_relative_directory_identity(tmp_path):
+    working = tmp_path / ".sulang" / "debug"
+    working.mkdir(parents=True)
+
+    location = MiDebuggerSession._breakpoint_location("nested/main.cpp", working)
+
+    assert location == "nested/main.cpp"

@@ -7,7 +7,7 @@ import pytest
 import compiler.build_manager as build_manager_module
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppProject
-from model.ast import Assembly, ModuleReference, Program, Subroutine
+from model.ast import Assembly, CodeFile, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
 from model.build_configuration import BuildConfiguration
 
 
@@ -55,6 +55,112 @@ def test_build_rejects_unknown_operation_before_writing(tmp_path):
     assert not (tmp_path / ".sulang").exists()
 
 
+def test_generate_writes_all_code_files_only_for_build_workspace(tmp_path):
+    """构建生成阶段仍会写出项目内全部 .su 对应的 C++ 文件。"""
+    first = Assembly(name="第一", subroutines=[Subroutine(name="入口")])
+    second = Assembly(name="第二", subroutines=[Subroutine(name="辅助")])
+    program = Program(
+        name="示例",
+        assemblies=[first, second],
+        code_files=[
+            CodeFile(name="第一", relative_path="first.su", assembly_ids=[first.id]),
+            CodeFile(name="第二", relative_path="second.su", assembly_ids=[second.id]),
+        ],
+        metadata={"target_kind": "static"},
+    )
+    configuration = BuildConfiguration(auto_toolchain=False)
+
+    project, written = BuildManager().generate(program, tmp_path, configuration)
+
+    assert {item.source_id for item in project.files if item.source_id} == {
+        program.code_files[0].id,
+        program.code_files[1].id,
+    }
+    assert {path.name for path in written if path.suffix == ".cpp"} == {"first.cpp", "second.cpp"}
+
+
+def test_build_generation_hashes_functions_parameters_and_variables(tmp_path):
+    """IDE 编译和调试共用的生成入口必须使用稳定哈希符号。"""
+    parameter = Parameter(name="输入值", type=DataType("整数型"))
+    local = Variable(name="结果", type=DataType("整数型"))
+    global_variable = Variable(name="总次数", type=DataType("整数型"))
+    routine = Subroutine(
+        name="计算总数",
+        parameters=[parameter],
+        variables=[local],
+        statements=[Statement(text="结果 ＝ 输入值"), Statement(text="返回（结果）")],
+        return_type=DataType("整数型"),
+    )
+    assembly = Assembly(
+        name="业务逻辑",
+        global_variables=[global_variable],
+        subroutines=[routine],
+    )
+    program = Program(
+        name="示例",
+        assemblies=[assembly],
+        metadata={"target_kind": "static"},
+    )
+    program.ensure_code_files()
+    manager = BuildManager()
+
+    project, _written = manager.generate(
+        program,
+        tmp_path,
+        BuildConfiguration(auto_toolchain=False),
+    )
+    source = next(item.content for item in project.files if item.source_id)
+    repeated, _repeated_written = manager.generate(
+        program,
+        tmp_path,
+        BuildConfiguration(auto_toolchain=False),
+    )
+    repeated_source = next(item.content for item in repeated.files if item.source_id)
+
+    assert f"namespace {manager.generator._short_symbol(assembly.id)}" in source
+    assert manager.generator._short_symbol(routine.id) in source
+    assert manager.generator._short_symbol(parameter.id) in source
+    assert manager.generator._short_symbol(local.id) in source
+    assert manager.generator._short_symbol(global_variable.id) in source
+    assert "计算总数" not in source
+    assert "输入值" not in source
+    assert "结果" not in source
+    assert repeated_source == source
+
+
+def test_build_generation_can_keep_readable_symbols_when_hashing_is_disabled(tmp_path):
+    """项目关闭符号哈希后，编译和调试生成入口使用可读源码名称。"""
+    parameter = Parameter(name="输入值", type=DataType("整数型"))
+    local = Variable(name="结果", type=DataType("整数型"))
+    routine = Subroutine(
+        name="计算总数",
+        parameters=[parameter],
+        variables=[local],
+        statements=[Statement(text="结果 ＝ 输入值"), Statement(text="返回（结果）")],
+        return_type=DataType("整数型"),
+    )
+    assembly = Assembly(name="业务逻辑", subroutines=[routine])
+    program = Program(
+        name="示例",
+        assemblies=[assembly],
+        metadata={"target_kind": "static"},
+    )
+    program.ensure_code_files()
+
+    project, _written = BuildManager().generate(
+        program,
+        tmp_path,
+        BuildConfiguration(auto_toolchain=False, hash_build_symbols=False),
+    )
+    source = next(item.content for item in project.files if item.source_id)
+
+    assert "namespace 业务逻辑" in source
+    assert "int 计算总数(int 输入值)" in source
+    assert "int 结果;" in source
+    assert "结果 = 输入值;" in source
+    assert "return 结果;" in source
+
+
 def test_output_path_for_executable_static_and_shared(tmp_path):
     """验证三种目标类型推导出正确的最终产物路径。"""
     manager = BuildManager()
@@ -89,6 +195,58 @@ def test_build_commands_for_executable_uses_cpp20_and_optimization(tmp_path):
     assert "-O2" in command
     assert "main.cpp" in command
     assert command[command.index("-o") + 1] == "demo"
+
+
+def test_build_commands_for_windows_entry_select_gui_subsystem(tmp_path):
+    """窗口项目直接构建时为 WinMain 选择 GUI 子系统并链接 user32。"""
+    manager = BuildManager()
+    program = Program(
+        name="demo",
+        metadata={"target_kind": "executable", "subsystem": "windows"},
+    )
+    config = BuildConfiguration(auto_toolchain=False, name="Release")
+
+    commands = manager._build_commands(
+        program,
+        tmp_path,
+        config,
+        tmp_path / "generated",
+        "g++",
+        "executable",
+        tmp_path / ".compile",
+        [Path("main.cpp")],
+        tmp_path / ".compile" / "demo.exe",
+        [],
+    )
+
+    assert "-mwindows" in commands[0]
+    assert "-luser32" in commands[0]
+
+
+def test_build_commands_for_console_entry_does_not_select_gui_subsystem(tmp_path):
+    """控制台 main 入口不使用 Windows GUI 子系统参数。"""
+    manager = BuildManager()
+    program = Program(
+        name="demo",
+        metadata={"target_kind": "executable", "subsystem": "console"},
+    )
+    config = BuildConfiguration(auto_toolchain=False, name="Release")
+
+    commands = manager._build_commands(
+        program,
+        tmp_path,
+        config,
+        tmp_path / "generated",
+        "g++",
+        "executable",
+        tmp_path / ".compile",
+        [Path("main.cpp")],
+        tmp_path / ".compile" / "demo.exe",
+        [],
+    )
+
+    assert "-mwindows" not in commands[0]
+    assert "-luser32" not in commands[0]
 
 
 def test_missing_compiler_cleans_prepared_workspace(tmp_path, monkeypatch):
@@ -258,6 +416,81 @@ def test_missing_module_runtime_file_blocks_build_before_compiler(tmp_path, monk
     assert result.success is False
     assert "运行时文件不存在" in result.output
     assert called is False
+
+
+def test_module_source_files_are_resolved_and_missing_file_blocks_build(tmp_path):
+    source = tmp_path / "support" / "src" / "sample.cpp"
+    source.parent.mkdir(parents=True)
+    source.write_text("int sample() { return 1; }", encoding="utf-8")
+    program = Program(module_references=[ModuleReference(
+        name="源码库",
+        path="support",
+        sources=["src/sample.cpp"],
+    )])
+
+    files, error = BuildManager._module_source_files(program, tmp_path)
+
+    assert files == [source]
+    assert error == ""
+    program.module_references[0].sources = ["src/missing.cpp"]
+    files, error = BuildManager._module_source_files(program, tmp_path)
+    assert files == []
+    assert "模块源码文件不存在" in error
+
+
+def test_compile_workspace_keeps_support_sources_with_duplicate_names(tmp_path):
+    manager = BuildManager()
+    generated = tmp_path / "generated" / "main.cpp"
+    support = tmp_path / "support" / "main.cpp"
+    generated.parent.mkdir()
+    support.parent.mkdir()
+    generated.write_text("int main() {}", encoding="utf-8")
+    support.write_text("int helper() {}", encoding="utf-8")
+    config = BuildConfiguration(auto_toolchain=False)
+    _source_dir, build_dir = config.resolve_directories(tmp_path)
+
+    compile_root, sources = manager._prepare_compile_workspace(
+        config,
+        tmp_path,
+        build_dir,
+        [generated],
+        [generated, support],
+    )
+
+    assert len(sources) == 2
+    assert sources[0].relative_to(compile_root).as_posix() == "_external/main.cpp"
+    assert sources[1].relative_to(compile_root).as_posix().startswith("_external/main_")
+    assert all(path.is_file() for path in sources)
+    import shutil
+    shutil.rmtree(compile_root)
+
+
+def test_compile_workspace_preserves_generated_relative_paths(tmp_path):
+    """不同目录的同名生成文件必须保留路径，供 DWARF 和断点映射识别。"""
+    manager = BuildManager()
+    config = BuildConfiguration(auto_toolchain=False)
+    source_dir, build_dir = config.resolve_directories(tmp_path)
+    first = source_dir / "a" / "main.cpp"
+    second = source_dir / "b" / "main.cpp"
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    first.write_text("int first() {}", encoding="utf-8")
+    second.write_text("int second() {}", encoding="utf-8")
+
+    compile_root, sources = manager._prepare_compile_workspace(
+        config,
+        tmp_path,
+        build_dir,
+        [first, second],
+        [first, second],
+    )
+
+    assert [path.relative_to(compile_root).as_posix() for path in sources] == [
+        "a/main.cpp",
+        "b/main.cpp",
+    ]
+    import shutil
+    shutil.rmtree(compile_root)
 
 
 def test_failed_compile_preserves_existing_published_artifact(tmp_path, monkeypatch):

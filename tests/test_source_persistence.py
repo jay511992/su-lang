@@ -32,6 +32,7 @@ def test_project_reopen_preserves_every_body_line(tmp_path, suffix, body):
                   for routine in document.program.all_subroutines()}
     path = tmp_path / f"空行测试{suffix}"
     before_ranges = None
+    expected_body = SourceSerializer().normalize_table_flow_source(body)
 
     # 重复保存和重载既能发现空行丢失，也能发现结构分隔空行不断累积。
     for _ in range(3):
@@ -45,7 +46,9 @@ def test_project_reopen_preserves_every_body_line(tmp_path, suffix, body):
         assert document.get_statement_line_ranges(code_file_id) == before_ranges
         for routine_id in routine_ids:
             editor = SubroutineEditor(document, routine_id)
-            assert editor.read_body() == body
+            # 旧项目允许读取无点流程命令；重新生成易源码后统一保存为
+            # 标准点命令，其余正文与空行必须保持原样。
+            assert editor.read_body() == expected_body
             assert [statement.id for statement in editor.snapshot().statements] == before_ids[routine_id]
             assert [variable.name for variable in editor.snapshot().variables] == ["计数"]
 

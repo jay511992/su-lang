@@ -21,7 +21,7 @@ from ui.editor_geometry import (
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
 )
-from ui.structured_editor import PlainBodyEditor
+from ui.subroutine_body_editor import PlainBodyEditor
 
 
 @pytest.fixture(scope="module")
@@ -674,8 +674,8 @@ def test_backspace_and_delete_stop_at_flow_indent(editor, qapp):
     assert editor.toPlainText() == "普通代"
 
 
-@pytest.mark.parametrize("key", [Qt.Key.Key_Backspace, Qt.Key.Key_Delete, Qt.Key.Key_Return])
-def test_common_edit_keys_rebuild_flow_layout_once(editor, monkeypatch, key):
+@pytest.mark.parametrize("key", [Qt.Key.Key_Backspace, Qt.Key.Key_Delete])
+def test_character_delete_reuses_flow_layout(editor, monkeypatch, key):
     lines = ["普通代码（）"] * 1200
     lines[600:604] = [".如果（）", "    真分支（）", "否则（）", "如果结束（）"]
     lines[-1] = "末尾内容"
@@ -699,7 +699,57 @@ def test_common_edit_keys_rebuild_flow_layout_once(editor, monkeypatch, key):
     monkeypatch.setattr(code_editor_module, "build_flow_guides", counted_build)
     QTest.keyClick(editor, key)
 
+    assert build_count == 0
+
+
+def test_enter_rebuilds_flow_layout_once(editor, monkeypatch):
+    editor.setPlainText("\n".join(["普通代码（）"] * 1200))
+    cursor = QTextCursor(editor.document().lastBlock())
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+    original = code_editor_module.build_flow_guides
+    build_count = 0
+
+    def counted_build(source_lines):
+        nonlocal build_count
+        build_count += 1
+        return original(source_lines)
+
+    monkeypatch.setattr(code_editor_module, "build_flow_guides", counted_build)
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+
     assert build_count == 1
+
+
+def test_editing_collapsed_flow_expands_hidden_rows(editor, qapp):
+    editor.setPlainText(".如果（）\n    内容\n如果结束（）")
+    assert editor.toggle_flow_fold(0)
+    assert not editor.document().findBlockByNumber(1).isVisible()
+    cursor = QTextCursor(editor.document().firstBlock())
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClicks(editor, "x")
+    qapp.processEvents()
+
+    assert not editor._collapsed_flow_starts
+    assert editor.document().findBlockByNumber(1).isVisible()
+
+
+def test_extra_body_indent_is_used_by_following_enter(editor):
+    editor.setPlainText(".如果（）\n    内容")
+    block = editor.document().findBlockByNumber(1)
+    cursor = QTextCursor(block)
+    cursor.setPosition(block.position())
+    editor.setTextCursor(cursor)
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    cursor = QTextCursor(editor.document().findBlockByNumber(1))
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+
+    assert editor.document().lastBlock().text() == "        "
 
 
 @pytest.mark.parametrize("source,row,column,expected", [
@@ -729,11 +779,9 @@ def test_newline_handles_blank_branch_split_and_tab_indent(editor, source, row, 
 
 
 @pytest.mark.parametrize("key,modifier,column", [
-    (Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier, 8),
     (Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier, 0),
     (Qt.Key.Key_Backspace, Qt.KeyboardModifier.ControlModifier, 8),
     (Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, 0),
-    (Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier, 0),
 ])
 def test_empty_nested_line_keeps_its_boundary(editor, key, modifier, column):
     source = ".如果（）\n    如果（）\n        "
@@ -744,6 +792,415 @@ def test_empty_nested_line_keeps_its_boundary(editor, key, modifier, column):
     editor.setTextCursor(cursor)
     QTest.keyClick(editor, key, modifier)
     assert editor.toPlainText() == source
+
+
+@pytest.mark.parametrize("column", [0, 4])
+def test_body_backspace_deletes_blank_flow_line_and_moves_to_previous_row(qapp, column):
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(SubroutineEditor(document, routine.id))
+    source = ".如果（）\n    内容\n    \n如果结束（）"
+    editor.setPlainText(source)
+    block = editor.document().findBlockByNumber(2)
+    cursor = QTextCursor(block)
+    cursor.setPosition(block.position() + column)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    assert editor.toPlainText() == ".如果（）\n    内容\n如果结束（）"
+    assert editor.textCursor().blockNumber() == 1
+    assert editor.textCursor().positionInBlock() == len("    内容")
+    editor.undo()
+    assert editor.toPlainText() == source
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_embedded_body_blank_line_backspace_skips_hidden_branch_row(qapp):
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（）\n    真分支（）\n.否则（）\n    \n    假分支（）\n.如果结束（）"
+    )
+    blank = editor.document().findBlockByNumber(3)
+    cursor = QTextCursor(blank)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    assert editor.toPlainText().splitlines() == [
+        "如果（）", "真分支（）", "否则（）", "假分支（）", "如果结束（）",
+    ]
+    assert editor.to_source_text().splitlines() == [
+        ".如果（）", "    真分支（）", ".否则（）", "    假分支（）", ".如果结束（）",
+    ]
+    # “否则”仍是物理行 2，但实际隐藏；光标应回到上一条可见真分支正文。
+    assert editor.textCursor().blockNumber() == 1
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Backspace, Qt.Key.Key_Delete])
+def test_embedded_body_flow_head_can_edit_and_keep_valid_structure(qapp, key):
+    """流程头当前行允许删除字符，离行后格式完整时保留整组结构。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    source = (
+        ".如果（真）\n"
+        "    真分支（）\n"
+        ".否则（）\n"
+        "    假分支（）\n"
+        ".如果结束（）"
+    )
+    editor.setPlainText(source)
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.setPosition(
+        head.position() + len("如果（真")
+        if key == Qt.Key.Key_Backspace
+        else head.position() + len("如果（")
+    )
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, key)
+
+    assert head.text() == "如果（）"
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert not editor.document().findBlockByNumber(4).isVisible()
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+    qapp.processEvents()
+
+    assert editor.to_source_text() == source.replace("真）\n", "）\n", 1)
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert not editor.document().findBlockByNumber(4).isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_invalid_embedded_flow_head_removes_structure_after_cursor_leaves(qapp):
+    """流程头格式不完整时，离开当前行才删除结构行并保留块内代码。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    source = (
+        ".如果（条件）\n"
+        "    真分支（）\n"
+        ".否则（）\n"
+        "    假分支（）\n"
+        ".如果结束（）\n"
+        "后续代码（）"
+    )
+    editor.setPlainText(source)
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    # 当前行仍有光标时只编辑文本，不提前删除流程或显示隐藏结构行。
+    assert head.text() == ".如果（条件"
+    assert editor.blockCount() == 6
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert not editor.document().findBlockByNumber(4).isVisible()
+
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "真分支（）",
+        "假分支（）",
+        "后续代码（）",
+    ]
+    assert editor.blockCount() == 3
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_invalid_outer_flow_head_keeps_nested_flow_and_body_code(qapp):
+    """删除外层结构时，作为块内代码的嵌套流程必须完整保留。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（外层）\n"
+        "    外层正文（）\n"
+        "    .如果（内层）\n"
+        "        内层正文（）\n"
+        "    .否则（）\n"
+        "        内层假分支（）\n"
+        "    .如果结束（）\n"
+        ".否则（）\n"
+        "    外层假分支（）\n"
+        ".如果结束（）"
+    )
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "外层正文（）",
+        "如果（内层）",
+        "内层正文（）",
+        "否则（）",
+        "内层假分支（）",
+        "如果结束（）",
+        "外层假分支（）",
+    ]
+    assert editor.to_source_text().splitlines() == [
+        "外层正文（）",
+        ".如果（内层）",
+        "    内层正文（）",
+        ".否则（）",
+        "    内层假分支（）",
+        ".如果结束（）",
+        "外层假分支（）",
+    ]
+    nested_start = editor.document().findBlockByNumber(1)
+    nested_branch = editor.document().findBlockByNumber(3)
+    nested_tail = editor.document().findBlockByNumber(5)
+    assert nested_start.isVisible()
+    assert not nested_branch.isVisible()
+    assert not nested_tail.isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_invalid_inner_flow_head_reformats_only_inner_body(qapp):
+    """内层流程失效后只提升内层正文，外层代码继续保持所属层级。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（外层）\n"
+        "    .如果（内层）\n"
+        "        内层正文（）\n"
+        "    .否则（）\n"
+        "        内层假分支（）\n"
+        "    .如果结束（）\n"
+        "    外层后续（）\n"
+        ".如果结束（）"
+    )
+    inner_head = editor.document().findBlockByNumber(1)
+    cursor = QTextCursor(inner_head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(2)))
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "如果（外层）",
+        "内层正文（）",
+        "内层假分支（）",
+        "外层后续（）",
+        "如果结束（）",
+    ]
+    assert editor.to_source_text().splitlines() == [
+        ".如果（外层）",
+        "    内层正文（）",
+        "    内层假分支（）",
+        "    外层后续（）",
+        ".如果结束（）",
+    ]
+    assert not editor.document().findBlockByNumber(4).isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_invalid_flow_head_reformats_tab_indented_body_and_blank_line(qapp):
+    """流程外壳移除后，制表符缩进和空白占位也统一提升一级。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（条件）\n"
+        "\t真分支（）\n"
+        "\t\n"
+        ".否则（）\n"
+        "\t假分支（）\n"
+        ".如果结束（）"
+    )
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "真分支（）",
+        "",
+        "假分支（）",
+    ]
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_invalid_embedded_flow_head_is_validated_when_editor_loses_focus(qapp):
+    """编辑框失焦也应提交流程头校验，不能留下破损结构。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（条件）\n"
+        "    真分支（）\n"
+        ".否则（）\n"
+        "    假分支（）\n"
+        ".如果结束（）"
+    )
+    editor.show()
+    editor.setFocus()
+    qapp.processEvents()
+    assert editor.hasFocus()
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    editor.clearFocus()
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "真分支（）",
+        "假分支（）",
+    ]
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Backspace, Qt.Key.Key_Delete])
+def test_embedded_body_multiline_selection_can_delete_hidden_structure(qapp, key):
+    """多行选区跨过隐藏结构节点时，删除键仍应执行标准选区删除。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（）\n"
+        "    真分支（）\n"
+        ".否则（）\n"
+        "    假分支（）\n"
+        ".如果结束（）\n"
+        "后续代码（）"
+    )
+    first = editor.document().findBlockByNumber(1)
+    last = editor.document().findBlockByNumber(3)
+    cursor = QTextCursor(first)
+    cursor.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, key)
+    qapp.processEvents()
+
+    assert editor.toPlainText().splitlines() == [
+        "如果（）",
+        "",
+        "如果结束（）",
+        "后续代码（）",
+    ]
+    editor.undo()
+    qapp.processEvents()
+    assert editor.toPlainText().splitlines() == [
+        "如果（）",
+        "真分支（）",
+        "否则（）",
+        "假分支（）",
+        "如果结束（）",
+        "后续代码（）",
+    ]
+    assert editor.to_source_text().splitlines() == [
+        ".如果（）",
+        "    真分支（）",
+        ".否则（）",
+        "    假分支（）",
+        ".如果结束（）",
+        "后续代码（）",
+    ]
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_embedded_body_select_all_backspace_deletes_all_rows(qapp):
+    """全选属于明确的多行编辑，结构保护不能阻止退格删除。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(
+        SubroutineEditor(document, routine.id), embedded=True
+    )
+    editor.setPlainText(
+        ".如果（）\n"
+        "    真分支（）\n"
+        ".否则（）\n"
+        "    假分支（）\n"
+        ".如果结束（）"
+    )
+    editor.selectAll()
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    assert editor.toPlainText() == ""
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_top_level_blank_line_keeps_standard_backspace_behavior(qapp):
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(SubroutineEditor(document, routine.id))
+    editor.setPlainText("普通代码（）\n\n后续代码（）")
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    assert editor.toPlainText() == "普通代码（）\n后续代码（）"
+    assert editor.textCursor().blockNumber() == 0
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_generic_code_editor_does_not_enable_block_blank_line_rule(qapp):
+    editor = CodeEditor(show_flow_guides=True)
+    source = ".如果（）\n    内容\n    \n如果结束（）"
+    editor.setPlainText(source)
+    block = editor.document().findBlockByNumber(2)
+    cursor = QTextCursor(block)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+
+    assert editor.toPlainText() == source
+    editor.stop_deferred_updates()
+    editor.close()
 
 
 @pytest.mark.parametrize("key,modifier", [

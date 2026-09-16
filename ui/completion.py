@@ -16,6 +16,7 @@ from ui.icons import SolutionIcons
 
 class _CompletionGroup(TypedDict):
     name: str
+    insert_text: str
     display: str
     category: str
     description: str
@@ -198,16 +199,22 @@ class SmartCompleter(QCompleter):
         self.source_model.clear()
         grouped: dict[tuple[str, str, str], _CompletionGroup] = {}
         for entry in entries:
-            if len(entry) >= 7:
+            if len(entry) >= 8:
+                name, primary_name, category, description, search_keys, _primary, parent, insert_text = entry[:8]
+                display = primary_name or name
+            elif len(entry) >= 7:
                 name, primary_name, category, description, search_keys, _primary, parent = entry[:7]
                 display = primary_name or name
+                insert_text = display
             elif len(entry) >= 5:
                 name, display, category, description, search_keys = entry[:5]
                 parent = category
+                insert_text = display or name
             else:
                 name, display, category, description = entry[:4]
                 search_keys = (str(name).casefold(),)
                 parent = category
+                insert_text = display or name
             if not name:
                 continue
             key = (str(display or name), str(category), str(parent))
@@ -215,6 +222,7 @@ class SmartCompleter(QCompleter):
                 key,
                 {
                     "name": str(display or name),
+                    "insert_text": str(insert_text or display or name),
                     "display": str(display or name),
                     "category": str(category),
                     "description": str(description or ""),
@@ -240,7 +248,7 @@ class SmartCompleter(QCompleter):
             for current in grouped.values():
                 category = str(current["category"])
                 display = str(current["display"])
-                name = str(current["name"])
+                name = str(current["insert_text"])
                 search_keys = tuple(sorted(current["search_keys"]))
                 item = QStandardItem(icon_factory.icon(icon_names.get(category, "syntax_command")), display)
                 item.setData(name, Qt.ItemDataRole.UserRole)
@@ -290,7 +298,9 @@ class _CompletionProxyModel(QSortFilterProxyModel):
         def score(index):
             item = self.sourceModel().itemFromIndex(index)
             if item is None:
-                return (9, 9, 9, "")
+                # 模型替换期间 Qt 可能比较已经失效的索引；排序键必须与
+                # 正常候选保持同一类型，避免动态排序抛出类型错误。
+                return 9
             name = str(item.data(Qt.ItemDataRole.UserRole) or "").casefold()
             display = str(item.data(Qt.ItemDataRole.DisplayRole) or "")
             primary = bool(item.data(Qt.ItemDataRole.UserRole + 3))
@@ -363,7 +373,9 @@ def configure_line_edit_completion(editor: QLineEdit, registry: SyntaxRegistry |
     completer = SmartCompleter(editor)
     completer.setWidget(editor)
     registry = registry or build_syntax_registry()
-    completer.set_completion_entries(registry.completion_entries())
+    completer.set_completion_entries(
+        registry.completion_entries(flow_source_prefix=False)
+    )
 
     def accept(index: QModelIndex) -> None:
         _replace_line_edit_completion(editor, index)
@@ -405,7 +417,22 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     match = re.search(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*$", text[: editor.cursorPosition()])
     if match:
         start = match.start()
+        if (
+            start > 0
+            and text[start - 1] == "."
+            and not text[: start - 1].strip()
+        ):
+            start -= 1
         editor.setText(text[:start] + str(value) + text[editor.cursorPosition() :])
         editor.setCursorPosition(start + len(str(value)))
     else:
-        editor.insert(str(value))
+        position = editor.cursorPosition()
+        if (
+            position > 0
+            and text[position - 1] == "."
+            and not text[: position - 1].strip()
+        ):
+            editor.setText(text[: position - 1] + str(value) + text[position:])
+            editor.setCursorPosition(position - 1 + len(str(value)))
+        else:
+            editor.insert(str(value))

@@ -30,13 +30,17 @@ class ModuleReferenceDialog(QDialog):
         self.reference = reference
         self.name_edit = QLineEdit(reference.name)
         self.kind_edit = QComboBox()
-        self.kind_edit.addItems(["project", "static_library", "dynamic_library", "include_directory", "source_directory", "package"])
+        self.kind_edit.addItems([
+            "project", "static_library", "dynamic_library", "module_library",
+            "include_directory", "source_directory", "package",
+        ])
         self.kind_edit.setCurrentText(reference.kind)
         self.path_edit = QLineEdit(reference.path)
         self.includes_edit = QLineEdit(";".join(reference.include_dirs))
         self.library_dirs_edit = QLineEdit(";".join(reference.library_dirs))
         self.libraries_edit = QLineEdit(";".join(reference.libraries))
         self.definitions_edit = QLineEdit(";".join(reference.compile_definitions))
+        self.sources_edit = QLineEdit(";".join(reference.sources))
         self.runtime_files_edit = QLineEdit(";".join(reference.runtime_files))
         self.remark_edit = QLineEdit(reference.remark)
         form = QFormLayout()
@@ -47,6 +51,7 @@ class ModuleReferenceDialog(QDialog):
         form.addRow("库目录", self.library_dirs_edit)
         form.addRow("链接库", self.libraries_edit)
         form.addRow("编译定义", self.definitions_edit)
+        form.addRow("源码文件", self.sources_edit)
         form.addRow("运行时文件", self.runtime_files_edit)
         form.addRow("备注", self.remark_edit)
 
@@ -136,6 +141,7 @@ class ModuleReferenceDialog(QDialog):
             "libraries": split(self.libraries_edit.text()),
             "compile_definitions": split(self.definitions_edit.text()),
             "headers": headers,
+            "sources": split(self.sources_edit.text()),
             "runtime_files": split(self.runtime_files_edit.text()),
             "remark": self.remark_edit.text().strip(),
         }

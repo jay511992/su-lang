@@ -35,6 +35,8 @@ class BuildConfiguration:
     cmake_path: str = "cmake"
     cmake_generator: str = "Visual Studio 17 2022"
     auto_toolchain: bool = True
+    # 编译与调试默认使用稳定 ID 哈希符号；关闭后生成可读源码名称。
+    hash_build_symbols: bool = True
     debugger: str = ""
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
@@ -103,7 +105,10 @@ class BuildConfiguration:
     def validate(self) -> None:
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name not in {"environment", "arguments", "auto_toolchain", "process_timeout", "autosave_interval"} and (
+            if item.name not in {
+                "environment", "arguments", "auto_toolchain", "hash_build_symbols",
+                "process_timeout", "autosave_interval",
+            } and (
                 not isinstance(value, str) or any(character in value for character in "\0\r\n")
             ):
                 raise ValueError(f"配置字段 {item.name} 必须是不含换行的文本")
@@ -119,6 +124,8 @@ class BuildConfiguration:
             raise ValueError("自动保存间隔必须是 10 到 3600 秒之间的整数")
         if not isinstance(self.auto_toolchain, bool):
             raise ValueError("自动工具链选项必须为布尔值")  # noqa: TRY004
+        if not isinstance(self.hash_build_symbols, bool):
+            raise ValueError("构建符号哈希选项必须为布尔值")  # noqa: TRY004
         if not isinstance(self.arguments, list) or any(
             not isinstance(argument, str) or "\0" in argument for argument in self.arguments
         ):

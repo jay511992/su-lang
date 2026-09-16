@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from model.ast import ModuleReference
+from modules.syntax_registry import build_syntax_registry
 from ui.project_dialogs import ModuleReferenceDialog
 
 if TYPE_CHECKING:
@@ -26,8 +27,91 @@ class ModuleReferenceMixin:
         return reference
 
     def _refresh_module_references(self: MainWindowProtocol) -> None:
+        if hasattr(self, "module_registry"):
+            self._refresh_project_syntax_registry()
         self.refresh_project_tree()
         self._update_window_title()
+
+    def _enabled_support_library_ids(self: MainWindowProtocol) -> tuple[str, ...]:
+        """返回项目中已启用且具有稳定支持库 ID 的引用。"""
+        return tuple(dict.fromkeys(
+            reference.module_id
+            for reference in self.document.program.module_references
+            if reference.enabled and reference.module_id
+        ))
+
+    def _refresh_project_syntax_registry(self: MainWindowProtocol) -> None:
+        """按项目启用引用重建候选，并同步所有已经打开的代码页。"""
+        module_ids = self._enabled_support_library_ids() if self.has_open_project else ()
+        self.syntax_registry = build_syntax_registry(self.module_registry, module_ids)
+        if hasattr(self, "code_tabs"):
+            from ui.code_page import CodePage
+
+            for index in range(self.code_tabs.count()):
+                page = self.code_tabs.widget(index)
+                if isinstance(page, CodePage) and page.document is self.document:
+                    page.set_syntax_registry(self.syntax_registry)
+        support_page = getattr(self, "support_library_page", None)
+        if support_page is not None:
+            support_page.set_project_state(
+                self.has_open_project,
+                {
+                    reference.module_id: reference.enabled
+                    for reference in self.document.program.module_references
+                    if reference.module_id
+                },
+            )
+
+    def add_support_library(self: MainWindowProtocol, module_id: str) -> None:
+        """把支持库及其依赖作为一次事务加入当前项目。"""
+        if not self.has_open_project:
+            return
+        try:
+            manifest = self.module_registry.get(module_id)
+            if manifest is None:
+                raise ValueError(f"找不到支持库：{module_id}")
+            manifests = self.module_registry.resolve_dependencies(module_id)
+            available_ids = set(self.module_registry.modules)
+            issues = [
+                f"{item.name}：{message}"
+                for item in manifests
+                for message in item.diagnostics(available_ids)
+            ]
+            if issues:
+                raise ValueError("支持库清单不完整：\n" + "\n".join(issues))
+            target_platform = self.document.get_build_configuration().platform
+            incompatible = [
+                item.name
+                for item in manifests
+                if not item.supports_platform(target_platform)
+            ]
+            if incompatible:
+                raise ValueError(
+                    f"以下支持库不支持目标平台 {target_platform}："
+                    + "、".join(incompatible)
+                )
+            existing_ids = {
+                reference.module_id
+                for reference in self.document.program.module_references
+                if reference.module_id
+            }
+            references = [
+                item.to_reference()
+                for item in manifests
+                if item.id not in existing_ids
+            ]
+            if not references:
+                self.statusBar().showMessage(f"支持库“{manifest.name}”已在当前项目中", 3000)
+                return
+            self.document.add_module_references(references)
+        except (KeyError, OSError, ValueError) as error:
+            QMessageBox.critical(self, "添加支持库失败", str(error))
+            return
+        self._refresh_module_references()
+        self.output_message(
+            "已加入支持库：" + "、".join(reference.name for reference in references)
+        )
+        self.statusBar().showMessage(f"已加入支持库“{manifest.name}”", 3000)
 
     def configure_module_reference(self: MainWindowProtocol, reference_id: str) -> None:
         reference = self._module_reference(reference_id)

@@ -5,9 +5,7 @@
   "target_kind": "executable",
   "subsystem": "windows",
   "has_startup": true,
-  "startup_statements": [
-    "信息框（“欢迎使用 **SuLang（速语言）**”）"
-  ],
+  "startup_statements": [],
   "sample_statements": [
     "返回（0）"
   ],

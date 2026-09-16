@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from modules.core_syntax import CORE_SYNTAX, CoreSyntax
+from modules.core_syntax import CORE_SYNTAX, CoreSyntax, flow_command_source_name
+from modules.flow_commands import flow_command_spec
 from modules.loader import ModuleRegistry
 from modules.pinyin import search_keys
 
@@ -75,9 +76,13 @@ class SyntaxRegistry:
     def category_names(self) -> dict[str, tuple[str, ...]]:
         return {category: self.names(category) for category in self.entries}
 
-    def completion_entries(self) -> tuple[tuple[str, str, str, str, tuple[str, ...], bool, str], ...]:
-        """返回补全项：插入名、名称、类别、说明、检索键、主名称标记、父级。"""
-        result: list[tuple[str, str, str, str, tuple[str, ...], bool, str]] = []
+    def completion_entries(
+        self,
+        *,
+        flow_source_prefix: bool = True,
+    ) -> tuple[tuple[str, str, str, str, tuple[str, ...], bool, str, str], ...]:
+        """返回补全项，并按编辑模式决定流程命令是否显示前导点。"""
+        result: list[tuple[str, str, str, str, tuple[str, ...], bool, str, str]] = []
         labels = {
             "system_command": "系统语法", "builtin_type": "内置类型",
             "library_function": "支持库函数", "library_type": "支持库类型",
@@ -89,18 +94,30 @@ class SyntaxRegistry:
                 # Paired tails remain registered for highlighting and parsing,
                 # but users select the visible flow head; the editor inserts
                 # the matching tail automatically.
-                if category == "system_command" and entry.name in _HIDDEN_CORE_COMMANDS:
+                flow_spec = flow_command_spec(entry.name)
+                if category == "system_command" and (
+                    entry.name in _HIDDEN_CORE_COMMANDS
+                    or bool(flow_spec and flow_spec.closes_block)
+                ):
                     continue
                 names = entry.names
                 primary_name = entry.name
                 parent = category_label
+                is_flow_command = entry.source.startswith("system:流程控制")
+                display_name = (
+                    flow_command_source_name(primary_name)
+                    if is_flow_command and flow_source_prefix
+                    else primary_name
+                )
+                insert_text = display_name
                 if entry.source.startswith("library:"):
                     parent = f"{entry.source.split(':', 1)[1]} · {category_label}"
                 elif entry.source.startswith("system:"):
                     parent = entry.source.split(":", 1)[1] or category_label
                 for name in names:
-                    result.append((name, primary_name, category_label, entry.description,
-                                   search_keys(primary_name, *names), name == entry.name, parent))
+                    result.append((name, display_name, category_label, entry.description,
+                                   search_keys(primary_name, *names), name == entry.name,
+                                   parent, insert_text))
         return tuple(result)
 
     def copy(self) -> SyntaxRegistry:
@@ -110,20 +127,31 @@ class SyntaxRegistry:
 
 
 def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[SyntaxEntry, ...]:
-    return tuple(
-        SyntaxEntry(
-            syntax.name,
+    """生成系统语法项，流程命令名称和别名以统一注册表为准。"""
+    result: list[SyntaxEntry] = []
+    for syntax in syntaxes:
+        spec = flow_command_spec(syntax.name) if syntax.category == "流程控制" else None
+        name = spec.canonical_name if spec else syntax.name
+        aliases = tuple(dict.fromkeys(
+            item
+            for item in ((*spec.aliases,) if spec else (syntax.english_name,))
+            if item and item != name
+        ))
+        result.append(SyntaxEntry(
+            name,
             "system_command",
-            tuple(item for item in (syntax.english_name,) if item),
+            aliases,
             syntax.description,
             f"system:{syntax.category}",
-        )
-        for syntax in syntaxes
-    )
+        ))
+    return tuple(result)
 
 
-def build_syntax_registry(module_registry: ModuleRegistry | None = None) -> SyntaxRegistry:
-    """构建 IDE 当前语法注册表，包含核心语法和全部已发现支持库。"""
+def build_syntax_registry(
+    module_registry: ModuleRegistry | None = None,
+    module_ids: Iterable[str] | None = None,
+) -> SyntaxRegistry:
+    """构建语法注册表；可将支持库符号限制在指定模块范围内。"""
     registry = SyntaxRegistry()
     registry.register_many(core_syntax_entries())
     registry.register_many(
@@ -132,7 +160,10 @@ def build_syntax_registry(module_registry: ModuleRegistry | None = None) -> Synt
     )
     if module_registry is None:
         return registry
-    for manifest in module_registry.modules.values():
+    enabled_ids = None if module_ids is None else set(module_ids)
+    for module_id, manifest in module_registry.modules.items():
+        if enabled_ids is not None and module_id not in enabled_ids:
+            continue
         try:
             symbols = manifest.parse_symbols()
         except (OSError, ValueError):
