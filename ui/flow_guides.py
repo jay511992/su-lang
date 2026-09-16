@@ -80,6 +80,9 @@ class FlowGuideRow:
     # 进入当前行前已经经过“否则”且尚未到达“如果结束”的条件轨道。
     # 绘制器直接读取该缓存，滚动到假分支中部时无需回扫视口上方源码。
     closing_lanes_before: tuple[int, ...] = ()
+    # 编辑器热路径直接读取本行是否属于嵌入 C/C++ 段，避免每次按键
+    # 都从文档首行扫描到当前行。
+    in_embedded_code: bool = False
 
 
 @dataclass(slots=True)
@@ -235,7 +238,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             ):
                 stack[-1].indented_body = True
 
-        row = FlowGuideRow(depth=len(stack), command=command)
+        row = FlowGuideRow(depth=len(stack), command=command, in_embedded_code=in_embed)
         if stack and _is_branch(command, stack[-1], indent):
             row.role, row.lane = "branch", stack[-1].lane
             if stack[-1].start_row in layout.conditionals:

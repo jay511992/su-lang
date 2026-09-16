@@ -455,8 +455,9 @@ class CodeEditor(QPlainTextEdit):
         self._structural_hidden_flow_rows.clear()
         self._hidden_flow_rows.clear()
         super().setPlainText(trim_nonblank_line_ends(text))
-        if getattr(self, "_show_flow_guides", False):
-            self._refresh_flow_guides(immediate=True)
+        # 即使关闭流程线，自动缩进和删除边界仍依赖同一份布局；批量载入
+        # 后立即同步一次，后续按键只读取缓存，不在热路径重复解析全文。
+        self._refresh_flow_guides(immediate=True)
 
     def format_code(self) -> bool:
         """格式化当前编辑器文本并保留一次可撤销操作。"""
@@ -722,6 +723,9 @@ class CodeEditor(QPlainTextEdit):
                                preserve_whitespace: bool = False,
                                normalize_range: bool = False) -> None:
         """编辑后同步流程布局、缩进边界和视觉光标。"""
+        # textChanged 已保存最新文本；先统一提交一次布局，后续规范化直接
+        # 读取当前缓存。普通字符、退格、Delete 和回车因此通常只解析一次全文。
+        self._flush_pending_flow_layout()
         # 正在输入空格时始终保留它。用户需要先输入分隔空格，再继续
         # 输入表达式；只有回车、切换行、失焦或保存时才清理真正残留的尾部空白。
         is_space_input = preserve_whitespace or bool(
@@ -753,8 +757,8 @@ class CodeEditor(QPlainTextEdit):
                 current_row if last_row is None else max(last_row, current_row),
             )
         self._clamp_cursor_to_indent()
-        if self._show_flow_guides:
-            self._refresh_flow_guides(immediate=True)
+        # 规范化可能再次改写空白，仅在确有新文本时补一次布局同步。
+        self._flush_pending_flow_layout()
         self._reset_cursor_blink()
 
     def _prepare_cursor_for_edit(self, *, keep_trailing_whitespace: bool = False,
@@ -815,6 +819,11 @@ class CodeEditor(QPlainTextEdit):
         stripped = block.text().lstrip()
         if stripped.startswith(("//", "/*", "*", "'")):
             return True
+        block_number = block.blockNumber()
+        if 0 <= block_number < len(self._flow_layout.rows):
+            return self._flow_layout.rows[block_number].in_embedded_code
+        # 仅在布局尚未覆盖该行的异常场景回退扫描；正常按键路径始终命中
+        # 上面的逐行缓存，避免在大文件尾部形成 O(n) 的额外开销。
         embedded = False
         current = self.document().firstBlock()
         while current.isValid() and current.blockNumber() <= block.blockNumber():
@@ -1126,8 +1135,6 @@ class CodeEditor(QPlainTextEdit):
         self.viewport().update()
 
     def _refresh_flow_guides(self, immediate: bool = False) -> None:
-        if not self._show_flow_guides:
-            return
         text = self.toPlainText()
         if text != self._flow_text and self._collapsed_flow_starts:
             # 文本行发生变化后，旧行号已经不能可靠对应原折叠块；
@@ -1137,7 +1144,18 @@ class CodeEditor(QPlainTextEdit):
             return
         self._pending_flow_text = text
         if not immediate:
+            # 用户编辑会在同一次按键结束时主动提交布局，不必同时启动
+            # 45ms 定时器；程序化修改仍保留延迟合并机制。
+            if self._completion_input or getattr(self, "_syncing_edit", False):
+                return
             self._flow_timer.start()
+            return
+        self._flow_timer.stop()
+        self._apply_flow_guides()
+
+    def _flush_pending_flow_layout(self) -> None:
+        """提交 textChanged 已捕获的最新文本，避免再次提取整篇源码。"""
+        if self._pending_flow_text is None:
             return
         self._flow_timer.stop()
         self._apply_flow_guides()
@@ -1152,6 +1170,8 @@ class CodeEditor(QPlainTextEdit):
         self._flow_text = text
         lines = text.split("\n")
         self._flow_layout = build_flow_guides(lines)
+        if not self._show_flow_guides:
+            return
         self._collapsed_flow_starts.intersection_update(self._flow_layout.fold_ranges)
         self._last_flow_row = max((index for index, line in enumerate(lines) if line.strip()), default=-1)
         self._apply_flow_fold_visibility(emit_layout_change=False)
@@ -2126,14 +2146,12 @@ class CodeEditor(QPlainTextEdit):
         return count
 
     def _flow_row_for_block(self, block_number: int) -> FlowGuideRow:
-        """编辑时读取最新块信息，不让延迟绘制缓存影响快速连续输入。"""
-        if self._show_flow_guides:
-            self._refresh_flow_guides(immediate=True)
-            layout = self._flow_layout
-        else:
-            # 不显示连接线的编辑器仍保留流程命令的自动缩进能力。
-            layout = build_flow_guides(self.toPlainText().split("\n"))
-        return layout.rows[block_number] if block_number < len(layout.rows) else FlowGuideRow()
+        """读取本次编辑开始前已同步的块信息，不在按键热路径解析全文。"""
+        return (
+            self._flow_layout.rows[block_number]
+            if 0 <= block_number < len(self._flow_layout.rows)
+            else FlowGuideRow()
+        )
 
     def _delete_with_flow_boundary(self, event) -> bool:
         """限制字符删除范围，保留当前块的缩进；整段选区仍可正常删除。"""
@@ -2319,6 +2337,18 @@ class CodeEditor(QPlainTextEdit):
                 finally:
                     self._completion_input = False
                 return
+            # 未触及受保护缩进时直接执行原生删除，避免继续落入通用字符
+            # 分支后再次做一遍编辑前整理。
+            self._completion_input = True
+            try:
+                super().keyPressEvent(event)
+                after_start, after_end = self._cursor_row_span()
+                self._post_edit_cursor_sync(
+                    event, first_row=min(before_start, after_start),
+                    last_row=max(before_end, after_end))
+            finally:
+                self._completion_input = False
+            return
         if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not popup.isVisible() and not self.isReadOnly() and self._auto_indent):
             self._completion_input = True

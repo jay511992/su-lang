@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+import ui.code_editor as code_editor_module
 from model.editor_settings import EditorSettings
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
@@ -671,6 +672,34 @@ def test_backspace_and_delete_stop_at_flow_indent(editor, qapp):
     editor.setTextCursor(cursor)
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
     assert editor.toPlainText() == "普通代"
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Backspace, Qt.Key.Key_Delete, Qt.Key.Key_Return])
+def test_common_edit_keys_rebuild_flow_layout_once(editor, monkeypatch, key):
+    lines = ["普通代码（）"] * 1200
+    lines[600:604] = [".如果（）", "    真分支（）", "否则（）", "如果结束（）"]
+    lines[-1] = "末尾内容"
+    editor.setPlainText("\n".join(lines))
+    block = editor.document().lastBlock()
+    cursor = QTextCursor(block)
+    if key == Qt.Key.Key_Delete:
+        cursor.setPosition(block.position())
+    else:
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    original = code_editor_module.build_flow_guides
+    build_count = 0
+
+    def counted_build(source_lines):
+        nonlocal build_count
+        build_count += 1
+        return original(source_lines)
+
+    monkeypatch.setattr(code_editor_module, "build_flow_guides", counted_build)
+    QTest.keyClick(editor, key)
+
+    assert build_count == 1
 
 
 @pytest.mark.parametrize("source,row,column,expected", [

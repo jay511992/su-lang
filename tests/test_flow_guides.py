@@ -141,6 +141,8 @@ def test_flow_guides_ignore_comments_and_embedded_cpp():
 
     assert layout.rows[0].role == "body"
     assert layout.rows[2].role == "body"
+    assert [row.in_embedded_code for row in layout.rows[2:5]] == [True, True, True]
+    assert not layout.rows[5].in_embedded_code
     assert layout.rows[5].role == "start"
     assert layout.rows[6].role == "tail"
 
