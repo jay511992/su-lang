@@ -1,12 +1,21 @@
 import os
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QColor, QTextOption
+from PySide6.QtGui import QColor, QFontDatabase, QTextOption
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QPlainTextEdit
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialogButtonBox,
+    QLineEdit,
+    QPlainTextEdit,
+    QStyle,
+    QStyleOptionViewItem,
+)
 
 from model.ast import DataType, Parameter, Subroutine, TypeDefinition, Variable
 from model.editor_settings import EditorSettings
@@ -16,6 +25,8 @@ from storage.editor_settings import EditorSettingsStore
 from ui.code_editor import CodeEditor
 from ui.main_window import MainWindow
 from ui.options_dialog import EditorOptionsDialog
+from ui.structured_editor import StructuredCodeEditor
+from ui.table_view import TABLE_CELL_HORIZONTAL_PADDING, TABLE_CELL_VERTICAL_PADDING
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +53,7 @@ def test_editor_settings_validate_persisted_values():
     assert settings.tab_width == 2
     assert settings.word_wrap
     assert not settings.auto_completion
-    assert settings.flow_line_style == "solid"
+    assert settings.flow_line_style == "dot"
     assert settings.flow_line_color == "#ffb000"
     assert settings.cursor_width == 1
     assert settings.user_function_color == "#4fc1ff"
@@ -110,7 +121,7 @@ def test_code_editor_applies_display_completion_and_flow_settings(qapp):
     editor = CodeEditor(show_flow_guides=True)
     editor.resize(620, 360)
     editor.show()
-    editor.setPlainText(".如果（）\n    第一行\n    第二行\n结束如果（）")
+    editor.setPlainText(".如果（）\n    第一行\n    第二行\n如果结束（）")
     settings = EditorSettings(
         font_size=13,
         tab_width=2,
@@ -146,7 +157,7 @@ def test_code_editor_applies_display_completion_and_flow_settings(qapp):
     qapp.processEvents()
     assert editor._completer.popup().isVisible()
 
-    editor.setPlainText(".如果（）\n    第一行\n    第二行\n结束如果（）")
+    editor.setPlainText(".如果（）\n    第一行\n    第二行\n如果结束（）")
     qapp.processEvents()
     image = editor.viewport().grab().toImage()
     configured = QColor("#336699")
@@ -161,7 +172,7 @@ def test_code_editor_applies_display_completion_and_flow_settings(qapp):
     cursor.movePosition(cursor.MoveOperation.End)
     editor.setTextCursor(cursor)
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    assert editor.toPlainText().endswith(".结束如果（）\n")
+    assert editor.toPlainText().endswith(".如果结束（）\n")
 
     editor.apply_editor_settings(EditorSettings(trim_trailing_whitespace_on_save=False))
     editor.setPlainText("代码")
@@ -175,6 +186,152 @@ def test_code_editor_applies_display_completion_and_flow_settings(qapp):
     editor.close()
 
 
+def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
+    """字体名称和大小必须覆盖全部声明表格、编辑框及共享行号。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine = assembly.subroutines[0]
+    assembly.global_variables.append(Variable(name="全局值"))
+    routine.parameters.append(Parameter(name="输入参数", type=DataType("整数型")))
+    routine.variables.append(Variable(name="局部值"))
+    editor = StructuredCodeEditor(document, assembly.id)
+    theme_path = Path(__file__).parents[1] / "ui" / "theme.qss"
+    editor.setStyleSheet(
+        theme_path.read_text(encoding="utf-8-sig").replace(
+            "${UI_ASSETS}",
+            (theme_path.parent / "assets").as_posix(),
+        )
+    )
+    editor.resize(1000, 600)
+    editor.show()
+    qapp.processEvents()
+
+    # 必须在真实主题下检查标题字形，而不是只检查 header.font()；Qt 的
+    # QHeaderView::section 样式曾让控件字体为 18pt、实际标题仍绘制为 9pt。
+    assembly_table = editor.tables["assembly"]
+    small_header_image = assembly_table.horizontalHeader().grab().toImage()
+    small_header_rows = {
+        y
+        for y in range(2, small_header_image.height() - 2)
+        for x in range(2, assembly_table.columnWidth(0) - 2)
+        if small_header_image.pixelColor(x, y).lightness() >= 90
+    }
+    assert small_header_rows
+    small_header_ink_height = max(small_header_rows) - min(small_header_rows) + 1
+
+    # 先打开一个文本单元格，再应用设置，覆盖设置即时更新活动编辑框的路径。
+    variable_table = editor.blocks[routine.id].tables["variables"]
+    variable_table.edit(variable_table.model().index(0, 0))
+    qapp.processEvents()
+    active_text_editor = variable_table.cell_delegate.active_editor
+    assert isinstance(active_text_editor, QLineEdit)
+
+    font_family = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+    settings = EditorSettings(font_family=font_family, font_size=18)
+    editor.apply_editor_settings(settings)
+    qapp.processEvents()
+
+    large_header_image = assembly_table.horizontalHeader().grab().toImage()
+    large_header_rows = {
+        y
+        for y in range(2, large_header_image.height() - 2)
+        for x in range(2, assembly_table.columnWidth(0) - 2)
+        if large_header_image.pixelColor(x, y).lightness() >= 90
+    }
+    assert large_header_rows
+    large_header_ink_height = max(large_header_rows) - min(large_header_rows) + 1
+    assert large_header_ink_height >= small_header_ink_height + 5
+
+    tables = editor._all_tables()
+    assert {table.model().section for table in tables} == {
+        "assembly",
+        "global_variables",
+        "declaration",
+        "parameters",
+        "variables",
+    }
+    for table in tables:
+        expected_height = max(
+            24,
+            table.fontMetrics().height() + 2 * TABLE_CELL_VERTICAL_PADDING + 2,
+        )
+        assert table.font().family() == font_family
+        assert table.font().pointSize() == 18
+        assert table.horizontalHeader().font().family() == font_family
+        assert table.horizontalHeader().font().pointSize() == 18
+        assert table.horizontalHeader().height() == expected_height
+        assert table.verticalHeader().defaultSectionSize() == expected_height
+
+    assert active_text_editor.font().family() == font_family
+    assert active_text_editor.font().pointSize() == 18
+    text_completer = active_text_editor.property("smart_completer")
+    assert text_completer.popup().font().family() == font_family
+    assert text_completer.popup().font().pointSize() == 18
+
+    variable_table.cell_delegate.cancel()
+    qapp.processEvents()
+    variable_table.edit(variable_table.model().index(0, 1))
+    qapp.processEvents()
+    active_type_editor = variable_table.cell_delegate.active_editor
+    assert isinstance(active_type_editor, QComboBox)
+    assert active_type_editor.font().family() == font_family
+    assert active_type_editor.font().pointSize() == 18
+    assert active_type_editor.lineEdit() is not None
+    assert active_type_editor.lineEdit().font().family() == font_family
+    assert active_type_editor.lineEdit().font().pointSize() == 18
+    type_completer = active_type_editor.lineEdit().property("smart_completer")
+    assert type_completer.popup().font().family() == font_family
+    assert type_completer.popup().font().pointSize() == 18
+
+    body = editor.blocks[routine.id].body
+    assert body.font().family() == font_family
+    assert body.font().pointSize() == 18
+    assert editor.shared_line_number_area.font().family() == font_family
+    assert editor.shared_line_number_area.font().pointSize() == 18
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_table_text_keeps_padding_while_displaying_and_editing(qapp):
+    """表格文字在显示和编辑状态下均应保留一致的四向间距。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine = assembly.subroutines[0]
+    routine.variables.append(Variable(name="局部值", remark="备注"))
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(1000, 500)
+    editor.show()
+    qapp.processEvents()
+
+    table = editor.blocks[routine.id].tables["variables"]
+    index = table.model().index(0, 0)
+    cell_rect = table.visualRect(index)
+    option = QStyleOptionViewItem()
+    option.rect = cell_rect
+    option.widget = table
+    table.cell_delegate.initStyleOption(option, index)
+    text_rect = table.style().subElementRect(
+        QStyle.SubElement.SE_ItemViewItemText,
+        option,
+        table,
+    )
+    assert text_rect.left() - cell_rect.left() >= TABLE_CELL_HORIZONTAL_PADDING
+    assert cell_rect.right() - text_rect.right() >= TABLE_CELL_HORIZONTAL_PADDING
+    assert text_rect.top() - cell_rect.top() >= TABLE_CELL_VERTICAL_PADDING
+    assert cell_rect.bottom() - text_rect.bottom() >= TABLE_CELL_VERTICAL_PADDING
+
+    table.edit(index)
+    qapp.processEvents()
+    active_editor = table.cell_delegate.active_editor
+    assert isinstance(active_editor, QLineEdit)
+    margins = active_editor.textMargins()
+    assert margins.left() >= TABLE_CELL_HORIZONTAL_PADDING
+    assert margins.top() >= TABLE_CELL_VERTICAL_PADDING - 1
+    assert margins.right() >= TABLE_CELL_HORIZONTAL_PADDING
+    editor.stop_timers()
+    editor.close()
+
+
 def _format_color(editor: CodeEditor, text: str, offset: int = 0) -> str:
     """返回指定字符位置的高亮前景色。"""
     block = editor.document().firstBlock()
@@ -182,6 +339,28 @@ def _format_color(editor: CodeEditor, text: str, offset: int = 0) -> str:
         if text_format.start <= offset < text_format.start + text_format.length:
             return text_format.format.foreground().color().name()
     return editor.palette().text().color().name()
+
+
+def _format_weight(editor: CodeEditor, offset: int = 0) -> int:
+    """返回指定字符位置的高亮字体粗细。"""
+    block = editor.document().firstBlock()
+    for text_format in block.layout().formats():
+        if text_format.start <= offset < text_format.start + text_format.length:
+            return text_format.format.fontWeight()
+    return editor.font().weight()
+
+
+@pytest.mark.parametrize("text", ("如果（）", "如果结束（）", "返回（1）"))
+def test_flow_and_keyword_coloring_keeps_normal_font_weight(qapp, text):
+    """流程命令与关键字只改变颜色，不应比普通代码更粗。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor.setPlainText(text)
+    editor.highlighter.rehighlight()
+    qapp.processEvents()
+
+    assert _format_weight(editor) == editor.font().weight()
+    editor.stop_deferred_updates()
+    editor.close()
 
 
 @pytest.mark.parametrize(

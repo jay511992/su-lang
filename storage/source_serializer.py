@@ -30,7 +30,7 @@ class SourceSerializer:
     CPP_BEGIN_MARKERS = (CPP_BEGIN, LEGACY_CPP_BEGIN)
     CPP_END_MARKERS = (CPP_END, LEGACY_CPP_END)
     STATEMENT_DIRECTIVE_PREFIXES = (
-        ".如果", ".否则", ".结束如果", ".判断", ".判断尾", ".选择", ".计次循环", ".循环",
+        ".如果", ".否则", ".如果结束", ".判断", ".判断尾", ".选择", ".计次循环", ".循环",
         ".变量循环", ".数组循环", ".返回", ".跳出循环", ".继续循环",
     )
     CPP_HEADER = "// SuLang source v1"
@@ -874,10 +874,15 @@ class SourceSerializer:
         return "\n".join(self._statement_lines(statement))
 
     def _statement_kind(self, text: str) -> str:
-        if text.startswith(("结束如果", ".结束如果", "如果尾", ".如果尾", "如果真尾", ".如果真尾")):
+        if text.startswith((
+            "如果结束", ".如果结束",
+            "如果尾", ".如果尾", "如果真尾", ".如果真尾",
+        )):
             return "if_end"
-        if text.startswith(".如果"):
+        if text.startswith((".如果", ".如果真")):
             return "if"
+        if text.startswith((".否则", ".否则如果")):
+            return "if_branch"
         if text.startswith((".计次循环首", ".循环")):
             return "loop"
         if text.startswith(("返回", ".返回")):
@@ -891,6 +896,34 @@ class SourceSerializer:
             indentation = statement.text[: len(statement.text) - len(statement.text.lstrip())]
             return f"{indentation}.{statement.text.lstrip()}"
         return statement.text
+
+    def normalize_table_flow_source(self, source: str) -> str:
+        """把表格编辑中的流程命令补回易语言前导点。"""
+        lines: list[str] = []
+        for line in source.split("\n"):
+            indentation = line[:len(line) - len(line.lstrip())]
+            command = line[len(indentation):]
+            command = command.lstrip(".").lstrip()
+            if command.startswith(("如果结束", "如果尾", "如果真尾")):
+                # 非标准历史别名在输出时统一规范为“如果结束”。
+                suffix = command
+                for marker in ("如果结束", "如果尾", "如果真尾"):
+                    if suffix.startswith(marker):
+                        suffix = suffix[len(marker):]
+                        break
+                line = f"{indentation}.如果结束{suffix}"
+                lines.append(line)
+                continue
+            elif command.startswith(("否则", "否则如果")):
+                kind = "if_branch"
+            elif command.startswith(("如果", "如果真")):
+                kind = "if"
+            else:
+                kind = self._statement_kind(line.strip())
+            if kind in {"if", "if_branch", "if_end", "loop"} and not line.lstrip().startswith("."):
+                line = f"{indentation}.{line[len(indentation):].lstrip()}"
+            lines.append(line)
+        return "\n".join(lines)
 
     def _statement_lines(self, statement: Statement) -> list[str]:
         embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None

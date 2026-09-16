@@ -59,7 +59,8 @@ class EditorSettings:
     completion_min_chars: int = 1
     show_flow_guides: bool = True
     show_fold_markers: bool = True
-    flow_line_style: str = "solid"
+    # 参考流程图使用细点线，仍可在系统设置中切换为实线或虚线。
+    flow_line_style: str = "dot"
     flow_line_width: int = 1
     flow_line_color: str = "#ffb000"
     flow_show_arrows: bool = True

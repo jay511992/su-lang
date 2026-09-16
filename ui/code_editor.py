@@ -44,25 +44,37 @@ from modules.code_formatter import (
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion import SmartCompleter, configure_line_edit_completion
 from ui.editor_geometry import (
+    FLOW_ARROW_LENGTH,
+    FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
-    connector_segments,
-    flow_lane_x,
+    connector_geometry,
+    flow_lane_x_for_level,
     fold_marker_segments,
+    gutter_metrics,
 )
+from ui.editor_painting import paint_flow_connector
 from ui.flow_guides import (
+    IF_END_COMMAND,
     FlowGuideLayout,
     FlowGuideRow,
     build_flow_guides,
-    visual_indent_columns,
+    flow_lane_visual_level,
+)
+from ui.source_line_map import (
+    FlowDisplayMode,
+    FlowEditPolicy,
+    SourceLineMap,
+    is_flow_only_text,
 )
 from ui.text_input import normalize_paste_text, protected_indent_characters
+from ui.text_ranges import identifier_at, selection_in_block
 
 KEYWORDS = [
     "如果",
     "否则",
     "循环",
-    "结束如果",
+    "如果结束",
     "结束循环",
     "返回",
     "调用",
@@ -80,15 +92,14 @@ KEYWORDS = [
 # block, which keeps the cursor in the body and prevents an unfinished block
 # from swallowing the rest of the routine.
 _FLOW_PAIR_TAILS = {
-    "如果": "结束如果",
-    "如果真": "结束如果",
+    "如果": IF_END_COMMAND,
+    "如果真": IF_END_COMMAND,
     "判断": "判断尾",
     "判断循环首": "判断循环尾",
     "循环判断首": "循环判断尾",
     "计次循环首": "计次循环尾",
     "变量循环首": "变量循环尾",
 }
-_FLOW_PAIR_TAILS.update({"如果": "结束如果", "如果真": "结束如果", "判断": "判断尾"})
 _FLOW_HEADS = frozenset(_FLOW_PAIR_TAILS)
 _FLOW_TAILS = frozenset(_FLOW_PAIR_TAILS.values())
 FLOW_GUIDE_GUTTER_WIDTH = 36
@@ -107,9 +118,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.syntax_registry = syntax_registry or build_syntax_registry()
         self.project_symbols = EditorSymbolSet()
         self.keyword_format = QTextCharFormat()
-        self.keyword_format.setFontWeight(QFont.Weight.Bold)
         self.flow_command_format = QTextCharFormat()
-        self.flow_command_format.setFontWeight(QFont.Weight.Bold)
         self.system_function_format = QTextCharFormat()
         self.builtin_type_format = QTextCharFormat()
         self.user_function_format = QTextCharFormat()
@@ -256,7 +265,7 @@ class LineNumberArea(QWidget):
             if block_number < 0:
                 event.accept()
                 return
-            marker_start = self.width() - self.editor.fold_marker_gutter_width()
+            marker_start = self.editor.fold_marker_hit_start(self.width())
             if self.editor.flow_folding_enabled() and event.position().x() >= marker_start:
                 self.editor.toggle_flow_fold(block_number)
                 event.accept()
@@ -291,20 +300,27 @@ class CodeEditor(QPlainTextEdit):
         self._trim_trailing_whitespace_on_save = True
         self._auto_completion = True
         self._completion_min_chars = 1
-        self._flow_line_style = "solid"
+        self._flow_line_style = "dot"
         self._flow_line_width = 1
         self._flow_line_color = "#ffb000"
         self._flow_show_arrows = True
         self._cursor_color = _EDITOR_CURSOR_COLOR
         self._cursor_paint_width = 2
+        self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
+        self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         self.delegate_history = False
         self._first_line_number = 1
         self._minimum_line_number_width = 36
         self._breakpoint_lines: set[int] = set()
         self._flow_layout = FlowGuideLayout()
+        self._source_line_map = SourceLineMap()
+        self._source_file_id = ""
+        self._source_statement_ids: dict[int, str] = {}
         self._flow_text = ""
         self._last_flow_row = -1
         self._collapsed_flow_starts: set[int] = set()
+        self._fold_hidden_flow_rows: set[int] = set()
+        self._structural_hidden_flow_rows: set[int] = set()
         self._hidden_flow_rows: set[int] = set()
         self._pending_flow_text: str | None = None
         self._flow_timer = QTimer(self)
@@ -323,6 +339,8 @@ class CodeEditor(QPlainTextEdit):
         self.line_number_area = LineNumberArea(self) if create_line_number_area else None
         self.setObjectName("CodeEditor")
         self.setFont(QFont("Consolas", 10))
+        self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
+        self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         # 正文存在视觉重绘时，Qt 原生光标仍按源码缩进绘制，会被重绘覆盖。
         # 隐藏原生光标后在最终画面坐标中补绘，确保点击、输入和光标位置一致。
         self.setCursorWidth(0)
@@ -376,6 +394,8 @@ class CodeEditor(QPlainTextEdit):
         self._show_flow_guides = self._supports_flow_guides and settings.show_flow_guides
 
         self.setFont(QFont(settings.font_family, settings.font_size))
+        self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
+        self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Text, QColor(settings.text_color))
         self.setPalette(palette)
@@ -412,6 +432,9 @@ class CodeEditor(QPlainTextEdit):
         self.update_line_number_width(0)
         self.highlight_current_line()
         if self.line_number_area is not None:
+            # 独立源码编辑器的行号栏显式跟随系统字体，避免子控件仍保留
+            # 创建时的默认字体，造成行号与正文的字号、字形不一致。
+            self.line_number_area.setFont(self.font())
             self.line_number_area.update()
         self.viewport().update()
 
@@ -428,6 +451,8 @@ class CodeEditor(QPlainTextEdit):
     def setPlainText(self, text: str) -> None:
         """批量载入文本并清理非空行尾，保持程序化载入的同步语义。"""
         self._collapsed_flow_starts.clear()
+        self._fold_hidden_flow_rows.clear()
+        self._structural_hidden_flow_rows.clear()
         self._hidden_flow_rows.clear()
         super().setPlainText(trim_nonblank_line_ends(text))
         if getattr(self, "_show_flow_guides", False):
@@ -831,6 +856,9 @@ class CodeEditor(QPlainTextEdit):
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self._reset_cursor_blink()
+        # 同一结构化代码页包含多个函数正文，只有真正获得焦点的编辑框
+        # 才能显示当前行背景；获得焦点时立即重建高亮状态。
+        self._refresh_extra_selections()
         if not self.isReadOnly():
             self._normalize_line_at_cursor()
             self._trim_current_line_end()
@@ -839,23 +867,23 @@ class CodeEditor(QPlainTextEdit):
     def _aligned_body_shift(self, block, row: FlowGuideRow) -> float:
         """返回流程行视觉左移量，供绘制和鼠标命中共用。
 
-        嵌套流程头跟随所属代码块中上一条普通正文的视觉列，尾部和
-        分支跟随对应流程头。这样源码缩进不一致时，流程命令仍与同块
-        代码对齐，且头尾不会互相错开。
+        普通正文与所属流程头同列；内嵌流程头向右移动一个完整流程槽，
+        尾部和分支跟随对应头部，源码缩进本身保持不变。
         """
         if row.role not in {"body", "start", "branch", "tail"} or not row.lane_indents:
             return 0.0
         text = block.text()
         leading_len = len(text) - len(text.lstrip())
         actual_indent = len(text[:leading_len].expandtabs(4))
-        space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
-        target_indent = self._flow_visual_indent(block.blockNumber(), row)
-        return max(0.0, (actual_indent - target_indent) * space_width)
+        target_offset = self._flow_visual_indent(block.blockNumber(), row)
+        # 位移允许为负：当当前字体下四个源码空格不足一个固定流程槽时，
+        # 内嵌命令需要向右补齐，才能让下一层轨道落在外层文字起点。
+        return actual_indent * self._cached_space_width - target_offset
 
     def _flow_visual_indent(self, block_number: int, row: FlowGuideRow) -> float:
-        """返回布局阶段缓存的视觉缩进列。"""
+        """返回布局阶段缓存的视觉缩进像素。"""
         del block_number  # 保留参数以兼容编辑器内部扩展调用。
-        return row.visual_indent
+        return float(row.visual_level * FLOW_LANE_OFFSET)
 
     def _remap_aligned_mouse_cursor(self, event, *, preserve_anchor: bool = False) -> None:
         """把视觉左移后的正文点击位置映射回源码光标位置。"""
@@ -868,8 +896,16 @@ class CodeEditor(QPlainTextEdit):
         block = probe.block()
         if not block.isValid() or block.blockNumber() >= len(self._flow_layout.rows):
             return
-        shift = self._aligned_body_shift(block, self._flow_layout.rows[block.blockNumber()])
-        if shift <= 0.5:
+        row = self._flow_layout.rows[block.blockNumber()]
+        shift = self._aligned_body_shift(block, row)
+        # 结构化正文的行号栏在控件外部，流程命令本身仍需向右让出
+        # 装饰槽；点击这些行时要先扣除同样的视觉偏移再反算源码位置。
+        flow_offset = (
+            FLOW_LANE_OFFSET
+            if self._external_line_number_area and row.lane_indents
+            else 0
+        )
+        if abs(shift) <= 0.5 and not flow_offset:
             return
         # ``cursorForPosition`` 只按命中文字命中，宽字符或点击在字符边缘时
         # 容易把光标放到相邻字符。使用同一 QTextLayout 的插入边界计算，
@@ -883,7 +919,7 @@ class CodeEditor(QPlainTextEdit):
         # 光标命中使用 viewport 坐标，而 QTextLine 的 x 坐标以布局原点为基准。
         # contentOffset() 已经包含文档边距和滚动量，因此先还原到源码布局位置，
         # 再加回视觉重绘移走的缩进宽度。
-        source_x = point.x() + shift - self.contentOffset().x()
+        source_x = point.x() - flow_offset + shift - self.contentOffset().x()
         offset = line.xToCursor(source_x, QTextLine.CursorPosition.CursorBetweenCharacters)
         offset = max(line.textStart(), min(line.textStart() + line.textLength(), offset))
         mapped = QTextCursor(block)
@@ -904,8 +940,11 @@ class CodeEditor(QPlainTextEdit):
         rect = self.cursorRect(cursor)
         block_number = cursor.block().blockNumber()
         if block_number < len(self._flow_layout.rows):
-            shift = self._aligned_body_shift(cursor.block(), self._flow_layout.rows[block_number])
-            if shift > 0.5:
+            row = self._flow_layout.rows[block_number]
+            if self._external_line_number_area and row.lane_indents:
+                rect.translate(FLOW_LANE_OFFSET, 0)
+            shift = self._aligned_body_shift(cursor.block(), row)
+            if abs(shift) > 0.5:
                 rect.translate(-round(shift), 0)
         return rect
 
@@ -941,6 +980,48 @@ class CodeEditor(QPlainTextEdit):
     def display_line_number(self, block_number: int) -> int:
         return self._first_line_number + block_number
 
+    @property
+    def source_line_map(self) -> SourceLineMap:
+        """返回当前文本快照对应的源码双向映射。"""
+        return self._source_line_map
+
+    def set_source_mapping_context(
+        self,
+        file_id: str = "",
+        *,
+        statement_ids: dict[int, str] | None = None,
+    ) -> None:
+        """设置源码文件和稳定语句 ID 上下文，并立即重建行映射。"""
+        self._source_file_id = str(file_id)
+        self._source_statement_ids = dict(statement_ids or {})
+        self._rebuild_source_line_map()
+
+    def source_line_for_block(self, block_number: int):
+        """将编辑器物理行映射为源码行状态。"""
+        return self._source_line_map.editor_to_source(block_number)
+
+    def block_for_source_line(self, source_line: int):
+        """将源码行映射为对应的 QTextBlock；隐藏行仍可定位。"""
+        ref = self._source_line_map.source_to_editor(self._source_file_id, source_line)
+        if ref is None:
+            return None
+        block = self.document().findBlockByNumber(ref.physical_row)
+        return block if block.isValid() else None
+
+    def _rebuild_source_line_map(self) -> None:
+        """根据最新流程布局重建源码行到编辑器行的映射。"""
+        lines = self.toPlainText().split("\n")
+        layout = self._flow_layout
+        self._source_line_map = SourceLineMap.from_flow_layout(
+            lines,
+            layout,
+            file_id=self._source_file_id,
+            first_source_line=self._first_line_number,
+            embedded=bool(getattr(self, "_embedded_in_structured_editor", False)),
+            hidden_rows=self._hidden_flow_rows,
+            statement_ids=self._source_statement_ids,
+        )
+
     def set_line_number_origin(self, first_line_number: int, minimum_width: int = 36) -> None:
         if first_line_number < 1:
             raise ValueError("起始行号必须大于零")
@@ -948,6 +1029,7 @@ class CodeEditor(QPlainTextEdit):
             return
         self._first_line_number = first_line_number
         self._minimum_line_number_width = minimum_width
+        self._rebuild_source_line_map()
         self.update_line_number_width(0)
         if self.line_number_area is not None:
             self.line_number_area.update()
@@ -962,8 +1044,14 @@ class CodeEditor(QPlainTextEdit):
         last_line = str(self.display_line_number(max(0, last_block_number)))
         fold_width = self.fold_marker_gutter_width() if self.flow_folding_enabled() else 0
         # 流程线绘制在正文缩进空白中，行号栏只容纳断点、数字和折叠标记。
-        breakpoint_width = 18 if self._show_breakpoint_gutter else 0
-        number_width = self.fontMetrics().horizontalAdvance(last_line) + 6 if self._show_line_numbers else 0
+        breakpoint_width = self.breakpoint_gutter_width()
+        number_width = (
+            self.fontMetrics().horizontalAdvance(last_line) + 2 * self.gutter_item_padding()
+            if self._show_line_numbers
+            else 0
+        )
+        # 断点、行号和折叠标记分别占独立横向槽位，每个项目两侧保留
+        # 相同间距；图标和槽宽随字号同步缩放。
         content_width = breakpoint_width + number_width + fold_width
         minimum_width = self._minimum_line_number_width if self._show_line_numbers else breakpoint_width + fold_width
         return max(minimum_width, content_width)
@@ -974,7 +1062,30 @@ class CodeEditor(QPlainTextEdit):
 
     def fold_marker_gutter_width(self) -> int:
         """行号栏右侧为折叠标记预留的点击宽度。"""
-        return 16 if self._show_fold_markers and self._show_flow_guides else 0
+        return self.gutter_metrics().slot_width if self.flow_folding_enabled() else 0
+
+    def gutter_metrics(self):
+        """返回当前字体对应的行号栏图标和槽位尺寸。"""
+        return self._cached_gutter_metrics
+
+    def gutter_item_padding(self) -> int:
+        """返回断点、行号和折叠项目使用的统一横向间距。"""
+        return self.gutter_metrics().item_padding
+
+    def breakpoint_gutter_width(self) -> int:
+        """返回随字体缩放的断点槽位宽度。"""
+        return self.gutter_metrics().slot_width if self._show_breakpoint_gutter else 0
+
+    def fold_marker_right(self, area_width: int) -> int:
+        """返回折叠箭头右端坐标，使其在独立槽位内水平居中。"""
+        metrics = self.gutter_metrics()
+        marker_left = int(area_width) - self.fold_marker_gutter_width()
+        marker_x = marker_left + (self.fold_marker_gutter_width() - metrics.fold_marker_size) // 2
+        return max(0, marker_x + metrics.fold_marker_size)
+
+    def fold_marker_hit_start(self, area_width: int) -> int:
+        """返回折叠标记独立点击槽的左边界。"""
+        return max(0, int(area_width) - self.fold_marker_gutter_width())
 
     @staticmethod
     def flow_guide_gutter_width() -> int:
@@ -992,8 +1103,9 @@ class CodeEditor(QPlainTextEdit):
 
     def line_number_text_geometry_for_width(self, area_width: int) -> tuple[int, int]:
         """按指定行号栏宽度返回数字区域，供结构化编辑器共享栏复用。"""
-        left = 18 if self._show_breakpoint_gutter else 0
-        right = self.fold_marker_gutter_width() if self.flow_folding_enabled() else 6
+        padding = self.gutter_item_padding()
+        left = self.breakpoint_gutter_width() + padding
+        right = self.fold_marker_gutter_width() + padding
         width = max(1, int(area_width) - right - left)
         return left, width
 
@@ -1064,11 +1176,24 @@ class CodeEditor(QPlainTextEdit):
 
     def _apply_flow_fold_visibility(self, *, emit_layout_change: bool = True) -> None:
         """根据全部折叠范围一次性更新文本块，正确处理嵌套折叠。"""
-        hidden_rows: set[int] = set()
+        fold_hidden_rows: set[int] = set()
         for start_row in self._collapsed_flow_starts:
             end_row = self._flow_layout.fold_ranges.get(start_row, start_row)
-            hidden_rows.update(range(start_row + 1, end_row + 1))
+            fold_hidden_rows.update(range(start_row + 1, end_row + 1))
+        structural_hidden_rows = (
+            {
+                index
+                for index, row in enumerate(self._flow_layout.rows)
+                if row.command in {"否则", "否则如果", IF_END_COMMAND}
+            }
+            if getattr(self, "_embedded_in_structured_editor", False)
+            else set()
+        )
+        self._fold_hidden_flow_rows = fold_hidden_rows
+        self._structural_hidden_flow_rows = structural_hidden_rows
+        hidden_rows = fold_hidden_rows | structural_hidden_rows
         self._hidden_flow_rows = hidden_rows
+        self._rebuild_source_line_map()
 
         visibility_changed = False
         block = self.document().firstBlock()
@@ -1081,6 +1206,17 @@ class CodeEditor(QPlainTextEdit):
             block = block.next()
         if visibility_changed:
             self.document().markContentsDirty(0, self.document().characterCount())
+        cursor = self.textCursor()
+        if cursor.blockNumber() in hidden_rows:
+            replacement = cursor.block().next()
+            while replacement.isValid() and replacement.blockNumber() in hidden_rows:
+                replacement = replacement.next()
+            if not replacement.isValid():
+                replacement = cursor.block().previous()
+                while replacement.isValid() and replacement.blockNumber() in hidden_rows:
+                    replacement = replacement.previous()
+            if replacement.isValid():
+                self.setTextCursor(QTextCursor(replacement))
         self.viewport().update()
         if self.line_number_area is not None:
             self.line_number_area.update()
@@ -1100,9 +1236,11 @@ class CodeEditor(QPlainTextEdit):
     def update_line_number_width(self, _new_block_count):
         line_width = self.line_number_width()
         # 结构化编辑器的共享行号栏位于正文控件之外，正文内部只给流程线
-        # 保留 viewport 边距；普通源码编辑器继续把自己的行号栏计入边距。
+        # 绘制留白；普通源码编辑器继续把自己的行号栏计入边距。
         if self._external_line_number_area:
-            desired_margin = FLOW_LANE_OFFSET + 2 if self._show_flow_guides else 0
+            # 行号栏已经由父级布局占位，正文视口不再额外向右缩进；
+            # 流程线和文字的窄间距由绘制层统一保留，避免代码整体右移。
+            desired_margin = 0
         else:
             desired_margin = line_width
         if self.viewportMargins().left() != desired_margin:
@@ -1148,7 +1286,16 @@ class CodeEditor(QPlainTextEdit):
         if not self.hasFocus() or not self._cursor_visible:
             return
         cursor_rect = self._visual_cursor_rect()
-        if cursor_rect is None or not cursor_rect.intersects(rect):
+        if cursor_rect is None:
+            return
+        # QTextCursor 在行首/行尾返回宽度为 0 的矩形，QRect.intersects
+        # 会把 x=0 的首列误判为不可见；按光标线宽扩展命中区域，确保
+        # 首列光标不会因恰好贴住视口边界而被跳过或裁掉。
+        cursor_width = max(1, self._cursor_paint_width)
+        paint_rect = cursor_rect.adjusted(
+            -(cursor_width // 2), 0, (cursor_width + 1) // 2, 0
+        )
+        if not paint_rect.intersects(rect):
             return
         painter.save()
         pen = painter.pen()
@@ -1156,7 +1303,7 @@ class CodeEditor(QPlainTextEdit):
         pen.setWidth(self._cursor_paint_width)
         pen.setStyle(Qt.PenStyle.SolidLine)
         painter.setPen(pen)
-        x = cursor_rect.left()
+        x = max(cursor_width // 2, cursor_rect.left())
         painter.drawLine(x, cursor_rect.top(), x, cursor_rect.bottom())
         painter.restore()
 
@@ -1165,17 +1312,21 @@ class CodeEditor(QPlainTextEdit):
         cursor = self.textCursor()
         if not cursor.hasSelection():
             return []
-        start = max(cursor.selectionStart(), block.position())
-        end = min(cursor.selectionEnd(), block.position() + len(block.text()))
-        if end <= start:
+        selection = selection_in_block(
+            cursor.selectionStart(),
+            cursor.selectionEnd(),
+            block.position(),
+            len(block.text()),
+        )
+        if selection is None:
             return []
         text_format = QTextCharFormat()
         palette = self.viewport().palette()
         text_format.setBackground(palette.highlight())
         text_format.setForeground(palette.highlightedText())
         selected = QTextLayout.FormatRange()
-        selected.start = start - block.position()
-        selected.length = end - start
+        selected.start = selection.start
+        selected.length = selection.length
         selected.format = text_format
         return [selected]
 
@@ -1184,66 +1335,168 @@ class CodeEditor(QPlainTextEdit):
         line = self.display_line_number(block.blockNumber())
         if line in self._breakpoint_lines:
             return QColor("#6b3030")
-        if self._highlight_current_line and block == self.textCursor().block():
+        if (
+            self._highlight_current_line
+            and block == self.textCursor().block()
+            and not self._is_hidden_embedded_flow_row(block.blockNumber())
+        ):
             return QColor("#2a2d2e")
         return palette.base().color()
+
+    def _is_hidden_embedded_flow_row(self, block_number: int) -> bool:
+        """判断表格正文中是否为仅显示流程线的条件节点行。"""
+        block = self.document().findBlockByNumber(block_number)
+        if block.isValid() and is_flow_only_text(block.text()):
+            return True
+        ref = self._source_line_map.editor_to_source(block_number)
+        if ref is not None:
+            return ref.display_mode == FlowDisplayMode.FLOW_ONLY
+        # 文本刚发生变化时流程布局可能仍在延迟刷新，直接读取源码行
+        # 避免覆盖编辑层在这段时间把结构命令重新绘制出来。
+        return block.isValid() and is_flow_only_text(block.text())
+
+    def _hide_embedded_flow_command_text(self, row) -> bool:
+        """表格正文仅以流程线表示否则和如果结束，源码模式不隐藏文字。"""
+        return bool(getattr(self, "_embedded_in_structured_editor", False)) and row.command in {
+            "否则", "否则如果", IF_END_COMMAND,
+        }
+
+    def _cursor_on_embedded_flow_command(self) -> bool:
+        """判断光标是否落在表格模式的隐藏流程命令行。"""
+        if not getattr(self, "_embedded_in_structured_editor", False):
+            return False
+        cursor = self.textCursor()
+        first = self.document().findBlock(cursor.selectionStart())
+        last = self.document().findBlock(cursor.selectionEnd())
+        block = first
+        while block.isValid():
+            number = block.blockNumber()
+            ref = self._source_line_map.editor_to_source(number)
+            if ref and ref.edit_policy == FlowEditPolicy.STRUCTURAL:
+                return True
+            if block == last:
+                break
+            block = block.next()
+        return False
+
+    def _delete_embedded_flow_block_if_start(self) -> bool:
+        """表格模式删除 `.如果` 时连同完整判断块一起删除。"""
+        if not getattr(self, "_embedded_in_structured_editor", False):
+            return False
+        block = self.textCursor().block()
+        number = block.blockNumber()
+        row = self._flow_layout.rows[number] if number < len(self._flow_layout.rows) else None
+        end_number = self._flow_layout.fold_ranges.get(number)
+        if row is None or row.role != "start" or end_number is None:
+            return False
+        end_block = self.document().findBlockByNumber(end_number)
+        if not end_block.isValid():
+            return False
+        # 只删除判断结构行，保留块内普通代码；从后向前删除，避免
+        # 前面的行号变化影响后续位置。正文会自然提升为普通代码行。
+        command_rows = [
+            index
+            for index in range(number, end_number + 1)
+            if index < len(self._flow_layout.rows)
+            and self._flow_layout.rows[index].lane == row.lane
+            and self._flow_layout.rows[index].role in {"start", "branch", "tail"}
+        ]
+        for command_number in reversed(command_rows):
+            command_block = self.document().findBlockByNumber(command_number)
+            if not command_block.isValid():
+                continue
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(command_block.position())
+            finish = (
+                command_block.next().position()
+                if command_block.next().isValid()
+                else command_block.position() + len(command_block.text())
+            )
+            cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+        self.setTextCursor(QTextCursor(self.document().findBlockByNumber(number)))
+        return True
 
     def _paint_aligned_flow_text(self, painter: QPainter, rect: QRect) -> None:
         """按流程布局的当前代码块列重绘文本，源码内容保持不变。"""
         block = self.firstVisibleBlock()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         palette = self.viewport().palette()
+        cursor = self.textCursor()
+        has_selection = cursor.hasSelection()
+        selection_start = cursor.selectionStart() if has_selection else -1
+        selection_end = cursor.selectionEnd() if has_selection else -1
+        flow_offset = FLOW_LANE_OFFSET if self._external_line_number_area else 0
         while block.isValid() and top <= rect.bottom():
             height = max(0, round(self.blockBoundingRect(block).height()))
             number = block.blockNumber()
             if (height and rect.top() <= top + height and number < len(self._flow_layout.rows)
                     and block.text().strip()):
                 row = self._flow_layout.rows[number]
+                text = block.text()
+                leading_len = len(text) - len(text.lstrip())
+                if self._is_hidden_embedded_flow_row(number):
+                    # 覆盖原生绘制的整行正文；流程线在后续步骤单独绘制。
+                    painter.fillRect(
+                        QRect(0, top, self.viewport().width(), height),
+                        self._flow_text_background(block, palette),
+                    )
+                    top += height
+                    block = block.next()
+                    continue
                 if row.role in {"body", "start", "branch", "tail"} and row.lane_indents:
-                    text = block.text()
-                    leading_len = len(text) - len(text.lstrip())
-                    shift = self._aligned_body_shift(block, row)
-                    if shift > 0.5:
-                        text_cursor = QTextCursor(block)
-                        text_cursor.setPosition(block.position() + leading_len)
-                        start = self.cursorRect(text_cursor).left()
+                    leading_columns = len(text[:leading_len].expandtabs(4))
+                    shift = (
+                        leading_columns * self._cached_space_width
+                        - row.visual_level * FLOW_LANE_OFFSET
+                    )
+                    if abs(shift) > 0.5 or flow_offset:
+                        line = block.layout().lineForTextPosition(leading_len)
+                        if not line.isValid():
+                            line = block.layout().lineAt(0)
+                        if not line.isValid():
+                            continue
+                        block_left = (
+                            self.blockBoundingGeometry(block)
+                            .translated(self.contentOffset())
+                            .left()
+                        )
+                        start = block_left + line.cursorToX(leading_len)[0]
                         # 擦除原始文本及其前导空格，再在目标列重绘，避免
                         # 原位置和目标位置的字形叠加；选中行和断点行恢复其背景。
+                        target_start = start + flow_offset - shift
+                        text_width = self.fontMetrics().horizontalAdvance(text[leading_len:])
+                        clear_left = min(start, target_start)
+                        clear_right = max(start + text_width + 2, target_start + text_width + 2)
                         painter.fillRect(
-                            QRect(round(start - shift), top,
-                                  max(0, round(shift + self.fontMetrics().horizontalAdvance(text[leading_len:])) + 2),
-                                  height),
+                            QRect(
+                                round(clear_left),
+                                top,
+                                max(0, round(clear_right) - round(clear_left)),
+                                height,
+                            ),
                             self._flow_text_background(block, palette),
                         )
-                        cursor = self.textCursor()
-                        if (cursor.hasSelection()
-                                and cursor.selectionStart() <= block.position() + len(text)
-                                < cursor.selectionEnd()):
+                        if (has_selection
+                                and selection_start <= block.position() + len(text)
+                                < selection_end):
                             # 跨行选区会由 Qt 在原始行尾额外绘制换行标记；
                             # 流程正文视觉左移后，该标记留在旧坐标，看起来
                             # 像真实的尾随空格。清掉旧标记，选区正文仍由布局重绘。
-                            end_cursor = QTextCursor(block)
-                            end_cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-                            source_end = self.cursorRect(end_cursor)
+                            source_end_x = block_left + line.cursorToX(len(text))[0]
                             painter.fillRect(
-                                QRect(source_end.left(), top,
+                                QRect(round(source_end_x), top,
                                       max(3, self.fontMetrics().horizontalAdvance(" ")), height),
                                 self._flow_text_background(block, palette),
                             )
                         # 直接重绘布局，保留语法高亮颜色；选区格式随布局一起
                         # 移动，避免选中文本跳回源码缩进位置。
                         painter.setPen(palette.text().color())
-                        line = block.layout().lineForTextPosition(leading_len)
-                        if not line.isValid():
-                            line = block.layout().lineAt(0)
-                        if not line.isValid():
-                            continue
                         # QTextLayout 的 draw 原点必须扣除布局中前导空白的
                         # 实际 x，而不是再次减去固定字符宽度。否则文本与
                         # 自绘光标会相差一个字符，输入看起来像插入到下一位。
-                        layout_line = line
-                        target_x = start - shift
-                        draw_x = target_x - layout_line.cursorToX(leading_len)[0]
+                        target_x = target_start
+                        draw_x = target_x - line.cursorToX(leading_len)[0]
                         block.layout().draw(
                             painter,
                             QPointF(round(draw_x), top),
@@ -1270,6 +1523,10 @@ class CodeEditor(QPlainTextEdit):
         area_width = max(0, int(area_width))
         if area_width <= 0:
             return
+        metrics = self.gutter_metrics()
+        font_height = self.fontMetrics().height()
+        breakpoint_width = self.breakpoint_gutter_width()
+        text_left, text_width = self.line_number_text_geometry_for_width(area_width)
         # 行号栏底色只覆盖实际文档高度。短正文顶部的文档留白和末行后的
         # 剩余区域使用编辑器底色，避免侧栏形成多余的上下色块。
         painter.save()
@@ -1294,9 +1551,11 @@ class CodeEditor(QPlainTextEdit):
                 ),
             )
             if content_bottom > content_top:
+                # 行号栏与对应代码编辑框使用同一底色，不再为每段正文
+                # 叠加独立深色背景，多个函数排列时保持为一个连续代码页。
                 painter.fillRect(
                     QRect(0, content_top, area_width, content_bottom - content_top),
-                    QColor("#252526"),
+                    self.viewport().palette().base(),
                 )
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
@@ -1306,25 +1565,27 @@ class CodeEditor(QPlainTextEdit):
             if block.isVisible() and bottom >= clip_rect.top():
                 if (self._show_breakpoint_gutter
                         and self.display_line_number(block_number) in self._breakpoint_lines):
+                    diameter = metrics.breakpoint_diameter
+                    left = (breakpoint_width - diameter) // 2
+                    middle = top + font_height // 2
                     painter.setBrush(QColor("#e51400"))
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.drawEllipse(5, top + 4, 10, 10)
+                    painter.drawEllipse(left, middle - diameter // 2, diameter, diameter)
                 if self._show_line_numbers:
                     painter.setPen(QColor("#858585"))
-                    text_left, text_width = self.line_number_text_geometry_for_width(area_width)
                     painter.drawText(
                         text_left,
                         top,
                         text_width,
-                        self.fontMetrics().height(),
+                        font_height,
                         Qt.AlignmentFlag.AlignRight,
                         str(self.display_line_number(block_number)),
                     )
                 if self._show_fold_markers and block_number in self._flow_layout.fold_ranges:
                     self._paint_fold_marker(
                         painter,
-                        area_width - 4,
-                        top + self.fontMetrics().height() // 2,
+                        self.fold_marker_right(area_width),
+                        top + font_height // 2,
                         block_number in self._collapsed_flow_starts,
                     )
             block = block.next()
@@ -1354,89 +1615,312 @@ class CodeEditor(QPlainTextEdit):
         # 使用方形端帽，保证短横线和箭头端点不向相邻行扩散像素。
         pen.setCapStyle(Qt.PenCapStyle.SquareCap)
         painter.setPen(pen)
-        # 使用浮点字宽，避免逐字符取整的误差随嵌套层级累积到正文中。
-        space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         # 取当前文档行首的实际屏幕位置，兼容编辑器内边距和水平滚动。
         first_cursor = QTextCursor(self.document().firstBlock())
         text_origin = self.cursorRect(first_cursor).left()
+        font_height = self.fontMetrics().height()
+        if self._external_line_number_area:
+            # 嵌入式表格正文的共享行号栏已经通过正文视觉偏移让出一
+            # 个流程槽位，这里只补一次同等偏移；此前重复补偿会使顶层
+            # 流程竖线整体右移一个缩进。
+            text_origin += FLOW_LANE_OFFSET
 
-        def lane_x(level: int, indent_map: dict[int, int]) -> int:
-            """把流程轨道对齐到对应源码缩进的左侧。"""
-            indent = indent_map.get(level, level * 4)
-            return flow_lane_x(text_origin, visual_indent_columns(indent), space_width)
+        def lane_x(lane: int, row: FlowGuideRow) -> int:
+            """使当前轨道严格对齐上一层流程命令的文字起点。"""
+            return flow_lane_x_for_level(
+                text_origin,
+                flow_lane_visual_level(row, lane),
+            )
 
-        def draw_connector(x: int, y: int, *, arrow: bool) -> None:
-            """绘制流程轨道到代码方向的短连接，可选右向箭头。"""
-            for segment in connector_segments(
+        def draw_connector(
+            x: int,
+            y: int,
+            *,
+            arrow: bool,
+            down_stem_to: int | None = None,
+            draw_shaft: bool = True,
+            stem_x: int | None = None,
+        ) -> None:
+            """绘制流程轨道到代码方向的连接、箭头及可选下行线。"""
+            geometry = connector_geometry(
                 x,
                 y,
                 arrow=arrow,
                 show_arrows=self._flow_show_arrows,
-            ):
-                painter.drawLine(*segment)
+                down_stem_to=down_stem_to,
+                stem_x=stem_x,
+            )
+            # 线段始终服从用户配置的实线、虚线或点线；只有实心箭头由
+            # 共用绘制函数单独填充，不能在结束节点临时把纵线改为实线。
+            paint_flow_connector(painter, geometry, pen.color(), draw_shaft=draw_shaft)
 
         while block.isValid() and top <= rect.bottom():
+            # 流程线绘制步骤 1：定位当前可见源码块，并计算该行的屏幕
+            # 顶部、底部和垂直中心；所有后续线段都使用同一个 middle，
+            # 确保横线与当前行文字基线稳定对齐。
             # 隐藏块的布局高度为零，不能人为加一，否则折叠后的后续
             # 流程线会逐行向下漂移。
             height = max(0, round(self.blockBoundingRect(block).height()))
             bottom = top + height
             number = block.blockNumber()
+            structural_projection = (
+                number in self._structural_hidden_flow_rows
+                and number not in self._fold_hidden_flow_rows
+            )
             if (bottom >= rect.top() and number <= self._last_flow_row
-                    and block.isVisible() and number < len(self._flow_layout.rows)):
+                    and (block.isVisible() or structural_projection)
+                    and number < len(self._flow_layout.rows)):
                 row = self._flow_layout.rows[number]
-                middle = top + self.fontMetrics().height() // 2
+                is_hidden_branch = structural_projection and row.role == "branch"
+                is_hidden_tail = structural_projection and row.role == "tail"
+                # “否则”入口投影到下一条可见假分支正文；“如果结束”
+                # 则收束在前一条可见分支正文底部，不能借用后续代码行。
+                paint_height = font_height if is_hidden_branch else height
+                paint_bottom = top + paint_height
+                middle = (
+                    max(0, top - font_height // 2)
+                    if is_hidden_tail
+                    else top + font_height // 2
+                )
+                previous_middle = None
+                if row.role == "branch":
+                    previous_visible = block.previous()
+                    while previous_visible.isValid() and not previous_visible.isVisible():
+                        previous_visible = previous_visible.previous()
+                else:
+                    previous_visible = block
+                if row.role == "branch" and previous_visible.isValid():
+                    previous_top = round(
+                        self.blockBoundingGeometry(previous_visible)
+                        .translated(self.contentOffset())
+                        .top()
+                    )
+                    previous_middle = previous_top + font_height // 2
+                # 流程线绘制步骤 2：从布局元数据读取当前行角色。
+                # active_lanes 是仍在延伸的竖向轨道，ends 是本行收束的
+                # 轨道，lane 表示当前 `.如果/.否则/.如果结束` 所属轨道。
                 ends = set(row.ends)
                 collapsed = number in self._collapsed_flow_starts
+                end_if_stem_to = paint_bottom
+                # 布局层和源码统一使用标准命令名“如果结束”。
+                if row.role == "tail" and row.command == "如果结束":
+                    # 尾部箭头的 down_stem_to 表示最后一个可见尖端像素；
+                    # 隐藏尾部必须停在下一可见行边界之前。
+                    end_if_stem_to = (
+                        max(0, top - 1)
+                        if is_hidden_tail
+                        else max(middle + 1, paint_bottom - 1)
+                    )
                 if collapsed:
                     # 父块若也在隐藏区域结束，收口随最后一个可见头部上移。
                     end_row = self._flow_layout.fold_ranges[number]
                     ends.update(self._flow_layout.rows[end_row].ends)
-                indent_map = dict(row.lane_indents)
                 painter.save()
+                # 流程线绘制步骤 3：先建立裁剪区域。裁剪只限制装饰线，
+                # 不改变源码文字位置；隐藏的分支命令也要为横线和箭头
+                # 预留完整宽度，结束节点还要额外预留向下出口高度。
                 text = block.text()
                 if text.strip():
                     # 草稿尾部或正文的缩进可能尚未对齐，只裁剪装饰线，不移动文字。
                     text_cursor = QTextCursor(block)
                     text_cursor.setPosition(block.position() + len(text) - len(text.lstrip()))
-                    # 流程线裁剪仍以源码首字符为边界；文字视觉左移只
-                    # 影响正文重绘，不能缩短轨道的可绘制区域。
-                    right = self.cursorRect(text_cursor).left() - FLOW_TEXT_GAP
-                    painter.setClipRect(QRect(0, top, max(0, right + 1), height),
+                    flow_offset = FLOW_LANE_OFFSET if self._external_line_number_area else 0
+                    visual_text_x = (
+                        self.cursorRect(text_cursor).left()
+                        + flow_offset
+                        - self._aligned_body_shift(block, row)
+                    )
+                    # 裁剪边界跟随最终视觉文字位置。固定流程层距可能使
+                    # 深层文字向右补齐，若仍按源码首字符裁剪会截断该层横线。
+                    right = round(visual_text_x) - FLOW_TEXT_GAP
+                    if row.role in {"start", "branch"} and row.lane >= 0:
+                        # 判断/分支命令的横线位于文字左侧；即使文字可见，
+                        # 文字安全间距也可能把箭头尖端裁掉，因此裁剪边界
+                        # 至少覆盖完整连接线和箭头。
+                        connector_right = (
+                            lane_x(row.lane, row)
+                            + FLOW_CONNECTOR_LENGTH
+                            + FLOW_ARROW_LENGTH
+                            + 2
+                        )
+                        right = max(right, connector_right)
+                    # “如果结束”的出口纵线需要跨出当前行；扩大本行装饰裁剪，
+                    # 让固定长度的出口线能够落到下一行区域，而文字本身仍只
+                    # 在当前行绘制。
+                    clip_top = top
+                    if row.role == "branch" and previous_middle is not None:
+                        # 结束路径起点位于否则上一行中心，必须把上一行
+                        # 的横向起点纳入装饰裁剪，但不改变正文文字区域。
+                        clip_top = min(clip_top, previous_middle - 1)
+                    elif is_hidden_tail:
+                        # 尾部投影位于上一条可见正文的下半行，裁剪也要
+                        # 向上覆盖该区域，但不能延伸到后续代码行。
+                        clip_top = min(clip_top, middle)
+                    clip_height = max(
+                        paint_height,
+                        end_if_stem_to - clip_top + 1,
+                        1 if is_hidden_tail else 0,
+                    )
+                    if is_hidden_tail:
+                        # 向下箭头顶点比最后一个可见像素多 1px，裁剪区域
+                        # 包含半开边界，同时严格停在下一可见行之前。
+                        clip_height = max(
+                            clip_height,
+                            end_if_stem_to + 2 - clip_top,
+                        )
+                    painter.setClipRect(QRect(0, clip_top, max(0, right + 1), clip_height),
                                         Qt.ClipOperation.IntersectClip)
+                # 结束纵向线绘制：从“否则”中心上方 20px 开始，横向
+                # 右移 10px，并跨过否则后的正文，直到“如果结束”行。
+                closing_stem_lanes = set(row.closing_lanes_before)
+                closing_stem_x = {
+                    closing_lane: lane_x(closing_lane, row)
+                    + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+                    for closing_lane in closing_stem_lanes
+                }
+                if row.role == "branch" and row.lane >= 0:
+                    # 分支横线必须与起始主纵线在“否则”中心相交；
+                    # 结束出口线从该节点旁侧另行开启。
+                    painter.drawLine(lane_x(row.lane, row), top, lane_x(row.lane, row), middle)
+                    closing_stem_x[row.lane] = lane_x(row.lane, row) + round(
+                        (FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2
+                    )
+                    closing_start_y = previous_middle if previous_middle is not None else middle
+                    # 结束路径起点横线与“如果”横向线终点对齐。
+                    painter.drawLine(
+                        closing_stem_x[row.lane],
+                        closing_start_y,
+                        lane_x(row.lane, row) + FLOW_CONNECTOR_LENGTH,
+                        closing_start_y,
+                    )
+                    painter.drawLine(
+                        closing_stem_x[row.lane],
+                        closing_start_y,
+                        closing_stem_x[row.lane],
+                        # 隐藏“否则”与下一条假分支正文共享视觉行；这里只
+                        # 连接到该行顶部，正文行负责后续纵线，避免两条点线
+                        # 以不同相位重复叠画后在交叉处看起来像实线。
+                        top if is_hidden_branch else paint_bottom + 1,
+                    )
+                else:
+                    for closing_lane in tuple(closing_stem_lanes):
+                        x = closing_stem_x[closing_lane]
+                        next_row = number + 1
+                        closes_on_hidden_tail = (
+                            next_row < len(self._flow_layout.rows)
+                            and next_row in self._structural_hidden_flow_rows
+                            and next_row not in self._fold_hidden_flow_rows
+                            and self._flow_layout.rows[next_row].role == "tail"
+                            and self._flow_layout.rows[next_row].lane == closing_lane
+                        )
+                        end = (
+                            middle
+                            if row.role == "tail" and row.lane == closing_lane
+                            else max(top, paint_bottom - 1)
+                            if closes_on_hidden_tail
+                            else paint_bottom
+                        )
+                        # 相邻代码行的分段线稍微重叠 1px，避免虚线/抗锯齿
+                        # 在行边界形成断节。
+                        segment_start = top - 1
+                        segment_end = end if closes_on_hidden_tail else end + 1
+                        painter.drawLine(x, segment_start, x, segment_end)
                 for level in set(row.active_lanes) | ends:
                     if collapsed and level == row.lane:
                         continue
-                    x = lane_x(level, indent_map)
+                    # “否则”之后已经切换到右侧结束纵向线，原主轨道
+                    # 不能再随 active_lanes 穿过假分支正文，否则会形成双线。
+                    skip_old_vertical = (
+                        level in closing_stem_lanes
+                        or (row.role == "branch" and level == row.lane)
+                    )
+                    # 如果结束的旧主轨道由 ends 带入会在左侧再画一条
+                    # 尾线；结束纵向线已由分支状态线负责，跳过旧轨道。
+                    skip_old_vertical = skip_old_vertical or (
+                        row.role == "tail" and row.command == "如果结束" and level == row.lane
+                    )
+                    x = lane_x(level, row)
+                    # 流程线绘制步骤 4：绘制竖向主轨道。流程头从行中心
+                    # 上方 1px 开始，保证后续横线穿过轨道而不是只接触端点；
+                    # 结束轨道在 middle 处收口，其余活动轨道延伸到行底。
+                    # 流程头的主竖线从行顶开始，完整穿过横向入口线，
+                    # 避免横线与竖线只有端点相接而看起来断开。
+                    # 起始竖线从横线中心开始，避免 middle-1 造成顶部
+                    # 多出一个点状线头；横线本身负责覆盖中心像素。
                     start_y = middle if row.role == "start" and level == row.lane else top
-                    end_y = middle if level in ends else bottom
-                    painter.drawLine(x, start_y, x, end_y)
+                    # 真分支主纵线在“否则”行收止；否则之后的流程由
+                    # 结束出口线接管，避免起始线贯穿整个判断块。
+                    end_y = (
+                        middle
+                        if level in ends or (row.role == "branch" and level == row.lane)
+                        else paint_bottom
+                    )
+                    if not skip_old_vertical:
+                        painter.drawLine(x, start_y, x, end_y)
                     if row.role == "start" and level == row.lane:
-                        # 流程头从竖线向源码方向引出短横线，标明入口方向。
+                        # 流程线绘制步骤 5：`.如果` 起始行只画横向连接线，
+                        # 不绘制箭头；连接线在命令文字左侧收止。
+                        # 起始判断行只绘制连接横线，不加箭头；箭头留给
+                        # `否则` 分支和结束节点，保持流程图入口简洁。
                         draw_connector(x, middle, arrow=False)
                     elif level in ends or (row.role == "branch" and level == row.lane):
+                        # 流程线绘制步骤 6：`.否则` 行或收束轨道绘制横线。
+                        # 分支使用右向箭头；`.如果结束` 改为从横线节点
+                        # 向下延伸，并在出口末端绘制向下箭头。
                         # Qt 端点也会计入像素，短连接末端补右向箭头，
                         # 让分支和流程尾部具备明确的执行方向。
-                        draw_connector(x, middle, arrow=True)
+                        draw_connector(
+                            x,
+                            middle,
+                            arrow=not (
+                                row.role == "tail"
+                                and level == row.lane
+                                and row.command == "如果结束"
+                            ),
+                            draw_shaft=not (
+                                row.role == "tail"
+                                and level == row.lane
+                                and row.command == "如果结束"
+                            ),
+                            stem_x=(
+                                x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+                                if row.role == "tail" and row.command == "如果结束"
+                                else None
+                            ),
+                            down_stem_to=(
+                                end_if_stem_to
+                                if row.role == "tail"
+                                and level == row.lane
+                                and row.command == "如果结束"
+                                and end_if_stem_to > middle
+                                else None
+                            ),
+                        )
                 painter.restore()
             top = bottom
             block = block.next()
         painter.restore()
 
-    @staticmethod
-    def _paint_fold_marker(painter: QPainter, right: int, middle: int, collapsed: bool) -> None:
+    def _paint_fold_marker(self, painter: QPainter, right: int, middle: int, collapsed: bool) -> None:
         """在行号栏右侧绘制展开或折叠标记。"""
         painter.save()
-        # 使用线框箭头，和常见 IDE 的折叠标记保持一致；填充三角形容易
-        # 与行号及流程线混在一起，折叠状态也不够直观。
+        # 使用单像素加减号；平头端帽避免线段端点向外扩展，保证加号
+        # 中心到上下左右四个端点的视觉长度完全一致。
         pen = painter.pen()
         pen.setColor(QColor("#8c8c8c"))
-        pen.setWidth(1)
+        metrics = self.gutter_metrics()
+        pen.setWidth(metrics.pen_width)
         pen.setStyle(Qt.PenStyle.SolidLine)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for segment in fold_marker_segments(right, middle, collapsed=collapsed):
+        for segment in fold_marker_segments(
+            right,
+            middle,
+            collapsed=collapsed,
+            size=metrics.fold_marker_size,
+        ):
             painter.drawLine(*segment)
         painter.restore()
 
@@ -1469,7 +1953,13 @@ class CodeEditor(QPlainTextEdit):
 
     def _refresh_extra_selections(self, include_current: bool = True) -> None:
         selections = []
-        if include_current and self._highlight_current_line:
+        current_block = self.textCursor().block()
+        if (
+            include_current
+            and self._highlight_current_line
+            and self.hasFocus()
+            and not self._is_hidden_embedded_flow_row(current_block.blockNumber())
+        ):
             selection = QTextEdit.ExtraSelection()
             selection.format.setBackground(QColor("#2a2d2e"))
             selection.format.setProperty(QTextCharFormat.Property.FullWidthSelection, True)
@@ -1496,16 +1986,11 @@ class CodeEditor(QPlainTextEdit):
         """返回光标所在位置的单词及其起始光标位置。"""
         cursor = self.textCursor()
         text = cursor.block().text()
-        pos = cursor.positionInBlock()
-        match = None
-        for candidate in re.finditer(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*", text):
-            if candidate.start() <= pos <= candidate.end():
-                match = candidate
-                break
+        match = identifier_at(text, cursor.positionInBlock())
         if match is None:
             return "", cursor.position()
-        word = match.group(0)
-        start = cursor.block().position() + match.start()
+        word = text[match.start:match.start + match.length]
+        start = cursor.block().position() + match.start
         return word, start
 
     def _update_completion(self, force: bool = False) -> None:
@@ -1558,12 +2043,10 @@ class CodeEditor(QPlainTextEdit):
         self._post_edit_cursor_sync()
 
     def _insert_flow_pair(self, text: str) -> None:
-        """Insert a matching flow tail and leave the cursor in its body.
+        """为独立流程头插入匹配尾部，并把光标留在可编辑正文中。
 
-        Pair insertion only applies when the completion produced a standalone
-        flow head at the end of the current line.  This avoids modifying lines
-        where the user is completing a call that already has arguments or
-        editing an existing block.
+        只有补全结果位于当前行末尾的独立流程头才会触发，避免用户在
+        已带参数的调用或已有流程块中编辑时被意外改写。
         """
         tail = _FLOW_PAIR_TAILS.get(text)
         if tail is None:
@@ -1582,13 +2065,27 @@ class CodeEditor(QPlainTextEdit):
             return
         indent = match.group(1)
         body_indent = indent + "    "
-        # 条件判断的尾部可以由缩进自动确定，因此补全时只创建正文行，
-        # 不再强制插入“结束如果”。其他循环/判断流程仍保留成对尾部。
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.beginEditBlock()
         head_suffix = "（）"
         tail_suffix = tail + "（）"
-        cursor.insertText(head_suffix + "\n" + body_indent + "\n" + indent + tail_suffix)
+        if text in {"如果", "如果真"}:
+            # 条件命令一次生成完整的双分支骨架，光标停在真分支正文，
+            # 用户可以直接输入代码；否则分支和结束标记均保持可编辑。
+            cursor.insertText(
+                head_suffix
+                + "\n"
+                + body_indent
+                + "\n"
+                + indent
+                + "否则（）\n"
+                + body_indent
+                + "\n"
+                + indent
+                + tail_suffix
+            )
+        else:
+            cursor.insertText(head_suffix + "\n" + body_indent + "\n" + indent + tail_suffix)
         cursor.endEditBlock()
         cursor.setPosition(block.position() + len(line) + len(head_suffix) + 1 + len(body_indent))
         self.setTextCursor(cursor)
@@ -1718,7 +2215,7 @@ class CodeEditor(QPlainTextEdit):
             size = len(leading)
 
         # 尾部命令表示当前流程块已经结束。回车前先把尾部本身归位到
-        # 外层缩进，避免 ``    结束如果`` 回车后仍残留在内层轨道。
+        # 外层缩进，避免 ``    如果结束`` 回车后仍残留在内层轨道。
         if not cursor.hasSelection() and row.role == "tail" and column >= len(leading):
             current_indent = len(leading.expandtabs(4))
             if current_indent > row.minimum_indent:
@@ -1795,6 +2292,22 @@ class CodeEditor(QPlainTextEdit):
                 self._completion_input = False
             return
         if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            if self._delete_embedded_flow_block_if_start():
+                self._completion_input = True
+                try:
+                    after_start, after_end = self._cursor_row_span()
+                    self._post_edit_cursor_sync(
+                        event, first_row=before_start, last_row=max(before_end, after_end)
+                    )
+                finally:
+                    self._completion_input = False
+                event.accept()
+                return
+            # 表格模式的否则/如果结束是结构节点，文字仅作源码存储，
+            # 不允许通过退格或 Delete 破坏节点；源码模式仍可正常编辑。
+            if self._cursor_on_embedded_flow_command():
+                event.accept()
+                return
             self._prepare_cursor_for_edit()
             if self._delete_with_flow_boundary(event):
                 self._completion_input = True
@@ -1825,6 +2338,10 @@ class CodeEditor(QPlainTextEdit):
         # 输入前不能把它清掉。删除、回车和结构操作仍走默认清理路径。
         cursor = self.textCursor()
         block = cursor.block()
+        if self._cursor_on_embedded_flow_command() and event.text():
+            # 同样禁止在隐藏结构行直接输入字符，避免命令被改写成普通文本。
+            event.accept()
+            return
         keep_trailing = bool(
             event.text()
             and (event.text() in {" ", "\t"} or not event.text().isspace())
@@ -1894,3 +2411,6 @@ class CodeEditor(QPlainTextEdit):
         super().focusOutEvent(event)
         self._cursor_blink_timer.stop()
         self._cursor_visible = False
+        # 失去焦点后立即移除本编辑框的当前行背景；断点行仍由同一方法
+        # 保留，确保整个代码页任意时刻至多只有一条焦点行背景。
+        self._refresh_extra_selections()

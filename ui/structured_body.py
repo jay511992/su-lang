@@ -16,6 +16,7 @@ from PySide6.QtCore import (
     QMargins,
     QModelIndex,
     QPoint,
+    QPointF,
     QRect,
     QSignalBlocker,
     QSize,
@@ -23,7 +24,17 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFontMetricsF, QKeySequence, QPalette, QTextCursor, QTextLayout
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPolygonF,
+    QTextCursor,
+    QTextLayout,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -37,10 +48,21 @@ from PySide6.QtWidgets import (
 from modules.code_formatter import format_code, trim_nonblank_line_ends
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.code_editor import FLOW_GUIDE_GUTTER_WIDTH
+from ui.editor_geometry import (
+    FLOW_ARROW_LENGTH,
+    FLOW_CONNECTOR_LENGTH,
+    FLOW_END_STEM_LENGTH,
+    FLOW_LANE_OFFSET,
+    connector_geometry,
+    flow_lane_x_for_level,
+    fold_marker_segments,
+    gutter_metrics,
+)
+from ui.editor_painting import paint_flow_connector
 from ui.flow_guides import (
     FlowGuideLayout,
     build_flow_guides,
-    visual_indent_columns,
+    flow_lane_visual_level,
 )
 from ui.inline_parameters import (
     InlineParameterPanel,
@@ -49,6 +71,7 @@ from ui.inline_parameters import (
     format_parameter_invocation,
     parse_parameter_invocation,
 )
+from ui.source_line_map import SourceLineMap, is_flow_only_text
 from ui.structured_text import StructuredTextEditor
 
 
@@ -71,6 +94,7 @@ class StructuredBodyModel(QAbstractListModel):
         self._rows: list[str] = [""]
         self._hidden_rows: set[int] = set()
         self._visible_rows: list[int] = [0]
+        self._view_rows: dict[int, int] = {0: 0}
 
     @property
     def rows(self) -> list[str]:
@@ -130,6 +154,10 @@ class StructuredBodyModel(QAbstractListModel):
         self._visible_rows = [row for row in range(len(self._rows)) if row not in self._hidden_rows]
         if not self._visible_rows:
             self._visible_rows = [0]
+        self._view_rows = {
+            physical_row: view_row
+            for view_row, physical_row in enumerate(self._visible_rows)
+        }
 
     def physical_row(self, view_row: int) -> int:
         if 0 <= view_row < len(self._visible_rows):
@@ -137,10 +165,7 @@ class StructuredBodyModel(QAbstractListModel):
         return -1
 
     def view_row(self, physical_row: int) -> int:
-        try:
-            return self._visible_rows.index(physical_row)
-        except ValueError:
-            return -1
+        return self._view_rows.get(physical_row, -1)
 
     def set_row(self, physical_row: int, text: str) -> bool:
         if not 0 <= physical_row < len(self._rows) or self._rows[physical_row] == text:
@@ -200,6 +225,99 @@ class _StructuredBodyView(QListView):
         self._forward_mouse = False
         self._selection_anchor: int | None = None
 
+    def paintEvent(self, event):
+        """绘制列表项目后补画跨项目的如果结束出口线。"""
+        super().paintEvent(event)
+        painter = QPainter(self.viewport())
+        painter.setClipRect(event.rect())
+        self._paint_end_if_stems(painter)
+        painter.end()
+
+    def _paint_end_if_stems(self, painter: QPainter) -> None:
+        """在视图层补画出口线，绕过委托按项目设置的裁剪区域。"""
+        rows = self.editor._flow_layout.rows
+        if not rows:
+            return
+        dark = self.editor.palette().base().color().lightness() < 128
+        pen = painter.pen()
+        pen.setColor(QColor("#ffb000" if dark else "#c77a00"))
+        pen.setWidth(self.editor._flow_line_width)
+        pen.setStyle({
+            "dash": Qt.PenStyle.DashLine,
+            "dot": Qt.PenStyle.DotLine,
+            "dash_dot": Qt.PenStyle.DashDotLine,
+        }.get(self.editor._flow_line_style, Qt.PenStyle.SolidLine))
+        pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+        painter.setPen(pen)
+        # 结束路径从“否则”上一行中间起步，先向右对齐到“如果”横线
+        # 终点，再沿旁侧轨道连接到结束标记。
+        for guide in self.editor._flow_layout.conditionals.values():
+            tail_row = guide.end
+            for branch_row, _command in guide.branches:
+                if branch_row <= 0 or tail_row <= branch_row:
+                    continue
+                branch = rows[branch_row]
+                if branch.lane < 0:
+                    continue
+                previous_view = self.editor.model.view_row(branch_row - 1)
+                tail_view = self.editor.model.view_row(tail_row)
+                if previous_view < 0 or tail_view < 0:
+                    continue
+                previous_rect = self.visualRect(self.editor.model.index(previous_view, 0))
+                tail_rect = self.visualRect(self.editor.model.index(tail_view, 0))
+                if not previous_rect.isValid() or not tail_rect.isValid():
+                    continue
+                lane_start = self.editor.line_number_width() + 10
+                lane_x = flow_lane_x_for_level(
+                    lane_start + FLOW_LANE_OFFSET,
+                    flow_lane_visual_level(branch, branch.lane),
+                )
+                stem_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+                start_y = previous_rect.top() + self.editor._line_height // 2
+                end_y = tail_rect.top() + self.editor._line_height // 2
+                painter.drawLine(stem_x, start_y, lane_x + FLOW_CONNECTOR_LENGTH, start_y)
+                painter.drawLine(stem_x, start_y, stem_x, end_y)
+        for physical_row, row in enumerate(rows):
+            if row.role != "tail" or row.command != "如果结束":
+                continue
+            view_row = self.editor.model.view_row(physical_row)
+            if view_row < 0:
+                continue
+            index = self.editor.model.index(view_row, 0)
+            tail_rect = self.visualRect(index)
+            if not tail_rect.isValid() or tail_rect.height() <= 0:
+                continue
+            middle = tail_rect.top() + self.editor._line_height // 2
+            # 结束箭头最后一个可见像素限制在结束标记行内。
+            stem_bottom = max(middle + 1, tail_rect.bottom() - 1)
+            # 出口线以“如果结束”当前行作为边界，不跟随尾部空白行
+            # 无限延伸；固定长度由 FLOW_END_STEM_LENGTH 控制。
+            lane_start = self.editor.line_number_width() + 10
+            lane_x = flow_lane_x_for_level(
+                lane_start + FLOW_LANE_OFFSET,
+                flow_lane_visual_level(row, row.lane),
+            )
+            code_end = self.editor.code_left() + row.visual_level * FLOW_LANE_OFFSET - 2
+            geometry = connector_geometry(
+                lane_x,
+                middle,
+                tip=code_end,
+                # 结束节点只绘制向下出口，不绘制横向箭头，避免两种
+                # 箭头几何叠加后出现异常斜线。
+                arrow=False,
+                show_arrows=self.editor._flow_show_arrows,
+                down_stem_to=stem_bottom,
+            )
+            if geometry.stem is not None:
+                painter.drawLine(*geometry.stem)
+            if geometry.down_arrow:
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(pen.color())
+                painter.drawPolygon(QPolygonF([QPointF(*point) for point in geometry.down_arrow]))
+                painter.restore()
+
     def edit(self, index, trigger=None, event=None):
         if index.isValid():
             self.editor._begin_text_edit(int(index.data(Qt.ItemDataRole.UserRole)), at_end=True)
@@ -215,7 +333,7 @@ class _StructuredBodyView(QListView):
         """
         target = self.editor._text_editor
         local = target.viewport().mapFrom(self.viewport(), event.position().toPoint())
-        cursor = target.cursorForPosition(local)
+        cursor = target.cursor_for_visual_position(local)
         current = target.textCursor()
         if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
             self._selection_anchor = cursor.position()
@@ -320,8 +438,8 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         """把流程正文移到所属判断命令的起始列。
 
         文档中的缩进仍然保留，只有表格委托的绘制位置做视觉调整，
-        这样嵌套判断的命令和其正文可以共享同一列，同时不破坏编辑、
-        保存和流程解析所依赖的源码缩进。
+        直属普通代码与流程头共享一列，内嵌流程头再右移一个完整流程槽，
+        同时不破坏编辑、保存和流程解析所依赖的源码缩进。
         """
         if physical_row >= len(self.editor._flow_layout.rows):
             return 0.0
@@ -330,39 +448,33 @@ class StructuredBodyDelegate(QStyledItemDelegate):
             return 0.0
         leading = len(text) - len(text.lstrip())
         actual_indent = len(text[:leading].expandtabs(4))
-        target_indent = self._flow_visual_indent(physical_row, row)
+        target_offset = self._flow_visual_indent(physical_row, row)
         space_width = QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
-        return max(0.0, (actual_indent - target_indent) * space_width)
+        # 固定流程槽可能宽于当前字体的四个空格，允许负位移以把内嵌
+        # 命令向右补齐；源码缩进和保存内容均不改变。
+        return actual_indent * space_width - target_offset
+
+    @staticmethod
+    def _show_flow_command_text(row) -> bool:
+        """表格模式仅显示条件头，分支和结束节点由流程线表达。"""
+        return row.command not in {"否则", "否则如果", "如果结束"}
+
+    def _show_row_text(self, physical_row: int, row) -> bool:
+        """根据统一源码行映射决定正文文字是否可见。"""
+        text = self.editor.model.rows[physical_row] if 0 <= physical_row < len(self.editor.model.rows) else ""
+        if is_flow_only_text(text):
+            return False
+        ref = self.editor.source_line_for_block(physical_row)
+        if ref is not None:
+            return ref.display_mode.value != "flow_only"
+        # 编辑后的流程布局尚未完成重建时，以当前源码文本作为即时回退，
+        # 避免旧布局让结构节点文字短暂出现在流程线上。
+        return self._show_flow_command_text(row)
 
     def _flow_visual_indent(self, physical_row: int, row) -> float:
-        """返回表格正文中流程行的视觉缩进列。"""
-        lane_indents = dict(row.lane_indents)
-        if row.role == "body":
-            if row.active_lanes:
-                parent_lane = row.active_lanes[-1]
-                for index in range(physical_row - 1, -1, -1):
-                    previous = self.editor._flow_layout.rows[index]
-                    if previous.role == "start" and previous.lane == parent_lane:
-                        return self._flow_visual_indent(index, previous) + visual_indent_columns(4)
-            return visual_indent_columns(row.minimum_indent)
-        if row.role == "start" and row.active_lanes:
-            parent_lane = row.active_lanes[-2] if len(row.active_lanes) > 1 else row.active_lanes[-1]
-            for index in range(physical_row - 1, -1, -1):
-                previous = self.editor._flow_layout.rows[index]
-                if previous.role != "body" or parent_lane not in previous.active_lanes:
-                    continue
-                previous_text = self.editor.model.rows[index]
-                previous_leading = len(previous_text) - len(previous_text.lstrip())
-                previous_actual = len(previous_text[:previous_leading].expandtabs(4))
-                previous_shift = self._body_visual_shift(previous_text, index)
-                return previous_actual - previous_shift / QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
-            return visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
-        if row.role in {"branch", "tail"}:
-            for index in range(physical_row - 1, -1, -1):
-                previous = self.editor._flow_layout.rows[index]
-                if previous.role == "start" and previous.lane == row.lane:
-                    return self._flow_visual_indent(index, previous)
-        return visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
+        """返回表格正文中流程行的视觉缩进像素。"""
+        del physical_row  # 保留参数以兼容委托内部调用。
+        return float(row.visual_level * FLOW_LANE_OFFSET)
 
     def paint(self, painter, option, index):
         physical_row = int(index.data(Qt.ItemDataRole.UserRole) or 0)
@@ -378,9 +490,13 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         self._paint_flow(painter, rect, physical_row, text)
         painter.setPen(QColor("#707074"))
         if self.editor.display_line_number(physical_row) in self.editor._breakpoint_lines:
+            metrics = self.editor.gutter_metrics()
+            diameter = metrics.breakpoint_diameter
+            left = rect.left() + (self.editor.breakpoint_gutter_width() - diameter) // 2
+            middle = rect.top() + self.editor._line_height // 2
             painter.setBrush(QColor("#e51400"))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(rect.left() + 5, rect.top() + 5, 10, 10)
+            painter.drawEllipse(left, middle - diameter // 2, diameter, diameter)
         painter.setPen(QColor("#707074"))
         number_left, number_width = self.editor.line_number_text_geometry()
         painter.drawText(
@@ -394,7 +510,7 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         if physical_row in self.editor._flow_layout.fold_ranges:
             self.editor._paint_fold_marker(
                 painter,
-                rect.left() + self.editor.line_number_width() - 4,
+                rect.left() + self.editor.fold_marker_right(),
                 rect.top() + self.editor._line_height // 2,
                 physical_row in self.editor._collapsed_flow_starts,
             )
@@ -406,9 +522,14 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         # 恢复主题文本色，否则未高亮的普通代码会变成灰色行号色。
         painter.setPen(self.editor.view.palette().color(QPalette.ColorRole.Text))
         if self.editor._active_editor is None:
-            layout = self._text_layout(text, physical_row)
-            shift = self._body_visual_shift(text, physical_row)
-            layout.draw(painter, QPoint(round(code_left - shift), rect.top() + self.editor._text_top))
+            row = self.editor._flow_layout.rows[physical_row]
+            if self._show_row_text(physical_row, row):
+                layout = self._text_layout(text, physical_row)
+                shift = self._body_visual_shift(text, physical_row)
+                layout.draw(
+                    painter,
+                    QPoint(round(code_left - shift), rect.top() + self.editor._text_top),
+                )
         painter.restore()
 
     def _paint_parameter_marker(self, painter, rect, physical_row):
@@ -437,19 +558,28 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         code_left = rect.left() + self.editor.code_left()
         leading = len(text) - len(text.lstrip())
         space_width = QFontMetricsF(self.editor.font()).horizontalAdvance(" ")
-        target_indent = self._flow_visual_indent(physical_row, row)
+        target_offset = self._flow_visual_indent(physical_row, row)
         actual_indent = len(text[:leading].expandtabs(4))
         # 连接线收口到视觉文本起点；若仍使用源码缩进列，正文左移后
         # 横线会跨过一整层空白，看起来像缩进异常变宽。
-        # 横向入口和尾部出口比轨道多延伸几像素，但仍留出文字间隙。
-        code_end = code_left + target_indent * space_width - 2
+        # 横向入口和尾部出口使用与普通源码相同的长度及文字留白。
+        code_end = code_left + target_offset - 2
         # 正文视觉上左移到所属判断命令列后，连接线也要在同一列收口，
         # 否则箭头会仍然停在源码缩进位置，造成命令和正文错位。
         # 流程连接线仍按源码首字符边界收口；正文视觉左移只影响文字，
         # 不能让嵌套轨道在空行或尾部被裁短。
         lane_start = left + 10
-        lane_map = dict(row.lane_indents)
-        indent_unit = max(1, self.editor.fontMetrics().horizontalAdvance(" "))
+        middle = rect.top() + self.editor._line_height // 2
+        end_if_stem_to = rect.bottom()
+        if row.role == "tail" and row.command == "如果结束":
+            next_row = physical_row + 1
+            # 出口线只穿过连续空白行；遇到下一条真实代码立即收止，
+            # 用户按回车增加空白行时，流程线会跟随空白区域延伸。
+            if next_row >= len(self.editor.model.rows) or not self.editor.model.rows[next_row].strip():
+                end_if_stem_to = max(
+                    end_if_stem_to,
+                    middle + FLOW_END_STEM_LENGTH,
+                )
         painter.save()
         # 空行没有文字，允许各层竖线穿过；有文字时仅裁剪到首字符之前，
         # 不能把被裁剪的轨道挪到边界，否则会形成假的合流线。
@@ -457,20 +587,40 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         # 视觉起始列，避免紧凑缩进时把更深层竖线一并裁掉。
         clip_right = (max(code_end, code_left + actual_indent * space_width - 4)
                       if text.strip() else rect.right())
-        painter.setClipRect(QRect(left, rect.top(), max(1, clip_right - left + 1), rect.height()),
+        clip_height = max(rect.height(), end_if_stem_to - rect.top() + 1)
+        painter.setClipRect(QRect(left, rect.top(), max(1, clip_right - left + 1), clip_height),
                             Qt.ClipOperation.IntersectClip)
         pen = painter.pen()
         dark = self.editor.palette().base().color().lightness() < 128
         pen.setColor(QColor("#ffb000" if dark else "#c77a00"))
-        pen.setWidth(1)
-        pen.setStyle(Qt.PenStyle.SolidLine)
+        pen.setWidth(self.editor._flow_line_width)
+        pen.setStyle({
+            "dash": Qt.PenStyle.DashLine,
+            "dot": Qt.PenStyle.DotLine,
+            "dash_dot": Qt.PenStyle.DashDotLine,
+        }.get(self.editor._flow_line_style, Qt.PenStyle.SolidLine))
         pen.setCapStyle(Qt.PenCapStyle.SquareCap)
         painter.setPen(pen)
-        middle = rect.top() + self.editor._line_height // 2
+        def lane_x(lane):
+            return flow_lane_x_for_level(
+                lane_start + FLOW_LANE_OFFSET,
+                flow_lane_visual_level(row, lane),
+            )
 
-        def lane_x(level):
-            indent = lane_map.get(level, level * 4)
-            return lane_start + round(indent_unit * visual_indent_columns(indent))
+        def draw_connector(x, *, arrow, down_stem_to=None, draw_shaft=True, stem_x=None):
+            """绘制统一长度的横线、可选右向箭头及结束节点下行线。"""
+            # 连接线的箭头尖端固定在文字前 2px，横线长度由目标列决定；
+            # 目标过近时仍至少保留一个完整连接段，避免箭头被压扁。
+            geometry = connector_geometry(
+                x,
+                middle,
+                tip=code_end,
+                arrow=arrow,
+                show_arrows=self.editor._flow_show_arrows,
+                down_stem_to=down_stem_to,
+                stem_x=stem_x,
+            )
+            paint_flow_connector(painter, geometry, pen.color(), draw_shaft=draw_shaft)
 
         collapsed = physical_row in self.editor._collapsed_flow_starts
         segments = set()
@@ -479,36 +629,54 @@ class StructuredBodyDelegate(QStyledItemDelegate):
         for level in set(row.active_lanes) | set(row.ends):
             if collapsed and level == row.lane:
                 continue
+            # 否则之后主轨道已切换为结束出口线，跳过旧活动轨道，
+            # 避免假分支正文中出现左右两条竖线。
+            if level in row.closing_lanes_before or (
+                row.role == "branch" and level == row.lane
+            ):
+                continue
+            if row.role == "tail" and row.command == "如果结束" and level == row.lane:
+                continue
+            # 流程头的主竖线从行顶开始，完整穿过横向入口线。
             top = middle if row.role == "start" and level == row.lane else rect.top()
-            bottom = middle if level in row.ends else rect.bottom()
+            bottom = (
+                middle
+                if level in row.ends or (row.role == "branch" and level == row.lane)
+                else rect.bottom()
+            )
             segments.add((lane_x(level), top, bottom))
         for x, top, bottom in segments:
             painter.drawLine(x, top, x, bottom)
         if row.role == "start":
             x = lane_x(row.lane)
-            painter.drawLine(x, middle, code_end, middle)
-            if collapsed:
-                self._arrow(painter, code_end, middle)
+            draw_connector(x, arrow=False)
         elif row.role == "branch" or row.role == "tail":
             x = lane_x(row.lane)
-            painter.drawLine(x, middle, code_end, middle)
-            self._arrow(painter, code_end, middle)
+            draw_connector(
+                x,
+                arrow=row.command != "如果结束",
+                draw_shaft=row.command != "如果结束",
+                stem_x=lane_x(row.lane) + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2),
+                down_stem_to=(
+                    end_if_stem_to
+                    if row.role == "tail" and row.command == "如果结束"
+                    else None
+                ),
+            )
         for lane in row.entries:
             x = lane_x(lane)
-            painter.drawLine(x, middle, code_end, middle)
-            self._arrow(painter, code_end, middle)
+            draw_connector(x, arrow=True)
         for lane in row.ends:
             if row.role == "tail" and lane == row.lane:
                 continue
             x = lane_x(lane)
             if row.role == "body" and physical_row < len(self.editor._flow_layout.rows) - 1:
-                # 没有显式“结束如果”时，条件正文结束后沿主轨道向下
+                # 没有显式“如果结束”时，条件正文结束后沿主轨道向下
                 # 连接后续普通代码，路径形态与流程图一致。
                 painter.drawLine(x, middle, x, rect.bottom() - 2)
                 self._down_arrow(painter, x, rect.bottom() - 2)
             else:
-                painter.drawLine(x, middle, code_end, middle)
-                self._arrow(painter, code_end, middle)
+                draw_connector(x, arrow=True)
         # 条件路径元数据由布局层提供；基础轨道绘制仍负责稳定的可见
         # 连线，避免在折叠头部把隐藏区间重复画回视口。
         self._paint_conditional(painter, rect, row, physical_row, lane_x, code_end, middle)
@@ -529,13 +697,9 @@ class StructuredBodyDelegate(QStyledItemDelegate):
             bottom = middle if stroke.bottom == "middle" else rect.bottom()
             painter.drawLine(x, top, x, bottom)
             if stroke.arrow == "right" or stroke.arrow == "merge":
-                painter.drawLine(x, middle, code_end, middle)
-                self._arrow(painter, code_end, middle)
+                geometry = connector_geometry(x, middle, tip=code_end, arrow=True)
+                paint_flow_connector(painter, geometry, painter.pen().color())
 
-    @staticmethod
-    def _arrow(painter, x, y):
-        painter.drawLine(x - 3, y - 3, x, y)
-        painter.drawLine(x - 3, y + 3, x, y)
 
     @staticmethod
     def _down_arrow(painter, x, y):
@@ -565,8 +729,13 @@ class InlineBodyEditor(QWidget):
         self._completion_entries = tuple(self.syntax_registry.completion_entries())
         self._first_line_number = 1
         self._minimum_line_number_width = 36
+        # 流程线样式与普通代码编辑器保持一致，默认细点线匹配参考图。
+        self._flow_line_style = "dot"
+        self._flow_line_width = 1
+        self._flow_show_arrows = True
         self._breakpoint_lines: set[int] = set()
         self._flow_layout = FlowGuideLayout()
+        self._source_line_map = SourceLineMap()
         self._flow_text = ""
         self._pending_flow_text: str | None = None
         self._collapsed_flow_starts: set[int] = set()
@@ -633,6 +802,18 @@ class InlineBodyEditor(QWidget):
         self._refresh_flow_guides(immediate=True)
         self._document.setModified(False)
         self.fit_content()
+
+    def apply_editor_settings(self, settings) -> None:
+        """同步全局字体及流程线设置到表格正文绘制层。"""
+        self.setFont(QFont(settings.font_family, settings.font_size))
+        self._flow_line_style = str(getattr(settings, "flow_line_style", "dot"))
+        self._flow_line_width = int(getattr(settings, "flow_line_width", 1))
+        self._flow_show_arrows = bool(getattr(settings, "flow_show_arrows", True))
+        self._text_editor.setFont(self.font())
+        self._line_height = max(1, self.fontMetrics().lineSpacing())
+        self._indent_width = max(12, 4 * self.fontMetrics().horizontalAdvance(" "))
+        self.fit_content()
+        self.view.viewport().update()
 
     def _document_text(self):
         return self.commands.read_body()
@@ -847,12 +1028,12 @@ class InlineBodyEditor(QWidget):
             editor = self._active_editor
             if (point.x() >= self.code_left() and editor is not None
                     and editor.geometry().contains(point)):
-                local = editor.mapFrom(self.view.viewport(), point)
-                editor.setTextCursor(editor.cursorForPosition(local))
+                local = editor.viewport().mapFrom(self.view.viewport(), point)
+                editor.setTextCursor(editor.cursor_for_visual_position(local))
                 menu = editor.createStandardContextMenu()
                 menu.addSeparator()
                 menu.addAction("在下方插入行", self.insert_row_after_current)
-                menu.exec(editor.mapToGlobal(local))
+                menu.exec(editor.viewport().mapToGlobal(local))
                 return
         menu = QMenu(self)
         menu.addAction("撤销", self.undo).setShortcut(QKeySequence.StandardKey.Undo)
@@ -867,7 +1048,9 @@ class InlineBodyEditor(QWidget):
         menu.exec(self.view.viewport().mapToGlobal(point))
 
     def code_left(self):
-        return self.line_number_width() + 20
+        # 参数标记后从固定轨道起点绘制完整横线，并保留与普通源码
+        # 相同的文字留白，避免箭头侵入首字符。
+        return self.line_number_width() + 10 + FLOW_LANE_OFFSET
 
     def display_line_number(self, block_number: int):
         return self._first_line_number + block_number
@@ -879,8 +1062,11 @@ class InlineBodyEditor(QWidget):
 
     def line_number_width(self):
         last_line = str(self.display_line_number(max(0, self.blockCount() - 1)))
-        return max(self._minimum_line_number_width, 24 + self.fontMetrics().horizontalAdvance(last_line)
-                   + self.fold_marker_gutter_width())
+        number_width = self.fontMetrics().horizontalAdvance(last_line) + 2 * self.gutter_item_padding()
+        return max(
+            self._minimum_line_number_width,
+            self.breakpoint_gutter_width() + number_width + self.fold_marker_gutter_width(),
+        )
 
     def flow_guide_width(self):
         # 兼容旧布局查询；实际流程线绘制在 Delegate 的代码区域内。
@@ -892,15 +1078,48 @@ class InlineBodyEditor(QWidget):
     def flow_guide_gutter_width():
         return FLOW_GUIDE_GUTTER_WIDTH
 
-    @staticmethod
-    def fold_marker_gutter_width():
-        return 16
+    def gutter_metrics(self):
+        """返回当前字体对应的行号栏图标和槽位尺寸。"""
+        return gutter_metrics(self.fontMetrics().height())
+
+    def gutter_item_padding(self):
+        """返回三个栏位项目统一使用的横向间距。"""
+        return self.gutter_metrics().item_padding
+
+    def breakpoint_gutter_width(self):
+        """返回随字体缩放的断点槽位宽度。"""
+        return self.gutter_metrics().slot_width
+
+    def fold_marker_gutter_width(self):
+        """返回随字体缩放的折叠槽位宽度。"""
+        return self.gutter_metrics().slot_width
 
     def flow_folding_enabled(self):
         return True
 
     def line_number_text_geometry(self):
-        return 18, max(1, self.line_number_width() - 18 - self.fold_marker_gutter_width())
+        padding = self.gutter_item_padding()
+        return self.breakpoint_gutter_width() + padding, max(
+            1,
+            self.line_number_width()
+            - self.breakpoint_gutter_width()
+            - self.fold_marker_gutter_width()
+            - 2 * padding
+        )
+
+    def fold_marker_right(self):
+        """返回折叠箭头右端坐标，使其在独立槽位内水平居中。"""
+        metrics = self.gutter_metrics()
+        marker_left = self.line_number_width() - self.fold_marker_gutter_width()
+        marker_x = marker_left + (self.fold_marker_gutter_width() - metrics.fold_marker_size) // 2
+        return max(0, marker_x + metrics.fold_marker_size)
+
+    def fold_marker_hit_start(self):
+        """返回折叠点击区左边界，右侧留白继续响应点击。"""
+        return max(
+            0,
+            self.line_number_width() - self.fold_marker_gutter_width(),
+        )
 
     def _update_geometry(self):
         self._line_height = max(1, self.fontMetrics().lineSpacing())
@@ -954,6 +1173,7 @@ class InlineBodyEditor(QWidget):
         self._flow_text = text
         lines = text.split("\n")
         self._flow_layout = build_flow_guides(lines)
+        self._rebuild_source_line_map()
         self._parameter_invocations = collect_parameter_invocations(lines)
         self._collapsed_flow_starts.intersection_update(self._flow_layout.fold_ranges)
         self._apply_flow_fold_visibility(emit_layout_change=False)
@@ -980,6 +1200,7 @@ class InlineBodyEditor(QWidget):
         for start in self._collapsed_flow_starts:
             hidden.update(range(start + 1, self._flow_layout.fold_ranges.get(start, start) + 1))
         self._hidden_flow_rows = hidden
+        self._rebuild_source_line_map()
         self.model.set_hidden_rows(hidden)
         block = self._document.firstBlock()
         while block.isValid():
@@ -992,29 +1213,46 @@ class InlineBodyEditor(QWidget):
         if emit_layout_change:
             self.flow_layout_changed.emit()
 
+    def _rebuild_source_line_map(self) -> None:
+        """重建表格正文的源码行双向映射。"""
+        self._source_line_map = SourceLineMap.from_flow_layout(
+            self.toPlainText().split("\n"),
+            self._flow_layout,
+            file_id=str(getattr(self.commands, "node_id", "")),
+            first_source_line=self._first_line_number,
+            embedded=True,
+            hidden_rows=self._hidden_flow_rows,
+        )
+
+    def source_line_for_block(self, block_number: int):
+        """返回表格正文物理行对应的源码状态。"""
+        return self._source_line_map.editor_to_source(block_number)
+
     def _handle_gutter_click(self, point: QPoint):
         index = self.view.indexAt(QPoint(self.view.width() // 2, point.y()))
         if not index.isValid():
             return
         row = int(index.data(Qt.ItemDataRole.UserRole) or 0)
-        if point.x() >= self.line_number_width() - self.fold_marker_gutter_width():
+        if point.x() >= self.fold_marker_hit_start():
             self.toggle_flow_fold(row)
             return
         self.breakpoint_requested.emit(self.display_line_number(row))
 
-    @staticmethod
-    def _paint_fold_marker(painter, right, middle, collapsed):
+    def _paint_fold_marker(self, painter, right, middle, collapsed):
+        metrics = self.gutter_metrics()
         pen = painter.pen()
         pen.setColor(QColor("#8c8c8c"))
-        pen.setWidth(1)
+        pen.setWidth(metrics.pen_width)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if collapsed:
-            painter.drawLine(right - 7, middle - 4, right - 3, middle)
-            painter.drawLine(right - 3, middle, right - 7, middle + 4)
-        else:
-            painter.drawLine(right - 8, middle - 2, right - 4, middle + 2)
-            painter.drawLine(right - 4, middle + 2, right, middle - 2)
+        for segment in fold_marker_segments(
+            right,
+            middle,
+            collapsed=collapsed,
+            size=metrics.fold_marker_size,
+        ):
+            painter.drawLine(*segment)
 
     def block_number_at_y(self, y):
         index = self.view.indexAt(QPoint(self.view.width() // 2, int(y)))

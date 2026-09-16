@@ -46,7 +46,7 @@ class FlowIf(FlowNode):
     has_else: bool = False
     # True only for a node introduced by ``否则如果``.  A regular ``如果``
     # nested inside an ``否则`` branch must remain a nested block when it is
-    # rendered and must be closed by its own ``结束如果``.
+    # rendered and must be closed by its own ``如果结束``.
     is_else_if: bool = False
     requires_end: bool = False
     # “如果真”在未缩进的旧式流程中表示单行条件；一旦出现缩进正文，
@@ -139,7 +139,7 @@ class _Frame:
     indented_body: bool = False
     # ``否则如果`` is represented as a nested FlowIf so the existing
     # renderer can emit ``else if``.  All frames in that chain share this
-    # marker, allowing one ``结束如果`` to close the complete chain.
+    # marker, allowing one ``如果结束`` to close the complete chain.
     condition_chain: object | None = None
 
 
@@ -147,8 +147,8 @@ class FlowAstBuilder:
     """把 ``Statement`` 列表构建为系统流程 AST。"""
 
     _STARTS: ClassVar[dict[str, tuple[type[FlowNode], frozenset[str]]]] = {
-        "如果": (FlowIf, frozenset({"结束如果"})),
-        "如果真": (FlowIf, frozenset({"结束如果"})),
+        "如果": (FlowIf, frozenset({"如果结束"})),
+        "如果真": (FlowIf, frozenset({"如果结束"})),
         "判断循环首": (FlowWhile, frozenset({"判断循环尾"})),
         "循环判断首": (FlowDoWhile, frozenset({"循环判断尾"})),
         "计次循环首": (FlowCountLoop, frozenset({"计次循环尾"})),
@@ -159,7 +159,7 @@ class FlowAstBuilder:
         "循环判断尾": "循环判断尾", "loop": "循环判断尾",
         "计次循环尾": "计次循环尾", "CounterLoop": "计次循环尾",
         "变量循环尾": "变量循环尾", "next": "变量循环尾",
-        "结束如果": "结束如果", "如果尾": "结束如果", "如果真尾": "结束如果", "endif": "结束如果",
+        "如果结束": "如果结束", "如果尾": "如果结束", "如果真尾": "如果结束", "endif": "如果结束",
         "判断尾": "判断尾",
     }
 
@@ -177,9 +177,9 @@ class FlowAstBuilder:
             indent = self._indent(raw)
             if stack and indent > stack[-1].indent:
                 stack[-1].indented_body = True
-            # 无显式“结束如果”时，条件块由缩进结束。必须在处理分支
+            # 无显式“如果结束”时，条件块由缩进结束。必须在处理分支
             # 之前判断，这样同级“否则”仍能接到当前条件块上。
-            if canonical not in {"否则", "否则如果", "结束如果"}:
+            if canonical not in {"否则", "否则如果", "如果结束"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end
                        and (stack[-1].indented_body or stack[-1].node.legacy_arrow)
@@ -189,7 +189,7 @@ class FlowAstBuilder:
                     current = self._parent_body(stack) if stack else result.nodes
             # Legacy arrow-style conditions do not have a stack frame.  Keep
             # this guard for callers that construct a non-required FlowIf
-            # directly, but never hide a missing ``结束如果`` in modern code.
+            # directly, but never hide a missing standard ``如果结束`` in modern code.
             if canonical in {"判断循环尾", "循环判断尾", "计次循环尾", "变量循环尾"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end):
@@ -221,7 +221,7 @@ class FlowAstBuilder:
                     stack.append(_Frame(
                         nested,
                         nested.then_body,
-                        frozenset({"结束如果"}),
+                        frozenset({"如果结束"}),
                         indent=indent,
                         condition_chain=frame.condition_chain,
                     ))
@@ -249,15 +249,15 @@ class FlowAstBuilder:
             # ``如果真`` spelling remains available when a routine contains
             # no explicit condition blocks.
             if canonical in {"如果", "如果真"}:
-                # 条件块默认按缩进和下一个同级命令自动结束；
-                # ``结束如果`` 仍可作为兼容写法显式关闭整条条件链。
+                # 条件块默认按缩进和下一个同级命令自动结束；标准命令
+                # ``如果结束`` 可显式关闭整条条件链。
                 conditional = FlowIf(statement.id, statement.source_position, args)
                 conditional.legacy_arrow = canonical == "如果真"
                 current.append(conditional)
                 stack.append(_Frame(
                     conditional,
                     conditional.then_body,
-                    frozenset({"结束如果"}),
+                    frozenset({"如果结束"}),
                     indent=indent,
                     condition_chain=conditional,
                 ))
@@ -277,7 +277,7 @@ class FlowAstBuilder:
                     continue
                 if isinstance(frame.node, FlowDoWhile):
                     frame.node.condition = args
-                if isinstance(frame.node, FlowIf) and tail == "结束如果":
+                if isinstance(frame.node, FlowIf) and tail == "如果结束":
                     chain = frame.condition_chain
                     while stack and isinstance(stack[-1].node, FlowIf) and stack[-1].condition_chain is chain:
                         stack.pop()
@@ -297,7 +297,7 @@ class FlowAstBuilder:
             current.append(FlowInstruction(statement.id, statement.source_position, raw))
 
         for frame in reversed(stack):
-            # 条件块使用缩进确定隐式尾部；显式“结束如果”仅是兼容写法。
+            # 条件块使用缩进确定隐式尾部；也支持标准的显式“如果结束”。
             if isinstance(frame.node, FlowIf) and not frame.node.requires_end:
                 continue
             result.diagnostics.append(FlowDiagnostic(
@@ -332,8 +332,8 @@ class FlowAstBuilder:
     def _canonical(command: str) -> str:
         aliases = {
             "ife": "如果", "if": "如果真", "switch": "判断", "while": "判断循环首",
-            "else if": "否则如果", "elseif": "否则如果", "endif": "结束如果",
-            "如果尾": "结束如果", "如果真尾": "结束如果",
+            "else if": "否则如果", "elseif": "否则如果", "endif": "如果结束",
+            "如果尾": "如果结束", "如果真尾": "如果结束",
             "dowhile": "循环判断首", "counter": "计次循环首", "for": "变量循环首",
             "continue": "到循环尾", "break": "跳出循环", "return": "返回", "end": "结束",
             "wend": "判断循环尾", "loop": "循环判断尾", "counterloop": "计次循环尾", "next": "变量循环尾",

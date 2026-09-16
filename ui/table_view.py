@@ -4,7 +4,17 @@ import csv
 import io
 
 from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QTextLayout, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QTextLayout,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QAbstractItemDelegate,
     QAbstractItemView,
@@ -20,9 +30,13 @@ from PySide6.QtWidgets import (
     QTableView,
 )
 
+from model.editor_settings import EditorSettings
 from modules.syntax_registry import SyntaxRegistry
 from ui.completion import configure_line_edit_completion
 from ui.table_models import StructureTableModel
+
+TABLE_CELL_HORIZONTAL_PADDING = 6
+TABLE_CELL_VERTICAL_PADDING = 3
 
 
 class CellDelegate(QStyledItemDelegate):
@@ -40,9 +54,14 @@ class CellDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         cell_option = QStyleOptionViewItem(option)
         self.initStyleOption(cell_option, index)
+        table = self.parent()
+        if isinstance(table, QTableView):
+            # 局部样式表可能让 Qt 重新生成默认字体选项；单元格显示必须
+            # 始终采用表格从系统设置接收的字体。
+            cell_option.font = table.font()
+            cell_option.fontMetrics = table.fontMetrics()
         cell_option.rect = self._content_rect(option.rect, index)
         cell_option.state &= ~(QStyle.StateFlag.State_HasFocus | QStyle.StateFlag.State_MouseOver)
-        table = self.parent()
         if isinstance(table, QTableView) and len(table.selectedIndexes()) <= 1:
             cell_option.state &= ~QStyle.StateFlag.State_Selected
             cell_option.backgroundBrush = cell_option.palette.brush(QPalette.ColorRole.Base)
@@ -132,6 +151,11 @@ class CellDelegate(QStyledItemDelegate):
             editor.setFrame(False)
             configure_line_edit_completion(editor, self.syntax_registry)
         self.active_editor = editor
+        table = self.parent()
+        if isinstance(table, QTableView):
+            # 补全弹窗是独立窗口，不能只依赖父控件字体继承；创建编辑框
+            # 时显式同步，确保设置早于本次编辑时也能立即生效。
+            self.apply_editor_font(table.font())
         editor.setProperty("commit_ok", True)
         editor.setProperty("original_value", str(index.data(Qt.ItemDataRole.EditRole) or ""))
         if isinstance(editor, QComboBox):
@@ -150,6 +174,18 @@ class CellDelegate(QStyledItemDelegate):
             raise RuntimeError("可编辑下拉框缺少文本编辑器")
         return line_editor
 
+    def apply_editor_font(self, font: QFont) -> None:
+        """把表格字体即时同步到当前单元格编辑器及其补全列表。"""
+        editor = self.active_editor
+        if editor is None:
+            return
+        editor.setFont(font)
+        line_editor = self._line_editor(editor)
+        line_editor.setFont(font)
+        completer = line_editor.property("smart_completer")
+        if completer is not None:
+            completer.popup().setFont(font)
+
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
         editor.setProperty("original_value", value)
@@ -163,17 +199,25 @@ class CellDelegate(QStyledItemDelegate):
     def updateEditorGeometry(self, editor, option, index):
         cell_option = QStyleOptionViewItem(option)
         self.initStyleOption(cell_option, index)
+        table = self.parent()
+        if isinstance(table, QTableView):
+            # 与显示路径使用同一字体，避免进入编辑状态后因样式表回退到
+            # 界面默认字体，造成字号变化和文字位置跳动。
+            cell_option.font = table.font()
+            cell_option.fontMetrics = table.fontMetrics()
         cell_option.rect = self._content_rect(option.rect, index)
-        editor.setFont(cell_option.font)
         editor.setLayoutDirection(cell_option.direction)
         editor.setGeometry(cell_option.rect)
-        editor.ensurePolished()
         line_editor = self._line_editor(editor)
-        line_editor.setFont(cell_option.font)
         foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
         editor.setStyleSheet(f"color: {foreground};")
         line_editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        editor.ensurePolished()
         line_editor.ensurePolished()
+        # 样式初始化可能清除编辑器创建阶段设置的显式字体，必须在
+        # polished 之后重新应用，确保文本框和类型下拉框都不回退。
+        editor.setFont(cell_option.font)
+        line_editor.setFont(cell_option.font)
         style = cell_option.widget.style() if cell_option.widget else QApplication.style()
         text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, cell_option, cell_option.widget)
         text_margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, cell_option.widget) + 1
@@ -197,9 +241,11 @@ class CellDelegate(QStyledItemDelegate):
         if parent_widget is None:
             raise RuntimeError("单元格编辑器缺少父控件")
         origin = line_editor.mapTo(parent_widget, contents.topLeft())
+        contents_right = line_editor.mapTo(parent_widget, contents.bottomRight()).x()
         left_margin = text_rect.left() - origin.x() - self.LINE_EDIT_HORIZONTAL_MARGIN
         top_margin = round(baseline) - origin.y() - line_editor.fontMetrics().ascent() - self.LINE_EDIT_VERTICAL_MARGIN
-        line_editor.setTextMargins(left_margin, top_margin, text_margin - self.LINE_EDIT_HORIZONTAL_MARGIN, 0)
+        right_margin = contents_right - text_rect.right() + self.LINE_EDIT_HORIZONTAL_MARGIN
+        line_editor.setTextMargins(left_margin, top_margin, right_margin, 0)
 
     def setModelData(self, editor, model, index):
         value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
@@ -275,6 +321,14 @@ class StructureTableView(QTableView):
         self.setModel(model)
         self.setObjectName("StructureTable")
         self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
+        # 单元格显示状态由样式提供统一内边距；编辑器几何继续使用
+        # SE_ItemViewItemText，因此双击进入编辑后文字不会跳回单元格边缘。
+        self.setStyleSheet(
+            "QTableView#StructureTable::item {"
+            f" padding: {TABLE_CELL_VERTICAL_PADDING}px "
+            f"{TABLE_CELL_HORIZONTAL_PADDING}px;"
+            " }"
+        )
         self.cell_delegate = CellDelegate(self, syntax_registry)
         self.setItemDelegate(self.cell_delegate)
         self.cell_delegate.draft_changed.connect(self.draft_changed)
@@ -310,10 +364,49 @@ class StructureTableView(QTableView):
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self.fit_height()
 
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        """把系统字体同步到表格、表头和正在编辑的单元格。"""
+        settings = settings.normalized()
+        font = QFont(settings.font_family, settings.font_size)
+        self.setFont(font)
+        self.viewport().setFont(font)
+        for header in (self.horizontalHeader(), self.verticalHeader()):
+            header.setFont(font)
+            # 全局主题通过 QHeaderView::section 绘制标题。Qt 的样式表代理会
+            # 为这个子控件保留应用默认字体，即使表头控件本身已经 setFont，
+            # 因而会出现表头变高但标题字号不变。把编辑器字体同时写入实际
+            # 绘制规则，标题字体名称和大小才能与表格正文保持一致。
+            escaped_family = font.family().replace("\\", "\\\\").replace('"', '\\"')
+            header.setStyleSheet(
+                "QHeaderView::section {"
+                f' font-family: "{escaped_family}";'
+                f" font-size: {font.pointSize()}pt;"
+                " }"
+            )
+        self.cell_delegate.apply_editor_font(font)
+        self.fit_height()
+        # 活动编辑框的字体变化后需要重算基线和边距，否则文字仍会按旧
+        # 字号定位，在单元格内出现上移、下沉或裁切。
+        if self.cell_delegate.active_editor is not None:
+            self.updateEditorGeometries()
+        self.horizontalHeader().update()
+        self.viewport().update()
+
     def fit_height(self) -> None:
+        # 24px 保持默认紧凑布局；大字号则按实际字形高度扩展，确保表头、
+        # 参数、变量以及活动输入框中的文字都不会被上下裁切。
+        section_height = max(
+            24,
+            self.fontMetrics().height() + 2 * TABLE_CELL_VERTICAL_PADDING + 2,
+        )
+        self.verticalHeader().setDefaultSectionSize(section_height)
         rows = max(1, self.model().rowCount())
-        self.horizontalHeader().setFixedHeight(24)
-        self.setFixedHeight(24 + rows * self.verticalHeader().defaultSectionSize() + 2 * self.frameWidth())
+        self.horizontalHeader().setFixedHeight(section_height)
+        self.setFixedHeight(
+            section_height
+            + rows * self.verticalHeader().defaultSectionSize()
+            + 2 * self.frameWidth()
+        )
         self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
 
     def set_line_number_origin(self, first_line: int) -> None:

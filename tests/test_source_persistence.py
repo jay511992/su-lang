@@ -6,12 +6,13 @@ from model.ast import Assembly, DataType, Program, Subroutine, Variable
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
 from storage.source_serializer import SourceSerializer
+from ui.flow_guides import build_flow_guides
 
 BODIES = [
     "",
     "\n\n\n",
     "\n\n打印输出（1）\n\n打印输出（2）\n\n",
-    "\n如果（真）\n\n    打印输出（1）\n\n结束如果（）\n\n",
+    "\n如果（真）\n\n    打印输出（1）\n\n如果结束（）\n\n",
     "\t\n    \n打印输出（1）  \n \t\n",
     "\n// 前置注释 {\n打印输出（1）\n\n// 后置注释 }\n\n",
     "\n// 只有注释\n\n",
@@ -76,3 +77,41 @@ def test_external_source_edits_take_precedence_over_saved_manifest(tmp_path):
 
     reopened = ProjectDocument.load(path)
     assert SubroutineEditor(reopened, routine.id).read_body() == "打印输出（1）"
+def test_e_language_if_end_is_parsed_into_table_flow_nodes():
+    """标准“如果结束”尾部解析后可直接用于表格流程绘制。"""
+    source = """.版本 2
+
+.程序集 程序集1
+
+.子程序 函数1, 文本型
+.参数 参数1, 文本型
+.参数 参数2, 文本型
+.局部变量 变量1, 文本型
+.局部变量 变量2, 文本型
+
+.如果 (变量1 ＝ “”)
+   输出 (“变量1等于空”)
+   输出 (“你说的对，变量1等于空”)
+
+.否则
+   输出 (“变量1不等于空”)
+   输出 (“你说的对，变量1不等于空”)
+.如果结束
+"""
+    program = SourceSerializer().deserialize_code_file(source)
+    routine = program.assemblies[0].subroutines[0]
+    assert [parameter.name for parameter in routine.parameters] == ["参数1", "参数2"]
+    assert [variable.name for variable in routine.variables] == ["变量1", "变量2"]
+    assert routine.statements[-1].kind == "if_end"
+
+    layout = build_flow_guides([statement.text for statement in routine.statements])
+    assert [row.role for row in layout.rows if row.command in {"如果", "否则", "如果结束"}] == [
+        "start", "branch", "tail",
+    ]
+
+
+def test_reversed_if_end_name_is_not_classified_as_if_tail():
+    serializer = SourceSerializer()
+    wrong_name = "\u7ed3\u675f\u5982\u679c"
+
+    assert serializer._statement_kind(f"{wrong_name}（）") == "raw"

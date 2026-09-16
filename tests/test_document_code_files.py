@@ -79,7 +79,10 @@ def test_rename_code_file_rejects_duplicate_name_and_path_atomically():
     assert _history_state(document) == (0, 0)
 
 
-@pytest.mark.parametrize("folder", ["../外部", "/绝对目录", "C:/绝对目录", "CON", "坏?目录"])
+@pytest.mark.parametrize(
+    "folder",
+    ["../外部", "/绝对目录", "C:/绝对目录", "CON", "坏?目录", "控制\t目录"],
+)
 def test_move_code_file_rejects_unsafe_folder_without_mutation(folder):
     document = _nested_document()
     code_file_id = document.program.code_files[0].id

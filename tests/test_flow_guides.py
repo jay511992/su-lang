@@ -4,7 +4,7 @@ from ui.flow_guides import build_flow_guides
 def test_nested_tail_keeps_its_head_lane_indent():
     """尾部在编辑中缩进未对齐时，仍沿用流程头的轨道位置。"""
     layout = build_flow_guides([
-        "  如果（）", "      如果（）", "          内容", "  结束如果（）", "   结束如果（）",
+        "  如果（）", "      如果（）", "          内容", "  如果结束（）", "   如果结束（）",
     ])
     assert dict(layout.rows[3].lane_indents)[1] == 6
     assert dict(layout.rows[4].lane_indents)[0] == 2
@@ -12,12 +12,22 @@ def test_nested_tail_keeps_its_head_lane_indent():
 
 def test_conditional_jumps_route_false_branch_and_exit_around_else():
     layout = build_flow_guides([
-        "如果（）", "    成立代码（）", "否则（）", "    失败代码（）", "结束如果（）",
+        "如果（）", "    成立代码（）", "否则（）", "    失败代码（）", "如果结束（）",
     ])
     assert [(jump.source, jump.target, jump.kind) for jump in layout.conditional_jumps] == [
         (0, 2, "false"), (0, 4, "exit"),
     ]
     assert {stroke.route for stroke in layout.rows[2].conditional_strokes} == {"false", "exit"}
+
+
+def test_else_branch_caches_closing_lane_for_following_rows():
+    """假分支正文应缓存右侧收束轨道，避免绘制时回扫前文。"""
+    layout = build_flow_guides([
+        "如果（）", "    成立代码（）", "否则（）", "    失败代码（）", "如果结束（）",
+    ])
+    assert layout.rows[2].closing_lanes_before == ()
+    assert layout.rows[3].closing_lanes_before == (0,)
+    assert layout.rows[4].closing_lanes_before == (0,)
 
 
 def test_explicit_condition_chain_keeps_main_lane_and_branch_entries():
@@ -29,7 +39,7 @@ def test_explicit_condition_chain_keeps_main_lane_and_branch_entries():
         "    中间分支（）",
         "否则（）",
         "    假分支（）",
-        "结束如果（）",
+        "如果结束（）",
     ])
 
     assert [row.role for row in layout.rows] == [
@@ -54,8 +64,8 @@ def test_nested_explicit_condition_chains_use_independent_lanes():
         "        中间分支（）",
         "    否则（）",
         "        假分支（）",
-        "    结束如果（）",
-        "结束如果（）",
+        "    如果结束（）",
+        "如果结束（）",
     ])
 
     assert [row.lane for row in layout.rows if row.role == "start"] == [0, 1]
@@ -94,8 +104,8 @@ def test_flow_guides_lanes_follow_nested_source_indentation():
         "    如果（）",
         "        如果（）",
         "            信息框（）",
-        "        结束如果（）",
-        "    结束如果（）",
+        "        如果结束（）",
+        "    如果结束（）",
         "判断循环尾（）",
     ])
 

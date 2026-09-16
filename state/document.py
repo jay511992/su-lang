@@ -80,8 +80,6 @@ class ProjectDocument:
         document.path = project_file
         if is_legacy_project_path(project_file):
             document.program.metadata.pop("source_format", None)
-        else:
-            document.program.metadata["source_format"] = "cpp"
         document._migrate_debug_breakpoints()
         if is_manifest:
             document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
@@ -386,6 +384,8 @@ class ProjectDocument:
         # 稳定 ID 来自项目数据，不能直接进入临时目录名；随机后缀同时避免并发保存冲突。
         temporary_root = root / f".{target.stem}.sulang-save-{uuid4().hex}"
         temporary_root.mkdir(parents=True)
+        transaction_error: Exception | None = None
+        preserve_transaction = False
         try:
             temporary_project = temporary_root / target.name
             stored_program = deepcopy(self.program)
@@ -396,36 +396,120 @@ class ProjectDocument:
                     self.serializer.serialize(stored_program),
                 )
             self.store.save_manifest(stored_program, temporary_project)
-            staged_files = [path for path in temporary_root.rglob("*") if path.is_file()]
+            staged_files = sorted(
+                (path for path in temporary_root.rglob("*") if path.is_file()),
+                key=lambda path: (
+                    path == temporary_project,
+                    path.relative_to(temporary_root).as_posix().casefold(),
+                ),
+            )
             backup_root = temporary_root / "__backup__"
-            backups: dict[Path, Path] = {}
-            committed: list[Path] = []
+            published: list[tuple[Path, Path | None]] = []
+            created_directories: set[Path] = set()
             try:
                 for staged in staged_files:
                     relative = staged.relative_to(temporary_root)
                     destination = root / relative
                     if destination == backup_root or backup_root in destination.parents:
                         continue
+                    resolved_destination = destination.resolve(strict=False)
+                    if root not in resolved_destination.parents:
+                        raise ValueError(f"保存目标路径超出项目目录：{relative.as_posix()}")
+                    created_directories.update(self._missing_parent_directories(root, destination.parent))
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    if destination.exists():
+                    if destination.exists() or destination.is_symlink():
                         backup = backup_root / relative
                         backup.parent.mkdir(parents=True, exist_ok=True)
-                        destination.replace(backup)
-                        backups[destination] = backup
+                        try:
+                            destination.replace(backup)
+                        except Exception:
+                            # 极少数文件系统可能在操作完成后仍报告错误；只要备份
+                            # 已出现，就纳入同一轮回滚，避免清理时误删旧内容。
+                            if backup.exists() or backup.is_symlink():
+                                published.append((destination, backup))
+                            raise
+                        published.append((destination, backup))
+                    else:
+                        published.append((destination, None))
                     staged.replace(destination)
-                    committed.append(destination)
-            except Exception:
-                for destination in reversed(committed):
-                    if destination.exists():
-                        destination.unlink()
-                for destination, backup in backups.items():
-                    if backup.exists():
-                        backup.parent.mkdir(parents=True, exist_ok=True)
-                        backup.replace(destination)
+            except Exception as error:
+                rollback_errors = self._rollback_saved_files(published, created_directories)
+                if rollback_errors:
+                    preserve_transaction = True
+                    details = "；".join(rollback_errors)
+                    self._add_exception_note(
+                        error,
+                        f"磁盘回滚未完全成功，恢复材料保留在 {temporary_root}：{details}",
+                    )
                 raise
+        except Exception as error:
+            transaction_error = error
+            raise
         finally:
-            if temporary_root.exists():
-                self._remove_tree(temporary_root)
+            if temporary_root.exists() and not preserve_transaction:
+                try:
+                    self._remove_tree(temporary_root)
+                except OSError as cleanup_error:
+                    # 发布或暂存已有主异常时，清理错误只能作为补充信息，不能
+                    # 覆盖真正的保存失败；发布已成功时也不能把磁盘成功误报为失败。
+                    if transaction_error is not None:
+                        self._add_exception_note(
+                            transaction_error,
+                            f"保存暂存目录清理失败，残留目录为 {temporary_root}：{cleanup_error}",
+                        )
+
+    @staticmethod
+    def _missing_parent_directories(root: Path, parent: Path) -> set[Path]:
+        """返回发布前不存在且位于项目根目录内的父目录。"""
+        missing: set[Path] = set()
+        current = parent
+        while current != root and root in current.parents:
+            if current.exists() or current.is_symlink():
+                break
+            missing.add(current)
+            current = current.parent
+        return missing
+
+    @staticmethod
+    def _rollback_saved_files(
+        published: list[tuple[Path, Path | None]],
+        created_directories: set[Path],
+    ) -> list[str]:
+        """逆序恢复已进入发布阶段的文件，并继续尝试所有目标。"""
+        errors: list[str] = []
+        for destination, backup in reversed(published):
+            try:
+                if destination.exists() or destination.is_symlink():
+                    destination.unlink()
+            except OSError as error:
+                errors.append(f"无法移除新文件 {destination}（{error}）")
+                continue
+            if backup is None or not (backup.exists() or backup.is_symlink()):
+                continue
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                backup.replace(destination)
+            except OSError as error:
+                errors.append(f"无法恢复旧文件 {destination}（{error}）")
+        for directory in sorted(created_directories, key=lambda path: len(path.parts), reverse=True):
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                errors.append(f"无法清理新目录 {directory}（{error}）")
+        return errors
+
+    @staticmethod
+    def _add_exception_note(error: Exception, message: str) -> None:
+        """在支持异常备注的 Python 中附加恢复信息，同时保持原始异常为主因。"""
+        add_note = getattr(error, "add_note", None)
+        if callable(add_note):
+            add_note(message)
+        elif error.args:
+            error.args = (f"{error.args[0]}\n{message}", *error.args[1:])
+        else:
+            error.args = (message,)
 
     def save_source(self, path: str | Path) -> Path:
         target = Path(path)
@@ -439,11 +523,9 @@ class ProjectDocument:
         return self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
 
     def _serialization_program(self) -> Program:
-        source_format = None
-        if self.path is not None and not is_legacy_project_path(self.path):
-            source_format = "cpp"
-        elif self.path is None:
-            source_format = self.program.metadata.get("source_format")
+        # 源码格式由实际解析结果决定；项目扩展名不能把易语言源码强制
+        # 改写成 C++。真正的 C++ 源码会在解析时写入 source_format=cpp。
+        source_format = self.program.metadata.get("source_format")
         if source_format == self.program.metadata.get("source_format"):
             return self.program
         program = deepcopy(self.program)
@@ -495,6 +577,10 @@ class ProjectDocument:
         insertion = min(insertion, len(program.assemblies))
         program.assemblies[insertion:insertion] = replacements
         code_file.assembly_ids = [assembly.id for assembly in replacements]
+        if parsed.metadata.get("source_format") == "cpp":
+            program.metadata["source_format"] = "cpp"
+        else:
+            program.metadata.pop("source_format", None)
         parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get("cpp_embeds", [])]
         ProjectDocument._preserve_cpp_embed_ids(code_file.cpp_embeds, parsed_embeds)
         code_file.cpp_embeds = parsed_embeds
@@ -691,7 +777,7 @@ class ProjectDocument:
         if any(part in {"", ".", ".."} for part in parts):
             raise ValueError(f"{label}必须是项目内的相对路径")
         for part in parts:
-            if any(character in cls._INVALID_PATH_CHARACTERS for character in part):
+            if any(character in cls._INVALID_PATH_CHARACTERS or ord(character) < 32 for character in part):
                 raise ValueError(f"{label}包含非法字符：{part}")
             if part.endswith((" ", ".")):
                 raise ValueError(f"{label}不能以空格或句点结尾：{part}")
@@ -938,8 +1024,10 @@ class ProjectDocument:
     def _apply_source_format(cls, project_path: Path, program: Program) -> None:
         if is_legacy_project_path(project_path):
             program.metadata.pop("source_format", None)
-        else:
+        elif program.metadata.get("source_format") == "cpp":
             program.metadata["source_format"] = "cpp"
+        else:
+            program.metadata.pop("source_format", None)
 
     @staticmethod
     def _remove_tree(path: Path) -> None:

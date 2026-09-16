@@ -133,7 +133,7 @@ QToolTip { background: #333337; color: #eeeeee; border: 1px solid #5b5b60; paddi
 QWidget#StructuredCodeContent, QWidget#RoutineBlock, QScrollArea#StructuredCodeEditor { background: #1e1e1e; }
 QWidget#CodeActions { background: #252526; border-bottom: 1px solid #333337; }
 QTableView#StructureTable { background: #1e1e1e; color: #d4d4d4; border: 1px solid #515154; gridline-color: #515154; outline: none; selection-background-color: #263847; }
-QTableView#StructureTable QHeaderView::section, QTableView#StructureTable QHeaderView::section:hover, QTableView#StructureTable QHeaderView::section:pressed, QTableView#StructureTable QHeaderView::section:checked { background: #252526; color: #9e9ea2; font-weight: normal; padding: 2px 5px; border-right: 1px solid #515154; border-bottom: 1px solid #515154; }
+QTableView#StructureTable QHeaderView::section, QTableView#StructureTable QHeaderView::section:hover, QTableView#StructureTable QHeaderView::section:pressed, QTableView#StructureTable QHeaderView::section:checked { background: #252526; color: #9e9ea2; font-weight: normal; padding: 3px 6px; border-right: 1px solid #515154; border-bottom: 1px solid #515154; }
 QTableView#StructureTable QHeaderView::section:last, QTableView#StructureTable QHeaderView::section:only-one { border-right: 0; }
 QTableView#StructureTable QLineEdit, QTableView#StructureTable QComboBox { background: #1e1e1e; border: 0; border-radius: 0; padding: 0; min-height: 0; }
 QPlainTextEdit#InlineBodyEditor { background: #1e1e1e; border: 0; padding: 5px 0; }

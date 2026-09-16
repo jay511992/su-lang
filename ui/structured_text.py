@@ -1,10 +1,11 @@
 """表格正文的原生文本编辑层，列表负责行装饰，此层负责完整文本操作。"""
 
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPalette, QTextCursor
+from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPalette, QTextCursor, QTextLine
 from PySide6.QtWidgets import QFrame, QPlainTextEdit
 
 from ui.code_editor import CodeEditor
+from ui.source_line_map import is_flow_only_text
 
 
 class StructuredTextEditor(CodeEditor):
@@ -63,6 +64,9 @@ class StructuredTextEditor(CodeEditor):
         painter = QPainter(self.viewport())
         painter.setClipRect(event.rect())
         self._paint_aligned_body_text(painter, event.rect())
+        # 上一步会擦除源码位置到视觉位置之间的原生绘制区域，因此需要
+        # 在最终文字坐标再次补绘光标，进入内嵌行编辑时不会跳回源码列。
+        self._paint_visual_cursor(painter, event.rect())
         painter.end()
 
         # 之后复用同一委托补绘缩进空白里的流程线，避免背景擦掉内层
@@ -93,6 +97,53 @@ class StructuredTextEditor(CodeEditor):
             return QColor("#2a2d2e")
         return self.owner.view.palette().color(QPalette.ColorRole.Base)
 
+    def _visual_cursor_rect(self) -> QRect | None:
+        """返回兼容正文编辑层中与最终文字一致的光标位置。"""
+        rect = super()._visual_cursor_rect()
+        if rect is None:
+            return None
+        cursor = self.textCursor()
+        block = cursor.block()
+        if block.isValid():
+            shift = self.owner.delegate._body_visual_shift(
+                block.text(), block.blockNumber()
+            )
+            if abs(shift) > 0.5:
+                rect.translate(-round(shift), 0)
+        return rect
+
+    def cursor_for_visual_position(self, point: QPoint) -> QTextCursor:
+        """把视觉文字坐标映射回保留真实缩进的源码光标。"""
+        probe = self.cursorForPosition(point)
+        block = probe.block()
+        if not block.isValid():
+            return probe
+        shift = self.owner.delegate._body_visual_shift(
+            block.text(), block.blockNumber()
+        )
+        if abs(shift) <= 0.5:
+            return probe
+        layout = block.layout()
+        line = layout.lineForTextPosition(max(0, probe.positionInBlock()))
+        if not line.isValid():
+            line = layout.lineAt(0)
+        if not line.isValid():
+            return probe
+        # 使用 QTextLine 的真实字形边界反算位置，不能用字体平均宽度
+        # 二次调用 cursorForPosition；中文与全角括号会因此偏一到两位。
+        source_x = point.x() + shift - self.contentOffset().x()
+        offset = line.xToCursor(
+            source_x,
+            QTextLine.CursorPosition.CursorBetweenCharacters,
+        )
+        offset = max(
+            line.textStart(),
+            min(line.textStart() + line.textLength(), offset),
+        )
+        mapped = QTextCursor(block)
+        mapped.setPosition(block.position() + offset)
+        return mapped
+
     def _paint_aligned_body_text(self, painter: QPainter, rect: QRect) -> None:
         """编辑层中的流程正文沿用表格委托的视觉对齐。"""
         block = self.firstVisibleBlock()
@@ -103,17 +154,37 @@ class StructuredTextEditor(CodeEditor):
             number = block.blockNumber()
             if height and rect.top() <= top + height and block.text().strip():
                 text = block.text()
+                row = self.owner._flow_layout.rows[number] if number < len(self.owner._flow_layout.rows) else None
+                ref = self.owner.source_line_for_block(number)
+                if (ref is not None and ref.display_mode.value == "flow_only") or (
+                    row is not None and not self.owner.delegate._show_flow_command_text(row)
+                ) or is_flow_only_text(text):
+                    # 原生编辑器先绘制了源码文本；结构节点行需要整行擦除，
+                    # 再由下层委托补画流程线，避免“否则/如果结束”残留。
+                    painter.fillRect(
+                        QRect(0, top, self.viewport().width(), height),
+                        self._editor_flow_background(block),
+                    )
+                    top += height
+                    block = block.next()
+                    continue
                 shift = self.owner.delegate._body_visual_shift(text, number)
-                if shift > 0.5:
+                if abs(shift) > 0.5:
                     leading_len = len(text) - len(text.lstrip())
                     text_cursor = QTextCursor(block)
                     text_cursor.setPosition(block.position() + leading_len)
                     start = self.cursorRect(text_cursor).left()
                     text_width = QFontMetricsF(self.font()).horizontalAdvance(text[leading_len:])
                     visual_start = start - shift
+                    clear_left = min(start, visual_start)
+                    clear_right = max(start + text_width + 2, visual_start + text_width + 2)
                     painter.fillRect(
-                        QRect(round(visual_start), top,
-                              max(0, round(max(shift, text_width) + shift) + 2), height),
+                        QRect(
+                            round(clear_left),
+                            top,
+                            max(0, round(clear_right) - round(clear_left)),
+                            height,
+                        ),
                         self._editor_flow_background(block),
                     )
                     layout = block.layout()

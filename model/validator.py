@@ -69,9 +69,19 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
             else:
                 normalized_path = self._normalize_relative_path(code_file.relative_path)
+                path_parts = normalized_path.split("/")
                 if any(
+                    not part
+                    or part == "."
+                    or part.endswith((" ", "."))
+                    or any(character in self._WINDOWS_INVALID_PATH_CHARACTERS or ord(character) < 32
+                           for character in part)
+                    for part in path_parts
+                ):
+                    issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径包含非法名称：{code_file.relative_path}", code_file.id))
+                elif any(
                     part.rstrip(" .").split(".", 1)[0].upper() in self._WINDOWS_RESERVED_NAMES
-                    for part in Path(normalized_path).parts
+                    for part in path_parts
                 ):
                     issues.append(ValidationIssue("error", "reserved_path", f"代码文件路径包含 Windows 保留名称：{code_file.relative_path}", code_file.id))
                 self._check_unique(file_paths, normalized_path, "代码文件路径", code_file.id, issues)
@@ -161,6 +171,7 @@ class ModelValidator:
         *(f"COM{index}" for index in range(1, 10)),
         *(f"LPT{index}" for index in range(1, 10)),
     })
+    _WINDOWS_INVALID_PATH_CHARACTERS = frozenset('<>:"|?*\0')
 
     @staticmethod
     def _normalize_relative_path(value: str) -> str:

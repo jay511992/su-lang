@@ -1,0 +1,141 @@
+"""源码行与编辑器物理行、视觉行之间的双向映射。
+
+映射是编辑器的派生状态，不会改写 `.su` 源码。物理行始终保留，
+折叠和表格模式的“隐藏”只改变显示策略，避免绘制层与输入层各自猜测行语义。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ui.flow_guides import FlowGuideLayout
+
+
+class FlowDisplayMode(str, Enum):
+    NORMAL = "normal"
+    FLOW_ONLY = "flow_only"
+    GHOST = "ghost"
+
+
+class FlowEditPolicy(str, Enum):
+    EDITABLE = "editable"
+    STRUCTURAL = "structural"
+    READ_ONLY = "readonly"
+
+
+_FLOW_ONLY_COMMANDS = frozenset({"否则", "否则如果", "如果结束"})
+_FLOW_COMMAND_TOKEN = re.compile(r"^\s*\.?\s*([^\s（(]+)")
+
+
+def is_flow_only_text(text: str) -> bool:
+    """判断源码行是否属于表格模式只绘制流程线的结构节点。
+
+    该判定用于流程布局尚未完成重建的短暂阶段，保证文本编辑层不会
+    因读取到旧布局而重新显示“否则/如果结束”源码。
+    """
+    match = _FLOW_COMMAND_TOKEN.match(str(text))
+    return bool(match and match.group(1) in _FLOW_ONLY_COMMANDS)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceLineRef:
+    """一条源码行在编辑器中的派生位置和交互策略。"""
+
+    file_id: str
+    source_line: int
+    physical_row: int
+    visual_row: int | None = None
+    statement_id: str = ""
+    role: str = "body"
+    command: str = ""
+    display_mode: FlowDisplayMode = FlowDisplayMode.NORMAL
+    edit_policy: FlowEditPolicy = FlowEditPolicy.EDITABLE
+    paired_row: int | None = None
+    hidden: bool = False
+
+
+class SourceLineMap:
+    """提供源码行、编辑器物理行和视觉行的双向查询。"""
+
+    def __init__(self, refs: tuple[SourceLineRef, ...] = ()) -> None:
+        self.refs = refs
+        self._by_source = {(item.file_id, item.source_line): item for item in refs}
+        self._by_physical = {item.physical_row: item for item in refs}
+        self._by_statement = {
+            item.statement_id: item for item in refs if item.statement_id
+        }
+
+    @classmethod
+    def from_flow_layout(
+        cls,
+        lines: list[str],
+        layout: FlowGuideLayout,
+        *,
+        file_id: str = "",
+        first_source_line: int = 1,
+        embedded: bool = False,
+        hidden_rows: set[int] | None = None,
+        statement_ids: dict[int, str] | None = None,
+    ) -> SourceLineMap:
+        """根据流程布局建立稳定的逐行映射。"""
+        hidden_rows = hidden_rows or set()
+        statement_ids = statement_ids or {}
+        rows: list[SourceLineRef] = []
+        visual_row = 0
+        for physical_row, _text in enumerate(lines):
+            row = layout.rows[physical_row] if physical_row < len(layout.rows) else None
+            command = row.command if row is not None else ""
+            role = row.role if row is not None else "body"
+            structural = role in {"start", "branch", "tail"}
+            flow_only = embedded and command in {"否则", "否则如果", "如果结束"}
+            hidden = physical_row in hidden_rows or flow_only
+            display_mode = FlowDisplayMode.FLOW_ONLY if flow_only else FlowDisplayMode.NORMAL
+            paired_row = None
+            if row is not None and row.role == "start":
+                paired_row = layout.fold_ranges.get(physical_row)
+            elif row is not None and row.role == "tail":
+                paired_row = next(
+                    (start for start, end in layout.fold_ranges.items() if end == physical_row),
+                    None,
+                )
+            rows.append(
+                SourceLineRef(
+                    file_id=file_id,
+                    source_line=first_source_line + physical_row,
+                    physical_row=physical_row,
+                    visual_row=None if hidden else visual_row,
+                    statement_id=statement_ids.get(physical_row, ""),
+                    role=role,
+                    command=command,
+                    display_mode=display_mode,
+                    edit_policy=(
+                        FlowEditPolicy.STRUCTURAL if structural and embedded
+                        else FlowEditPolicy.EDITABLE
+                    ),
+                    paired_row=paired_row,
+                    hidden=hidden,
+                )
+            )
+            if not hidden:
+                visual_row += 1
+        return cls(tuple(rows))
+
+    def source_to_editor(self, file_id: str, source_line: int) -> SourceLineRef | None:
+        """将源码文件行映射到编辑器行。"""
+        return self._by_source.get((file_id, int(source_line)))
+
+    def editor_to_source(self, physical_row: int) -> SourceLineRef | None:
+        """将编辑器物理行映射回源码行。"""
+        return self._by_physical.get(int(physical_row))
+
+    def statement_to_editor(self, statement_id: str) -> SourceLineRef | None:
+        """按稳定语句 ID 查询编辑器位置。"""
+        return self._by_statement.get(statement_id)
+
+    def visible_row(self, physical_row: int) -> int | None:
+        ref = self.editor_to_source(physical_row)
+        return ref.visual_row if ref else None

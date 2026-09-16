@@ -74,7 +74,7 @@ def _large_source(line_count: int) -> str:
         if position == 0:
             lines.append(f".如果（计数值 < {index + 20}）")
         elif position == 19:
-            lines.append("结束如果（）")
+            lines.append("如果结束（）")
         else:
             lines.append(f"    处理数据（{index}）")
     return "\n".join(lines)

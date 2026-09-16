@@ -36,7 +36,7 @@ def test_else_if_renders_as_one_cpp_conditional_chain():
         Statement(text="如果（第一）"),
         Statement(text="否则如果（第二）"),
         Statement(text="否则（）"),
-        Statement(text="结束如果（）"),
+        Statement(text="如果结束（）"),
     ])
     assert isinstance(flow.nodes[0], FlowIf)
 
@@ -133,12 +133,12 @@ def test_structured_flow_combination_renders_valid_cpp_shapes_and_source_markers
         Statement(text="        到循环尾（）"),
         Statement(text="    否则（）"),
         Statement(text="        打印输出（计数）"),
-        Statement(text="    结束如果（）"),
+        Statement(text="    如果结束（）"),
         Statement(text="计次循环尾（）"),
         Statement(text="变量循环首（3，1，-1，计数）"),
         Statement(text="    如果（等于（计数，2））"),
         Statement(text="        跳出循环（）"),
-        Statement(text="    结束如果（）"),
+        Statement(text="    如果结束（）"),
         Statement(text="变量循环尾（）"),
         Statement(text="循环判断首（）"),
         Statement(text="    计数 ＝ 计数 - 1"),

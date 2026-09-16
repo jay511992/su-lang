@@ -25,9 +25,9 @@ class _Commands:
 
 
 def test_formatter_removes_leading_whitespace_from_command_lines():
-    source = "    如果（）  \n        信息框（“提示”）\n    结束如果（）\n    普通变量 = 1\n"
+    source = "    如果（）  \n        信息框（“提示”）\n    如果结束（）\n    普通变量 = 1\n"
 
-    assert format_code(source) == "如果（）\n信息框（“提示”）\n结束如果（）\n    普通变量 = 1\n"
+    assert format_code(source) == "如果（）\n信息框（“提示”）\n如果结束（）\n    普通变量 = 1\n"
 
 
 def test_formatter_preserves_blank_lines_and_comment_indentation():
@@ -55,16 +55,16 @@ def test_normalize_line_indent_removes_extra_leading_whitespace():
 
 
 def test_trim_nonblank_line_ends_preserves_only_blank_line_indent():
-    source = "如果（）  \n    正文\t\n    \n\t\n结束如果（） "
+    source = "如果（）  \n    正文\t\n    \n\t\n如果结束（） "
 
-    assert trim_nonblank_line_ends(source) == "如果（）\n    正文\n    \n\t\n结束如果（）"
+    assert trim_nonblank_line_ends(source) == "如果（）\n    正文\n    \n\t\n如果结束（）"
 
 
 def test_code_editor_load_removes_nonblank_trailing_whitespace(qapp):
     editor = CodeEditor(show_flow_guides=True)
-    editor.setPlainText("如果（）  \n    正文\t\n    \n结束如果（） ")
+    editor.setPlainText("如果（）  \n    正文\t\n    \n如果结束（） ")
 
-    assert editor.toPlainText() == "如果（）\n    正文\n    \n结束如果（）"
+    assert editor.toPlainText() == "如果（）\n    正文\n    \n如果结束（）"
     editor.close()
 
 

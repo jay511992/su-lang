@@ -68,11 +68,17 @@ class CodePage(QWidget):
         self.syntax_registry = syntax_registry or build_syntax_registry()
         self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.source_editor = CodeEditor(self.syntax_registry)
+        self.source_editor.set_source_mapping_context(self.code_file_id)
         self.source_editor.apply_editor_settings(self.editor_settings)
         self.source_editor.delegate_history = True
         self.source_editor.history_requested.connect(self.history_requested)
         self.source_editor.setAccessibleName("当前代码文件源码")
-        self.source_baseline = document.read_code_file_source(self.code_file_id)
+        self.cpp_source_editor = CodeEditor(self.syntax_registry)
+        self.cpp_source_editor.set_source_mapping_context(self.code_file_id)
+        self.cpp_source_editor.apply_editor_settings(self.editor_settings)
+        self.cpp_source_editor.setReadOnly(True)
+        self.cpp_source_editor.setAccessibleName("当前代码文件 C 源码")
+        self.source_baseline = self._serialize_for_mode("e_source")
         self._loading_source = False
         self._completion_source_key: tuple | None = None
         self._breakpoint_lines: set[int] = set()
@@ -87,6 +93,7 @@ class CodePage(QWidget):
             self,
             self.syntax_registry,
             self.editor_settings,
+            self.code_file_id,
         )
         self.object_combo = QComboBox()
         self.member_combo = QComboBox()
@@ -105,8 +112,9 @@ class CodePage(QWidget):
         navigation.addWidget(QLabel("子程序"))
         navigation.addWidget(self.member_combo, 1)
         self.table_button = self._button("表格", lambda: self.set_mode("table"))
-        self.source_button = self._button("源码", lambda: self.set_mode("source"))
-        for button in (self.table_button, self.source_button):
+        self.source_button = self._button("易源码", lambda: self.set_mode("e_source"))
+        self.cpp_source_button = self._button("C源码", lambda: self.set_mode("cpp_source"))
+        for button in (self.table_button, self.source_button, self.cpp_source_button):
             button.setCheckable(True)
             navigation.addWidget(button)
         self.table_button.setChecked(True)
@@ -145,11 +153,13 @@ class CodePage(QWidget):
         self.stack.addWidget(self.structured)
         self.source_stack = QStackedWidget()
         self.source_stack.addWidget(self.source_editor)
+        self.source_stack.addWidget(self.cpp_source_editor)
         self.stack.addWidget(self.source_stack)
         self._load_source(self.source_baseline)
         self.source_editor.textChanged.connect(self._source_draft_changed)
         self.source_editor.cursorPositionChanged.connect(self.cursor_changed)
         self.source_editor.breakpoint_requested.connect(self._breakpoint_requested)
+        self._refresh_cpp_source()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -364,6 +374,7 @@ class CodePage(QWidget):
         """把全局编辑器设置同步到源码和表格正文编辑器。"""
         self.editor_settings = settings.normalized()
         self.source_editor.apply_editor_settings(self.editor_settings)
+        self.cpp_source_editor.apply_editor_settings(self.editor_settings)
         self.structured.apply_editor_settings(self.editor_settings)
 
     def _source_draft_changed(self) -> None:
@@ -403,7 +414,7 @@ class CodePage(QWidget):
     def _on_structure_changed(self) -> None:
         self.clear_error()
         if not self.has_source_drafts:
-            self._load_source(self.document.read_code_file_source(self.code_file_id))
+            self._load_source(self._serialize_for_mode("e_source"))
         self.refresh_navigation()
         self.document_changed.emit()
 
@@ -448,10 +459,12 @@ class CodePage(QWidget):
             raise KeyError("子程序不属于当前代码页")
         self.subroutine_id = node_id
         self.structured.active_id = node_id
-        self.source_stack.setCurrentWidget(self.source_editor)
+        self.source_stack.setCurrentWidget(self.cpp_source_editor if self.mode == "cpp_source" else self.source_editor)
         if focus:
-            if self.mode == "source":
+            if self.mode == "e_source":
                 self.source_editor.setFocus()
+            elif self.mode == "cpp_source":
+                self.cpp_source_editor.setFocus()
             else:
                 self.structured.focus_subroutine(node_id)
         self.refresh_navigation()
@@ -459,7 +472,9 @@ class CodePage(QWidget):
         self.cursor_changed.emit()
 
     def set_mode(self, mode: str) -> bool:
-        if mode not in {"table", "source"}:
+        if mode == "source":
+            mode = "e_source"
+        if mode not in {"table", "e_source", "cpp_source"}:
             raise ValueError("未知的代码编辑模式")
         if mode == self.mode:
             return True
@@ -468,7 +483,8 @@ class CodePage(QWidget):
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
             self.table_button.setChecked(self.mode == "table")
-            self.source_button.setChecked(self.mode == "source")
+            self.source_button.setChecked(self.mode == "e_source")
+            self.cpp_source_button.setChecked(self.mode == "cpp_source")
             return False
         self._show_mode(mode)
         self.set_breakpoint_lines(self._breakpoint_lines)
@@ -479,13 +495,18 @@ class CodePage(QWidget):
         self.mode = mode
         self.stack.setCurrentWidget(self.structured if mode == "table" else self.source_stack)
         self.table_button.setChecked(mode == "table")
-        self.source_button.setChecked(mode == "source")
+        self.source_button.setChecked(mode == "e_source")
+        self.cpp_source_button.setChecked(mode == "cpp_source")
         for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
             button.setEnabled(mode == "table")
-        self.hint.setText("声明表格 · 正文代码编辑器" if mode == "table" else "当前代码文件源码 · 切换时校验")
-        if mode == "source":
+        self.hint.setText({"table": "声明表格 · 正文代码编辑器", "e_source": "易语言源码 · 切换时校验", "cpp_source": "C源码查看 · 由结构生成"}[mode])
+        if mode == "e_source":
             self.source_stack.setCurrentWidget(self.source_editor)
             self.source_editor.setFocus()
+        elif mode == "cpp_source":
+            self._refresh_cpp_source()
+            self.source_stack.setCurrentWidget(self.cpp_source_editor)
+            self.cpp_source_editor.setFocus()
         else:
             self.structured.focus_subroutine(self.subroutine_id)
         self.refresh_navigation()
@@ -494,10 +515,23 @@ class CodePage(QWidget):
     def read_source(self) -> str:
         return self.source_editor.toPlainText()
 
+    def _serialize_for_mode(self, mode: str) -> str:
+        program = self.document.snapshot()
+        if mode == "cpp_source":
+            program.metadata["source_format"] = "cpp"
+        else:
+            program.metadata.pop("source_format", None)
+        return self.document.serializer.serialize_code_file(program, self.code_file_id)
+
+    def _refresh_cpp_source(self) -> None:
+        text = self._serialize_for_mode("cpp_source")
+        self.cpp_source_editor.setPlainText(text)
+        self.cpp_source_editor.document().setModified(False)
+
     def write_source(self, source: str, *, validate: bool = True) -> None:
         self.structured.submit()
         self.document.write_code_file_source(self.code_file_id, source, validate=validate)
-        self._load_source(self.document.read_code_file_source(self.code_file_id))
+        self._load_source(self._serialize_for_mode("e_source"))
         self.refresh_from_document()
         self.document_changed.emit()
 
@@ -506,6 +540,8 @@ class CodePage(QWidget):
         if self.mode == "table":
             editor = self.current_editor()
             return bool(editor and editor.format_code())
+        if self.mode == "cpp_source":
+            return False
         source = self.source_editor.toPlainText()
         options = FormatOptions(strip_command_leading_whitespace=is_sulang_source(source))
         formatted = format_code(source, options)
@@ -520,17 +556,23 @@ class CodePage(QWidget):
 
     def sync(self, *, validate: bool = True) -> None:
         before = self.document.snapshot().to_dict()
-        self.structured.submit()
-        # 行尾空格在编辑期间合法，保存时统一清理真正残留的空白。
-        self.source_editor.trim_trailing_whitespace()
-        source = self.source_editor.toPlainText()
-        if source != self.source_baseline:
-            current = self.document.read_code_file_source(self.code_file_id)
-            if current != self.source_baseline:
-                raise ValueError("源码对应的结构已变化；草稿仍保留，请先核对后再同步")
-            self.document.write_code_file_source(self.code_file_id, source, validate=validate)
-        canonical = self.document.read_code_file_source(self.code_file_id)
+        if self.mode == "e_source":
+            # 源码模式是当前编辑面的唯一权威来源；不能先提交表格正文的旧
+            # 快照，否则从源码切换到表格时会短暂覆盖最新源码结构。
+            self.source_editor.trim_trailing_whitespace()
+            source = self.source_editor.toPlainText()
+            if source != self.source_baseline:
+                current = self._serialize_for_mode("e_source")
+                if current != self.source_baseline:
+                    raise ValueError("源码对应的结构已变化；草稿仍保留，请先核对后再同步")
+                self.document.write_code_file_source(self.code_file_id, source, validate=validate)
+        else:
+            # 表格模式由声明表格和正文编辑器组成；提交后再从文档序列化出
+            # 源码，保证“表格 -> 源码”转换不会把源码编辑器旧内容写回去。
+            self.structured.submit()
+        canonical = self._serialize_for_mode("e_source")
         self._load_source(canonical)
+        self._refresh_cpp_source()
         if self.document.snapshot().to_dict() != before:
             self.document_changed.emit()
         self.refresh_from_document()
@@ -565,10 +607,12 @@ class CodePage(QWidget):
         if self.subroutine_id and self.document.program.find_subroutine(self.subroutine_id) is None:
             self.subroutine_id = assembly.subroutines[0].id if assembly and assembly.subroutines else ""
         if not self.has_source_drafts:
-            self._load_source(self.document.read_code_file_source(self.code_file_id))
+            self._load_source(self._serialize_for_mode("e_source"))
         self.structured.active_id = self.subroutine_id
-        if self.mode == "source":
-            self.source_stack.setCurrentWidget(self.source_editor)
+        if self.mode in {"e_source", "cpp_source"}:
+            self.source_stack.setCurrentWidget(
+                self.cpp_source_editor if self.mode == "cpp_source" else self.source_editor
+            )
         self.refresh_navigation()
         self.set_breakpoint_lines(self._breakpoint_lines)
 
@@ -622,8 +666,10 @@ class CodePage(QWidget):
             table.move_selected(direction)
 
     def current_editor(self) -> CodeEditor | None:
-        if self.mode == "source":
-            return self.editor
+        if self.mode == "e_source":
+            return self.source_editor
+        if self.mode == "cpp_source":
+            return self.cpp_source_editor
         block = self.structured.blocks.get(self.subroutine_id)
         return block.body if block else None
 

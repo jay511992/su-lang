@@ -10,6 +10,7 @@ def test_core_syntax_is_registered_with_english_aliases():
     registry = build_syntax_registry()
 
     assert "如果" in registry.names("system_command")
+    assert "如果结束" in registry.names("system_command")
     assert "ife" in registry.names("system_command")
     assert "整数型" in registry.names("builtin_type")
 

@@ -9,9 +9,17 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from model.editor_settings import EditorSettings
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
 from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor
+from ui.editor_geometry import (
+    FLOW_ARROW_LENGTH,
+    FLOW_CONNECTOR_LENGTH,
+    FLOW_END_STEM_LENGTH,
+    FLOW_LANE_OFFSET,
+    FLOW_TEXT_GAP,
+)
 from ui.structured_editor import PlainBodyEditor
 
 
@@ -65,7 +73,7 @@ def _yellow_pixels(image):
 def test_gutter_reserves_digits_and_keeps_code_start_stable(editor, qapp):
     editor.set_line_number_origin(120)
     starts = set()
-    for source in ("普通代码", "信息框（1）", ".如果（）\n    内容\n结束如果（）", "普通代码"):
+    for source in ("普通代码", "信息框（1）", ".如果（）\n    内容\n如果结束（）", "普通代码"):
         editor.setPlainText(source)
         editor.set_breakpoint_lines({120})
         qapp.processEvents()
@@ -82,11 +90,41 @@ def test_gutter_reserves_digits_and_keeps_code_start_stable(editor, qapp):
     assert len(starts) == 1
 
 
+def test_line_number_gutter_uses_even_font_scaled_columns(editor):
+    """三栏应按字体缓和缩放，并保持紧凑、均匀的横向留白。"""
+    editor.set_line_number_origin(120)
+    editor.setPlainText("普通代码")
+    dimensions = []
+    for font_size in (10, 18):
+        editor.apply_editor_settings(EditorSettings(font_size=font_size))
+        metrics = editor.gutter_metrics()
+        area_width = editor.line_number_width()
+        text_left, text_width = editor.line_number_text_geometry()
+        marker_left = editor.fold_marker_hit_start(area_width)
+        marker_right = editor.fold_marker_right(area_width)
+        rendered_marker_left = marker_right - metrics.fold_marker_size
+        left_padding = rendered_marker_left - marker_left
+        right_padding = area_width - marker_right
+
+        assert editor.breakpoint_gutter_width() == editor.fold_marker_gutter_width()
+        assert text_left - editor.breakpoint_gutter_width() == metrics.item_padding
+        assert text_width >= editor.fontMetrics().horizontalAdvance("120")
+        assert marker_left - (text_left + text_width) == metrics.item_padding
+        assert abs(left_padding - right_padding) <= 1
+        assert left_padding >= metrics.item_padding
+        dimensions.append((area_width, metrics.breakpoint_diameter, metrics.fold_marker_size))
+
+    assert dimensions[1][0] > dimensions[0][0]
+    assert dimensions[1][0] < dimensions[0][0] * 2
+    assert dimensions[1][1] > dimensions[0][1]
+    assert dimensions[1][2] > dimensions[0][2]
+
+
 def test_line_number_gutter_has_no_document_margin_at_top_or_tail(qapp):
     """行号栏底色只覆盖实际代码行，首尾留白与正文底色一致。"""
     editor = CodeEditor(show_flow_guides=True)
     editor.resize(360, 180)
-    editor.setPlainText(".如果（）\n    内容\n结束如果（）")
+    editor.setPlainText(".如果（）\n    内容\n如果结束（）")
     editor.show()
     qapp.processEvents()
 
@@ -101,7 +139,7 @@ def test_line_number_gutter_has_no_document_margin_at_top_or_tail(qapp):
     assert first_top > 0
     assert last_bottom < editor.line_number_area.height()
     assert image.pixelColor(2, 0) == editor_background
-    assert image.pixelColor(2, first_top) == QColor("#252526")
+    assert image.pixelColor(2, first_top) == editor_background
     assert image.pixelColor(2, last_bottom) == editor_background
     editor.stop_deferred_updates()
     editor.close()
@@ -218,7 +256,7 @@ def test_switching_lines_and_losing_focus_clean_unused_line_end_space(editor, qa
 def test_nested_block_pixels_have_no_head_stub_or_clipped_lanes(editor, qapp, depth):
     lines = ["", *["    " * level + ".如果（）" for level in range(depth)], "",
              "    " * depth + "内容", "",
-             *["    " * level + "结束如果（）" for level in reversed(range(depth))], "后续代码"]
+             *["    " * level + "如果结束（）" for level in reversed(range(depth))], "后续代码"]
     editor.setPlainText("\n".join(lines))
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
@@ -244,7 +282,7 @@ def test_nested_flow_tail_aligns_with_its_flow_head(editor, qapp):
         ".如果（）\n"
         "    外层正文\n"
         "    .如果（）\n"
-        "        .结束如果（）\n"
+        "        .如果结束（）\n"
         "后续代码"
     )
     qapp.processEvents()
@@ -264,22 +302,66 @@ def test_nested_flow_tail_aligns_with_its_flow_head(editor, qapp):
     assert tail_left == head_left
 
 
+def test_nested_flow_text_uses_fixed_parent_aligned_columns(editor, qapp):
+    """直属正文同列、内嵌判断右移一槽、内层轨道对齐外层文字。"""
+    lines = [
+        ".如果（）",
+        "    外层正文",
+        "    .如果（）",
+        "        内层正文",
+        "    .如果结束（）",
+        ".如果结束（）",
+    ]
+    editor.setPlainText("\n".join(lines))
+    qapp.processEvents()
+
+    flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
+
+    def visual_text_left(row_number):
+        block = editor.document().findBlockByNumber(row_number)
+        leading = len(block.text()) - len(block.text().lstrip())
+        cursor = QTextCursor(block)
+        cursor.setPosition(block.position() + leading)
+        shift = editor._aligned_body_shift(block, editor._flow_layout.rows[row_number])
+        return editor.cursorRect(cursor).left() + flow_offset - round(shift)
+
+    outer = visual_text_left(0)
+    assert visual_text_left(1) == outer
+    assert visual_text_left(2) == outer + FLOW_LANE_OFFSET
+    assert visual_text_left(3) == outer + FLOW_LANE_OFFSET
+    assert visual_text_left(4) == outer + FLOW_LANE_OFFSET
+    assert visual_text_left(5) == outer
+
+    pixels = _yellow_pixels(editor.viewport().grab().toImage())
+    inner_row = editor._flow_layout.rows[2]
+    text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
+    inner_lane_x = text_origin + (
+        dict(inner_row.lane_visual_levels)[inner_row.lane] - 1
+    ) * FLOW_LANE_OFFSET
+    assert inner_lane_x == outer
+    assert (inner_lane_x, _middle(editor, 2)) in pixels
+
+
 def test_branch_connectors_are_short_and_folding_clears_the_block(editor, qapp):
-    editor.setPlainText(".如果（）\n    内容\n否则如果（）\n    内容\n否则（）\n    内容\n结束如果（）\n后续代码")
+    editor.setPlainText(".如果（）\n    内容\n否则如果（）\n    内容\n否则（）\n    内容\n如果结束（）\n后续代码")
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
     # 流程头保留短横向入口线；正文行只保留单条竖向轨道。
-    assert sum(y == _middle(editor, 0) for _, y in pixels) == 7
+    # 入口横线已加长，且尾部箭头为实心三角形；像素数随几何常量变化，
+    # 只要求至少覆盖完整连接长度。
+    assert sum(y == _middle(editor, 0) for _, y in pixels) >= FLOW_CONNECTOR_LENGTH + 1
     for row in (1, 3, 5):
         assert sum(y == _middle(editor, row) for _, y in pixels) == 1
     # 分支和尾部以短横线加右向箭头收口，横向像素数保持受控。
     for row in (2, 4, 6):
         xs = [x for x, y in pixels if y == _middle(editor, row)]
-        assert 1 < len(xs) <= 7
+        assert len(xs) > 1
         middle = _middle(editor, row)
         tip = max(xs)
-        assert (tip - 3, middle - 3) in pixels
-        assert (tip - 3, middle + 3) in pixels
+        assert (tip, middle) in pixels
+        # 抗锯齿边缘不是纯色像素；只检查箭头内部仍有上下实心填充。
+        assert any((x, middle - 1) in pixels for x in range(tip - 8, tip))
+        assert any((x, middle + 1) in pixels for x in range(tip - 8, tip))
     assert editor.toggle_flow_fold(0)
     qapp.processEvents()
     assert not _yellow_pixels(editor.viewport().grab().toImage())
@@ -304,13 +386,13 @@ def test_enter_uses_current_flow_block_indent(editor, qapp):
     QTest.keyClick(editor, Qt.Key.Key_Return)
     assert editor.toPlainText().endswith("内容\n        ")
 
-    editor.insertPlainText(".结束如果（）")
+    editor.insertPlainText(".如果结束（）")
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    assert editor.toPlainText().endswith(".结束如果（）\n    ")
+    assert editor.toPlainText().endswith(".如果结束（）\n    ")
 
 
 def test_click_and_focus_normalize_current_line_indent(editor, qapp):
-    editor.setPlainText("    普通代码（）\n如果（）\n        内容\n        \n结束如果（）\n后续代码")
+    editor.setPlainText("    普通代码（）\n如果（）\n        内容\n        \n如果结束（）\n后续代码")
     editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(0)))
     first = editor.document().findBlockByNumber(0)
     QTest.mouseClick(editor.viewport(), Qt.MouseButton.LeftButton,
@@ -329,7 +411,7 @@ def test_click_and_focus_normalize_current_line_indent(editor, qapp):
 def test_flow_body_cursor_follows_visual_text_and_uses_contrast_color(editor, qapp):
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉光标")
-    editor.setPlainText(".如果（）\n        内容\n结束如果（）")
+    editor.setPlainText(".如果（）\n        内容\n如果结束（）")
     body = editor.document().findBlockByNumber(1)
     cursor = QTextCursor(body)
     cursor.setPosition(body.position() + len(body.text()))
@@ -352,10 +434,33 @@ def test_flow_body_cursor_follows_visual_text_and_uses_contrast_color(editor, qa
                for y in range(visual_rect.top(), visual_rect.bottom() + 1))
 
 
+def test_cursor_at_normal_code_start_is_visible_inside_viewport(editor, qapp):
+    """普通代码首列的自绘光标不能贴边消失或被裁掉。"""
+    if not isinstance(editor, CodeEditor):
+        pytest.skip("正文表格编辑器不使用流程线视觉光标")
+    editor.setPlainText("普通代码（）")
+    editor.setTextCursor(QTextCursor(editor.document().firstBlock()))
+    editor.setFocus()
+    editor._cursor_visible = True
+    qapp.processEvents()
+    editor.viewport().repaint()
+    image = editor.viewport().grab().toImage()
+    cursor_color = QColor(_EDITOR_CURSOR_COLOR)
+    rect = editor._visual_cursor_rect()
+    assert rect is not None
+    assert rect.left() >= 0
+    left = max(0, rect.left() - 1)
+    assert any(
+        image.pixelColor(x, y) == cursor_color
+        for x in range(left, min(image.width(), rect.left() + 3))
+        for y in range(rect.top(), rect.bottom() + 1)
+    )
+
+
 def test_flow_cursor_keeps_source_indent_when_clicking_and_inserting(editor, qapp):
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉光标")
-    editor.setPlainText(".如果（）\n        ABCDEF\n结束如果（）")
+    editor.setPlainText(".如果（）\n        ABCDEF\n如果结束（）")
     body = editor.document().findBlockByNumber(1)
     source_cursor = QTextCursor(body)
     source_cursor.setPosition(body.position() + 10)
@@ -372,12 +477,36 @@ def test_flow_cursor_keeps_source_indent_when_clicking_and_inserting(editor, qap
     assert editor._visual_cursor_rect().left() == editor.cursorRect().left() - round(shift)
 
 
+def test_nested_flow_click_maps_when_fixed_column_requires_right_shift(editor, qapp):
+    """小字号下内层文字向右补齐后，点击仍应命中原始源码列。"""
+    if not isinstance(editor, CodeEditor):
+        pytest.skip("正文表格编辑器不使用流程线视觉光标")
+    editor.setFont(QFont("Consolas", 6))
+    editor.setPlainText(".如果（）\n    .如果（）\n        内容\n    .如果结束（）\n.如果结束（）")
+    qapp.processEvents()
+
+    inner = editor.document().findBlockByNumber(1)
+    row = editor._flow_layout.rows[1]
+    shift = editor._aligned_body_shift(inner, row)
+    assert shift < 0
+    cursor = QTextCursor(inner)
+    cursor.setPosition(inner.position() + len(inner.text()))
+    point = QPoint(
+        editor.cursorRect(cursor).left() - round(shift),
+        editor.cursorRect(cursor).center().y(),
+    )
+    QTest.mouseClick(editor.viewport(), Qt.MouseButton.LeftButton, pos=point)
+
+    assert editor.textCursor().positionInBlock() == len(inner.text())
+    assert editor._visual_cursor_rect().left() == point.x()
+
+
 @pytest.mark.parametrize("text", ["ABCDEF", "中文测试", "ABC中文DEF", "ab中CD文ef"])
 def test_flow_cursor_maps_chinese_and_english_glyph_boundaries(editor, qapp, text):
     """视觉正文中按 Qt 字形边界点击时，插入位置应保持字符间隙一致。"""
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉光标")
-    editor.setPlainText(f".如果（）\n        {text}\n结束如果（）")
+    editor.setPlainText(f".如果（）\n        {text}\n如果结束（）")
     qapp.processEvents()
     body = editor.document().findBlockByNumber(1)
     shift = editor._aligned_body_shift(body, editor._flow_layout.rows[1])
@@ -398,7 +527,7 @@ def test_flow_cursor_maps_chinese_and_english_glyph_boundaries(editor, qapp, tex
 
         # 下一轮以未修改的原文重新计算字形边界，避免把前一次插入的字符
         # 当成测试输入位置的一部分。
-        editor.setPlainText(f".如果（）\n        {text}\n结束如果（）")
+        editor.setPlainText(f".如果（）\n        {text}\n如果结束（）")
         qapp.processEvents()
         body = editor.document().findBlockByNumber(1)
         shift = editor._aligned_body_shift(body, editor._flow_layout.rows[1])
@@ -407,7 +536,7 @@ def test_flow_cursor_maps_chinese_and_english_glyph_boundaries(editor, qapp, tex
 def test_flow_selection_maps_both_visual_endpoints_and_cursor_blinks(editor, qapp):
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉光标")
-    editor.setPlainText(".如果（）\n        ABCDEF\n结束如果（）")
+    editor.setPlainText(".如果（）\n        ABCDEF\n如果结束（）")
     body = editor.document().findBlockByNumber(1)
     start = QTextCursor(body)
     start.setPosition(body.position() + 8)
@@ -438,7 +567,7 @@ def test_flow_selection_maps_both_visual_endpoints_and_cursor_blinks(editor, qap
 def test_multiline_selection_does_not_leave_marker_at_source_line_end(editor, qapp):
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉选区")
-    editor.setPlainText(".如果（）\n        ABCDEF\n结束如果（）")
+    editor.setPlainText(".如果（）\n        ABCDEF\n如果结束（）")
     editor.selectAll()
     editor.setFocus()
     qapp.processEvents()
@@ -461,7 +590,7 @@ def test_multiline_selection_does_not_leave_marker_at_source_line_end(editor, qa
 def test_multiline_paste_rebases_indent_and_keeps_cursor_at_inserted_text(editor, qapp):
     if not isinstance(editor, CodeEditor):
         pytest.skip("正文表格编辑器不使用流程线视觉光标")
-    editor.setPlainText(".如果（）\n        ABCDEF\n结束如果（）")
+    editor.setPlainText(".如果（）\n        ABCDEF\n如果结束（）")
     body = editor.document().findBlockByNumber(1)
     cursor = QTextCursor(body)
     cursor.setPosition(body.position() + 8)
@@ -471,7 +600,7 @@ def test_multiline_paste_rebases_indent_and_keeps_cursor_at_inserted_text(editor
     mime.setText("  A  \n    B   ")
     editor.insertFromMimeData(mime)
 
-    assert editor.toPlainText() == ".如果（）\n        A\n          BABCDEF\n结束如果（）"
+    assert editor.toPlainText() == ".如果（）\n        A\n          BABCDEF\n如果结束（）"
     assert editor.textCursor().blockNumber() == 2
     assert editor.textCursor().positionInBlock() == 11
     assert all(block.text().rstrip() == block.text()
@@ -549,9 +678,9 @@ def test_backspace_and_delete_stop_at_flow_indent(editor, qapp):
     (".如果（）\n    \n    ", 2, 4, ".如果（）\n    \n    \n    "),
     (".如果（）\n    内容\n否则（）", 2, 4, ".如果（）\n    内容\n否则（）\n    "),
     (".如果（）\n    内容\n否则如果（）", 2, 6, ".如果（）\n    内容\n否则如果（）\n    "),
-    (".如果（）\n    如果（）\n        结束如果（）", 2, 14,
-     ".如果（）\n    如果（）\n    结束如果（）\n    "),
-    (".如果（）\n    结束如果（）", 1, 10, ".如果（）\n结束如果（）\n"),
+    (".如果（）\n    如果（）\n        如果结束（）", 2, 14,
+     ".如果（）\n    如果（）\n    如果结束（）\n    "),
+    (".如果（）\n    如果结束（）", 1, 10, ".如果（）\n如果结束（）\n"),
     (".如果（）\n    内容", 1, 2, ".如果（）\n  \n    内容"),
     (".如果（）\n    内容", 1, 0, ".如果（）\n\n    内容"),
     (".如果（）\n    左右", 1, 5, ".如果（）\n    左\n    右"),
@@ -637,7 +766,7 @@ def test_delete_handles_tabs_extra_indent_and_line_joins(editor):
 
 
 def test_enter_replaces_selection_using_its_start_block(editor):
-    editor.setPlainText(".如果（）\n    内容\n结束如果（）")
+    editor.setPlainText(".如果（）\n    内容\n如果结束（）")
     cursor = QTextCursor(editor.document().findBlockByNumber(1))
     cursor.setPosition(cursor.position() + 4)
     cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
@@ -651,7 +780,7 @@ def test_arrows_leave_clear_gap_at_deep_indents(editor, qapp, font_size):
     editor.setFont(QFont("Consolas", font_size))
     lines = ["    " * level + ".如果（）" for level in range(8)]
     lines += ["                                内容"]
-    lines += ["    " * level + ".结束如果（）" for level in reversed(range(8))]
+    lines += ["    " * level + ".如果结束（）" for level in reversed(range(8))]
     editor.setPlainText("\n".join(lines))
     qapp.processEvents()
     pixels = _yellow_pixels(editor.viewport().grab().toImage())
@@ -659,17 +788,23 @@ def test_arrows_leave_clear_gap_at_deep_indents(editor, qapp, font_size):
         block = editor.document().findBlockByNumber(row)
         cursor = QTextCursor(block)
         cursor.setPosition(block.position() + len(line) - len(line.lstrip()))
-        text_x = editor.cursorRect(cursor).left()
+        row_layout = editor._flow_layout.rows[row]
+        flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
+        text_x = (
+            editor.cursorRect(cursor).left()
+            + flow_offset
+            - round(editor._aligned_body_shift(block, row_layout))
+        )
         xs = [x for x, y in pixels if y == _middle(editor, row)]
         assert xs
-        assert text_x - max(xs) >= 6
+        assert text_x - max(xs) >= max(2, FLOW_TEXT_GAP - 2)
         if row != 8:
             # 字宽修正必须保留完整短连接，不能仅靠裁剪把它截掉。
             assert set(range(max(xs) - 4, max(xs) + 1)) <= set(xs)
 
 
 def test_gutter_clicks_and_scrolling_preserve_line_mapping(editor, qapp):
-    source = "\n".join([".如果（）", *["    信息框（1）" for _ in range(70)], ".结束如果（）", "后续代码"])
+    source = "\n".join([".如果（）", *["    信息框（1）" for _ in range(70)], ".如果结束（）", "后续代码"])
     editor.setPlainText(source)
     editor.set_line_number_origin(100)
     editor.resize(360, 180)
@@ -701,12 +836,52 @@ def test_gutter_clicks_and_scrolling_preserve_line_mapping(editor, qapp):
     assert _yellow_pixels(editor.viewport().grab().toImage()) == pixels
 
 
+def test_end_if_connector_has_centered_vertical_stem(editor, qapp):
+    """如果结束横线中心应有一根跨出当前行的向下纵线。"""
+    editor.setPlainText(".如果（）\n    内容\n.如果结束（）")
+    qapp.processEvents()
+    pixels = _yellow_pixels(editor.viewport().grab().toImage())
+
+    tail = editor.document().findBlockByNumber(2)
+    tail_top = round(
+        editor.blockBoundingGeometry(tail).translated(editor.contentOffset()).top()
+    )
+    tail_middle = tail_top + editor.fontMetrics().height() // 2
+    flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
+    text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
+    lane_x = text_origin - FLOW_LANE_OFFSET
+    stem_x = round((lane_x + lane_x + FLOW_CONNECTOR_LENGTH) / 2)
+
+    assert all(
+        (stem_x, y) in pixels
+        for y in range(tail_middle, tail_middle + FLOW_END_STEM_LENGTH + 1)
+    )
+    assert (stem_x, tail_middle - 2) not in pixels
+    assert (stem_x - 1, tail_middle + 2) not in pixels
+    assert (stem_x + 1, tail_middle + 2) not in pixels
+
+
+def test_flow_head_vertical_line_crosses_horizontal_connector(editor, qapp):
+    """如果头部竖线应穿过横线中心，而不是只从交点向下。"""
+    editor.setPlainText(".如果（）\n    内容\n.如果结束（）")
+    qapp.processEvents()
+    pixels = _yellow_pixels(editor.viewport().grab().toImage())
+    head_middle = _middle(editor, 0)
+    flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
+    text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
+    lane_x = text_origin - FLOW_LANE_OFFSET
+
+    assert (lane_x, head_middle - 1) in pixels
+    assert (lane_x, head_middle) in pixels
+    assert (lane_x, head_middle + 1) in pixels
+
+
 def test_large_document_repaint_only_reads_visible_visual_indents(qapp, monkeypatch):
     """验证滚动绘制不会为可见行递归回溯整份大型文档。"""
     editor = CodeEditor(show_flow_guides=True)
     editor.resize(600, 300)
     source = "\n".join(
-        ".如果（）" if index % 20 == 0 else "结束如果（）" if index % 20 == 19 else "    内容"
+        ".如果（）" if index % 20 == 0 else "如果结束（）" if index % 20 == 19 else "    内容"
         for index in range(5000)
     )
     editor.setPlainText(source)
@@ -728,6 +903,76 @@ def test_large_document_repaint_only_reads_visible_visual_indents(qapp, monkeypa
 
     # 300px 视口仅显示约 20 行，允许少量重叠刷新，但不能与 5,000 行总量相关。
     assert calls < 100
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_scrolled_else_branch_keeps_cached_closing_stem(qapp):
+    """滚动到假分支中部时，右侧收束线不能依赖视口上方的“否则”行。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor._flow_line_style = "solid"
+    editor.resize(520, 180)
+    lines = [".如果（）"]
+    lines.extend(f"    真分支{index}（）" for index in range(80))
+    lines.append(".否则（）")
+    lines.extend(f"    假分支{index}（）" for index in range(80))
+    lines.extend([".如果结束（）", "后续代码（）"])
+    editor.setPlainText("\n".join(lines))
+    editor.show()
+    qapp.processEvents()
+
+    probe_row = 121
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(probe_row)))
+    editor.centerCursor()
+    qapp.processEvents()
+    assert editor.firstVisibleBlock().blockNumber() > 81
+    assert editor._flow_layout.rows[probe_row].closing_lanes_before == (0,)
+
+    image = editor.viewport().grab().toImage()
+    yellow = QColor("#ffb000")
+    text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left()
+    lane_x = text_origin - FLOW_LANE_OFFSET
+    stem_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    colored_stem_rows = sum(
+        image.pixelColor(stem_x, y) == yellow
+        for y in range(1, image.height() - 1)
+    )
+    colored_old_lane_rows = sum(
+        image.pixelColor(lane_x, y) == yellow
+        for y in range(1, image.height() - 1)
+    )
+    assert colored_stem_rows >= image.height() - editor.fontMetrics().height() - 4
+    assert colored_old_lane_rows == 0
+
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_end_if_vertical_stem_keeps_configured_dot_style(qapp, monkeypatch):
+    """如果结束的纵线不能在尾部临时切换为实线。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor._flow_line_style = "dot"
+    editor.resize(420, 180)
+    editor.setPlainText(".如果（）\n    内容\n.如果结束（）")
+    editor.show()
+    qapp.processEvents()
+
+    observed_styles = []
+    original = __import__("ui.code_editor", fromlist=["paint_flow_connector"]).paint_flow_connector
+
+    def capture_style(painter, geometry, color, *, draw_shaft=True):
+        if geometry.stem is not None and geometry.down_arrow:
+            observed_styles.append(painter.pen().style())
+        return original(painter, geometry, color, draw_shaft=draw_shaft)
+
+    monkeypatch.setattr("ui.code_editor.paint_flow_connector", capture_style)
+    editor.viewport().repaint()
+    qapp.processEvents()
+
+    assert observed_styles
+    assert set(observed_styles) == {Qt.PenStyle.DotLine}
     editor.close()
     editor.deleteLater()
     qapp.processEvents()

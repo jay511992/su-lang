@@ -107,7 +107,7 @@ def test_explicit_if_block_supports_else_if_and_end():
         "打印输出（2）",
         "否则（）",
         "打印输出（3）",
-        "结束如果（）",
+        "如果结束（）",
     ))
 
     assert tree.valid
@@ -127,7 +127,7 @@ def test_one_end_if_closes_the_entire_else_if_chain():
         "打印输出（2）",
         "否则（）",
         "打印输出（3）",
-        "结束如果（）",
+        "如果结束（）",
         "打印输出（条件块之后）",
     ))
 
@@ -141,7 +141,7 @@ def test_else_after_else_is_reported_and_does_not_capture_following_code():
         "如果（条件）",
         "否则（）",
         "否则（）",
-        "结束如果（）",
+        "如果结束（）",
         "打印输出（完成）",
     ))
 
@@ -156,8 +156,8 @@ def test_nested_if_inside_else_is_not_flattened_into_else_if():
         "否则（）",
         "如果（内层）",
         "打印输出（1）",
-        "结束如果（）",
-        "结束如果（）",
+        "如果结束（）",
+        "如果结束（）",
         "打印输出（完成）",
     ))
 

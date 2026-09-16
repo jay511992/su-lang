@@ -10,18 +10,28 @@ from modules.core_syntax import CORE_SYNTAX
 from ui.conditional_guides import ConditionalGuide, ConditionalJump, ConditionalStroke, build_conditional_strokes
 
 _ALIASES = {item.english_name.casefold(): item.name for item in CORE_SYNTAX if item.category == "流程控制"}
+# 条件流程尾部在解析、布局和绘制层统一使用标准命令“如果结束”。
+IF_END_COMMAND = "如果结束"
+JUDGE_END_COMMAND = "判断尾"
 _STARTS = {
-    "如果": "结束如果", "如果真": "结束如果", "判断": "判断尾",
+    "如果": IF_END_COMMAND, "如果真": IF_END_COMMAND, "判断": JUDGE_END_COMMAND,
     "判断循环首": "判断循环尾", "循环判断首": "循环判断尾",
     "计次循环首": "计次循环尾", "变量循环首": "变量循环尾",
 }
 _TAILS = set(_STARTS.values())
 _CONDITIONALS = {"如果", "如果真", "判断"}
 _EXTRA_ALIASES = {
-    "如果尾": "结束如果", "如果真尾": "结束如果", "结束如果": "结束如果", "endif": "结束如果",
+    "如果尾": IF_END_COMMAND, "如果真尾": IF_END_COMMAND, IF_END_COMMAND: IF_END_COMMAND,
+    "endif": IF_END_COMMAND,
     "else": "否则", "elseif": "否则如果", "else if": "否则如果",
 }
 _COMMAND = re.compile(r"^\s*\.?\s*([\w\u4e00-\u9fff]+)(?=\s|[（(]|$)")
+
+
+def _command_token(code: str) -> str:
+    """读取流程命令名。"""
+    match = _COMMAND.match(code)
+    return match.group(1).casefold() if match else ""
 
 # 源码仍按四个空格解析和格式化；流程装饰与正文只使用两列视觉缩进，
 # 让嵌套层级接近主流 IDE 的紧凑显示，避免中文字体下每层间距过宽。
@@ -61,6 +71,15 @@ class FlowGuideRow:
     command: str = ""
     # 绘制使用的目标缩进列在布局阶段一次性计算，避免滚动时向前递归扫描。
     visual_indent: float = 0.0
+    # 流程正文和命令所属的语义层级。绘制时每层固定移动一个完整流程槽，
+    # 使下一层竖线严格落在上一层文字起点，不受字体空格宽度影响。
+    visual_level: int = 0
+    # 每条活动或结束轨道的语义层级。行内可能同时绘制多层轨道，不能
+    # 只依赖当前行的 lane_levels，否则旧父轨道在内层行会丢失层级。
+    lane_visual_levels: tuple[tuple[int, int], ...] = ()
+    # 进入当前行前已经经过“否则”且尚未到达“如果结束”的条件轨道。
+    # 绘制器直接读取该缓存，滚动到假分支中部时无需回扫视口上方源码。
+    closing_lanes_before: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -114,8 +133,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         if not candidate.strip():
             continue
         candidate_code, _ = _without_comments(candidate, False)
-        candidate_match = _COMMAND.match(candidate_code)
-        token = candidate_match.group(1).casefold() if candidate_match else ""
+        token = _command_token(candidate_code)
         next_command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
         next_indent = len(candidate.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
             candidate.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
@@ -139,8 +157,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         if stripped in {"#嵌入C结束", ".嵌入C++ 结束"}:
             embedded = False
         code, block_comment = _without_comments(text, block_comment)
-        match = _COMMAND.match(code) if not in_embed else None
-        token = match.group(1).casefold() if match else ""
+        token = _command_token(code) if not in_embed else ""
         command = _EXTRA_ALIASES.get(token, _ALIASES.get(token, token))
         indent = len(text.expandtabs(SOURCE_INDENT_COLUMNS)) - len(
             text.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
@@ -177,8 +194,20 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             last_meaningful = len(layout.rows)
             # 第一个缩进正文（也可能是嵌套流程头）是条件分支的入口，
             # 入口线应在本行从左侧轨道横向指向代码。
-            if stack and indent > stack[-1].indent and not stack[-1].indented_body:
-                pending_entries.append(stack[-1].lane)
+            if stack and not stack[-1].indented_body:
+                # 表格正文经常去掉源码前导空格，固定三分支的首条正文
+                # 仍必须视为当前条件的入口，不能依赖四空格缩进才能绘线。
+                # 普通源码则继续优先使用实际缩进判断入口。
+                first_frame = stack[-1]
+                is_indented_body = indent > first_frame.indent
+                is_flat_conditional_body = (
+                    first_frame.command in _CONDITIONALS
+                    and command not in _STARTS
+                    and command not in _TAILS
+                    and command not in {"否则", "否则如果"}
+                )
+                if is_indented_body or is_flat_conditional_body:
+                    pending_entries.append(first_frame.lane)
             while stack:
                 frame = stack[-1]
                 if _is_branch(command, frame, indent) or command in _TAILS:
@@ -186,7 +215,11 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
                 # 更深的语句仍属于当前流程正文。表格模式下用户有时
                 # 会先输入同级正文再补尾部，因此在没有空行边界前保留
                 # 这类内容，避免流程线在合法正文中途断开。
-                if indent > frame.indent or (command not in _STARTS and not frame.indented_body):
+                if (
+                    indent > frame.indent
+                    or (command not in _STARTS and not frame.indented_body)
+                    or frame.lane in pending_entries
+                ):
                     break
                 stack.pop()
                 if layout.rows:
@@ -196,7 +229,10 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
                     if frame.lane not in layout.rows[-1].ends:
                         layout.rows[-1].ends.append(frame.lane)
                 _register_fold_range(layout, frame, len(layout.rows) - 1)
-            if stack and indent > stack[-1].indent:
+            if stack and (
+                indent > stack[-1].indent
+                or stack[-1].lane in pending_entries
+            ):
                 stack[-1].indented_body = True
 
         row = FlowGuideRow(depth=len(stack), command=command)
@@ -211,7 +247,10 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             # 对齐；未缩进或缩进不完整的编辑中仍使用打开块数量兜底。
             row.role, row.lane = "start", _visual_lane(indent, len(stack))
             level = len(stack)
-            stack.append(_Frame(command, indent, row.lane, line_index, level=level))
+            # 没有父流程的顶层判断统一归零；表格编辑器可能把整段内容
+            # 带上前导空格，不能让这些空格把首个流程头和命令一起右移。
+            frame_indent = 0 if not stack else indent
+            stack.append(_Frame(command, frame_indent, row.lane, line_index, level=level))
             if command in {"如果", "如果真"}:
                 layout.conditionals[line_index] = ConditionalGuide(line_index, level, line_index)
             layout.visual_depth = max(layout.visual_depth, len(stack))
@@ -275,47 +314,45 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     if last_meaningful >= 0:
         for row in layout.rows[last_meaningful + 1:]:
             row.active_lanes = ()
-    _apply_visual_indents(layout.rows, source_lines)
+    _apply_visual_indents(layout.rows)
     strokes, layout.conditional_jumps = build_conditional_strokes(layout.conditionals, len(layout.rows))
     for row, row_strokes in zip(layout.rows, strokes):
         row.conditional_strokes = tuple(row_strokes)
     return layout
 
 
-def _apply_visual_indents(rows: list[FlowGuideRow], source_lines: list[str]) -> None:
-    """线性计算每行视觉缩进，取代绘制阶段对前序行的重复回溯。"""
-    latest_start: dict[int, float] = {}
-    latest_body: dict[int, float] = {}
-    for row, text in zip(rows, source_lines):
-        lane_indents = dict(row.lane_indents)
-        if row.role == "body":
-            if row.active_lanes and row.active_lanes[-1] in latest_start:
-                row.visual_indent = latest_start[row.active_lanes[-1]] + visual_indent_columns(
-                    SOURCE_INDENT_COLUMNS
-                )
-            else:
-                row.visual_indent = visual_indent_columns(row.minimum_indent)
-        elif row.role == "start" and row.active_lanes:
-            # active_lanes 已包含当前头部；有父层时取前一条轨道。
-            parent_lane = row.active_lanes[-2] if len(row.active_lanes) > 1 else row.active_lanes[-1]
-            row.visual_indent = latest_body.get(
-                parent_lane,
-                visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent)),
-            )
-        elif row.role in {"branch", "tail"} and row.lane in latest_start:
-            row.visual_indent = latest_start[row.lane]
-        else:
-            row.visual_indent = visual_indent_columns(lane_indents.get(row.lane, row.minimum_indent))
+def flow_lane_visual_level(row: FlowGuideRow, lane: int) -> int:
+    """返回轨道对应的语义层级，兼容缩进尚未整理的编辑中源码。"""
+    return max(0, dict(row.lane_visual_levels).get(lane, int(lane)))
 
-        actual_indent = len(text) - len(text.lstrip())
-        actual_columns = len(text[:actual_indent].expandtabs(SOURCE_INDENT_COLUMNS))
-        if row.role == "start":
-            latest_start[row.lane] = row.visual_indent
-        elif row.role == "body":
-            # 编辑器只把正文左移，不会自动右移；记录上一正文实际可见列。
-            visible_indent = min(float(actual_columns), row.visual_indent) if row.lane_indents else float(actual_columns)
-            for lane in row.active_lanes:
-                latest_body[lane] = visible_indent
+
+def _apply_visual_indents(rows: list[FlowGuideRow]) -> None:
+    """按流程语义层级缓存文字位置，正文与所属流程头保持同列。"""
+    known_levels: dict[int, int] = {}
+    closing_lanes: set[int] = set()
+    for row in rows:
+        row.closing_lanes_before = tuple(sorted(closing_lanes))
+        known_levels.update(row.lane_levels)
+        row.lane_visual_levels = tuple(
+            sorted(
+                (lane, max(0, known_levels.get(lane, int(lane))))
+                for lane in set(row.active_lanes) | set(row.ends) | ({row.lane} if row.lane >= 0 else set())
+            )
+        )
+        if row.role in {"start", "branch", "tail"} and row.lane >= 0:
+            lane = row.lane
+        elif row.active_lanes:
+            lane = row.active_lanes[-1]
+        elif row.ends:
+            lane = row.ends[-1]
+        else:
+            lane = -1
+        row.visual_level = flow_lane_visual_level(row, lane) if lane >= 0 else 0
+        row.visual_indent = row.visual_level * VISUAL_INDENT_COLUMNS
+        if row.role == "tail" and row.command == IF_END_COMMAND:
+            closing_lanes.discard(row.lane)
+        if row.role == "branch" and row.lane >= 0:
+            closing_lanes.add(row.lane)
 
 
 def _matches_tail(command: str, frame: _Frame) -> bool:
@@ -324,6 +361,10 @@ def _matches_tail(command: str, frame: _Frame) -> bool:
 
 def _visual_lane(indent: int, stack_depth: int) -> int:
     """根据源码缩进计算流程线轨道，兼容尚未补齐缩进的草稿。"""
+    # 顶层命令即使携带了表格编辑器产生的前导空格，也不能被误判为
+    # 内层流程；没有父流程时始终使用第 0 轨道，避免首条流程线右移。
+    if stack_depth == 0:
+        return 0
     indent_level = indent // SOURCE_INDENT_COLUMNS
     return max(stack_depth, indent_level)
 

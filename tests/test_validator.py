@@ -45,6 +45,14 @@ def test_reserved_windows_path_with_extra_suffix_is_rejected():
     assert any(issue.code == "reserved_path" for issue in issues)
 
 
+def test_invalid_windows_path_characters_and_trailing_dot_are_rejected():
+    program = _valid_program()
+    for relative_path in ("src/坏\t名称.su", "src/尾点./文件.su"):
+        program.code_files[0].relative_path = relative_path
+        issues = ModelValidator().validate(program)
+        assert any(issue.code == "invalid_path" for issue in issues)
+
+
 def test_missing_assembly_reference_is_rejected():
     program = _valid_program()
     program.code_files[0].assembly_ids = ["missing_assembly"]

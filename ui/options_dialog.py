@@ -97,7 +97,7 @@ class _FlowPreview(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._style = "solid"
+        self._style = "dot"
         self._width = 1
         self._color = "#ffb000"
         self._arrows = True
@@ -352,8 +352,6 @@ class EditorOptionsDialog(QDialog):
         for text, field_name in preview_parts:
             text_format = QTextCharFormat()
             text_format.setForeground(QColor(self._syntax_colors[field_name]))
-            if field_name in {"keyword_color", "flow_command_color"}:
-                text_format.setFontWeight(QFont.Weight.Bold)
             cursor.insertText(text, text_format)
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         self.font_preview.setTextCursor(cursor)
