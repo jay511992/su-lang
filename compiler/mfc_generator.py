@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 from compiler.cpp_generator import CppGenerator, CppProject, GeneratedCppFile
 from model.ast import Program, Subroutine
-from model.window_form import WindowComponent
+from model.component_events import event_parameters
+from model.window_form import WindowComponent, component_definition
+
+EventCall = tuple[WindowComponent, int, str, str, list[str]]
 
 
 class MfcProjectGenerator:
@@ -89,46 +93,85 @@ END
             startup_declaration = self._subroutine_declaration(*startup)
             startup_call = self._subroutine_invocation(startup[0], startup[1], "    ", "startup")
         form_class = f"SuFrame_{self._token(form.id)}"
-        member_lines = [f"    {self._member_type(item)} {self._member_name(item)};" for item in components]
-        handler_lines = [f"    afx_msg void {handler}();" for handler in calls]
-        message_lines = [
-            f"    {self._message_macro(item, control_id, handler, form_class)}"
-            for item, control_id, handler, _target in calls.values()
+        dynamic_ids = {
+            item.id for item in components if self._is_dynamic_component(program, item)
+        }
+        member_lines = [
+            f"    {'SuDynamicComponent' if item.id in dynamic_ids else self._member_type(item)} "
+            f"{self._member_name(item)};"
+            for item in components
         ]
-        create_lines = [self._create_component(item, 1000 + index) for index, item in enumerate(components, 1)]
-        handler_bodies = [
-            "\n".join([
-                f"void {form_class}::{handler}() {{",
+        handler_lines = [
+            f"    void {handler}(const char* argumentsJson);"
+            for _item, _control_id, handler, _event_name, _target in calls.values()
+        ]
+        create_lines = [
+            line
+            for index, item in enumerate(components, 1)
+            for line in self._create_component(program, item, 1000 + index)
+        ]
+        handler_bodies = []
+        for handler, (item, _control_id, _handler, event_name, target_call) in calls.items():
+            handler_bodies.append("\n".join([
+                f"void {form_class}::{handler}(const char* argumentsJson) {{",
                 *target_call,
                 "}",
-            ]).replace("\n\n", "\n")
-            for handler, (_item, _control_id, _handler, target_call) in calls.items()
-        ]
+            ]).replace("\n\n", "\n"))
         shared_header = (
             [f'#include "{self.cpp_generator._shared_header_name}"']
             if self.cpp_generator._shared_header_name else []
+        )
+        component_headers = sorted({
+            definition.mfc.header
+            for item in components
+            if (definition := component_definition(item.kind)) is not None
+            and definition.mfc is not None
+            and definition.mfc.header
+            and item.id not in dynamic_ids
+        })
+        dynamic_support = self._dynamic_runtime_support()
+        component_routes = self._component_event_routes(
+            calls,
+            form_class,
+            dynamic_ids,
+            has_components=bool(components),
         )
         return "\n".join([
             "// 由 SuLang IDE 生成；请在窗体设计器中修改组件。",
             "#include <afxwin.h>",
             "#include <afxcmn.h>",
+            "#include <atlconv.h>",
             "#include <any>",
             "#include <chrono>",
             "#include <cstdint>",
+            "#include <cstring>",
             "#include <functional>",
             "#include <string>",
             "#include <vector>",
+            *( ["#include <sulang/mfc_component_sdk.h>"] if components else [] ),
+            *[f'#include "{header}"' for header in component_headers],
             *shared_header,
             "",
             startup_declaration,
             *declarations,
             "",
+            *(dynamic_support if dynamic_ids else []),
+            *( [""] if dynamic_ids else [] ),
             f"class {form_class} final : public CFrameWnd {{",
             "public:",
             f"    {form_class}();",
+            *( [f"    ~{form_class}() override;"] if dynamic_ids else [] ),
             "",
             "protected:",
             "    afx_msg int OnCreate(LPCREATESTRUCT createStruct);",
+            *(
+                [
+                    "    static void SULANG_MFC_CALL OnComponentEvent(",
+                    "        SuMfcComponentHandle instance, const char* eventKey,",
+                    "        const char* argumentsJson, void* userData);",
+                ]
+                if components else []
+            ),
             *handler_lines,
             "    DECLARE_MESSAGE_MAP()",
             "",
@@ -138,12 +181,24 @@ END
             "",
             f"BEGIN_MESSAGE_MAP({form_class}, CFrameWnd)",
             "    ON_WM_CREATE()",
-            *message_lines,
             "END_MESSAGE_MAP()",
             "",
             f"{form_class}::{form_class}() {{",
-            f"    Create(nullptr, {self._wide(form.title)}, WS_OVERLAPPEDWINDOW, CRect(0, 0, {form.width}, {form.height}));",
+            f"    Create(nullptr, {self._wide(form.title)}, {self._form_style(form.properties)}, CRect(0, 0, {form.width}, {form.height}));",
+            *( ["    CenterWindow();"] if form.properties.get("start_centered", True) else [] ),
             "}",
+            *(
+                [
+                    "",
+                    f"{form_class}::~{form_class}() {{",
+                    *[
+                        f"    SuDestroyDynamicComponent({self._member_name(item)});"
+                        for item in components if item.id in dynamic_ids
+                    ],
+                    "}",
+                ]
+                if dynamic_ids else []
+            ),
             "",
             f"int {form_class}::OnCreate(LPCREATESTRUCT createStruct) {{",
             "    if (CFrameWnd::OnCreate(createStruct) == -1) {",
@@ -152,6 +207,7 @@ END
             *create_lines,
             "    return 0;",
             "}",
+            *component_routes,
             "",
             *handler_bodies,
             "",
@@ -176,38 +232,40 @@ END
         self,
         program: Program,
         components: list[WindowComponent],
-    ) -> tuple[list[str], dict[str, tuple[WindowComponent, int, str, list[str]]]]:
+    ) -> tuple[list[str], dict[str, EventCall]]:
         declarations: list[str] = []
-        calls: dict[str, tuple[WindowComponent, int, str, list[str]]] = {}
+        calls: dict[str, EventCall] = {}
         declared: set[str] = set()
         for index, component in enumerate(components, 1):
-            target_id = self._primary_event_target(component)
-            if not target_id:
-                continue
-            found = program.find_subroutine(target_id)
-            if found is None:
-                continue
-            assembly, subroutine = found
-            declaration = self._subroutine_declaration(assembly, subroutine)
-            if declaration not in declared:
-                declarations.append(declaration)
-                declared.add(declaration)
-            handler = f"On_{self._token(component.id)}"
-            calls[handler] = (
-                component,
-                1000 + index,
-                handler,
-                self._subroutine_invocation(assembly, subroutine, "    ", handler),
-            )
+            for event_name, target_id in component.events.items():
+                target_id = str(target_id).strip()
+                if not target_id:
+                    continue
+                found = program.find_subroutine(target_id)
+                if found is None:
+                    continue
+                assembly, subroutine = found
+                declaration = self._subroutine_declaration(assembly, subroutine)
+                if declaration not in declared:
+                    declarations.append(declaration)
+                    declared.add(declaration)
+                handler = f"On_{self._token(component.id)}_{self._token(event_name)}"
+                calls[handler] = (
+                    component,
+                    1000 + index,
+                    handler,
+                    event_name,
+                    self._event_subroutine_invocation(
+                        component,
+                        event_name,
+                        assembly,
+                        subroutine,
+                        "    ",
+                        handler,
+                        dynamic=self._is_dynamic_component(program, component),
+                    ),
+                )
         return declarations, calls
-
-    @staticmethod
-    def _primary_event_target(component: WindowComponent) -> str:
-        for event in ("click", "selection_changed", "text_changed"):
-            target = component.events.get(event, "").strip()
-            if target:
-                return target
-        return ""
 
     def _subroutine_declaration(self, assembly, subroutine: Subroutine) -> str:
         namespace = self.cpp_generator._assembly_symbol(assembly)
@@ -227,66 +285,302 @@ END
         subroutine: Subroutine,
         indent: str,
         variable_prefix: str,
+        argument_values: list[str | None] | None = None,
     ) -> list[str]:
         declarations: list[str] = []
         arguments: list[str] = []
         for index, parameter in enumerate(subroutine.parameters):
+            explicit_value = (
+                argument_values[index]
+                if argument_values is not None and index < len(argument_values)
+                else None
+            )
             if parameter.is_by_ref or parameter.is_array:
                 argument = f"su_{self._token(variable_prefix)}_arg_{index}"
                 base = self.cpp_generator._data_type(parameter.type)
                 storage_type = f"std::vector<{base}>" if parameter.is_array else base
-                declarations.append(f"{indent}{storage_type} {argument}{{}};")
+                initializer = f"{{{explicit_value}}}" if explicit_value is not None and not parameter.is_array else "{}"
+                declarations.append(f"{indent}{storage_type} {argument}{initializer};")
                 arguments.append(argument)
             else:
-                arguments.append(self.cpp_generator._default_value(parameter.type))
+                arguments.append(
+                    explicit_value
+                    if explicit_value is not None
+                    else self.cpp_generator._default_value(parameter.type)
+                )
         declarations.append(f"{indent}{self._subroutine_call(assembly, subroutine, arguments)};")
         return declarations
 
-    def _create_component(self, component: WindowComponent, control_id: int) -> str:
+    def _event_subroutine_invocation(
+        self,
+        component: WindowComponent,
+        event_name: str,
+        assembly,
+        subroutine: Subroutine,
+        indent: str,
+        variable_prefix: str,
+        *,
+        dynamic: bool = False,
+    ) -> list[str]:
+        """按支持库声明的参数顺序读取 JSON，不解释具体组件事件。"""
+        del component, dynamic
+        expected = event_parameters(event_name)
+        argument_values: list[str | None] = [None] * len(subroutine.parameters)
+        prefix = f"su_{self._token(variable_prefix)}"
+        declarations = [
+            f"{indent}const sulang::mfc::EventArguments {prefix}_arguments(argumentsJson);"
+        ]
+
+        for index, parameter in enumerate(subroutine.parameters):
+            if index >= len(expected):
+                break
+            definition = expected[index]
+            # 仅按清单声明匹配参数，兼容用户绑定的其他子程序签名。
+            if (
+                parameter.name != definition.name
+                or parameter.type.name != definition.type_name
+                or parameter.is_by_ref != definition.is_by_ref
+                or parameter.is_array != definition.is_array
+            ):
+                continue
+            argument_values[index] = self._event_argument_expression(
+                definition.type_name,
+                f"{prefix}_arguments",
+                index,
+            )
+
+        declarations.extend(
+            self._subroutine_invocation(
+                assembly,
+                subroutine,
+                indent,
+                variable_prefix,
+                argument_values,
+            )
+        )
+        return declarations
+
+    @staticmethod
+    def _event_argument_expression(type_name: str, arguments: str, index: int) -> str | None:
+        """把清单中的 SuLang 基础类型映射到 SDK JSON 参数读取器。"""
+        if type_name == "文本型":
+            return f"{arguments}.string_value({index})"
+        if type_name == "逻辑型":
+            return f"{arguments}.boolean_value({index})"
+        if type_name in {"小数型", "双精度小数型"}:
+            return f"static_cast<{MfcProjectGenerator._event_cpp_type(type_name)}>({arguments}.number_value({index}))"
+        if type_name in {"字节型", "短整数型", "整数型", "长整数型"}:
+            return f"static_cast<{MfcProjectGenerator._event_cpp_type(type_name)}>({arguments}.integer_value({index}))"
+        return None
+
+    @staticmethod
+    def _event_cpp_type(type_name: str) -> str:
+        return {
+            "字节型": "std::uint8_t",
+            "短整数型": "std::int16_t",
+            "整数型": "int",
+            "长整数型": "long long",
+            "小数型": "double",
+            "双精度小数型": "long double",
+        }[type_name]
+
+    def _create_component(self, program: Program, component: WindowComponent, control_id: int) -> list[str]:
         member = self._member_name(component)
         rectangle = f"CRect({component.x}, {component.y}, {component.x + component.width}, {component.y + component.height})"
-        style = self._style(component.kind)
-        if component.kind in {"label", "picture", "button", "checkbox", "radio"}:
-            return f"    {member}.Create({self._wide(component.text)}, {style}, {rectangle}, this, {control_id});"
-        return f"    {member}.Create({style}, {rectangle}, this, {control_id});"
+        style = self._style(component.kind, component.properties)
+        definition = component_definition(component.kind)
+        if definition is not None and self._is_dynamic_component(program, component):
+            reference = self._component_reference(program, component)
+            runtime_path = reference.module_component_runtime if reference is not None else ""
+            entry = reference.module_component_entry if reference is not None else "SuMfcGetComponentApi"
+            lines = [
+                (
+                    f'    {member} = SuCreateDynamicComponent({self._wide(runtime_path)}, '
+                    f'"{self._narrow(entry)}", "{self._narrow(definition.key)}", '
+                    f"this->GetSafeHwnd(), {control_id});"
+                ),
+                f"    if ({member}.instance == nullptr) {{ return -1; }}",
+                (
+                    f"    {member}.api->set_bounds({member}.instance, {component.x}, {component.y}, "
+                    f"{component.width}, {component.height});"
+                ),
+            ]
+            lines.extend(
+                f'    {member}.api->set_property({member}.instance, '
+                f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
+                for property_name, value in self._component_property_values(
+                    definition,
+                    component,
+                )
+            )
+            lines.append(
+                f"    {member}.api->set_event_sink({member}.instance, "
+                f"&{self._frame_class(program)}::OnComponentEvent, this);"
+            )
+            return lines
+        mfc = definition.mfc if definition is not None else None
+        if mfc is not None and mfc.create_mode in {"plain", "resource"}:
+            lines = [f"    {member}.Create({style}, {rectangle}, this, {control_id});"]
+        elif component.kind not in {"edit", "multiline_edit", "combo", "listbox"} and not (mfc is not None and mfc.create_mode == "plain"):
+            lines = [f"    {member}.Create({self._wide(component.text)}, {style}, {rectangle}, this, {control_id});"]
+        else:
+            lines = [f"    {member}.Create({style}, {rectangle}, this, {control_id});"]
+        if definition is not None:
+            lines.extend(
+                f'    {member}.set_property_json('
+                f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
+                for property_name, value in self._component_property_values(
+                    definition,
+                    component,
+                )
+            )
+        lines.append(
+            f"    {member}.set_event_sink(&{self._frame_class(program)}::OnComponentEvent, this);"
+        )
+        return lines
 
     @staticmethod
-    def _member_type(component: WindowComponent) -> str:
-        return {
-            "label": "CStatic",
-            "picture": "CStatic",
-            "button": "CButton",
-            "checkbox": "CButton",
-            "radio": "CButton",
-            "edit": "CEdit",
-            "multiline_edit": "CEdit",
-            "combo": "CComboBox",
-            "listbox": "CListBox",
-        }[component.kind]
+    def _component_property_values(definition, component: WindowComponent) -> list[tuple[str, object]]:
+        """只输出支持库清单声明的属性，拒绝由生成器推断组件业务。"""
+        defaults = dict(definition.property_defaults)
+        values: list[tuple[str, object]] = []
+        for property_name in definition.properties:
+            if property_name == "text":
+                value = component.text
+            elif property_name in component.properties:
+                value = component.properties[property_name]
+            elif property_name in defaults:
+                value = defaults[property_name]
+            else:
+                continue
+            values.append((property_name, value))
+        return values
+
+    @classmethod
+    def _json_literal(cls, value: object) -> str:
+        return cls._narrow(
+            json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        )
+
+    def _member_type(self, component: WindowComponent) -> str:
+        definition = component_definition(component.kind)
+        if definition is not None and definition.mfc is not None:
+            return definition.mfc.class_name
+        raise ValueError(f"组件支持库未声明 MFC 类型：{component.kind}")
+
+    def _style(self, kind: str, properties: dict | None = None) -> str:
+        del properties
+        definition = component_definition(kind)
+        if definition is not None and definition.mfc is not None and definition.mfc.style:
+            return definition.mfc.style
+        raise ValueError(f"组件支持库未声明 MFC 创建样式：{kind}")
 
     @staticmethod
-    def _style(kind: str) -> str:
-        return {
-            "label": "WS_CHILD | WS_VISIBLE | SS_LEFT",
-            "picture": "WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTER",
-            "button": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON",
-            "checkbox": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX",
-            "radio": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON",
-            "edit": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL",
-            "multiline_edit": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL",
-            "combo": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL",
-            "listbox": "WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOTIFY | WS_VSCROLL",
-        }[kind]
+    def _form_style(properties: dict) -> str:
+        """把窗体基础属性转换为 MFC 窗口样式。"""
+        parts = ["WS_OVERLAPPED", "WS_CAPTION", "WS_SYSMENU"]
+        if properties.get("resizable", True):
+            parts.extend(("WS_THICKFRAME", "WS_MAXIMIZEBOX"))
+        elif properties.get("maximize_button", True):
+            parts.append("WS_MAXIMIZEBOX")
+        if properties.get("minimize_button", True):
+            parts.append("WS_MINIMIZEBOX")
+        if not properties.get("maximize_button", True) and "WS_MAXIMIZEBOX" in parts:
+            parts.remove("WS_MAXIMIZEBOX")
+        return " | ".join(parts)
 
     @staticmethod
-    def _message_macro(component: WindowComponent, control_id: int, handler: str, form_class: str) -> str:
-        if component.kind in {"button", "checkbox", "radio"}:
-            return f"ON_BN_CLICKED({control_id}, &{form_class}::{handler})"
-        if component.kind == "combo":
-            return f"ON_CBN_SELCHANGE({control_id}, &{form_class}::{handler})"
-        if component.kind == "listbox":
-            return f"ON_LBN_SELCHANGE({control_id}, &{form_class}::{handler})"
-        return f"ON_EN_CHANGE({control_id}, &{form_class}::{handler})"
+    def _component_reference(program: Program, component: WindowComponent):
+        definition = component_definition(component.kind)
+        if definition is None or not definition.module_id:
+            return None
+        return next((
+            item for item in program.module_references
+            if item.enabled and item.module_id == definition.module_id
+        ), None)
+
+    def _is_dynamic_component(self, program: Program, component: WindowComponent) -> bool:
+        reference = self._component_reference(program, component)
+        return reference is not None and reference.module_component_mode == "dynamic"
+
+    @staticmethod
+    def _frame_class(program: Program) -> str:
+        return f"SuFrame_{MfcProjectGenerator._token(program.forms[0].id)}"
+
+    @staticmethod
+    def _dynamic_runtime_support() -> list[str]:
+        """生成动态组件 C ABI 的最小宿主，组件对象始终由支持库自行管理。"""
+        return [
+            "struct SuDynamicComponent final {",
+            "    HMODULE module = nullptr;",
+            "    const SuMfcComponentApiV1* api = nullptr;",
+            "    SuMfcComponentHandle instance = nullptr;",
+            "};",
+            "",
+            "static SuDynamicComponent SuCreateDynamicComponent(",
+            "    const wchar_t* runtimePath, const char* entryName, const char* componentKey,",
+            "    HWND parent, int controlId) {",
+            "    SuDynamicComponent result{};",
+            "    result.module = ::LoadLibraryW(runtimePath);",
+            "    if (result.module == nullptr) { return result; }",
+            "    auto entry = reinterpret_cast<SuMfcGetComponentApiV1>(",
+            "        ::GetProcAddress(result.module, entryName));",
+            "    if (entry == nullptr) { ::FreeLibrary(result.module); return {}; }",
+            "    result.api = entry();",
+            "    if (result.api == nullptr || result.api->abi_version != SULANG_MFC_COMPONENT_ABI_VERSION) {",
+            "        ::FreeLibrary(result.module);",
+            "        return {};",
+            "    }",
+            "    result.instance = result.api->create(componentKey, parent, controlId);",
+            "    if (result.instance == nullptr) { ::FreeLibrary(result.module); return {}; }",
+            "    return result;",
+            "}",
+            "",
+            "static void SuDestroyDynamicComponent(SuDynamicComponent& component) {",
+            "    if (component.api != nullptr && component.instance != nullptr) {",
+            "        component.api->destroy(component.instance);",
+            "    }",
+            "    if (component.module != nullptr) { ::FreeLibrary(component.module); }",
+            "    component = {};",
+            "}",
+        ]
+
+    @staticmethod
+    def _component_event_routes(
+        calls: dict[str, EventCall],
+        form_class: str,
+        dynamic_ids: set[str],
+        *,
+        has_components: bool,
+    ) -> list[str]:
+        if not has_components:
+            return []
+        lines = [
+            "",
+            f"void SULANG_MFC_CALL {form_class}::OnComponentEvent(",
+            "    SuMfcComponentHandle instance, const char* eventKey,",
+            "    const char* argumentsJson, void* userData) {",
+            f"    auto* self = static_cast<{form_class}*>(userData);",
+            "    if (self == nullptr || eventKey == nullptr) { return; }",
+        ]
+        for item, _control_id, handler, event_name, _target in calls.values():
+            member = f"self->{MfcProjectGenerator._member_name_static(item)}"
+            instance_expression = (
+                f"{member}.instance"
+                if item.id in dynamic_ids
+                else f"static_cast<SuMfcComponentHandle>(&{member})"
+            )
+            lines.extend([
+                (
+                    f"    if (instance == {instance_expression} && std::strcmp(eventKey, "
+                    f'"{MfcProjectGenerator._narrow(event_name)}") == 0) {{'
+                ),
+                f"        self->{handler}(argumentsJson);",
+                "        return;",
+                "    }",
+            ])
+        lines.extend(["}", ""])
+        return lines
 
     @staticmethod
     def _token(value: str) -> str:
@@ -294,6 +588,19 @@ END
 
     def _member_name(self, component: WindowComponent) -> str:
         return f"m_{self._token(component.id)}"
+
+    @staticmethod
+    def _member_name_static(component: WindowComponent) -> str:
+        return f"m_{MfcProjectGenerator._token(component.id)}"
+
+    @staticmethod
+    def _narrow(value: str) -> str:
+        return (
+            value.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
 
     @staticmethod
     def _wide(value: str) -> str:

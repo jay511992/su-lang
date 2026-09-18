@@ -55,6 +55,34 @@ def test_source_modes_are_read_only_views_of_table_content():
         app.processEvents()
 
 
+def test_code_page_compacts_navigation_when_editor_is_narrow():
+    """窄编辑区隐藏说明标签，并保留两个导航框和模式切换入口。"""
+    app = QApplication.instance() or QApplication([])
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    page = CodePage(document, routine.id)
+    try:
+        page.resize(600, 480)
+        page.show()
+        app.processEvents()
+
+        assert page.object_label.isHidden()
+        assert page.member_label.isHidden()
+        assert page.hint.isHidden()
+        assert page.object_combo.isVisible()
+        assert page.member_combo.isVisible()
+        assert page.table_button.isVisible()
+
+        page.resize(900, 600)
+        app.processEvents()
+        assert page.object_label.isVisible()
+        assert page.member_label.isVisible()
+        assert page.hint.isVisible()
+    finally:
+        page.close()
+        app.processEvents()
+
+
 def test_table_flow_commands_use_dotted_names_in_generated_source():
     """判断、循环和跳转命令从表格提交后统一输出为点命令。"""
     app = QApplication.instance() or QApplication([])

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from model.ast import ModuleReference
+from modules.compatibility import detect_toolchain
 from modules.syntax_registry import build_syntax_registry
 from ui.project_dialogs import ModuleReferenceDialog
 
@@ -79,37 +80,56 @@ class ModuleReferenceMixin:
             ]
             if issues:
                 raise ValueError("支持库清单不完整：\n" + "\n".join(issues))
-            target_platform = self.document.get_build_configuration().platform
+            configuration = self.document.get_build_configuration()
+            toolchain = detect_toolchain(
+                configuration.compiler,
+                uses_mfc=self.document.program.metadata.get("ui_framework") == "mfc",
+            )
             incompatible = [
-                item.name
+                f"{item.name}：{message}"
                 for item in manifests
-                if not item.supports_platform(target_platform)
+                for message in item.compatibility_issues(
+                    configuration.platform,
+                    configuration.name,
+                    toolchain,
+                )
             ]
             if incompatible:
-                raise ValueError(
-                    f"以下支持库不支持目标平台 {target_platform}："
-                    + "、".join(incompatible)
-                )
-            existing_ids = {
-                reference.module_id
+                raise ValueError("支持库与当前构建环境不兼容：\n" + "\n".join(incompatible))
+            existing_references = {
+                reference.module_id: reference
                 for reference in self.document.program.module_references
                 if reference.module_id
             }
             references = [
-                item.to_reference()
-                for item in manifests
-                if item.id not in existing_ids
+                reference
+                for reference in manifest.to_reference_tree(self.module_registry)
+                if reference.module_id not in existing_references
             ]
-            if not references:
+            disabled_references = [
+                existing_references[item.id]
+                for item in manifests
+                if item.id in existing_references and not existing_references[item.id].enabled
+            ]
+            if not references and not disabled_references:
                 self.statusBar().showMessage(f"支持库“{manifest.name}”已在当前项目中", 3000)
                 return
-            self.document.add_module_references(references)
+            self.document.add_module_references(
+                references,
+                enable_reference_ids=(
+                    reference.id for reference in disabled_references
+                ),
+            )
         except (KeyError, OSError, ValueError) as error:
             QMessageBox.critical(self, "添加支持库失败", str(error))
             return
         self._refresh_module_references()
+        changed_names = [
+            *(reference.name for reference in references),
+            *(reference.name for reference in disabled_references),
+        ]
         self.output_message(
-            "已加入支持库：" + "、".join(reference.name for reference in references)
+            "已加入支持库：" + "、".join(changed_names)
         )
         self.statusBar().showMessage(f"已加入支持库“{manifest.name}”", 3000)
 

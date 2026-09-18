@@ -129,11 +129,8 @@ class BuildService:
             msvc = _detect_msvc_environment(project_root, configuration)
             if msvc["error"]:
                 return False, msvc["error"]
-            if require_debugger:
-                return False, (
-                    "MFC 项目已可使用 MSVC 编译和运行；当前调试后端是 GDB/MI，"
-                    "不能可靠读取 MSVC PDB。请先使用“不调试运行”，后续接入 MSVC 调试适配器。"
-                )
+            if require_debugger and not msvc.get("debugger", ""):
+                return False, "MFC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到 cdb.exe。"
             return True, ""
         if not configuration.auto_toolchain:
             return True, ""

@@ -16,6 +16,14 @@ def test_runtime_resource_directories_are_present():
     assert list((ROOT / "templates").glob("*.json"))
     assert (ROOT / "lib").is_dir()
     assert list((ROOT / "lib").glob("*/*.sulib"))
+    assert not (ROOT / "lib" / "mfc_controls" / "components.json").exists()
+    assert (ROOT / "lib" / "mfc_controls" / "include" / "sulang" / "controls" / "button.h").is_file()
+    assert (ROOT / "lib" / "mfc_controls" / "src" / "button.cpp").is_file()
+    assert (ROOT / "lib" / "mfc_sdk" / "include" / "sulang" / "mfc_component_sdk.h").is_file()
+    assert (ROOT / "templates" / "mfc_component_library" / "my_component" / "my_component.sulib").is_file()
+    assert not (
+        ROOT / "templates" / "mfc_component_library" / "my_component" / "components.json"
+    ).exists()
 
 
 def test_portable_packaging_script_copies_runtime_resources():
@@ -28,6 +36,19 @@ def test_portable_packaging_script_copies_runtime_resources():
         "ninja/ninja.exe",
         "mingw64/bin/g++.exe",
         "mingw64/bin/gdb.exe",
+        "msvc/compiler/bin/HostX64/x64/cl.exe",
+        "msvc/compiler/atlmfc/include/afxwin.h",
+        "msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
+        "msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
+        "msvc/compiler/lib/x64/libcmt.lib",
+        "msvc/compiler/lib/x64/libcmtd.lib",
+        "msvc/windows_sdk/lib/ucrt/x64/ucrt.lib",
+        "msvc/windows_sdk/lib/um/x64/kernel32.lib",
+        "msvc/windows_sdk/bin/x64/rc.exe",
+        "msvc/debuggers/x64/cdb.exe",
+        "msvc/debuggers/x64/dbgeng.dll",
+        "msvc/debuggers/x64/breakin.exe",
+        "msvc/manifest.json",
     ):
         assert tool in script
 
@@ -39,6 +60,46 @@ def _isolated_packaging_script(tmp_path: Path) -> tuple[Path, Path]:
     tools.mkdir(parents=True)
     script = tools / "package_windows.ps1"
     shutil.copy2(ROOT / "tools" / "package_windows.ps1", script)
+    return project, script
+
+
+def _complete_isolated_package_project(tmp_path: Path) -> tuple[Path, Path]:
+    """创建最小但完整的便携发布源，用于低磁盘占用的替换测试。"""
+    project, script = _isolated_packaging_script(tmp_path)
+    for name in ("app.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyproject.toml"):
+        (project / name).write_text(name, encoding="utf-8")
+    for name in (
+        "compiler", "converter", "debug", "model", "modules", "services", "state", "storage",
+        "ui", "docs", "templates", "lib",
+    ):
+        directory = project / name
+        directory.mkdir()
+        (directory / "keep.txt").write_text(name, encoding="utf-8")
+    syntax = project / "系统语法"
+    syntax.mkdir()
+    (syntax / "基础.txt").write_text("语法", encoding="utf-8")
+    for relative in (
+        "cmake/bin/cmake.exe",
+        "ninja/ninja.exe",
+        "mingw64/bin/g++.exe",
+        "mingw64/bin/gdb.exe",
+        "msvc/compiler/bin/HostX64/x64/cl.exe",
+        "msvc/compiler/atlmfc/include/afxwin.h",
+        "msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
+        "msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
+        "msvc/compiler/lib/x64/libcmt.lib",
+        "msvc/compiler/lib/x64/libcmtd.lib",
+        "msvc/windows_sdk/lib/ucrt/x64/ucrt.lib",
+        "msvc/windows_sdk/lib/um/x64/kernel32.lib",
+        "msvc/windows_sdk/bin/x64/rc.exe",
+        "msvc/debuggers/x64/cdb.exe",
+        "msvc/debuggers/x64/dbgeng.dll",
+        "msvc/debuggers/x64/breakin.exe",
+        "msvc/manifest.json",
+    ):
+        path = project / "tools" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"tool")
     return project, script
 
 
@@ -116,6 +177,32 @@ def test_portable_packaging_script_refuses_unrecognized_existing_directory(tmp_p
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
+def test_portable_packaging_script_replaces_recognized_package(tmp_path):
+    """使用最小工具树验证已有便携包被事务替换并清除旧文件。"""
+    project, script = _complete_isolated_package_project(tmp_path)
+    output = tmp_path / "portable"
+    output.mkdir()
+    (output / ".sulang-portable-package").write_text("旧包", encoding="utf-8")
+    stale = output / "stale.txt"
+    stale.write_text("stale", encoding="utf-8")
+
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-File", str(script), "-Output", str(output)],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (output / ".sulang-portable-package").is_file()
+    assert (output / "tools/msvc/debuggers/x64/cdb.exe").is_file()
+    assert not stale.exists()
+
+
 def test_readme_links_only_existing_design_document():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "DESIGN.md" not in readme
@@ -148,5 +235,12 @@ def test_release_environment_manifest_matches_current_release():
     assert data["project"]["version"] == "0.1.0"
     assert data["project"]["requires_python"] == ">=3.10"
     assert data["bundled_toolchain"]["ready"] is True
+    assert data["bundled_toolchain"]["msvc_bundle"] == {
+        "msvc_version": "14.29.30133",
+        "windows_sdk_version": "10.0.26100.0",
+    }
     assert all(item["status"] == "verified" for item in data["bundled_toolchain"]["executables"])
+    assert {item["role"] for item in data["bundled_toolchain"]["executables"]} >= {
+        "mfc_compiler", "resource_compiler", "windows_debugger",
+    }
     assert str(ROOT).casefold() not in manifest.read_text(encoding="utf-8").casefold()

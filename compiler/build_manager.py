@@ -25,6 +25,7 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from modules.compatibility import compatibility_issues, detect_toolchain
 
 
 @dataclass(slots=True)
@@ -181,6 +182,18 @@ class BuildManager:
 
     def _compile(self, program: Program, root: Path, config: BuildConfiguration) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
+        compatibility_error = self._module_compatibility_error(program, config)
+        if compatibility_error:
+            return BuildResult(
+                False,
+                False,
+                [],
+                compatibility_error,
+                [],
+                [],
+                output_path=self.executable_path(program, root, config),
+                source_files=[],
+            )
         project, generated = self.generate(program, root, config)
         source_dir, build_dir = config.resolve_directories(root)
         if project.diagnostics:
@@ -243,6 +256,32 @@ class BuildManager:
             runtime_files,
             environment=environment,
         )
+
+    @staticmethod
+    def _module_compatibility_error(program: Program, config: BuildConfiguration) -> str:
+        """构建前复核项目引用约束，防止切换配置后误用不兼容二进制库。"""
+        toolchain = detect_toolchain(
+            config.compiler,
+            uses_mfc=program.metadata.get("ui_framework") == "mfc",
+        )
+        issues: list[str] = []
+        for reference in program.module_references:
+            if not reference.enabled or not reference.module_id:
+                continue
+            reference_issues = compatibility_issues(
+                manifest_version=reference.module_manifest_version,
+                api_version=reference.module_api_version or "1.0.0",
+                ide_version=reference.module_ide_version,
+                abi=reference.module_abi,
+                systems=tuple(reference.module_systems),
+                toolchains=tuple(reference.module_toolchains),
+                configurations=tuple(reference.module_configurations),
+                target_platform=config.platform,
+                configuration=config.name,
+                toolchain=toolchain,
+            )
+            issues.extend(f"{reference.name}：{message}" for message in reference_issues)
+        return "支持库与当前构建环境不兼容：\n" + "\n".join(issues) if issues else ""
 
     def _output_path(self, target_kind: str, target_name: str, build_dir: Path) -> Path:
         """按目标类型推导最终产物路径。"""
@@ -402,14 +441,18 @@ class BuildManager:
                 f"/fo{resource_object.name}",
                 resource_source.name,
             ])
+        static_mfc_library = "uafxcwd.lib" if config.name == "Debug" else "uafxcw.lib"
+        static_crt_library = "libcmtd.lib" if config.name == "Debug" else "libcmt.lib"
+        mfc_entry_symbol = "_wWinMain@16" if config.platform == "Win32" else "wWinMain"
         command = [
             compiler,
             "/nologo",
             "/std:c++20",
             "/EHsc",
             "/utf-8",
-            "/MDd" if config.name == "Debug" else "/MD",
-            "/D_AFXDLL",
+            # MFC 与 CRT 使用静态库，生成程序不依赖目标机器预装
+            # mfc140u.dll、vcruntime140.dll 或调试版运行库。
+            "/MTd" if config.name == "Debug" else "/MT",
             "/DUNICODE",
             "/D_UNICODE",
             *translated_definitions,
@@ -419,12 +462,25 @@ class BuildManager:
             f"/Fe:{output_path.name}",
             "/link",
             "/SUBSYSTEM:WINDOWS",
+            # 静态 MFC 的 WinMain 位于归档成员中，必须显式包含入口符号；
+            # 同时让 MFC 的 operator new/delete 实现优先于 CRT 默认成员。
+            f"/INCLUDE:{mfc_entry_symbol}",
+            f"/NODEFAULTLIB:{static_crt_library}",
+            static_mfc_library,
+            static_crt_library,
             *([resource_object.name] if resource_source.is_file() else []),
             *translated_library_dirs,
             *translated_libraries,
         ]
         if config.name == "Debug":
-            command[1:1] = ["/Zi", "/Od"]
+            # PDB 中的源码路径必须指向持久化的生成目录，不能保留构建结束后
+            # 会删除的 .compile 路径，否则 CDB 无法稳定设置和回映源码断点。
+            command[1:1] = [
+                "/Zi",
+                "/Od",
+                "/experimental:deterministic",
+                f"/pathmap:{compile_root.resolve()}={project_root.joinpath(config.output_dir).resolve()}",
+            ]
             command.extend(["/DEBUG", f"/PDB:{output_path.stem}.pdb"])
         else:
             command[1:1] = ["/O2"]
@@ -483,10 +539,16 @@ class BuildManager:
             build_output = "\n".join(item for item in (build_output, missing_message) if item)
         elif success:
             try:
-                self._publish_build_outputs([
+                publish_files = [
                     (compile_output, output_path),
                     *((source, output_path.parent / target_name) for source, target_name in (runtime_files or [])),
-                ])
+                ]
+                # MSVC 的 Debug 构建会在 ASCII 临时目录生成 PDB。PDB 必须和
+                # 可执行文件一起发布，否则临时目录清理后 CDB 无法读取调试符号。
+                debug_symbols = compile_output.with_suffix(".pdb")
+                if debug_symbols.is_file():
+                    publish_files.append((debug_symbols, output_path.with_suffix(".pdb")))
+                self._publish_build_outputs(publish_files)
             except (OSError, ValueError) as error:
                 success = False
                 publish_message = f"无法发布构建产物或模块运行时文件：{error}"

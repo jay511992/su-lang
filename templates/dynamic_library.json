@@ -1,10 +1,14 @@
 {
   "id": "dynamic_library",
   "name": "动态库",
-  "description": "生成可被其他程序加载的 C++ 动态库，并提供示例公开函数。",
+  "description": "生成共享库目标和一个可导出的示例公开函数。",
   "target_kind": "shared",
   "subsystem": "library",
   "has_startup": false,
+  "initial_content": "library",
+  "assembly_name": "库程序集",
+  "code_file_name": "库接口",
+  "routine_name": "示例函数",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

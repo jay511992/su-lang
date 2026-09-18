@@ -11,7 +11,20 @@ $RequiredTools = @(
     "cmake/bin/cmake.exe",
     "ninja/ninja.exe",
     "mingw64/bin/g++.exe",
-    "mingw64/bin/gdb.exe"
+    "mingw64/bin/gdb.exe",
+    "msvc/compiler/bin/HostX64/x64/cl.exe",
+    "msvc/compiler/atlmfc/include/afxwin.h",
+    "msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
+    "msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
+    "msvc/compiler/lib/x64/libcmt.lib",
+    "msvc/compiler/lib/x64/libcmtd.lib",
+    "msvc/windows_sdk/lib/ucrt/x64/ucrt.lib",
+    "msvc/windows_sdk/lib/um/x64/kernel32.lib",
+    "msvc/windows_sdk/bin/x64/rc.exe",
+    "msvc/debuggers/x64/cdb.exe",
+    "msvc/debuggers/x64/dbgeng.dll",
+    "msvc/debuggers/x64/breakin.exe",
+    "msvc/manifest.json"
 )
 $ForbiddenTargets = @(
     $ProjectRoot,
@@ -23,17 +36,9 @@ if ($ForbiddenTargets -contains $OutputPath.TrimEnd('\', '/')) {
 }
 # 输出目录不能位于工具源目录内部，否则复制整个 tools 时会递归复制正在生成的包。
 $ToolSourcePrefix = $ToolSource.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-if ($OutputPath.StartsWith($ToolSourcePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+if ($OutputPath.Equals($ToolSource.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase) -or
+    $OutputPath.StartsWith($ToolSourcePrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing portable package output inside IDE tool directory: $OutputPath"
-}
-if (-not (Test-Path -LiteralPath $ToolSource -PathType Container)) {
-    throw "IDE build/debug tool directory was not found: $ToolSource"
-}
-foreach ($RelativeTool in $RequiredTools) {
-    $ToolPath = Join-Path $ToolSource $RelativeTool
-    if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
-        throw "IDE build/debug tool is missing: $ToolPath"
-    }
 }
 # 脚本须保留 UTF-8 BOM 供 Windows PowerShell 5.1 识别；码点写法避免资源名受编辑器编码影响。
 $SyntaxDirectory = ([char]0x7CFB).ToString() + ([char]0x7EDF).ToString() + ([char]0x8BED).ToString() + ([char]0x6CD5).ToString()
@@ -47,6 +52,15 @@ if (Test-Path -LiteralPath $OutputPath) {
     $MarkerPath = Join-Path $OutputPath $MarkerName
     if (-not (Test-Path -LiteralPath $MarkerPath -PathType Leaf)) {
         throw "Refusing to replace an unrecognized directory: $OutputPath"
+    }
+}
+if (-not (Test-Path -LiteralPath $ToolSource -PathType Container)) {
+    throw "IDE build/debug tool directory was not found: $ToolSource"
+}
+foreach ($RelativeTool in $RequiredTools) {
+    $ToolPath = Join-Path $ToolSource $RelativeTool
+    if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
+        throw "IDE build/debug tool is missing: $ToolPath"
     }
 }
 

@@ -109,6 +109,33 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
 
 
 @pytest.mark.ui
+def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
+    """启动页保留支持库入口，进入项目后恢复其他侧栏并按需打开输出区。"""
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+
+    assert window.project_dock.isVisible()
+    assert window.left_tabs.currentIndex() == window.project_panel.support_library_tab_index
+    assert window.property_dock.isHidden()
+    assert window.bottom_dock.isHidden()
+
+    document = window.project_service.create()
+    window._activate_project_document(document)
+
+    assert window.project_dock.isVisible()
+    assert window.property_dock.isVisible()
+    assert window.bottom_dock.isHidden()
+
+    window.show_output_tab("输出")
+    assert window.bottom_dock.isVisible()
+
+    document.dirty = False
+
+
+@pytest.mark.ui
 def test_support_library_page_adds_to_project_and_refreshes_candidates(qtbot):
     """验证详情页一键加入、停用引用和候选范围形成完整闭环。"""
     from ui.main_window import MainWindow

@@ -21,6 +21,12 @@ TOOL_EXECUTABLES = (
     ("compiler", "mingw64", "tools/mingw64/bin/g++.exe", r"\) (?P<version>\d+(?:\.\d+)+)"),
     ("debugger", "mingw64", "tools/mingw64/bin/gdb.exe", r"\) (?P<version>\d+(?:\.\d+)+)"),
 )
+MSVC_EXECUTABLES = (
+    ("mfc_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x64/cl.exe", "msvc_version"),
+    ("resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x64/rc.exe", "windows_sdk_version"),
+    ("windows_debugger", "windows_sdk", "tools/msvc/debuggers/x64/cdb.exe", "windows_sdk_version"),
+    ("debug_breakin", "windows_sdk", "tools/msvc/debuggers/x64/breakin.exe", "windows_sdk_version"),
+)
 
 
 def _project_metadata(path: Path) -> dict[str, object]:
@@ -133,10 +139,44 @@ def _tool_executables(root: Path) -> tuple[list[dict[str, object]], bool]:
     return executables, ready
 
 
+def _msvc_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[str, str]]:
+    """验证 IDE 私有 MSVC/MFC/SDK 环境，并读取不含本机路径的版本清单。"""
+    from compiler.msvc_bundle import inspect_msvc_bundle
+
+    inspection = inspect_msvc_bundle(root / "tools" / "msvc")
+    manifest = inspection["manifest"]
+    executables: list[dict[str, object]] = []
+    for role, package, relative, version_key in MSVC_EXECUTABLES:
+        path = root / relative
+        item: dict[str, object] = {"role": role, "package": package, "path": relative}
+        version = manifest.get(version_key, "")
+        if not path.is_file() or not version:
+            item["status"] = "missing"
+        else:
+            item.update(
+                {
+                    "status": "verified",
+                    "reported_version": version,
+                    "size": path.stat().st_size,
+                    "sha256": _sha256(path),
+                }
+            )
+        executables.append(item)
+    versions = {
+        key: manifest[key]
+        for key in ("msvc_version", "windows_sdk_version")
+        if key in manifest
+    }
+    return executables, inspection["ready"] and all(
+        item["status"] == "verified" for item in executables
+    ), versions
+
+
 def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
     """汇总声明依赖、当前验证环境和随附工具链信息。"""
     root = root.resolve()
     executables, ready = _tool_executables(root)
+    msvc_executables, msvc_ready, msvc_versions = _msvc_executables(root)
     return {
         "schema_version": 1,
         "project": _project_metadata(root / "pyproject.toml"),
@@ -148,9 +188,10 @@ def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
         },
         "bundled_toolchain": {
             "platform": "windows-x86_64",
-            "ready": ready,
+            "ready": ready and msvc_ready,
             "packages": _tool_packages(),
-            "executables": executables,
+            "msvc_bundle": msvc_versions,
+            "executables": [*executables, *msvc_executables],
         },
     }
 

@@ -183,6 +183,17 @@ class ModuleReference:
     runtime_files: list[str] = field(default_factory=list)
     module_id: str = ""
     module_version: str = ""
+    module_api_version: str = ""
+    module_ide_version: str = ""
+    module_manifest_version: int = 1
+    module_abi: str = ""
+    module_systems: list[str] = field(default_factory=list)
+    module_toolchains: list[str] = field(default_factory=list)
+    module_configurations: list[str] = field(default_factory=list)
+    # MFC 组件支持库的实现模式；源码型支持库在宿主工程中直接编译。
+    module_component_mode: str = ""
+    module_component_runtime: str = ""
+    module_component_entry: str = ""
     enabled: bool = True
     remark: str = ""
 
@@ -201,6 +212,16 @@ class ModuleReference:
             "runtime_files": list(self.runtime_files),
             "module_id": self.module_id,
             "module_version": self.module_version,
+            "module_api_version": self.module_api_version,
+            "module_ide_version": self.module_ide_version,
+            "module_manifest_version": self.module_manifest_version,
+            "module_abi": self.module_abi,
+            "module_systems": list(self.module_systems),
+            "module_toolchains": list(self.module_toolchains),
+            "module_configurations": list(self.module_configurations),
+            "module_component_mode": self.module_component_mode,
+            "module_component_runtime": self.module_component_runtime,
+            "module_component_entry": self.module_component_entry,
             "enabled": self.enabled,
             "remark": self.remark,
         }
@@ -223,6 +244,16 @@ class ModuleReference:
             runtime_files=_string_list(data, "runtime_files", "模块运行时文件"),
             module_id=str(data.get("module_id", "")),
             module_version=str(data.get("module_version", "")),
+            module_api_version=str(data.get("module_api_version", "")),
+            module_ide_version=str(data.get("module_ide_version", "")),
+            module_manifest_version=int(data.get("module_manifest_version", 1)),
+            module_abi=str(data.get("module_abi", "")),
+            module_systems=_string_list(data, "module_systems", "模块支持平台"),
+            module_toolchains=_string_list(data, "module_toolchains", "模块工具链"),
+            module_configurations=_string_list(data, "module_configurations", "模块构建配置"),
+            module_component_mode=str(data.get("module_component_mode", "")),
+            module_component_runtime=str(data.get("module_component_runtime", "")),
+            module_component_entry=str(data.get("module_component_entry", "")),
             enabled=bool(data.get("enabled", True)),
             remark=str(data.get("remark", "")),
         )

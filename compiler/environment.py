@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TypedDict
 
+from compiler.msvc_bundle import inspect_msvc_bundle, portable_msvc_environment
 from model.build_configuration import BuildConfiguration
 
 # The IDE ships one shared tool directory for all projects.  Keep the
@@ -40,6 +41,7 @@ class ManagedToolchainStatus(TypedDict):
 
 class MsvcEnvironment(TypedDict):
     compiler: str
+    debugger: str
     environment: dict[str, str]
     vcvarsall: str
     error: str
@@ -210,19 +212,46 @@ def detect_msvc_environment(
     config = replace(configuration, environment=dict(configuration.environment), arguments=list(configuration.arguments))
     base_environment = tool_environment(project_root, process_environment(config.environment))
     configured = resolve_executable(config.compiler, project_root, base_environment) if config.compiler else ""
+    # 手动模式必须服从项目明确选择的编译器，不能因为 IDE 自带 MSVC
+    # 就静默覆盖配置；自动模式才优先采用 tools/msvc。
+    if config.compiler and configured and not config.auto_toolchain:
+        if Path(configured).name.casefold() != "cl.exe":
+            return {"compiler": configured, "environment": base_environment, "vcvarsall": "",
+                    "debugger": "", "error": "MFC 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
+        if _has_mfc_headers(base_environment):
+            debugger = resolve_executable(config.debugger or "cdb.exe", project_root, base_environment)
+            return {"compiler": configured, "debugger": debugger, "environment": base_environment,
+                    "vcvarsall": "", "error": ""}
+    portable_root = ide_tools_root() / "msvc"
+    portable = inspect_msvc_bundle(portable_root)
+    if portable["ready"]:
+        portable_environment, portable_error = portable_msvc_environment(
+            portable_root,
+            config.platform,
+            base_environment,
+        )
+        if not portable_error:
+            compiler = _find_msvc_compiler(portable_environment)
+            if compiler and _has_mfc_headers(portable_environment):
+                return {
+                    "compiler": compiler,
+                    "debugger": str(portable["paths"]["debugger"]),
+                    "environment": portable_environment,
+                    "vcvarsall": str(portable_root / "manifest.json"),
+                    "error": "",
+                }
     compiler = configured or resolve_executable("cl.exe", project_root, base_environment)
     if compiler and Path(compiler).name.casefold() == "cl.exe" and _has_mfc_headers(base_environment):
-        return {"compiler": compiler, "environment": base_environment, "vcvarsall": "", "error": ""}
-    if config.compiler and configured and Path(configured).name.casefold() != "cl.exe" and not config.auto_toolchain:
-        return {"compiler": configured, "environment": base_environment, "vcvarsall": "",
-                "error": "MFC 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
+        debugger = resolve_executable(config.debugger or "cdb.exe", project_root, base_environment)
+        return {"compiler": compiler, "debugger": debugger, "environment": base_environment,
+                "vcvarsall": "", "error": ""}
     if os.name != "nt":
-        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": "",
                 "error": "MFC 只能在 Windows 上使用 MSVC 构建。"}
 
     vswhere = _find_vswhere(base_environment)
     if not vswhere:
-        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": "",
                 "error": "未找到 Visual Studio Installer 的 vswhere.exe；请安装 Visual Studio 2022 C++ 桌面开发。"}
     try:
         completed = subprocess.run(
@@ -239,12 +268,12 @@ def detect_msvc_environment(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": "",
                 "error": f"无法检测 Visual Studio：{error}"}
     installation = Path((completed.stdout or "").strip().splitlines()[0]) if completed.stdout.strip() else None
     vcvarsall = installation / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat" if installation else None
     if vcvarsall is None or not vcvarsall.is_file():
-        return {"compiler": "", "environment": base_environment, "vcvarsall": "",
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": "",
                 "error": "Visual Studio 未安装 MSVC C++ 生成工具；请添加“使用 C++ 的桌面开发”工作负载。"}
     architecture = {"Win32": "x86", "ARM64": "amd64_arm64"}.get(config.platform, "amd64")
     # 将 /c 后的命令拆成独立参数。若把整段 `call "路径" ...` 作为一个
@@ -262,11 +291,11 @@ def detect_msvc_environment(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        return {"compiler": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
                 "error": f"无法加载 Visual Studio 开发人员环境：{error}"}
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "未知错误").strip()
-        return {"compiler": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
+        return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": str(vcvarsall),
                 "error": f"Visual Studio 开发人员环境初始化失败：{detail}"}
     environment = dict(base_environment)
     for line in completed.stdout.splitlines():
@@ -274,15 +303,25 @@ def detect_msvc_environment(
             continue
         name, value = line.split("=", 1)
         if name:
+            # Windows 环境变量名不区分大小写。当前进程可能已有大写 PATH，
+            # 而 vcvarsall 输出的是 Path；若直接追加会保留两份变量，后续
+            # 解析取到旧 PATH，导致明明已加载 MSVC 仍找不到 cl.exe。
+            for existing in tuple(environment):
+                if existing.casefold() == name.casefold() and existing != name:
+                    del environment[existing]
             environment[name] = value
-    compiler = resolve_executable("cl.exe", project_root, environment)
+    # 先按已加载环境的 PATH 逐项检查，避免 shutil.which 在测试隔离环境、
+    # PATH 大小写重复或带引号目录时漏掉真实 cl.exe。
+    compiler = _find_msvc_compiler(environment) or resolve_executable("cl.exe", project_root, environment)
     if not compiler:
-        return {"compiler": "", "environment": environment, "vcvarsall": str(vcvarsall),
+        return {"compiler": "", "debugger": "", "environment": environment, "vcvarsall": str(vcvarsall),
                 "error": "Visual Studio 环境已加载，但没有找到 cl.exe。"}
     if not _has_mfc_headers(environment):
-        return {"compiler": compiler, "environment": environment, "vcvarsall": str(vcvarsall),
+        return {"compiler": compiler, "debugger": "", "environment": environment, "vcvarsall": str(vcvarsall),
                 "error": "当前 Visual Studio 未安装 MFC。请在安装器中添加“适用于最新 v143 生成工具的 C++ MFC”。"}
-    return {"compiler": compiler, "environment": environment, "vcvarsall": str(vcvarsall), "error": ""}
+    debugger = resolve_executable(config.debugger or "cdb.exe", project_root, environment)
+    return {"compiler": compiler, "debugger": debugger, "environment": environment,
+            "vcvarsall": str(vcvarsall), "error": ""}
 
 
 def _find_vswhere(environment: dict[str, str]) -> str:
@@ -306,6 +345,18 @@ def _find_vswhere(environment: dict[str, str]) -> str:
 def _has_mfc_headers(environment: dict[str, str]) -> bool:
     include = next((value for name, value in environment.items() if name.casefold() == "include"), "")
     return any((Path(entry) / "afxwin.h").is_file() for entry in include.split(os.pathsep) if entry)
+
+
+def _find_msvc_compiler(environment: dict[str, str]) -> str:
+    """从已加载的 MSVC PATH 中定位 cl.exe，兼容 PATH/Path 两种大小写。"""
+    path = next((value for name, value in environment.items() if name.casefold() == "path"), "")
+    for entry in path.split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry.strip('"')) / "cl.exe"
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return ""
 
 
 def environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
@@ -343,7 +394,8 @@ def mfc_environment_report(configuration: BuildConfiguration, project_root: str 
     status = detect_msvc_environment(project_root, configuration)
     return [
         f"MFC 编译器：{status['compiler'] or '未找到'}",
-        f"Visual Studio 环境脚本：{status['vcvarsall'] or '已由当前进程提供/未找到'}",
+        f"MFC 调试器：{status['debugger'] or '未找到 CDB'}",
+        f"MSVC 环境来源：{status['vcvarsall'] or '已由当前进程提供/未找到'}",
         f"MFC 组件：{'可用' if not status['error'] else status['error']}",
-        "MFC 调试：当前 GDB/MI 后端不读取 MSVC PDB；可编译并不调试运行。",
+        "MFC 调试环境：CDB 已随 tools/msvc 提供；IDE 的 CDB/DbgEng 交互后端尚未接入。",
     ]

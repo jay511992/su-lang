@@ -122,13 +122,30 @@ class ModelValidator:
             check_id(reference.id, "模块引用")
             self._check_name(reference.name, "模块引用", reference.id, issues)
             self._check_unique(reference_names, reference.name, "模块引用", reference.id, issues)
-            for field_name in ("path", "module_id", "module_version", "remark"):
+            for field_name in (
+                "path", "module_id", "module_version", "module_api_version",
+                "module_ide_version", "module_abi", "remark",
+            ):
                 if not isinstance(getattr(reference, field_name), str):
                     issues.append(ValidationIssue("error", "invalid_reference_field",
                                                   f"模块引用字段 {field_name} 必须是文本", reference.id))
+            if (
+                not isinstance(reference.module_manifest_version, int)
+                or isinstance(reference.module_manifest_version, bool)
+                or reference.module_manifest_version < 1
+            ):
+                issues.append(ValidationIssue(
+                    "error",
+                    "invalid_reference_field",
+                    "模块引用字段 module_manifest_version 必须是正整数",
+                    reference.id,
+                ))
             for field_name in (
                 "include_dirs", "library_dirs", "libraries", "compile_definitions", "headers", "sources",
                 "runtime_files",
+                "module_systems",
+                "module_toolchains",
+                "module_configurations",
             ):
                 values = getattr(reference, field_name)
                 if not isinstance(values, list) or any(not isinstance(item, str) for item in values):

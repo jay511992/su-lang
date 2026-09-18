@@ -1,0 +1,72 @@
+"""窗体组件事件元数据。
+
+事件参数和显示名称集中在这里，设计器、属性面板、事件创建服务以及代码生成器
+都通过同一份定义读取。后续增加自定义组件事件时，只需要注册对应事件定义。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class EventParameterDefinition:
+    """自动创建事件子程序时使用的参数定义。"""
+
+    name: str
+    type_name: str = "文本型"
+    is_by_ref: bool = False
+    is_array: bool = False
+    remark: str = ""
+    key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentEventDefinition:
+    """单个组件事件的显示信息和参数接口。"""
+
+    key: str
+    display_name: str
+    parameters: tuple[EventParameterDefinition, ...] = ()
+    description: str = ""
+
+
+# 事件注册表只接收支持库头文件。IDE 不保留任何组件事件接口回退，避免支持库
+# 缺失或损坏时仍显示一组实际不存在的事件。
+COMPONENT_EVENT_DEFINITIONS: dict[str, ComponentEventDefinition] = {}
+
+
+def register_event_definition(
+    definition: ComponentEventDefinition,
+    *,
+    replace: bool = False,
+) -> None:
+    """注册自定义组件事件，供插件在创建设计器前扩展事件接口。"""
+    key = str(definition.key).strip()
+    if not key:
+        raise ValueError("组件事件 key 不能为空")
+    if key in COMPONENT_EVENT_DEFINITIONS and not replace:
+        raise ValueError(f"组件事件已存在：{key}")
+    COMPONENT_EVENT_DEFINITIONS[key] = definition
+
+
+def reset_event_definitions() -> None:
+    """清除上一次支持库扫描注册的全部事件接口。"""
+    COMPONENT_EVENT_DEFINITIONS.clear()
+
+
+def event_definition(event_name: str) -> ComponentEventDefinition | None:
+    """按稳定事件 key 查找定义，未知事件保留可扩展兼容性。"""
+    return COMPONENT_EVENT_DEFINITIONS.get(event_name)
+
+
+def event_display_name(event_name: str) -> str:
+    """返回事件中文名称；自定义事件未注册时显示原始 key。"""
+    definition = event_definition(event_name)
+    return definition.display_name if definition is not None else event_name
+
+
+def event_parameters(event_name: str) -> tuple[EventParameterDefinition, ...]:
+    """返回事件参数定义；未知事件默认不创建参数。"""
+    definition = event_definition(event_name)
+    return definition.parameters if definition is not None else ()

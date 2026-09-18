@@ -1,9 +1,14 @@
+import json
 from pathlib import Path
 
 import pytest
 
+from model.component_events import event_definition
+from model.window_form import component_definition
+from modules.compatibility import detect_toolchain, normalize_platform, version_matches
 from modules.loader import ModuleLoader
 from modules.manifest import ModuleManifest
+from tools.validate_support_library import validate_target
 
 
 def _manifest(root: Path, **overrides) -> ModuleManifest:
@@ -15,6 +20,38 @@ def _manifest(root: Path, **overrides) -> ModuleManifest:
     }
     values.update(overrides)
     return ModuleManifest(**values)
+
+
+def _write_component_library(
+    library: Path,
+    headers: dict[str, str],
+    *,
+    module_id: str = "custom_widgets",
+    name: str = "自定义组件库",
+) -> None:
+    """创建只使用头文件元数据的最小组件支持库。"""
+    include_dir = library / "include"
+    include_dir.mkdir(parents=True)
+    header_paths: list[str] = []
+    for filename, content in headers.items():
+        header = include_dir / filename
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text(content, encoding="utf-8")
+        header_paths.append(f"include/{Path(filename).as_posix()}")
+    manifest = {
+        "id": module_id,
+        "name": name,
+        "kind": "component",
+        "capabilities": ["mfc_components"],
+        "systems": ["native"],
+        "headers": header_paths,
+        "include_dirs": ["include"],
+        "files": header_paths,
+    }
+    (library / f"{module_id}.sulib").write_text(
+        json.dumps(manifest, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def test_manifest_diagnostics_report_missing_declared_paths(tmp_path):
@@ -147,6 +184,77 @@ def test_manifest_preserves_module_library_kind(tmp_path):
     assert reference.kind == "module_library"
 
 
+def test_version_ranges_support_comparison_compatible_and_wildcard_syntax():
+    """依赖版本范围支持常用比较、兼容发布和通配符写法。"""
+    assert version_matches("1.5.2", ">=1.2,<2.0") is True
+    assert version_matches("1.5.2", "~=1.4") is True
+    assert version_matches("2.0.0", "~=1.4") is False
+    assert version_matches("1.4.9", "~=1.4.5") is True
+    assert version_matches("1.5.0", "~=1.4.5") is False
+    assert version_matches("1.5.2", "==1.5.*") is True
+    assert version_matches("2.0.0", ">=1.2,<2.0") is False
+    with pytest.raises(ValueError, match="版本格式无效"):
+        version_matches("1.0.0", ">=latest")
+
+
+def test_platform_and_toolchain_detection_follow_operating_system():
+    assert normalize_platform("x64", "Windows") == "windows-x64"
+    assert normalize_platform("x64", "Linux") == "linux-x64"
+    assert detect_toolchain("g++", operating_system="Windows") == "mingw"
+    assert detect_toolchain("g++", operating_system="Linux") == "gcc"
+    assert detect_toolchain("", operating_system="Linux") == "gcc"
+
+
+def test_manifest_loads_versioned_dependencies_and_build_compatibility(tmp_path):
+    """第二版清单可声明依赖范围、IDE/API、ABI、工具链和构建配置。"""
+    manifest_path = tmp_path / "sample.sulib"
+    manifest_path.write_text(
+        '{"id":"sample","name":"示例库","version":"2.1.0",'
+        '"manifest_version":2,"api_version":"1.0.0","ide_version":">=0.1,<1.0",'
+        '"abi":"msvc","systems":["windows-x64"],"toolchains":["msvc"],'
+        '"configurations":["Release"],'
+        '"dependencies":[{"id":"base","version":">=1.5,<2.0"}]}',
+        encoding="utf-8",
+    )
+
+    manifest = ModuleManifest.load(manifest_path)
+    reference = manifest.to_reference()
+
+    assert manifest.dependency_version("base") == ">=1.5,<2.0"
+    assert manifest.compatibility_issues("x64", "Release", "msvc", "Windows") == []
+    assert any("不支持工具链 mingw" in item for item in manifest.compatibility_issues(
+        "x64", "Release", "mingw", "Windows"
+    ))
+    assert reference.module_manifest_version == 2
+    assert reference.module_abi == "msvc"
+    assert reference.module_toolchains == ["msvc"]
+    assert reference.module_configurations == ["Release"]
+
+
+def test_registry_rejects_dependency_version_outside_requested_range(tmp_path):
+    registry = ModuleLoader().discover([])
+    registry.register(_manifest(tmp_path, id="base", name="基础库", version="2.0.0"))
+    registry.register(_manifest(
+        tmp_path,
+        id="network",
+        name="网络库",
+        dependencies=("base",),
+        dependency_versions=(("base", ">=1.0,<2.0"),),
+    ))
+
+    with pytest.raises(ValueError, match="依赖版本不兼容.*需要 base >=1.0,<2.0.*当前为 2.0.0"):
+        registry.resolve_dependencies("network")
+
+
+def test_manifest_rejects_invalid_abi_toolchain_and_configuration(tmp_path):
+    with pytest.raises(ValueError, match="ABI"):
+        _manifest(tmp_path, abi="unknown").validate()
+    with pytest.raises(ValueError, match="未知工具链"):
+        _manifest(tmp_path, toolchains=("unknown",)).validate()
+    with pytest.raises(ValueError, match="未知构建配置"):
+        _manifest(tmp_path, configurations=("Profile",)).validate()
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -201,6 +309,167 @@ def test_manifest_caches_unchanged_header_symbols(tmp_path, monkeypatch):
     assert manifest.parse_symbols().functions
     assert manifest.parse_symbols().functions
     assert calls == 1
+
+
+def test_header_parser_reads_component_chinese_interface_names():
+    """组件接口沿用普通支持库元数据，并绑定到紧随其后的声明宏。"""
+    from modules.header_parser import HeaderParser
+
+    components = HeaderParser().parse_component_text(
+        """
+// @component sample_button
+// @name 示例按钮
+// @description 示例组件
+// @name_prefix 示例按钮
+// @default_text "示例"
+// @default_size 120 36
+// @preview QPushButton "示例按钮"
+// @mfc_create text
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP
+class CSampleButton final : public CButton {
+public:
+    // @name 强调色
+    // @description 按钮强调色
+    // @type 文本型
+    // @default "#0078d7"
+    SULANG_MFC_PROPERTY(accent);
+
+    // @name 设置强调色
+    // @description 修改按钮强调色
+    // @param_name value 颜色
+    // @param_type value 文本型
+    // @param value 新颜色
+    // @return_name 是否成功
+    // @return_type 逻辑型
+    SULANG_MFC_METHOD(set_accent, value);
+
+    // @name 被激活
+    // @description 用户激活按钮
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发组件
+    SULANG_MFC_EVENT(activated, sender);
+};
+"""
+    )
+
+    assert len(components) == 1
+    component = components[0]
+    assert component.key == "sample_button"
+    assert component.display_name == "示例按钮"
+    assert component.description == "示例组件"
+    assert component.class_name == "CSampleButton"
+    assert component.name_prefix == "示例按钮"
+    assert component.default_text == "示例"
+    assert (component.default_width, component.default_height) == (120, 36)
+    assert component.preview_qt_class == "QPushButton"
+    assert component.preview_placeholder == "示例按钮"
+    assert component.mfc_style == "WS_CHILD | WS_VISIBLE | WS_TABSTOP"
+    assert component.properties[0].display_name == "强调色"
+    assert component.properties[0].description == "按钮强调色"
+    assert component.properties[0].type_name == "文本型"
+    assert component.properties[0].default_value == "#0078d7"
+    assert component.methods[0].display_name == "设置强调色"
+    assert component.methods[0].parameters[0].key == "value"
+    assert component.methods[0].parameters[0].name == "颜色"
+    assert component.methods[0].return_display_name == "是否成功"
+    assert component.methods[0].return_display_type == "逻辑型"
+    assert component.events[0].display_name == "被激活"
+    assert component.events[0].description == "用户激活按钮"
+    assert component.events[0].parameters[0].key == "sender"
+    assert component.events[0].parameters[0].name == "发送者"
+    assert component.events[0].parameters[0].remark == "触发组件"
+
+
+def test_component_interface_metadata_only_applies_to_the_next_macro():
+    """空行或普通成员会终止接口元数据，避免中文信息串到后续接口。"""
+    from modules.header_parser import HeaderParser
+
+    components = HeaderParser().parse_component_text(
+        """
+// @component sample
+// @name 示例组件
+class CSample {
+public:
+    // @name 不应绑定
+
+    SULANG_MFC_PROPERTY(first);
+
+    // @name 也不应绑定
+    int value = 0;
+    SULANG_MFC_PROPERTY(second);
+
+    // @name 正常属性
+    // 这是一行普通说明注释，不应打断上面的元数据。
+    SULANG_MFC_PROPERTY(third);
+};
+"""
+    )
+
+    assert [item.display_name for item in components[0].properties] == ["", "", "正常属性"]
+
+
+def test_component_parser_does_not_change_regular_support_library_metadata():
+    """组件声明解析规则不影响普通常量和函数的头文件元数据。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 默认数量
+// @description 默认项目数量
+#define DEFAULT_COUNT 8
+
+// @name 两数相加
+// @description 将两个整数相加
+// @param_name left 左值
+// @param_type left 整数型
+// @param left 左操作数
+// @return_name 计算结果
+// @return_type 整数型
+int SuTestAdd(int left, int right);
+"""
+    )
+
+    assert symbols.constants[0].display_name == "默认数量"
+    assert symbols.constants[0].description == "默认项目数量"
+    assert symbols.functions[0].display_name == "两数相加"
+    assert symbols.functions[0].parameters[0].display_name == "左值"
+    assert symbols.functions[0].return_display_name == "计算结果"
+
+
+def test_manifest_prefers_prebuilt_symbol_index_for_complex_cpp_declarations(tmp_path):
+    """复杂模板、重载等声明可由离线索引提供，不依赖轻量头文件解析器。"""
+    index = tmp_path / "symbols.json"
+    index.write_text(
+        '{"functions":[{"name":"parse_values","display_name":"解析值",'
+        '"return_type":"std::vector<std::string>",'
+        '"parameters":[{"name":"source","type":"const std::string &"}]}],'
+        '"types":[{"name":"net::Client<std::string>","kind":"class"}],'
+        '"constants":[{"name":"DEFAULT_LIMIT","type":"std::size_t","value":"64"}]}',
+        encoding="utf-8",
+    )
+    manifest = _manifest(
+        tmp_path,
+        symbol_index="symbols.json",
+        files=("symbols.json",),
+    )
+
+    symbols = manifest.parse_symbols()
+
+    assert symbols.functions[0].return_type == "std::vector<std::string>"
+    assert symbols.functions[0].parameters[0].type == "const std::string &"
+    assert symbols.types[0].name == "net::Client<std::string>"
+    assert symbols.constants[0].value == "64"
+
+
+def test_manifest_reports_invalid_prebuilt_symbol_index(tmp_path):
+    index = tmp_path / "symbols.json"
+    index.write_text('{"functions":"invalid"}', encoding="utf-8")
+    manifest = _manifest(tmp_path, symbol_index="symbols.json", files=("symbols.json",))
+
+    diagnostics = manifest.parse_symbols().diagnostics
+
+    assert any("符号索引字段 functions 必须是数组" in item for item in diagnostics)
 
 
 def test_loader_reports_missing_support_library_dependencies(tmp_path):
@@ -263,3 +532,327 @@ def test_loader_keeps_first_duplicate_id_and_reports_both_sources(tmp_path):
     assert len(duplicate_messages) == 2
     assert str((roots[0] / "sample").resolve()) in duplicate_messages[0]
     assert str((roots[1] / "sample").resolve()) in duplicate_messages[0]
+
+
+def test_loader_recognizes_and_registers_mfc_component_library(tmp_path):
+    """组件支持库应直接从头文件注册组件、事件、预览和 MFC 适配信息。"""
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "my_widgets.h": """
+// @component custom_tree
+// @name 中文树组件
+// @description 用户自定义树组件
+// @name_prefix 树
+// @default_text ""
+// @default_size 240 180
+// @preview QTreeWidget "树组件"
+// @mfc_create text
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_BORDER
+class CMyTreeCtrl {
+public:
+    // @name 项目列表
+    // @description 树组件项目
+    // @type 文本型数组
+    // @default []
+    SULANG_MFC_PROPERTY(items);
+
+    // @name 外观主题
+    // @type 文本型
+    // @default "light"
+    SULANG_MFC_PROPERTY(theme);
+
+    // @name 清空项目
+    // @description 清空全部项目
+    SULANG_MFC_METHOD(clear);
+
+    // @name 项目被激活
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    SULANG_MFC_EVENT(item_activated, sender);
+};
+""",
+    })
+
+    registry = ModuleLoader().discover([tmp_path])
+
+    definition = registry.component_definitions["custom_tree"]
+    assert registry.get("custom_widgets").is_component_library is True
+    assert definition.display_name == "中文树组件"
+    assert definition.description == "用户自定义树组件"
+    assert definition.methods == ("clear",)
+    assert definition.method_display_name("clear") == "清空项目"
+    assert definition.properties == ("items", "theme")
+    assert definition.property_display_name("items") == "项目列表"
+    assert definition.property_display_name("theme") == "外观主题"
+    assert definition.property_interface("items").type_name == "文本型数组"
+    assert definition.method_interface("clear").description == "清空全部项目"
+    assert definition.property_defaults == (("items", []), ("theme", "light"))
+    assert definition.preview.qt_class == "QTreeWidget"
+    assert definition.preview.placeholder == "树组件"
+    assert definition.default_width == 240
+    assert definition.default_height == 180
+    assert definition.mfc.class_name == "CMyTreeCtrl"
+    assert definition.mfc.header == "my_widgets.h"
+    assert component_definition("custom_tree") == definition
+    assert event_definition("item_activated").display_name == "项目被激活"
+
+
+def test_component_header_does_not_require_ide_event_mapping(tmp_path):
+    """事件由支持库主动上报，头文件无需绑定具体 MFC 通知。"""
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "custom_button.h": """
+// @component custom_button
+// @name 自定义按钮
+// @name_prefix 按钮
+// @default_text "按钮"
+// @default_size 96 32
+// @mfc_create text
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CCustomButton {
+public:
+    // @name 被激活
+    SULANG_MFC_EVENT(activated);
+};
+""",
+    })
+
+    registry = ModuleLoader().discover([tmp_path])
+
+    assert "custom_button" in registry.component_definitions
+    assert registry.component_definitions["custom_button"].events == ("activated",)
+    assert registry.component_definitions["custom_button"].mfc.events == ()
+
+
+def test_bundled_mfc_controls_load_from_support_library_manifest():
+    """九类基础组件应从内置支持库清单注册，并保留稳定所属库 ID。"""
+    registry = ModuleLoader().discover([Path("lib")])
+
+    assert registry.get("sulang-mfc-controls") is not None
+    assert len(registry.component_definitions) == 9
+    assert registry.component_definitions["button"].module_id == "sulang-mfc-controls"
+    assert registry.component_definitions["button"].mfc.class_name == "CSuButton"
+    assert registry.component_definitions["button"].mfc.header == "sulang/controls/button.h"
+    assert registry.component_definitions["button"].properties == (
+        "text",
+        "visible",
+        "enabled",
+        "tab_stop",
+        "alignment",
+    )
+    assert registry.component_definitions["button"].methods == (
+        "set_focus",
+        "show",
+        "hide",
+        "click",
+    )
+    assert registry.component_definitions["button"].property_display_name("text") == "标题"
+    assert registry.component_definitions["button"].method_display_name("click") == "单击"
+    assert registry.component_definitions["button"].mfc.events == ()
+    assert event_definition("click").display_name == "被单击"
+    reference = registry.get("sulang-mfc-controls").to_reference()
+    assert reference.module_component_mode == "source"
+    assert len(reference.sources) == 9
+    assert any(path.endswith(("src\\button.cpp", "src/button.cpp")) for path in reference.sources)
+    assert not [
+        message
+        for message in registry.diagnostics
+        if "sulang-mfc-controls" in message
+    ]
+
+
+def test_component_fallback_does_not_define_library_interfaces():
+    """IDE 占位组件不能在支持库之外声明属性、方法或事件。"""
+    from model.component_events import reset_event_definitions
+    from model.window_form import reset_component_definitions
+
+    reset_component_definitions()
+    reset_event_definitions()
+
+    definition = component_definition("button")
+    assert definition is not None
+    assert definition.properties == ()
+    assert definition.methods == ()
+    assert definition.events == ()
+    assert definition.property_defaults == ()
+    assert definition.mfc is None
+    assert event_definition("click") is None
+
+    ModuleLoader().discover([Path("lib")])
+
+
+def test_mfc_component_sdk_dependency_converts_to_build_reference_tree():
+    """组件库引用树应先包含系统 SDK，再包含组件库本身。"""
+    registry = ModuleLoader().discover([Path("lib")])
+    manifest = registry.get("sulang-mfc-controls")
+
+    assert manifest is not None
+    references = manifest.to_reference_tree(registry)
+    assert [item.module_id for item in references] == [
+        "sulang-mfc-sdk",
+        "sulang-mfc-controls",
+    ]
+    assert references[0].include_dirs
+    assert references[0].headers[0].endswith("mfc_component_sdk.h")
+    assert "SULANG_MFC_COMPONENT_SDK=1" in references[0].compile_definitions
+
+
+def test_mfc_component_template_is_discoverable_with_system_sdk(tmp_path):
+    """复制开发模板后应解析组件，并能通过系统 SDK 依赖校验。"""
+    import shutil
+
+    module_root = tmp_path / "modules"
+    module_root.mkdir()
+    shutil.copytree(
+        Path("templates/mfc_component_library/my_component"),
+        module_root / "my_component",
+    )
+
+    registry = ModuleLoader().discover([Path("lib"), module_root])
+
+    definition = registry.component_definitions["sample_button"]
+    assert definition.module_id == "my-mfc-component"
+    assert definition.mfc.class_name == "CSuSampleButton"
+    assert registry.resolve_dependencies("my-mfc-component")[-1].id == "my-mfc-component"
+
+
+def test_mfc_component_template_validator_resolves_bundled_sdk():
+    """独立校验工具应自动从 IDE 内置目录解析系统 MFC SDK。"""
+    results = validate_target(
+        Path("templates/mfc_component_library/my_component/my_component.sulib"),
+        compiler="cl.exe",
+    )
+
+    assert results == [
+        {
+            "path": str(
+                Path("templates/mfc_component_library/my_component/my_component.sulib").resolve()
+            ),
+            "id": "my-mfc-component",
+            "errors": [],
+        }
+    ]
+
+
+def test_support_library_validator_accepts_explicit_dependency_directory(tmp_path):
+    """私有依赖应能通过可重复的依赖目录参数参与拓扑校验。"""
+    target_root = tmp_path / "target"
+    dependency_root = tmp_path / "private_modules" / "private_sdk"
+    target_root.mkdir()
+    dependency_root.mkdir(parents=True)
+    target_manifest = target_root / "target.sulib"
+    target_manifest.write_text(
+        '{"id":"target","name":"目标库","systems":["native"],'
+        '"dependencies":[{"id":"private-sdk","version":">=1.0,<2.0"}]}',
+        encoding="utf-8",
+    )
+    (dependency_root / "private_sdk.sulib").write_text(
+        '{"id":"private-sdk","name":"私有 SDK","version":"1.2.0","systems":["native"]}',
+        encoding="utf-8",
+    )
+
+    results = validate_target(
+        target_manifest,
+        dependency_dirs=[tmp_path / "private_modules"],
+    )
+
+    assert results[0]["errors"] == []
+
+
+def test_bad_component_header_does_not_prevent_other_headers_from_loading(tmp_path):
+    """单个坏头文件只产生诊断，其他组件头文件仍可注册。"""
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "bad.h": """
+// @component bad key
+// @name 错误组件
+class CBadWidget {};
+""",
+        "valid.h": """
+// @component valid_widget
+// @name 有效组件
+// @name_prefix 组件
+// @default_text ""
+// @default_size 120 32
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CValidWidget {};
+""",
+    })
+
+    registry = ModuleLoader().discover([tmp_path])
+
+    assert "valid_widget" in registry.component_definitions
+    assert "bad" not in registry.component_definitions
+    assert any("组件 key 无效" in message for message in registry.diagnostics)
+
+
+def test_component_library_cannot_override_builtin_component(tmp_path):
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "button.h": """
+// @component button
+// @name 替换按钮
+// @name_prefix 按钮
+// @default_text "按钮"
+// @default_size 120 32
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CBadButton {};
+""",
+    })
+
+    registry = ModuleLoader().discover([tmp_path])
+
+    assert "button" not in registry.component_definitions
+    assert component_definition("button").display_name == "按钮"
+    assert any("组件已存在：button" in message for message in registry.diagnostics)
+
+
+def test_unregister_component_library_removes_dynamic_definitions(tmp_path):
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "temporary_widget.h": """
+// @component temporary_widget
+// @name 临时组件
+// @name_prefix 临时
+// @default_text ""
+// @default_size 120 32
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CTemporary {};
+""",
+    })
+    registry = ModuleLoader().discover([tmp_path])
+    assert "temporary_widget" in registry.component_definitions
+
+    registry.unregister("custom_widgets")
+
+    assert "temporary_widget" not in registry.component_definitions
+    assert component_definition("temporary_widget") is None
+
+
+def test_component_library_can_split_components_across_headers(tmp_path):
+    """每个组件可放在独立头文件中，无需额外索引清单。"""
+    library = tmp_path / "custom_widgets"
+    _write_component_library(library, {
+        "controls/button.h": """
+// @component library_button
+// @name 库按钮
+// @name_prefix 按钮
+// @default_text "按钮"
+// @default_size 96 32
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CLibraryButton {};
+""",
+        "controls/label.h": """
+// @component library_label
+// @name 库标签
+// @name_prefix 标签
+// @default_text "标签"
+// @default_size 88 24
+// @mfc_style WS_CHILD | WS_VISIBLE
+class CLibraryLabel {};
+""",
+    })
+
+    registry = ModuleLoader().discover([tmp_path])
+
+    assert set(registry.component_definitions) == {"library_button", "library_label"}

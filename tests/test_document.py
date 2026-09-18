@@ -202,6 +202,26 @@ def test_module_reference_batch_add_is_atomic_and_keeps_support_library_identity
     assert document.snapshot().to_dict() == before
 
 
+def test_module_reference_compatibility_fields_roundtrip():
+    """支持库兼容性约束随项目引用保存，避免重开项目后失效。"""
+    original = ModuleReference(
+        name="兼容库",
+        module_id="compat",
+        module_version="2.0.0",
+        module_api_version="1.0.0",
+        module_ide_version=">=0.1,<1.0",
+        module_manifest_version=2,
+        module_abi="msvc",
+        module_systems=["windows-x64"],
+        module_toolchains=["msvc"],
+        module_configurations=["Release"],
+    )
+
+    restored = ModuleReference.from_dict(original.to_dict())
+
+    assert restored.to_dict() == original.to_dict()
+
+
 def test_missing_reference_or_cpp_embed_delete_fails_explicitly():
     """验证删除已失效对象不会伪装成成功事务。"""
     document = _document()

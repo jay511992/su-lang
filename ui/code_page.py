@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QSizePolicy,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -98,6 +99,7 @@ class CodePage(QWidget):
         for combo, name in ((self.object_combo, "程序集导航"), (self.member_combo, "子程序导航")):
             combo.setAccessibleName(name)
             combo.setMinimumWidth(100)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(6)
         header = QWidget()
@@ -105,9 +107,11 @@ class CodePage(QWidget):
         navigation = QHBoxLayout(header)
         navigation.setContentsMargins(8, 4, 8, 4)
         navigation.setSpacing(6)
-        navigation.addWidget(QLabel("程序集"))
+        self.object_label = QLabel("程序集")
+        self.member_label = QLabel("子程序")
+        navigation.addWidget(self.object_label)
         navigation.addWidget(self.object_combo, 1)
-        navigation.addWidget(QLabel("子程序"))
+        navigation.addWidget(self.member_label)
         navigation.addWidget(self.member_combo, 1)
         self.table_button = self._button("表格", lambda: self.set_mode("table"))
         self.source_button = self._button("易源码", lambda: self.set_mode("e_source"))
@@ -177,6 +181,21 @@ class CodePage(QWidget):
         self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
         self.refresh_navigation()
         self._refresh_completion_words()
+        self._update_compact_layout()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_compact_layout()
+
+    def _update_compact_layout(self) -> None:
+        """在窄编辑区隐藏冗余标签，保证导航和视图切换仍完整可用。"""
+        compact = self.width() < 720
+        self.object_label.setVisible(not compact)
+        self.member_label.setVisible(not compact)
+        self.hint.setVisible(not compact)
+        minimum_width = 72 if compact else 100
+        self.object_combo.setMinimumWidth(minimum_width)
+        self.member_combo.setMinimumWidth(minimum_width)
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """替换项目语法范围，并刷新高亮和补全数据。"""

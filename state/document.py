@@ -175,6 +175,21 @@ class ProjectDocument:
 
         return self.commit(description, validated)
 
+    def coalesce_history_from(self, start_index: int, description: str) -> bool:
+        """把指定位置之后的多个相关修改合并为一个撤销步骤。"""
+        if start_index < 0 or start_index >= len(self.history.past) - 1:
+            return False
+        entries = self.history.past[start_index:]
+        self.history.past[start_index:] = [
+            type(entries[0])(
+                before=deepcopy(entries[0].before),
+                after=self.snapshot(),
+                description=description,
+            )
+        ]
+        self.history.future.clear()
+        return True
+
     def replace_program(self, program: Program, description: str = "替换项目") -> bool:
         self._migrate_debug_breakpoints()
         before = self.snapshot()
@@ -887,7 +902,8 @@ class ProjectDocument:
     _MODULE_REFERENCE_EDITABLE_FIELDS: ClassVar[set[str]] = {
         "name", "kind", "path", "include_dirs", "library_dirs", "libraries",
         "compile_definitions", "headers", "sources", "runtime_files", "module_id",
-        "module_version", "remark",
+        "module_version", "module_api_version", "module_ide_version", "module_manifest_version",
+        "module_abi", "module_systems", "module_toolchains", "module_configurations", "remark",
     }
 
     def add_module_reference(
@@ -920,11 +936,29 @@ class ProjectDocument:
         self.commit_validated("添加模块引用", operation)
         return reference.id
 
-    def add_module_references(self, references: Iterable[ModuleReference]) -> list[str]:
-        """以单次历史事务加入多项支持库引用。"""
+    def add_module_references(
+        self,
+        references: Iterable[ModuleReference],
+        *,
+        enable_reference_ids: Iterable[str] = (),
+    ) -> list[str]:
+        """以单次历史事务加入支持库引用，并可恢复已有引用的启用状态。"""
         additions = [deepcopy(reference) for reference in references]
-        if not additions:
+        requested_enable_ids = tuple(dict.fromkeys(
+            str(item) for item in enable_reference_ids if str(item)
+        ))
+        if not additions and not requested_enable_ids:
             return []
+        existing_references = {
+            item.id: item
+            for item in self.program.module_references
+        }
+        missing_enable_id = next(
+            (item for item in requested_enable_ids if item not in existing_references),
+            None,
+        )
+        if missing_enable_id is not None:
+            raise KeyError(f"找不到模块引用：{missing_enable_id}")
         existing_module_ids = {
             item.module_id.casefold()
             for item in self.program.module_references
@@ -951,8 +985,12 @@ class ProjectDocument:
 
         def operation(program: Program) -> None:
             program.module_references.extend(deepcopy(additions))
+            references_by_id = {item.id: item for item in program.module_references}
+            for reference_id in requested_enable_ids:
+                references_by_id[reference_id].enabled = True
 
-        self.commit_validated("添加支持库引用", operation)
+        description = "添加支持库引用" if additions else "启用支持库引用"
+        self.commit_validated(description, operation)
         return [reference.id for reference in additions]
 
     def update_module_reference(self, reference_id: str, values: dict[str, object]) -> bool:

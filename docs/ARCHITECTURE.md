@@ -53,19 +53,29 @@ tests/       模型、存储、转换、构建和 Qt 回归测试
 推断。普通控制台和已有 Win32 项目仍使用原转换及 MinGW 构建路径；MFC 项目必须使用 MSVC 和已安装
 的 MFC 组件。
 
-- `model/window_form.py` 是窗体和基础组件的稳定模型，包含组件 ID、类型、名称、几何、父子关系、
-  Z 顺序、扩展属性和事件目标。窗体写入 `.suproj` 的 `forms` 区段，不进入 `.su` 正文。
+- `model/window_form.py` 是窗体和组件实例的稳定模型，包含组件 ID、支持库类型 key、名称、几何、父子关系、
+  Z 顺序、支持库属性值和事件目标。窗体写入 `.suproj` 的 `forms` 区段，不进入 `.su` 正文。
 - `state/form_editor.py` 是设计器唯一写入口；拖入、移动、缩放、属性修改、复制和删除均提交
   `ProjectDocument` 事务，因此与代码编辑共用撤销、重做、脏状态和保存检查点。
+- `model/component_events.py` 只保存支持库头文件注册的事件显示名称和参数，不包含 IDE 内置事件接口，
+  属性面板、事件创建和 MFC 包装器共享同一份注册结果。
+- 组件接口通过 `register_component_definition()` 和 `register_event_definition()` 扩展，定义可同时
+  声明 `events`、`methods`、`properties`、Qt 预览和 MFC 适配器。`modules/component_header.py`
+  只解析 `.sulib.headers` 中的类级元数据和类内接口声明宏，`ModuleLoader` 发现支持库后自动识别 `capabilities` 中的
+  `mfc_components`（也兼容 `kind=component`），并注册组件和事件。项目切换时会先恢复内置注册表，
+  因此不会残留上一个项目的私有组件。自定义组件缺少专用预览时使用白名单标签回退；缺少 MFC 类型或
+  创建样式时构建直接失败，不由 IDE 猜测组件实现。
 - `ui/form_designer.py` 只负责 Qt 设计期预览和交互，不生成 C++ 文本。组件工具箱和画布使用稳定
   `kind`，显示名称可以后续调整而不破坏项目文件。
 - `compiler/mfc_generator.py` 在通用 `CppGenerator` 结果上增加 `CWinApp`、`CFrameWnd`、控件创建、
-  消息映射、`resource.h` 和 `.rc`。支持库、流程 AST、符号哈希和 `_启动子程序` 仍复用通用转换链。
+  通用事件接收器、`resource.h` 和 `.rc`。它只使用头文件解析出的组件类、include、MFC 样式、
+  属性/方法虚接口与事件参数，不包含具体组件接口实现。支持库、流程 AST、符号哈希和 `_启动子程序`
+  仍复用通用转换链。完整清单和接口约束见 `docs/MFC_COMPONENT_SUPPORT_LIBRARY.md`。
 - `compiler.environment.detect_msvc_environment()` 通过当前开发人员环境或 `vswhere`/`vcvarsall.bat`
   定位 MSVC，并以 `afxwin.h` 验证 MFC 组件。直接构建使用 `cl.exe`/`rc.exe`；缺少工作负载时返回中文诊断，
   不回退到 MinGW。
-- 当前调试后端是 GDB/MI，不能可靠读取 MSVC PDB；MFC 项目现阶段支持编译和不调试运行，调试入口会
-  明确报告需接入 MSVC 调试适配器。
+- 调试服务按目标工具链选择 GDB/MI 或 CDB。MinGW 使用 GDB/MI，MFC/MSVC 使用 `tools/msvc` 中的
+  CDB 读取 PDB；两种后端共享断点、源码映射和调试 UI。
 
 ## 可维护性审查记录
 

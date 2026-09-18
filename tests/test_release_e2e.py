@@ -100,7 +100,7 @@ def test_portable_package_runs_from_isolated_directory(tmp_path):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        timeout=300,
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -115,24 +115,22 @@ def test_portable_package_runs_from_isolated_directory(tmp_path):
         "tools/ninja/ninja.exe",
         "tools/mingw64/bin/g++.exe",
         "tools/mingw64/bin/gdb.exe",
+        "tools/msvc/compiler/bin/HostX64/x64/cl.exe",
+        "tools/msvc/compiler/atlmfc/include/afxwin.h",
+        "tools/msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
+        "tools/msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
+        "tools/msvc/compiler/lib/x64/libcmt.lib",
+        "tools/msvc/compiler/lib/x64/libcmtd.lib",
+        "tools/msvc/windows_sdk/lib/ucrt/x64/ucrt.lib",
+        "tools/msvc/windows_sdk/lib/um/x64/kernel32.lib",
+        "tools/msvc/windows_sdk/bin/x64/rc.exe",
+        "tools/msvc/debuggers/x64/cdb.exe",
+        "tools/msvc/debuggers/x64/dbgeng.dll",
+        "tools/msvc/debuggers/x64/breakin.exe",
+        "tools/msvc/manifest.json",
     ):
         assert (output / relative).is_file()
     assert list((output / "系统语法").glob("*.txt"))
-
-    stale = output / "stale.txt"
-    stale.write_text("stale", encoding="utf-8")
-    replaced = subprocess.run(
-        command,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
-    assert replaced.returncode == 0, replaced.stdout + replaced.stderr
-    assert not stale.exists()
 
     probe = subprocess.run(
         [

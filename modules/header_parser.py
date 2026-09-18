@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter, LibrarySymbolSet, LibraryType
+from modules.symbols import (
+    LibraryComponent,
+    LibraryComponentInterface,
+    LibraryComponentParameter,
+    LibraryConstant,
+    LibraryFunction,
+    LibraryParameter,
+    LibrarySymbolSet,
+    LibraryType,
+)
 
 # 匹配函数声明：返回类型 函数名(参数列表) ;
 _FUNCTION_RE = re.compile(
@@ -17,6 +27,13 @@ _TYPEDEF_RE = re.compile(r"^\s*typedef\s+(.+?)\s+(\w+)\s*;")
 _STRUCT_START_RE = re.compile(r"^\s*(?:typedef\s+)?(struct|enum)\s+(\w+)?\s*\{?")
 _DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*?))?\s*$")
 _CONST_RE = re.compile(r"^\s*(?:extern\s+)?const\s+([\w:\s\*&<>]+?)\s+([A-Za-z_]\w*)\s*(?:=\s*(.*?))?\s*;\s*$")
+_COMPONENT_INTERFACE_RE = re.compile(
+    r"^\s*SULANG_MFC_(PROPERTY|METHOD|EVENT)\s*\((.*?)\)\s*;?\s*$"
+)
+_COMPONENT_CLASS_RE = re.compile(
+    r"\bclass\s+(?:(?:[A-Z_][A-Z0-9_]*\s+)*)([A-Za-z_]\w*)"
+    r"\s*(?:final\s*)?(?::|\{|$)"
+)
 
 
 def _strip_comment(line: str) -> str:
@@ -159,6 +176,201 @@ class HeaderParser:
 
         return symbols
 
+    def parse_component_file(self, path: str | Path) -> tuple[LibraryComponent, ...]:
+        """从组件头文件读取类、属性、方法和事件的中文接口名称。"""
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        return self.parse_component_text(text)
+
+    def parse_component_text(self, text: str) -> tuple[LibraryComponent, ...]:
+        """解析组件类及紧贴声明宏的属性、方法和事件元数据。"""
+        result: list[LibraryComponent] = []
+        component_key = ""
+        component_meta: dict[str, str] = {}
+        component_mfc_events: list[tuple[str, str, str]] = []
+        class_buffer = ""
+        class_name = ""
+        class_depth = 0
+        interfaces: dict[str, list[LibraryComponentInterface]] = {
+            "property": [],
+            "method": [],
+            "event": [],
+        }
+        interface_meta: dict[str, str] = {}
+        interface_params: dict[str, str] = {}
+        interface_param_names: dict[str, str] = {}
+
+        def reset_component() -> None:
+            nonlocal component_key, component_meta, component_mfc_events
+            nonlocal class_buffer, class_name, class_depth, interfaces
+            component_key = ""
+            component_meta = {}
+            component_mfc_events = []
+            class_buffer = ""
+            class_name = ""
+            class_depth = 0
+            interfaces = {"property": [], "method": [], "event": []}
+
+        def reset_interface_meta() -> None:
+            nonlocal interface_meta, interface_params, interface_param_names
+            interface_meta = {}
+            interface_params = {}
+            interface_param_names = {}
+
+        def json_value(value: str, label: str) -> object:
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"组件 {component_key} 的 {label} 不是有效 JSON：{value}") from error
+
+        def brace_delta(line: str) -> int:
+            """统计代码花括号，忽略字符串和行注释中的字符。"""
+            code = _strip_comment(line)
+            code = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", code)
+            return code.count("{") - code.count("}")
+
+        def interface_parameters(keys: list[str]) -> tuple[LibraryComponentParameter, ...]:
+            parameters: list[LibraryComponentParameter] = []
+            for key in keys:
+                key = key.strip()
+                if not re.fullmatch(r"[A-Za-z_]\w*", key):
+                    raise ValueError(f"组件 {component_key} 的接口参数 key 无效：{key}")
+                parameters.append(LibraryComponentParameter(
+                    name=interface_param_names.get(key, key),
+                    type_name=interface_meta.get(f"param_type_{key}", "") or "文本型",
+                    is_by_ref=interface_meta.get(f"param_by_ref_{key}", "").casefold()
+                    in {"1", "true", "yes"},
+                    is_array=interface_meta.get(f"param_array_{key}", "").casefold()
+                    in {"1", "true", "yes"},
+                    remark=interface_params.get(key, ""),
+                    key=key,
+                ))
+            return tuple(parameters)
+
+        def append_interface(kind: str, arguments: str) -> None:
+            parts = [part.strip() for part in arguments.split(",") if part.strip()]
+            if not parts or not re.fullmatch(r"[A-Za-z_]\w*", parts[0]):
+                raise ValueError(f"组件 {component_key} 的接口声明缺少有效 key：{arguments}")
+            default_value: object = None
+            has_default = False
+            if kind == "property" and "default" in interface_meta:
+                default_value = json_value(interface_meta["default"], "@default")
+                has_default = True
+            interfaces[kind].append(LibraryComponentInterface(
+                key=parts[0],
+                display_name=interface_meta.get("name", ""),
+                description=interface_meta.get("description", ""),
+                type_name=interface_meta.get("type", "") if kind == "property" else "",
+                default_value=default_value,
+                has_default=has_default,
+                parameters=interface_parameters(parts[1:]) if kind != "property" else (),
+                return_display_name=(
+                    interface_meta.get("return_name", "") if kind == "method" else ""
+                ),
+                return_display_type=(
+                    interface_meta.get("return_type", "") if kind == "method" else ""
+                ),
+            ))
+            reset_interface_meta()
+
+        def append_component() -> None:
+            width_text, _, height_text = component_meta.get("default_size", "120 32").partition(" ")
+            try:
+                width = int(width_text)
+                height = int(height_text.strip())
+            except ValueError as error:
+                raise ValueError(f"组件 {component_key} 的 @default_size 必须包含两个整数") from error
+            preview_class, _, preview_text = component_meta.get("preview", "").partition(" ")
+            preview_placeholder = ""
+            if preview_text.strip():
+                parsed_placeholder = json_value(preview_text.strip(), "@preview 占位文本")
+                if not isinstance(parsed_placeholder, str):
+                    raise ValueError(f"组件 {component_key} 的 @preview 占位文本必须是字符串")
+                preview_placeholder = parsed_placeholder
+            default_text = json_value(component_meta.get("default_text", '""'), "@default_text")
+            if not isinstance(default_text, str):
+                raise TypeError(f"组件 {component_key} 的 @default_text 必须是字符串")
+            result.append(LibraryComponent(
+                key=component_key,
+                display_name=component_meta.get("name", ""),
+                description=component_meta.get("description", ""),
+                class_name=class_name,
+                name_prefix=component_meta.get("name_prefix", ""),
+                default_text=default_text,
+                default_width=width,
+                default_height=height,
+                preview_qt_class=preview_class,
+                preview_placeholder=preview_placeholder,
+                mfc_create_mode=component_meta.get("mfc_create", "text"),
+                mfc_style=component_meta.get("mfc_style", "WS_CHILD | WS_VISIBLE"),
+                mfc_events=tuple(component_mfc_events),
+                properties=tuple(interfaces["property"]),
+                methods=tuple(interfaces["method"]),
+                events=tuple(interfaces["event"]),
+            ))
+
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("// @"):
+                if class_name:
+                    self._parse_metadata_line(
+                        stripped,
+                        interface_meta,
+                        interface_params,
+                        interface_param_names,
+                    )
+                else:
+                    body = stripped[3:].strip()
+                    match = re.match(r"@(\w+)\s*(.*)", body)
+                    if not match:
+                        continue
+                    tag = match.group(1).casefold()
+                    value = match.group(2).strip()
+                    if tag == "component":
+                        if component_key:
+                            reset_component()
+                        component_key = value
+                    elif component_key and tag == "mfc_event":
+                        parts = value.split()
+                        if len(parts) == 3:
+                            component_mfc_events.append((parts[0], parts[1], parts[2]))
+                    elif component_key:
+                        component_meta[tag] = value
+                continue
+
+            if class_name:
+                declaration = _COMPONENT_INTERFACE_RE.match(stripped)
+                if declaration:
+                    append_interface(declaration.group(1).casefold(), declaration.group(2))
+                elif not stripped or (
+                    not stripped.startswith("//")
+                    and (interface_meta or interface_params or interface_param_names)
+                ):
+                    reset_interface_meta()
+                class_depth += brace_delta(line)
+                if class_depth <= 0:
+                    append_component()
+                    reset_component()
+                    reset_interface_meta()
+                continue
+
+            if component_key and (class_buffer or re.search(r"\bclass\b", stripped)):
+                class_buffer = f"{class_buffer} {stripped}".strip()
+                match = _COMPONENT_CLASS_RE.search(class_buffer)
+                if match and "{" in class_buffer:
+                    class_name = match.group(1)
+                    class_depth = brace_delta(class_buffer)
+                    class_buffer = ""
+                    if class_depth <= 0:
+                        append_component()
+                        reset_component()
+                continue
+
+            if not stripped and component_key:
+                reset_component()
+        if component_key:
+            raise ValueError(f"组件 {component_key} 缺少完整的 class 声明")
+        return tuple(result)
+
     def _parse_metadata_line(self, line: str, meta: dict[str, str], params: dict[str, str], param_names: dict[str, str]) -> None:
         """解析一行元数据注释，如 // @name xxx 或 // @param name desc。"""
         body = line[3:].strip()  # 去掉 "// "
@@ -179,6 +391,11 @@ class HeaderParser:
             parts = value.split(None, 1)
             if len(parts) == 2:
                 meta[f"param_type_{parts[0]}"] = parts[1]
+        elif key in {"param_by_ref", "parameter_by_ref", "param_array", "parameter_array"}:
+            parts = value.split(None, 1)
+            if len(parts) == 2:
+                prefix = "param_by_ref" if "by_ref" in key else "param_array"
+                meta[f"{prefix}_{parts[0]}"] = parts[1]
         else:
             meta[key] = value
 

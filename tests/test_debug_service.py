@@ -95,6 +95,34 @@ def test_prepare_run_target(tmp_path):
     assert target.working_directory.is_dir()
 
 
+def test_mfc_target_uses_cdb_backend_and_absolute_generated_breakpoints(tmp_path, monkeypatch):
+    """MFC 调试目标应选择 CDB，并把 PDB 源文件映射到持久化生成目录。"""
+    configuration = _configuration(tmp_path)
+    program = type("Program", (), {"metadata": {"ui_framework": "mfc"}, "code_files": []})()
+    monkeypatch.setattr(
+        "services.debug_service.detect_msvc_environment",
+        lambda *_args: {
+            "compiler": "cl.exe",
+            "debugger": "cdb.exe",
+            "environment": {},
+            "vcvarsall": "",
+            "error": "",
+        },
+    )
+    service = DebugService(FakeBuildService(), session_factory=FakeSession)
+    target = service.prepare_target(
+        program,
+        tmp_path,
+        configuration,
+        [Breakpoint("file_a", 3)],
+        {"node_a": ("file_a", 3)},
+    )
+
+    assert target.backend == "cdb"
+    assert target.debugger == "cdb.exe"
+    assert target.breakpoints == [(str((tmp_path / ".sulang/generated/cpp/nested/main.cpp").resolve()).replace("\\", "/"), 1)]
+
+
 def _configuration(tmp_path):
     """创建测试用构建配置；参数为临时目录，返回合法配置。"""
     from model.build_configuration import BuildConfiguration

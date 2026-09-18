@@ -6,13 +6,32 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from model.component_events import ComponentEventDefinition, event_definition, reset_event_definitions
+from model.window_form import (
+    BUILTIN_COMPONENT_KEYS,
+    BUNDLED_COMPONENT_MODULE_ID,
+    ComponentDefinition,
+    component_definition,
+    register_component_definition,
+    reset_component_definitions,
+)
+from modules.compatibility import version_matches
+from modules.component_header import load_component_headers, register_component_events
 from modules.manifest import ModuleManifest
+from modules.mfc_component_runtime import MfcComponentRuntime, MfcComponentRuntimeLoader, RuntimePreparation
 
 
 @dataclass(slots=True)
 class ModuleRegistry:
     modules: dict[str, ModuleManifest] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
+    component_definitions: dict[str, ComponentDefinition] = field(default_factory=dict)
+    component_event_definitions: dict[str, ComponentEventDefinition] = field(default_factory=dict)
+    component_event_module_ids: dict[str, str] = field(default_factory=dict)
+    component_module_ids: dict[str, str] = field(default_factory=dict)
+    component_sources: dict[str, str] = field(default_factory=dict)
+    component_runtime_preparations: dict[str, RuntimePreparation] = field(default_factory=dict)
+    component_runtimes: dict[str, MfcComponentRuntime] = field(default_factory=dict)
 
     def register(self, manifest: ModuleManifest) -> None:
         if manifest.id in self.modules:
@@ -29,9 +48,137 @@ class ModuleRegistry:
 
     def unregister(self, module_id: str) -> None:
         self.modules.pop(module_id, None)
+        # 重新建立全局注册表，确保移除项目私有库后工具箱和事件不会残留。
+        reset_component_definitions()
+        reset_event_definitions()
+        self.component_definitions.clear()
+        self.component_event_definitions.clear()
+        self.component_module_ids.clear()
+        self.component_event_module_ids.clear()
+        self.component_sources.clear()
+        self.component_runtime_preparations.clear()
+        self.component_runtimes.clear()
+        self.load_components()
 
     def get(self, module_id: str) -> ModuleManifest | None:
         return self.modules.get(module_id)
+
+    def load_components(
+        self,
+        *,
+        target_platform: str | None = None,
+        configuration: str = "Release",
+        toolchain: str = "msvc",
+        operating_system: str | None = None,
+        register_global: bool = True,
+    ) -> tuple[ComponentDefinition, ...]:
+        """读取组件支持库并注册到当前模块表和设计器全局表。
+
+        组件接口直接从支持库头文件读取，解析过程不会执行 DLL。平台参数为空时仅按能力加载，
+        便于启动阶段建立工具箱；构建阶段可传入完整环境重新过滤。
+        """
+        if register_global:
+            reset_component_definitions()
+            reset_event_definitions()
+        loaded: list[ComponentDefinition] = []
+        self.component_event_definitions.clear()
+        self.component_event_module_ids.clear()
+        self.component_runtime_preparations.clear()
+        self.component_runtimes.clear()
+        runtime_loader = MfcComponentRuntimeLoader()
+        for manifest in self.modules.values():
+            if not manifest.is_component_library:
+                continue
+            try:
+                self.resolve_dependencies(manifest.id)
+            except ValueError as error:
+                self.diagnostics.append(f"支持库 {manifest.id}：{error}，未加载组件")
+                continue
+            if target_platform is not None and not manifest.supports_platform(target_platform, operating_system):
+                self.diagnostics.append(f"支持库 {manifest.id}：目标平台不兼容，未加载组件")
+                continue
+            if target_platform is not None:
+                issues = manifest.compatibility_issues(
+                    target_platform, configuration, toolchain, operating_system,
+                )
+                if issues:
+                    self.diagnostics.extend(f"支持库 {manifest.id}：{item}" for item in issues)
+                    continue
+            preparation = runtime_loader.prepare(manifest)
+            self.component_runtime_preparations[manifest.id] = preparation
+            for message in preparation.diagnostics:
+                # source/static 首次扫描时只记录待构建状态，不阻止元数据进入工具箱。
+                if "需要构建组件适配 DLL" not in message:
+                    self.diagnostics.append(message)
+            result = load_component_headers(manifest)
+            self.diagnostics.extend(result.diagnostics)
+            self.diagnostics.extend(
+                f"支持库 {manifest.id}：{item}" for item in register_component_events(result.events)
+            )
+            custom_event_keys = {event.key for event in result.events}
+            for event in result.events:
+                existing_event = self.component_event_definitions.get(event.key)
+                if existing_event is None:
+                    self.component_event_definitions[event.key] = event
+                    self.component_event_module_ids[event.key] = manifest.id
+                elif existing_event != event:
+                    self.diagnostics.append(f"支持库 {manifest.id}：事件定义冲突：{event.key}")
+            for definition in result.definitions:
+                existing = self.component_definitions.get(definition.key)
+                if existing is not None:
+                    self.diagnostics.append(
+                        f"组件 key 重复：{definition.key}；保留支持库 {self.component_module_ids[definition.key]}，"
+                        f"忽略支持库 {manifest.id}"
+                    )
+                    continue
+                try:
+                    if register_global:
+                        current_definition = component_definition(definition.key)
+                        register_component_definition(
+                            definition,
+                            replace=(
+                                current_definition is not None
+                                and (
+                                    current_definition.module_id == manifest.id
+                                    or (
+                                        manifest.id == BUNDLED_COMPONENT_MODULE_ID
+                                        and definition.key in BUILTIN_COMPONENT_KEYS
+                                    )
+                                )
+                            ),
+                        )
+                except ValueError as error:
+                    self.diagnostics.append(f"支持库 {manifest.id}：注册组件 {definition.key} 失败：{error}")
+                    continue
+                self.component_definitions[definition.key] = definition
+                self.component_module_ids[definition.key] = manifest.id
+                self.component_sources[definition.key] = getattr(
+                    definition.mfc,
+                    "header",
+                    "",
+                )
+                for event_key in definition.events:
+                    event_definition_item = event_definition(event_key)
+                    if event_definition_item is not None:
+                        self.component_event_definitions.setdefault(event_key, event_definition_item)
+                        if event_key in custom_event_keys:
+                            self.component_event_module_ids.setdefault(event_key, manifest.id)
+                loaded.append(definition)
+        return tuple(loaded)
+
+    def load_component_runtime(self, module_id: str) -> MfcComponentRuntime | None:
+        """按需加载用户组件 DLL；元数据扫描不会隐式执行第三方代码。"""
+        manifest = self.modules.get(module_id)
+        if manifest is None or not manifest.is_component_library:
+            self.diagnostics.append(f"找不到组件支持库：{module_id}")
+            return None
+        try:
+            runtime = MfcComponentRuntimeLoader().load(manifest)
+        except RuntimeError as error:
+            self.diagnostics.append(str(error))
+            return None
+        self.component_runtimes[module_id] = runtime
+        return runtime
 
     def resolve_dependencies(self, module_id: str) -> list[ModuleManifest]:
         result: list[ModuleManifest] = []
@@ -48,6 +195,16 @@ class ModuleRegistry:
                 raise ValueError(f"找不到支持库依赖：{current}")
             visiting.add(current)
             for dependency in manifest.dependencies:
+                dependency_manifest = self.modules.get(dependency)
+                specifier = manifest.dependency_version(dependency)
+                if dependency_manifest is not None and specifier and not version_matches(
+                    dependency_manifest.version,
+                    specifier,
+                ):
+                    raise ValueError(
+                        f"支持库依赖版本不兼容：{manifest.id} 需要 {dependency} {specifier}，"
+                        f"当前为 {dependency_manifest.version}"
+                    )
                 visit(dependency)
             visiting.remove(current)
             visited.add(current)
@@ -88,6 +245,9 @@ class ModuleLoader:
         return result
 
     def discover(self, directories: Sequence[str | Path]) -> ModuleRegistry:
+        # 每次扫描都从内置定义开始，避免项目切换后残留旧项目私有组件。
+        reset_component_definitions()
+        reset_event_definitions()
         registry = ModuleRegistry()
         for directory in directories:
             root = Path(directory).resolve()
@@ -141,4 +301,6 @@ class ModuleLoader:
                 message = f"支持库 {module_id}：{error}"
                 if message not in registry.diagnostics:
                     registry.diagnostics.append(message)
+        # 发现支持库后立即识别组件能力，工具箱无需额外手动刷新。
+        registry.load_components()
         return registry

@@ -6,6 +6,10 @@
   "subsystem": "windows",
   "ui_framework": "mfc",
   "has_startup": true,
+  "initial_content": "startup",
+  "assembly_name": "主程序集",
+  "code_file_name": "程序启动",
+  "routine_name": "_启动子程序",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

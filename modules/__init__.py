@@ -8,6 +8,7 @@ from modules.code_formatter import (
     normalize_line_indent,
     trim_nonblank_line_ends,
 )
+from modules.component_header import ComponentHeaderResult, load_component_headers
 from modules.flow_commands import (
     FLOW_COMMAND_REGISTRY,
     FlowCommandRegistry,
@@ -19,12 +20,32 @@ from modules.flow_commands import (
 )
 from modules.loader import ModuleLoader, ModuleRegistry
 from modules.manifest import ModuleManifest
-from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter, LibrarySymbolSet, LibraryType
+from modules.symbols import (
+    LibraryComponent,
+    LibraryComponentInterface,
+    LibraryComponentParameter,
+    LibraryConstant,
+    LibraryFunction,
+    LibraryParameter,
+    LibrarySymbolSet,
+    LibraryType,
+)
 from modules.syntax_registry import SyntaxEntry, SyntaxRegistry, build_syntax_registry, core_syntax_entries
 
 __all__ = [
-    "LibraryConstant", "LibraryFunction", "LibraryParameter", "LibrarySymbolSet", "LibraryType",
-    "ModuleLoader", "ModuleManifest", "ModuleRegistry",
+    "ComponentHeaderResult",
+    "LibraryComponent",
+    "LibraryComponentInterface",
+    "LibraryComponentParameter",
+    "LibraryConstant",
+    "LibraryFunction",
+    "LibraryParameter",
+    "LibrarySymbolSet",
+    "LibraryType",
+    "ModuleLoader",
+    "ModuleManifest",
+    "ModuleRegistry",
+    "load_component_headers",
 ]
 __all__ += ["SyntaxEntry", "SyntaxRegistry", "build_syntax_registry", "core_syntax_entries"]
 __all__ += [

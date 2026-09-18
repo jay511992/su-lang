@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from compiler.environment import ide_application_root
 from model.project_templates import create_project, template_by_id
+from modules.compatibility import detect_toolchain
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
 from state.document import ProjectDocument
 from ui.code_page import CodePage
@@ -38,13 +39,26 @@ class ProjectLifecycleMixin:
             self.support_library_page.registry = self.module_registry
         if hasattr(self, "project_panel"):
             self.project_panel.set_support_libraries(
-                list(self.module_registry.modules.values())
+                self.module_registry.modules.values(),
+                self.module_registry.component_definitions.values(),
+                self.module_registry.component_event_definitions,
             )
+        if hasattr(self, "code_tabs"):
+            from ui.form_designer import FormDesignerPage
+
+            for index in range(self.code_tabs.count()):
+                page = self.code_tabs.widget(index)
+                if isinstance(page, FormDesignerPage):
+                    page.reload_components()
 
     def _support_library_diagnostics(self: MainWindowProtocol) -> list[str]:
         """汇总发现诊断以及项目引用和当前清单不一致的问题。"""
         messages = list(self.module_registry.diagnostics)
-        target_platform = self.document.get_build_configuration().platform
+        configuration = self.document.get_build_configuration()
+        toolchain = detect_toolchain(
+            configuration.compiler,
+            uses_mfc=self.document.program.metadata.get("ui_framework") == "mfc",
+        )
         for reference in self.document.program.module_references:
             if not reference.module_id:
                 continue
@@ -59,9 +73,14 @@ class ProjectLifecycleMixin:
                     f"支持库 {reference.module_id} 版本不一致："
                     f"项目为 {reference.module_version}，当前为 {manifest.version}"
                 )
-            if reference.enabled and not manifest.supports_platform(target_platform):
-                messages.append(
-                    f"支持库 {reference.module_id} 不支持目标平台 {target_platform}"
+            if reference.enabled:
+                messages.extend(
+                    f"支持库 {reference.module_id}：{message}"
+                    for message in manifest.compatibility_issues(
+                        configuration.platform,
+                        configuration.name,
+                        toolchain,
+                    )
                 )
         return messages
 
@@ -120,6 +139,7 @@ class ProjectLifecycleMixin:
         self._clear_pending_debug()
         self.document = document
         self.current_file = document.path
+        self._restore_workspace_panels()
         self._close_all_tabs_without_prompt()
         self._reload_support_library_registry(discover_root)
         self._refresh_project_syntax_registry()
@@ -159,7 +179,6 @@ class ProjectLifecycleMixin:
             template_id, name = values[:2]
             location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
             program = create_project(template_id, name)
-            program.metadata["source_format"] = "cpp"
             document = self.project_service.create(program)
             project_file = location / name / f"{name}{PROJECT_SUFFIX}" if location is not None else None
             if project_file is not None and project_file.exists():

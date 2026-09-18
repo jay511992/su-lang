@@ -33,7 +33,7 @@ from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
-from model.ast import Assembly, Program
+from model.ast import Program
 from model.editor_settings import EditorSettings
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
 from modules.core_syntax import syntax_by_name
@@ -100,6 +100,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._launch_after_build = False
         self._start_debug_after_build = False
         self._preserve_debug_output = False
+        self._startup_dock_visibility: dict[QDockWidget, bool] | None = None
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()
         self.debug_session = None
@@ -126,6 +127,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.setWindowTitle("SuLang IDE · 速语言转 C++ - 未打开项目")
         self.resize(1400, 900)
         self.setMinimumSize(920, 580)
+        self.setDockNestingEnabled(True)
         self.setStatusBar(QStatusBar())
         self._create_workspace()
         self._create_status_widgets()
@@ -186,7 +188,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.project_tree = self.project_panel.tree
         self.left_tabs = self.project_panel.tabs
         self.library_tree = self.project_panel.library_tree
-        self.project_panel.set_support_libraries(list(self.module_registry.modules.values()))
+        self.project_panel.set_support_libraries(
+            self.module_registry.modules.values(),
+            self.module_registry.component_definitions.values(),
+            self.module_registry.component_event_definitions,
+        )
         self.project_panel.support_library_selected.connect(self._show_support_library)
         self.project_panel.core_syntax_selected.connect(self._show_core_syntax)
         self.project_panel.node_selected.connect(self._on_node_selected)
@@ -198,6 +204,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
         self.property_panel = PropertyPanel()
         self.property_panel.form_property_changed.connect(self._on_form_property_changed)
+        self.property_panel.form_event_handler_requested.connect(
+            self._create_component_event_handler
+        )
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
@@ -256,6 +265,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.statusBar().addPermanentWidget(label)
 
     def reset_layout(self) -> None:
+        self._startup_dock_visibility = None
         for dock, area in (
             (self.project_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
             (self.property_dock, Qt.DockWidgetArea.RightDockWidgetArea),
@@ -265,11 +275,35 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.removeDockWidget(dock)
             self.addDockWidget(area, dock)
             dock.show()
-        self.resizeDocks([self.project_dock, self.property_dock], [280, 250], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.bottom_dock], [190], Qt.Orientation.Vertical)
+        self.resizeDocks([self.project_dock, self.property_dock], [250, 220], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.bottom_dock], [165], Qt.Orientation.Vertical)
+        self.bottom_dock.hide()
         self.left_tabs.setCurrentIndex(0)
         self.toolbar.show()
         self.debug_toolbar.show()
+        if self.editor_stack.currentWidget() is self.startup_page and not self.has_open_project:
+            self._hide_workspace_panels_for_startup()
+
+    def _hide_workspace_panels_for_startup(self) -> None:
+        """未打开项目时保留支持库入口，并隐藏项目属性和输出面板。"""
+        if self._startup_dock_visibility is None:
+            self._startup_dock_visibility = {
+                dock: not dock.isHidden()
+                for dock in (self.project_dock, self.property_dock, self.bottom_dock)
+            }
+        self.project_panel.show_support_libraries()
+        self.project_dock.show()
+        self.property_dock.hide()
+        self.bottom_dock.hide()
+
+    def _restore_workspace_panels(self) -> None:
+        """进入项目后恢复显示启动页前的停靠面板状态。"""
+        if self._startup_dock_visibility is None:
+            return
+        visibility = self._startup_dock_visibility
+        self._startup_dock_visibility = None
+        for dock, visible in visibility.items():
+            dock.setVisible(visible)
 
     def refresh_project_tree(self):
         self.build_configuration = self._effective_build_configuration()
@@ -588,9 +622,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def show_startup_page(self) -> None:
         self.editor_stack.setCurrentWidget(self.startup_page)
+        if not self.has_open_project:
+            self._hide_workspace_panels_for_startup()
         self.startup_page.refresh()
 
-    def _show_support_library(self, module_id: str, symbol_kind: str = "library", symbol_name: str = "") -> None:
+    def _show_support_library(
+        self,
+        module_id: str,
+        symbol_kind: str = "library",
+        symbol_name: object = "",
+    ) -> None:
         """在中央编辑区域打开支持库详情，避免把复杂信息塞进右侧属性栏。"""
         manifest = self.module_registry.get(module_id)
         if manifest is None:
@@ -667,9 +708,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if not debug_active:
                 action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
         current_page = self.current_page()
+        current_designer = self.current_form_designer()
+        editable_page_open = current_page is not None or current_designer is not None
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
                        self.cut_action, self.copy_action, self.paste_action, self.rename_action):
-            action.setEnabled(project_open and current_page is not None)
+            action.setEnabled(project_open and editable_page_open)
         # Breakpoints can be inspected/edited while a debugger is paused,
         # matching Visual Studio's behavior; while the target is running the
         # source model remains locked.
@@ -1057,8 +1100,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 raise KeyError(f"找不到窗体属性对象：{node_id}")
             editor = FormEditor(self.document, form.id)
             if kind == "form":
-                mapped_field = "title" if field == "text" else field
-                changed = editor.update_form(**{mapped_field: value})
+                if field.startswith("property:"):
+                    properties = dict(form.properties)
+                    properties[field.split(":", 1)[1]] = value
+                    changed = editor.update_form(properties=properties)
+                else:
+                    mapped_field = "title" if field == "text" else field
+                    changed = editor.update_form(**{mapped_field: value})
             elif kind == "form_component":
                 if field == "default_event":
                     component = form.find_component(node_id)
@@ -1072,6 +1120,25 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                         else:
                             events.pop(supported_events[0], None)
                     changed = editor.update_component(node_id, events=events)
+                elif field.startswith("event:"):
+                    event_name = field.split(":", 1)[1]
+                    component = form.find_component(node_id)
+                    if component is None:
+                        raise KeyError(f"找不到窗体组件：{node_id}")
+                    events = dict(component.events)
+                    if value:
+                        events[event_name] = str(value)
+                    else:
+                        events.pop(event_name, None)
+                    changed = editor.update_component(node_id, events=events)
+                elif field.startswith("property:"):
+                    property_name = field.split(":", 1)[1]
+                    component = form.find_component(node_id)
+                    if component is None:
+                        raise KeyError(f"找不到窗体组件：{node_id}")
+                    properties = dict(component.properties)
+                    properties[property_name] = value
+                    changed = editor.update_component(node_id, properties=properties)
                 else:
                     changed = editor.update_component(node_id, **{field: value})
             else:
@@ -1082,6 +1149,43 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             return
         if changed:
             self._on_document_changed()
+
+    def _create_component_event_handler(self, component_id: str, event_name: str) -> None:
+        """从属性面板入口创建并绑定组件事件处理子程序。"""
+        form = next(
+            (item for item in self.document.program.forms if item.find_component(component_id)),
+            None,
+        )
+        if form is None:
+            self.statusBar().showMessage(f"找不到窗体组件：{component_id}", 7000)
+            return
+        self._create_form_event_handler(form.id, component_id, event_name)
+
+    def _create_form_event_handler(
+        self,
+        form_id: str,
+        component_id: str,
+        event_name: str,
+    ) -> None:
+        """创建组件事件函数、写入绑定并定位到生成的代码。"""
+        try:
+            subroutine_id, handler_name, changed = FormEditor(
+                self.document,
+                form_id,
+            ).create_event_handler(component_id, event_name)
+            if changed:
+                self._on_document_changed()
+            self.project_panel.select_node("form_component", component_id)
+            self.property_panel.show_node(
+                self.document.program,
+                "form_component",
+                component_id,
+            )
+            self.open_code_page(subroutine_id)
+            action = "创建并绑定" if changed else "已绑定"
+            self.statusBar().showMessage(f"{action}事件处理函数：{handler_name}", 5000)
+        except (KeyError, TypeError, ValueError) as error:
+            self.statusBar().showMessage(str(error), 7000)
 
     def open_code_file(self, code_file_id: str):
         try:
@@ -1116,6 +1220,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.document_changed.connect(self._on_document_changed)
             page.selection_changed.connect(self._on_editor_selection)
             page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
+            page.event_handler_requested.connect(self._create_form_event_handler)
+            page.support_library_requested.connect(self.add_support_library)
             index = self.code_tabs.addTab(page, page.page_name)
             self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {form.title}")
         self.code_tabs.setCurrentWidget(page)
@@ -1222,6 +1328,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_page()
         designer = self.current_form_designer()
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)
+        if self.has_open_project:
+            self._restore_workspace_panels()
         self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or is_support_info else
                                           self.empty_editor if self.has_open_project else self.startup_page)
         # 支持库信息标签在工作区初始化阶段创建，项目面板可能尚未建立。
@@ -1469,7 +1577,25 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.add_subroutine()
             return
         if not self.document.program.assemblies:
-            self.document.commit_validated("新建程序集", lambda program: program.assemblies.append(Assembly()))
+            code_file_id = self.document.create_code_file(
+                name="程序启动",
+                relative_path="程序启动.su",
+            )
+            code_file = self.document.get_code_file(code_file_id)
+            assembly = next(
+                item for item in self.document.program.assemblies
+                if item.id in code_file.assembly_ids
+            )
+            routine_name = (
+                "_启动子程序"
+                if self.document.program.metadata.get("target_kind", "executable") == "executable"
+                else None
+            )
+            node_id = AssemblyEditor(self.document, assembly.id).add_subroutine(routine_name)
+            self.refresh_project_tree()
+            self.open_code_page(node_id)
+            self._update_window_title()
+            return
         commands = AssemblyEditor(self.document, self.document.program.assemblies[0].id)
         node_id = commands.add_subroutine()
         self.refresh_project_tree()
@@ -1492,19 +1618,21 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if page:
             page.clipboard_action("cut")
         elif (designer := self.current_form_designer()) is not None:
-            designer.delete_selected()
+            designer.clipboard_action("cut")
 
     def copy_current(self):
         page = self.current_page()
         if page:
             page.clipboard_action("copy")
         elif (designer := self.current_form_designer()) is not None:
-            designer.duplicate_selected()
+            designer.clipboard_action("copy")
 
     def paste_current(self):
         page = self.current_page()
         if page:
             page.clipboard_action("paste")
+        elif (designer := self.current_form_designer()) is not None:
+            designer.clipboard_action("paste")
 
     def rename_current(self):
         page = self.current_page()

@@ -1,0 +1,43 @@
+{
+  "id": "sulang-mfc-sdk",
+  "name": "SuLang MFC 组件开发 SDK",
+  "version": "4.0.0",
+  "manifest_version": 2,
+  "api_version": "1.0.0",
+  "ide_version": ">=0.1,<1.0",
+  "abi": "source",
+  "author": "SuLang IDE",
+  "description": "为第三方 MFC 组件支持库提供面向对象基类和稳定 C ABI。",
+  "kind": "static",
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "msvc"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/sulang/mfc_component_sdk.h"
+  ],
+  "headers": [
+    "include/sulang/mfc_component_sdk.h"
+  ],
+  "sources": [],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [],
+  "libraries": [],
+  "runtime_files": [],
+  "compile_definitions": [
+    "SULANG_MFC_COMPONENT_SDK=1"
+  ],
+  "dependencies": [],
+  "documentation": "docs/MFC_COMPONENT_SUPPORT_LIBRARY.md"
+}

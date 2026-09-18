@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +21,21 @@ class LibraryParameter:
                 "is_by_ref": self.is_by_ref, "is_array": self.is_array,
                 "default_value": self.default_value}
 
+    @classmethod
+    def from_dict(cls, data: object) -> LibraryParameter:
+        if not isinstance(data, dict) or not str(data.get("name", "")).strip():
+            raise ValueError("支持库符号参数必须包含 name")
+        return cls(
+            name=str(data["name"]),
+            type=str(data.get("type", "")),
+            description=str(data.get("description", "")),
+            is_by_ref=bool(data.get("is_by_ref", False)),
+            is_array=bool(data.get("is_array", False)),
+            default_value=str(data.get("default_value", "")),
+            display_name=str(data.get("display_name", "")),
+            display_type=str(data.get("display_type", "")),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class LibraryFunction:
@@ -38,6 +54,24 @@ class LibraryFunction:
                 "return_display_name": self.return_display_name, "return_display_type": self.return_display_type,
                 "description": self.description, "remark": self.remark,
                 "parameters": [parameter.to_dict() for parameter in self.parameters]}
+
+    @classmethod
+    def from_dict(cls, data: object) -> LibraryFunction:
+        if not isinstance(data, dict) or not str(data.get("name", "")).strip():
+            raise ValueError("支持库函数符号必须包含 name")
+        parameters = data.get("parameters", [])
+        if not isinstance(parameters, list):
+            raise TypeError("支持库函数 parameters 必须是数组")
+        return cls(
+            name=str(data["name"]),
+            return_type=str(data.get("return_type", "无返回值")),
+            description=str(data.get("description", "")),
+            remark=str(data.get("remark", "")),
+            parameters=tuple(LibraryParameter.from_dict(item) for item in parameters),
+            display_name=str(data.get("display_name", "")),
+            return_display_name=str(data.get("return_display_name", "")),
+            return_display_type=str(data.get("return_display_type", "")),
+        )
 
     @property
     def signature(self) -> str:
@@ -63,6 +97,21 @@ class LibraryType:
         return {"name": self.name, "display_name": self.display_name, "kind": self.kind, "description": self.description,
                 "members": [member.to_dict() for member in self.members]}
 
+    @classmethod
+    def from_dict(cls, data: object) -> LibraryType:
+        if not isinstance(data, dict) or not str(data.get("name", "")).strip():
+            raise ValueError("支持库类型符号必须包含 name")
+        members = data.get("members", [])
+        if not isinstance(members, list):
+            raise TypeError("支持库类型 members 必须是数组")
+        return cls(
+            name=str(data["name"]),
+            kind=str(data.get("kind", "struct")),
+            description=str(data.get("description", "")),
+            members=tuple(LibraryParameter.from_dict(item) for item in members),
+            display_name=str(data.get("display_name", "")),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class LibraryConstant:
@@ -76,6 +125,76 @@ class LibraryConstant:
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "display_name": self.display_name, "value": self.value, "type": self.type,
                 "description": self.description}
+
+    @classmethod
+    def from_dict(cls, data: object) -> LibraryConstant:
+        if not isinstance(data, dict) or not str(data.get("name", "")).strip():
+            raise ValueError("支持库常量符号必须包含 name")
+        return cls(
+            name=str(data["name"]),
+            value=str(data.get("value", "")),
+            type=str(data.get("type", "")),
+            description=str(data.get("description", "")),
+            display_name=str(data.get("display_name", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryComponentInterface:
+    """组件头文件声明的单个属性、方法或事件接口。"""
+
+    key: str
+    display_name: str
+    description: str = ""
+    type_name: str = ""
+    default_value: Any = None
+    has_default: bool = False
+    parameters: tuple[LibraryComponentParameter, ...] = ()
+    return_display_name: str = ""
+    return_display_type: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryComponentParameter:
+    """组件事件参数的中文名称、类型和传递方式。"""
+
+    name: str
+    type_name: str = "文本型"
+    is_by_ref: bool = False
+    is_array: bool = False
+    remark: str = ""
+    key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryComponent:
+    """从组件类头文件读取的完整设计期与构建接口元数据。"""
+
+    key: str
+    display_name: str
+    description: str = ""
+    class_name: str = ""
+    name_prefix: str = ""
+    default_text: str = ""
+    default_width: int = 120
+    default_height: int = 32
+    preview_qt_class: str = ""
+    preview_placeholder: str = ""
+    mfc_create_mode: str = "text"
+    mfc_style: str = "WS_CHILD | WS_VISIBLE"
+    mfc_events: tuple[tuple[str, str, str], ...] = ()
+    properties: tuple[LibraryComponentInterface, ...] = ()
+    methods: tuple[LibraryComponentInterface, ...] = ()
+    events: tuple[LibraryComponentInterface, ...] = ()
+
+    def interface(self, kind: str, key: str) -> LibraryComponentInterface | None:
+        """按类别和稳定 key 查找组件接口。"""
+        values = {
+            "property": self.properties,
+            "method": self.methods,
+            "event": self.events,
+        }.get(kind, ())
+        return next((item for item in values if item.key == key), None)
 
 
 @dataclass(slots=True)
@@ -97,3 +216,25 @@ class LibrarySymbolSet:
                 "types": [typ.to_dict() for typ in self.types],
                 "constants": [item.to_dict() for item in self.constants],
                 "diagnostics": list(self.diagnostics)}
+
+    @classmethod
+    def from_dict(cls, data: object) -> LibrarySymbolSet:
+        """读取离线工具生成的符号索引，支持复杂 C++ 声明无需实时解析。"""
+        if not isinstance(data, dict):
+            raise TypeError("支持库符号索引根节点必须是对象")
+
+        def array(key: str) -> list[object]:
+            value = data.get(key, [])
+            if not isinstance(value, list):
+                raise TypeError(f"支持库符号索引字段 {key} 必须是数组")
+            return value
+
+        diagnostics = array("diagnostics")
+        if any(not isinstance(item, str) for item in diagnostics):
+            raise ValueError("支持库符号索引 diagnostics 只能包含字符串")
+        return cls(
+            functions=[LibraryFunction.from_dict(item) for item in array("functions")],
+            types=[LibraryType.from_dict(item) for item in array("types")],
+            constants=[LibraryConstant.from_dict(item) for item in array("constants")],
+            diagnostics=[str(item) for item in diagnostics],
+        )

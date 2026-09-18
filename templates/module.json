@@ -1,10 +1,14 @@
 {
   "id": "module",
-  "name": "模块",
-  "description": "生成可由宿主程序加载的 C++ MODULE 动态库。",
+  "name": "模块库",
+  "description": "生成可由宿主加载的 MODULE 动态库和 C ABI 示例入口。",
   "target_kind": "module",
   "subsystem": "library",
   "has_startup": false,
+  "initial_content": "library",
+  "assembly_name": "模块程序集",
+  "code_file_name": "模块入口",
+  "routine_name": "模块入口",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

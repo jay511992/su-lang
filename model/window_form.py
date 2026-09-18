@@ -5,9 +5,58 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from uuid import uuid4
 
+from model.component_events import (
+    ComponentEventDefinition,
+    EventParameterDefinition,
+    event_definition,
+)
+
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentPreviewDefinition:
+    """组件在 Qt 设计器中的预览描述。"""
+
+    qt_class: str = "QLabel"
+    placeholder: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentMfcEventDefinition:
+    """自定义 MFC 控件通知到消息宏的映射。"""
+
+    macro: str = "ON_CONTROL"
+    notification: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentMfcDefinition:
+    """组件生成 MFC 控件所需的最小适配信息。"""
+
+    class_name: str = "CStatic"
+    header: str = ""
+    create_mode: str = "text"
+    style: str = "WS_CHILD | WS_VISIBLE"
+    events: tuple[tuple[str, ComponentMfcEventDefinition], ...] = ()
+
+    def event(self, event_name: str) -> ComponentMfcEventDefinition | None:
+        return dict(self.events).get(event_name)
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentInterfaceDefinition:
+    """组件属性或方法的稳定 key 与中文显示名称。"""
+
+    key: str
+    display_name: str
+    description: str = ""
+    type_name: str = ""
+    parameters: tuple[EventParameterDefinition, ...] = ()
+    return_display_name: str = ""
+    return_display_type: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,21 +69,147 @@ class ComponentDefinition:
     default_text: str
     default_width: int
     default_height: int
+    description: str = ""
     events: tuple[str, ...] = ()
+    methods: tuple[str, ...] = ()
+    properties: tuple[str, ...] = ()
+    preview: ComponentPreviewDefinition | None = None
+    mfc: ComponentMfcDefinition | None = None
+    module_id: str = ""
+    property_defaults: tuple[tuple[str, Any], ...] = ()
+    property_interfaces: tuple[ComponentInterfaceDefinition, ...] = ()
+    method_interfaces: tuple[ComponentInterfaceDefinition, ...] = ()
+
+    def property_interface(self, key: str) -> ComponentInterfaceDefinition | None:
+        return next((item for item in self.property_interfaces if item.key == key), None)
+
+    def method_interface(self, key: str) -> ComponentInterfaceDefinition | None:
+        return next((item for item in self.method_interfaces if item.key == key), None)
+
+    def property_display_name(self, key: str) -> str:
+        interface = self.property_interface(key)
+        return interface.display_name if interface is not None and interface.display_name else key
+
+    def method_display_name(self, key: str) -> str:
+        interface = self.method_interface(key)
+        return interface.display_name if interface is not None and interface.display_name else key
 
 
-COMPONENT_DEFINITIONS: tuple[ComponentDefinition, ...] = (
-    ComponentDefinition("label", "标签", "标签", "标签", 88, 24),
-    ComponentDefinition("button", "按钮", "按钮", "按钮", 96, 32, ("click",)),
-    ComponentDefinition("edit", "单行编辑框", "编辑框", "", 160, 28, ("text_changed",)),
-    ComponentDefinition("multiline_edit", "多行编辑框", "多行编辑框", "", 220, 96, ("text_changed",)),
-    ComponentDefinition("checkbox", "复选框", "复选框", "复选框", 112, 26, ("click",)),
-    ComponentDefinition("radio", "单选框", "单选框", "单选框", 112, 26, ("click",)),
-    ComponentDefinition("combo", "组合框", "组合框", "", 160, 28, ("selection_changed",)),
-    ComponentDefinition("listbox", "列表框", "列表框", "", 180, 104, ("selection_changed",)),
-    ComponentDefinition("picture", "图片框", "图片框", "图片", 180, 120),
-)
+def _builtin_component_definition(
+    key: str,
+    display_name: str,
+    name_prefix: str,
+    default_text: str,
+    default_width: int,
+    default_height: int,
+) -> ComponentDefinition:
+    """提供工具箱占位信息；属性、方法和事件只能由支持库清单注册。"""
+    return ComponentDefinition(
+        key=key,
+        display_name=display_name,
+        description="",
+        name_prefix=name_prefix,
+        default_text=default_text,
+        default_width=default_width,
+        default_height=default_height,
+    )
+
+
+COMPONENT_DEFINITIONS: list[ComponentDefinition] = [
+    _builtin_component_definition("label", "标签", "标签", "标签", 88, 24),
+    _builtin_component_definition("button", "按钮", "按钮", "按钮", 96, 32),
+    _builtin_component_definition("edit", "单行编辑框", "编辑框", "", 160, 28),
+    _builtin_component_definition("multiline_edit", "多行编辑框", "多行编辑框", "", 220, 96),
+    _builtin_component_definition("checkbox", "复选框", "复选框", "复选框", 112, 26),
+    _builtin_component_definition("radio", "单选框", "单选框", "单选框", 112, 26),
+    _builtin_component_definition("combo", "组合框", "组合框", "", 160, 28),
+    _builtin_component_definition("listbox", "列表框", "列表框", "", 180, 104),
+    _builtin_component_definition("picture", "图片框", "图片框", "图片", 180, 120),
+]
 COMPONENT_DEFINITION_BY_KEY = {item.key: item for item in COMPONENT_DEFINITIONS}
+_BUILTIN_COMPONENT_DEFINITIONS = tuple(COMPONENT_DEFINITIONS)
+BUILTIN_COMPONENT_KEYS = frozenset(item.key for item in _BUILTIN_COMPONENT_DEFINITIONS)
+BUNDLED_COMPONENT_MODULE_ID = "sulang-mfc-controls"
+
+
+def component_definitions() -> tuple[ComponentDefinition, ...]:
+    """返回当前已注册的组件接口定义。"""
+    return tuple(COMPONENT_DEFINITIONS)
+
+
+def component_definition(kind: str) -> ComponentDefinition | None:
+    """按稳定组件 key 查找组件接口定义。"""
+    return COMPONENT_DEFINITION_BY_KEY.get(kind)
+
+
+def component_event_definitions(kind: str) -> tuple[ComponentEventDefinition, ...]:
+    """返回组件支持的事件接口，供属性面板和自定义组件扩展使用。"""
+    definition = component_definition(kind)
+    if definition is None:
+        return ()
+    return tuple(
+        event
+        for event_name in definition.events
+        if (event := event_definition(event_name)) is not None
+    )
+
+
+def register_component_definition(
+    definition: ComponentDefinition,
+    *,
+    replace: bool = False,
+) -> None:
+    """注册自定义组件接口；应在创建主窗口前调用以更新工具箱。"""
+    key = str(definition.key).strip()
+    if not key:
+        raise ValueError("组件 key 不能为空")
+    if key in COMPONENT_DEFINITION_BY_KEY and not replace:
+        raise ValueError(f"组件已存在：{key}")
+    COMPONENT_DEFINITION_BY_KEY[key] = definition
+    if any(item.key == key for item in COMPONENT_DEFINITIONS):
+        index = next(index for index, item in enumerate(COMPONENT_DEFINITIONS) if item.key == key)
+        COMPONENT_DEFINITIONS[index] = definition
+    else:
+        COMPONENT_DEFINITIONS.append(definition)
+
+
+def reset_component_definitions() -> None:
+    """清除上一次支持库扫描的动态组件，恢复内置组件集合。"""
+    COMPONENT_DEFINITION_BY_KEY.clear()
+    COMPONENT_DEFINITION_BY_KEY.update({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS})
+    COMPONENT_DEFINITIONS[:] = _BUILTIN_COMPONENT_DEFINITIONS
+
+DEFAULT_FORM_PROPERTIES: dict[str, Any] = {
+    "resizable": True,
+    "minimize_button": True,
+    "maximize_button": True,
+    "start_centered": True,
+}
+
+def default_component_properties(kind: str) -> dict[str, Any]:
+    """只使用支持库清单声明的默认属性，文本由组件主字段单独保存。"""
+    definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+    if definition is None:
+        return {}
+    return {
+        key: deepcopy(value)
+        for key, value in definition.property_defaults
+        if key != "text"
+    }
+
+
+def component_property_names(
+    kind: str,
+    definition: ComponentDefinition | None = None,
+) -> tuple[str, ...]:
+    """返回支持库清单为组件声明的属性，不由 IDE 推断额外接口。"""
+    definition = definition or COMPONENT_DEFINITION_BY_KEY.get(kind)
+    return tuple(definition.properties) if definition is not None else ()
+
+
+def default_form_properties() -> dict[str, Any]:
+    """返回窗体运行属性默认值。"""
+    return dict(DEFAULT_FORM_PROPERTIES)
 
 
 @dataclass(slots=True)
@@ -53,6 +228,12 @@ class WindowComponent:
     z_order: int = 0
     events: dict[str, str] = field(default_factory=dict)
     properties: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """统一补齐直接构造、工厂创建和旧项目载入的组件属性。"""
+        normalized_properties = default_component_properties(self.kind)
+        normalized_properties.update(deepcopy(self.properties))
+        self.properties = normalized_properties
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +271,8 @@ class WindowComponent:
             }
         except (TypeError, ValueError) as error:
             raise ValueError("组件坐标和尺寸必须是整数") from error
+        normalized_properties = default_component_properties(str(data.get("kind", "label")))
+        normalized_properties.update(deepcopy(properties))
         return cls(
             id=str(data.get("id") or _new_id("component")),
             kind=str(data.get("kind", "label")),
@@ -102,7 +285,7 @@ class WindowComponent:
             parent_id=str(data.get("parent_id", "")),
             z_order=geometry["z_order"],
             events=dict(events),
-            properties=deepcopy(properties),
+            properties=normalized_properties,
         )
 
 
@@ -119,7 +302,7 @@ class WindowForm:
     width: int = 960
     height: int = 640
     components: list[WindowComponent] = field(default_factory=list)
-    properties: dict[str, Any] = field(default_factory=dict)
+    properties: dict[str, Any] = field(default_factory=default_form_properties)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +330,8 @@ class WindowForm:
             height = int(data.get("height", 640))
         except (TypeError, ValueError) as error:
             raise ValueError("窗体尺寸必须是整数") from error
+        normalized_properties = default_form_properties()
+        normalized_properties.update(deepcopy(properties))
         return cls(
             id=str(data.get("id") or _new_id("form")),
             name=str(data.get("name", "主窗口")),
@@ -154,7 +339,7 @@ class WindowForm:
             width=width,
             height=height,
             components=[WindowComponent.from_dict(item) for item in components],
-            properties=deepcopy(properties),
+            properties=normalized_properties,
         )
 
     def find_component(self, component_id: str) -> WindowComponent | None:
@@ -181,4 +366,5 @@ class WindowForm:
             width=definition.default_width,
             height=definition.default_height,
             z_order=max((item.z_order for item in self.components), default=-1) + 1,
+            properties=default_component_properties(kind),
         )

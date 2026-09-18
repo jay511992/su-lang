@@ -411,6 +411,9 @@ def test_multiple_startup_subroutines_block_automatic_entry():
 
 def test_window_template_uses_startup_entry_without_builtin_message_box():
     """窗口模板由 MFC 封装入口，不再把旧 Win32 消息循环嵌入 .su。"""
+    from modules.loader import ModuleLoader
+
+    ModuleLoader().discover([Path("lib")])
     program = create_project("window", "窗口示例")
 
     project = MfcProjectGenerator().generate(program)

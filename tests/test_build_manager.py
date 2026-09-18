@@ -249,6 +249,34 @@ def test_build_commands_for_console_entry_does_not_select_gui_subsystem(tmp_path
     assert "-luser32" not in commands[0]
 
 
+def test_static_build_uses_archive_tool_from_compile_environment(tmp_path, monkeypatch):
+    """静态库应从 IDE 工具环境解析与 g++ 配套的归档器。"""
+    manager = BuildManager()
+    program = Program(name="demo", metadata={"target_kind": "static"})
+    config = BuildConfiguration(auto_toolchain=False, name="Release")
+    bundled_ar = str(tmp_path / "tools" / "mingw64" / "bin" / "ar.exe")
+
+    def resolve(command, *_args):
+        return bundled_ar if command in {"ar", "ar.exe"} else ""
+
+    monkeypatch.setattr(build_manager_module, "resolve_executable", resolve)
+    commands = manager._build_commands(
+        program,
+        tmp_path,
+        config,
+        tmp_path / "generated",
+        "g++",
+        "static",
+        tmp_path / ".compile",
+        [Path("main.cpp")],
+        tmp_path / ".compile" / "libdemo.a",
+        [],
+        {"PATH": ""},
+    )
+
+    assert commands[-1][0] == bundled_ar
+
+
 def test_missing_compiler_cleans_prepared_workspace(tmp_path, monkeypatch):
     """验证找不到编译器时不会遗留已复制的编译工作区。"""
     manager = BuildManager()
@@ -332,6 +360,39 @@ def test_run_compile_preserves_all_command_output_and_publishes_atomically(tmp_p
     assert not compile_root.exists()
 
 
+def test_run_compile_publishes_msvc_debug_symbols_before_cleaning_workspace(tmp_path, monkeypatch):
+    """MSVC 调试符号应随 EXE 发布，不能被临时工作区清理。"""
+    manager = BuildManager()
+    compile_root = tmp_path / ".compile"
+    compile_root.mkdir()
+    compile_output = compile_root / "app.exe"
+    compile_pdb = compile_root / "app.pdb"
+
+    def run(command, **_kwargs):
+        compile_output.write_bytes(b"exe")
+        compile_pdb.write_bytes(b"pdb")
+        return subprocess.CompletedProcess(command, 0, "完成", "")
+
+    monkeypatch.setattr(build_manager_module.subprocess, "run", run)
+    output_path = tmp_path / "build" / "app.exe"
+    result = manager._run_compile(
+        BuildConfiguration(auto_toolchain=False, name="Debug"),
+        tmp_path,
+        tmp_path / "build",
+        compile_root,
+        [["cl.exe", "main.cpp"]],
+        [],
+        output_path,
+        compile_output,
+        [],
+    )
+
+    assert result.success is True
+    assert output_path.read_bytes() == b"exe"
+    assert output_path.with_suffix(".pdb").read_bytes() == b"pdb"
+    assert not compile_root.exists()
+
+
 def test_publish_failure_preserves_existing_target_and_removes_temporary(tmp_path, monkeypatch):
     """验证产物复制中断时保留旧目标并清理部分临时文件。"""
     compile_output = tmp_path / "compiled.exe"
@@ -394,6 +455,43 @@ def test_module_runtime_files_resolve_relative_to_reference_and_reject_duplicate
     assert "目标名称重复" in error
 
 
+def test_build_rejects_support_library_incompatible_with_current_configuration(tmp_path, monkeypatch):
+    """切换到清单未声明的构建配置时，应在生成和编译前停止。"""
+    program = Program(
+        assemblies=[Assembly(subroutines=[Subroutine(name="_启动子程序")])],
+        module_references=[ModuleReference(
+            name="MSVC 发布库",
+            module_id="release-lib",
+            module_manifest_version=2,
+            module_api_version="1.0.0",
+            module_abi="msvc",
+            module_systems=["windows-x64"],
+            module_toolchains=["msvc"],
+            module_configurations=["Release"],
+        )],
+    )
+    program.ensure_code_files()
+    called = False
+
+    def generate(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("兼容性校验失败后不应生成 C++ 工程")
+
+    monkeypatch.setattr(BuildManager, "generate", generate)
+
+    result = BuildManager().build(
+        program,
+        tmp_path,
+        BuildConfiguration(name="Debug", compiler="g++", auto_toolchain=False),
+    )
+
+    assert result.success is False
+    assert "不支持工具链 mingw" in result.output
+    assert "不支持构建配置 Debug" in result.output
+    assert called is False
+
+
 def test_missing_module_runtime_file_blocks_build_before_compiler(tmp_path, monkeypatch):
     """验证配置的运行时文件缺失时不会继续启动编译器。"""
     program = Program(
@@ -416,6 +514,37 @@ def test_missing_module_runtime_file_blocks_build_before_compiler(tmp_path, monk
     assert result.success is False
     assert "运行时文件不存在" in result.output
     assert called is False
+
+
+def test_mfc_component_sdk_and_source_library_feed_direct_msvc_build_flags(tmp_path):
+    """SDK 头文件、组件源码和编译宏应进入宿主 MFC 的直接构建链。"""
+    from modules.loader import ModuleLoader
+
+    registry = ModuleLoader().discover([Path("lib")])
+    sdk = registry.get("sulang-mfc-sdk")
+    assert sdk is not None
+    template = Path("templates/mfc_component_library/my_component").resolve()
+    component = ModuleReference(
+        name="示例组件",
+        kind="dynamic_library",
+        path=str(template),
+        sources=[str(template / "src" / "sample_component.cpp")],
+        include_dirs=[str(template / "include")],
+        module_id="my-mfc-component",
+    )
+    program = Program(module_references=[sdk.to_reference(), component])
+
+    sources, error = BuildManager._module_source_files(program, tmp_path)
+    include_flags, _library_flags, _libraries, definitions = BuildManager._module_build_flags(
+        program,
+        tmp_path,
+    )
+
+    assert error == ""
+    assert template / "src" / "sample_component.cpp" in sources
+    assert f"-I{sdk.resolved_include_dirs()[0]}" in include_flags
+    assert f"-I{template / 'include'}" in include_flags
+    assert "-DSULANG_MFC_COMPONENT_SDK=1" in definitions
 
 
 def test_module_source_files_are_resolved_and_missing_file_blocks_build(tmp_path):

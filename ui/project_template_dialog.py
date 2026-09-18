@@ -20,6 +20,23 @@ from PySide6.QtWidgets import (
 )
 
 from model.project_templates import load_templates, validate_project_name
+from ui.icons import SolutionIcons
+
+TARGET_KIND_NAMES = {
+    "executable": "可执行程序",
+    "static": "静态库",
+    "shared": "动态库",
+    "module": "模块库",
+}
+SUBSYSTEM_NAMES = {"console": "控制台", "windows": "Windows 窗口", "library": "库"}
+TEMPLATE_ICON_NAMES = {
+    "blank": "code_file",
+    "console": "syntax_command",
+    "window": "form",
+    "static_library": "library",
+    "dynamic_library": "library_function",
+    "module": "assembly",
+}
 
 
 class ProjectTemplateDialog(QDialog):
@@ -50,21 +67,21 @@ class ProjectTemplateDialog(QDialog):
         self.template_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.template_list.setMinimumWidth(235)
         self.template_list.setMaximumWidth(280)
-        self.description = QLabel()
-        self.description.setObjectName("PanelHint")
-        self.description.setWordWrap(True)
         self.error_label = QLabel()
         self.error_label.setObjectName("ErrorLabel")
         self.error_label.setWordWrap(True)
         self.templates = load_templates()
+        icons = SolutionIcons()
         for template in self.templates:
-            item = QListWidgetItem(template.name)
+            icon_name = TEMPLATE_ICON_NAMES.get(template.id, "program")
+            item = QListWidgetItem(icons.icon(icon_name), template.name)
             item.setData(Qt.ItemDataRole.UserRole, template.id)
             item.setToolTip(template.description)
             item.setSizeHint(QSize(0, 42))
             self.template_list.addItem(item)
         self.template_list.currentItemChanged.connect(self._selection_changed)
         form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(10)
         form.addRow("项目名称", self.name_edit)
         location = QHBoxLayout()
@@ -82,7 +99,7 @@ class ProjectTemplateDialog(QDialog):
         type_box.setSpacing(5)
         type_box.addWidget(type_title)
         type_box.addWidget(self.template_list, 1)
-        type_panel.addLayout(type_box)
+        type_panel.addLayout(type_box, 0)
 
         self.template_info = QFrame()
         self.template_info.setObjectName("ProjectTemplateInfo")
@@ -101,24 +118,42 @@ class ProjectTemplateDialog(QDialog):
         info_layout.addWidget(self.template_info_description)
         info_layout.addStretch(1)
         type_panel.addWidget(self.template_info, 1)
-        form.addRow("项目类型", type_panel)
-        form.addRow("模板说明", self.description)
-        form.addRow("", self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
         layout.addLayout(form)
+        layout.addLayout(type_panel, 1)
+        layout.addWidget(self.error_label)
         layout.addWidget(buttons)
         self.template_list.setCurrentRow(0)
 
     def _selection_changed(self, current, _previous) -> None:
         template_id = current.data(Qt.ItemDataRole.UserRole) if current else "console"
         template = next(item for item in self.templates if item.id == template_id)
-        self.description.setText(template.description)
         self.template_info_title.setText(template.name)
-        self.template_info_kind.setText(f"目标类型：{template.target_kind}  ·  子系统：{template.subsystem}")
-        self.template_info_description.setText(template.description)
+        target_name = TARGET_KIND_NAMES.get(template.target_kind, template.target_kind)
+        subsystem_name = SUBSYSTEM_NAMES.get(template.subsystem, template.subsystem)
+        self.template_info_kind.setText(f"{target_name}  ·  {subsystem_name}")
+        initial_text = {
+            "blank": (
+                "初始内容：不创建程序集和源码文件\n\n"
+                "首次新建子程序时，将自动创建默认源码文件和可执行入口。"
+            ),
+            "startup": (
+                f"初始结构：{template.assembly_name}  ·  "
+                f"{template.code_file_name}.su  ·  {template.routine_name or '_启动子程序'}"
+            ),
+            "library": (
+                f"初始结构：{template.assembly_name}  ·  "
+                f"{template.code_file_name}.su  ·  {template.routine_name or '示例函数'}"
+            ),
+        }.get(template.initial_content, "")
+        self.template_info_description.setText(
+            template.description + (f"\n\n{initial_text}" if initial_text else "")
+        )
         if self._default_name:
             self.name_edit.setText(f"{template.name}_项目1")
 

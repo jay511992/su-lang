@@ -4,11 +4,20 @@ import pytest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from model.ast import Assembly, ModuleReference, Program
+from model.component_events import (
+    ComponentEventDefinition,
+    EventParameterDefinition,
+)
+from model.window_form import (
+    ComponentDefinition,
+    ComponentInterfaceDefinition,
+    ComponentMfcDefinition,
+)
 from modules.loader import ModuleRegistry
 from modules.manifest import ModuleManifest
 from state.document import ProjectDocument
 from ui.module_reference_mixin import ModuleReferenceMixin
-from ui.panels import SupportLibraryPage
+from ui.panels import NODE_ROLE, ProjectPanel, SupportLibraryPage, walk_tree
 from ui.project_dialogs import ModuleReferenceDialog
 
 
@@ -168,6 +177,28 @@ def test_add_support_library_adds_dependencies_in_one_document_transaction(tmp_p
     assert host.syntax_registry is not None
 
 
+def test_add_support_library_reenables_existing_disabled_reference_atomically(tmp_path):
+    manifest = ModuleManifest(
+        id="widgets",
+        name="组件库",
+        systems=("native",),
+        platforms=("native",),
+        root=tmp_path,
+    )
+    registry = ModuleRegistry()
+    registry.register(manifest)
+    host = _SupportLibraryHost(registry)
+    reference = manifest.to_reference()
+    reference.enabled = False
+    host.document.program.module_references.append(reference)
+
+    host.add_support_library("widgets")
+
+    assert host.document.program.module_references[0].enabled is True
+    assert len(host.document.history.past) == 1
+    assert host.messages == ["已加入支持库：组件库"]
+
+
 @pytest.mark.ui
 def test_support_library_page_distinguishes_disabled_project_reference(qtbot, tmp_path):
     manifest = ModuleManifest(
@@ -187,3 +218,212 @@ def test_support_library_page_distinguishes_disabled_project_reference(qtbot, tm
 
     page.set_project_state(True, {"sample": True})
     assert page.add_button.text() == "已加入当前项目"
+
+
+@pytest.mark.ui
+def test_project_panel_keeps_support_library_tab_visible_when_narrow(qtbot, tmp_path):
+    """左侧面板缩窄时三个选择页仍应同时可见，支持库入口不能进入滚动区。"""
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    panel.resize(190, 520)
+    panel.set_support_libraries([
+        ModuleManifest(id="sample", name="示例组件库", systems=("native",), root=tmp_path),
+    ])
+    panel.show()
+    qtbot.waitExposed(panel)
+
+    tab_bar = panel.tabs.tabBar()
+    assert tab_bar.usesScrollButtons() is False
+    assert panel.tabs.isTabVisible(panel.support_library_tab_index) is True
+    assert tab_bar.tabRect(panel.support_library_tab_index).right() < tab_bar.width()
+    assert "已发现 1 个支持库" in panel.tabs.tabToolTip(panel.support_library_tab_index)
+
+    panel.show_support_libraries()
+    assert panel.tabs.currentIndex() == panel.support_library_tab_index
+
+
+@pytest.mark.ui
+def test_support_library_tree_shows_component_interfaces_and_routes_selection(
+    qtbot,
+    tmp_path,
+):
+    """组件支持库应在左侧树中公开组件、属性、方法和事件。"""
+    manifest = ModuleManifest(
+        id="sample-widgets",
+        name="示例组件库",
+        kind="component",
+        capabilities=("mfc_components",),
+        headers=("sample_button.h",),
+        component_mode="source",
+        systems=("native",),
+        root=tmp_path,
+    )
+    component = ComponentDefinition(
+        key="sample_button",
+        display_name="示例按钮",
+        description="演示组件",
+        name_prefix="按钮",
+        default_text="确定",
+        default_width=100,
+        default_height=32,
+        events=("click",),
+        methods=("set_accent",),
+        properties=("accent",),
+        mfc=ComponentMfcDefinition(
+            class_name="CSampleButton",
+            header="sample_button.h",
+        ),
+        module_id=manifest.id,
+        property_defaults=(("accent", "blue"),),
+        property_interfaces=(ComponentInterfaceDefinition(
+            "accent", "强调色", "按钮颜色", "文本型"
+        ),),
+        method_interfaces=(ComponentInterfaceDefinition(
+            "set_accent",
+            "设置强调色",
+            "修改按钮颜色",
+            parameters=(EventParameterDefinition("颜色", "文本型", key="value"),),
+            return_display_name="是否成功",
+            return_display_type="逻辑型",
+        ),),
+    )
+    click_event = ComponentEventDefinition(
+        "click",
+        "被单击",
+        (EventParameterDefinition("发送者"),),
+    )
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    panel.set_support_libraries([manifest], [component], {"click": click_event})
+
+    items = list(walk_tree(panel.library_tree))
+    texts = {item.text(0) for item in items}
+    assert "组件 (1)" in texts
+    assert "示例按钮 〔sample_button〕" in texts
+    assert "属性 (1)" in texts
+    assert "强调色 〔accent〕" in texts
+    assert "方法 (1)" in texts
+    assert "设置强调色 〔set_accent〕" in texts
+    assert "事件 (1)" in texts
+    assert "被单击 〔click〕" in texts
+
+    selections: list[tuple[str, str, object]] = []
+    panel.support_library_selected.connect(
+        lambda module_id, kind, name: selections.append((module_id, kind, name))
+    )
+    event_item = next(
+        item
+        for item in items
+        if item.data(0, NODE_ROLE)
+        == (
+            "support_library_component_interface",
+            manifest.id,
+            "component_event",
+            component.key,
+            "click",
+        )
+    )
+    panel.library_tree.setCurrentItem(event_item)
+
+    assert selections[-1] == (
+        manifest.id,
+        "component_event",
+        (component.key, "click"),
+    )
+
+
+@pytest.mark.ui
+def test_support_library_page_shows_component_and_event_details(qtbot, tmp_path):
+    """点击组件接口后，中央详情页应显示构建与事件参数信息。"""
+    manifest = ModuleManifest(
+        id="sample-widgets",
+        name="示例组件库",
+        kind="component",
+        capabilities=("mfc_components",),
+        headers=("sample_button.h",),
+        component_mode="source",
+        systems=("native",),
+        root=tmp_path,
+    )
+    component = ComponentDefinition(
+        key="sample_button",
+        display_name="示例按钮",
+        description="演示组件",
+        name_prefix="按钮",
+        default_text="确定",
+        default_width=100,
+        default_height=32,
+        events=("click",),
+        methods=("set_accent",),
+        properties=("accent",),
+        mfc=ComponentMfcDefinition(
+            class_name="CSampleButton",
+            header="sample_button.h",
+        ),
+        module_id=manifest.id,
+        property_defaults=(("accent", "blue"),),
+        property_interfaces=(ComponentInterfaceDefinition(
+            "accent", "强调色", "按钮颜色", "文本型"
+        ),),
+        method_interfaces=(ComponentInterfaceDefinition(
+            "set_accent",
+            "设置强调色",
+            "修改按钮颜色",
+            parameters=(EventParameterDefinition("颜色", "文本型", key="value"),),
+            return_display_name="是否成功",
+            return_display_type="逻辑型",
+        ),),
+    )
+    click_event = ComponentEventDefinition(
+        "click",
+        "被单击",
+        (EventParameterDefinition("发送者", remark="触发事件的组件", key="sender"),),
+        "用户单击组件时触发",
+    )
+    registry = ModuleRegistry()
+    registry.register(manifest)
+    registry.component_definitions[component.key] = component
+    registry.component_event_definitions[click_event.key] = click_event
+    page = SupportLibraryPage(registry)
+    qtbot.addWidget(page)
+
+    page.show_symbol(manifest, "component", component.key)
+    component_text = page.browser.toPlainText()
+    assert "示例按钮" in component_text
+    assert "CSampleButton" in component_text
+    assert "sample_button.h" in component_text
+    assert "source" in component_text
+    assert "强调色" in component_text
+    assert "设置强调色" in component_text
+    assert "演示组件" in component_text
+
+    page.show_symbol(
+        manifest,
+        "component_property",
+        (component.key, "accent"),
+    )
+    property_text = page.browser.toPlainText()
+    assert "文本型" in property_text
+    assert "按钮颜色" in property_text
+
+    page.show_symbol(
+        manifest,
+        "component_method",
+        (component.key, "set_accent"),
+    )
+    method_text = page.browser.toPlainText()
+    assert "修改按钮颜色" in method_text
+    assert "value" in method_text
+    assert "是否成功" in method_text
+
+    page.show_symbol(
+        manifest,
+        "component_event",
+        (component.key, click_event.key),
+    )
+    event_text = page.browser.toPlainText()
+    assert "被单击" in event_text
+    assert "发送者" in event_text
+    assert "sender" in event_text
+    assert "用户单击组件时触发" in event_text
+    assert "触发事件的组件" in event_text

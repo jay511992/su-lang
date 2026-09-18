@@ -257,6 +257,7 @@ class DebugMixin:
                     target.environment,
                     self._pending_debug_source_map,
                     target.breakpoints,
+                    target.backend,
                 )
             self.debug_session = self.debug_service.start(target)
             self.debug_source_map = self.debug_service.source_map

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from compiler.environment import process_environment, resolve_executable, tool_environment
+from compiler.environment import detect_msvc_environment, process_environment, resolve_executable, tool_environment
+from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, DebugSession, MiDebuggerSession
 from debug.source_map import SourceMap
 from model.ast import Program
@@ -24,6 +25,7 @@ class DebugTarget:
     environment: dict[str, str]
     source_map: SourceMap
     breakpoints: list[tuple[str, int]]
+    backend: str = "mi"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +68,7 @@ class DebugService:
             无。
         """
         self.build_service = build_service
-        self.session_factory = session_factory or MiDebuggerSession
+        self.session_factory = session_factory
         self.process_runner = process_runner
         self.session: DebugSession | None = None
         self.source_map = SourceMap()
@@ -97,11 +99,20 @@ class DebugService:
             可直接用于 start 的调试目标。
         """
         root = Path(project_root).resolve()
-        environment = tool_environment(root, process_environment(configuration.environment))
-        debugger = resolve_executable(configuration.debugger, root, environment)
+        is_mfc = getattr(program, "metadata", {}).get("ui_framework") == "mfc"
+        if is_mfc:
+            msvc = detect_msvc_environment(root, configuration)
+            if msvc["error"]:
+                raise ValueError(msvc["error"])
+            environment = msvc["environment"]
+            debugger = msvc["debugger"]
+        else:
+            environment = tool_environment(root, process_environment(configuration.environment))
+            debugger = resolve_executable(configuration.debugger, root, environment)
         executable = self.build_service.launch_executable(program, root, configuration)
         if not debugger:
-            raise ValueError("未检测到 GDB/LLDB，未启动进程；请打开“项目环境 → 环境变量”，点击“安装 IDE 构建与调试环境”。")
+            label = "CDB" if is_mfc else "GDB/LLDB"
+            raise ValueError(f"未检测到 {label}，未启动进程；请打开“项目环境 → 环境变量”检查 IDE 工具目录。")
         if not executable:
             raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
         directory = self._prepare_working_directory(configuration, root, "调试")
@@ -110,6 +121,7 @@ class DebugService:
         source_map = SourceMap.from_generated(generated_project.files, source_positions)
         output_root = (root / configuration.output_dir).resolve()
         pairs: list[tuple[str, int]] = []
+        generated_root = output_root
         for item in breakpoints:
             if not getattr(item, "enabled", True):
                 continue
@@ -118,7 +130,9 @@ class DebugService:
                 match = matches[0]
                 # GDB 的 DWARF 文件表记录的是生成目录内的相对路径。直接传入该
                 # 身份可区分不同目录下的同名文件，也不会把中文项目根路径带入 MI。
-                pairs.append((Path(match.generated_file).as_posix(), match.generated_line))
+                generated_file = Path(match.generated_file)
+                debugger_file = generated_root / generated_file if is_mfc else generated_file
+                pairs.append((str(debugger_file).replace("\\", "/") if is_mfc else generated_file.as_posix(), match.generated_line))
         target = DebugTarget(
             executable=executable,
             debugger=debugger,
@@ -127,6 +141,7 @@ class DebugService:
             environment=environment,
             source_map=source_map,
             breakpoints=pairs,
+            backend="cdb" if is_mfc else "mi",
         )
         self.source_map = source_map
         self.target = target
@@ -196,7 +211,12 @@ class DebugService:
         """
         if self.session is not None:
             raise ValueError("调试会话已经启动")
-        session = self.session_factory(target.debugger)
+        if self.session_factory is not None:
+            session = self.session_factory(target.debugger)
+        elif target.backend == "cdb":
+            session = CdbDebuggerSession(target.debugger)
+        else:
+            session = MiDebuggerSession(target.debugger)
         self.session = session
         self.target = target
         self.source_map = target.source_map
@@ -322,8 +342,13 @@ class DebugService:
         if not matches or self._output_root is None:
             return ""
         match = matches[0]
-        generated_path = Path(match.generated_file).as_posix()
-        number = session.add_breakpoint(generated_path, match.generated_line)
+        generated_path = Path(match.generated_file)
+        if isinstance(session, CdbDebuggerSession):
+            if self._output_root is None:
+                return ""
+            generated_path = self._output_root / generated_path
+        debugger_path = generated_path.as_posix()
+        number = session.add_breakpoint(debugger_path, match.generated_line)
         if number:
             self.breakpoint_numbers[(source_file_id, source_line)] = number
         return number

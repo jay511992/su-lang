@@ -126,7 +126,7 @@ class StartupPage(QWidget):
 
         actions = self.actions_layout = QHBoxLayout()
         actions.setSpacing(10)
-        new_card = _ActionCard("新建项目", "窗口、控制台、动态库、静态库或模块", True, self)
+        new_card = _ActionCard("新建项目", "空白、控制台、窗口、静态库、动态库或模块库", True, self)
         new_card.setObjectName("StartupNewProjectCard")
         open_card = _ActionCard("打开项目", "打开 .suproj、.su 或兼容的旧版项目", False, self)
         open_card.setObjectName("StartupOpenProjectCard")

@@ -1,10 +1,14 @@
 {
   "id": "static_library",
   "name": "静态库",
-  "description": "生成可静态链接的 C++ 静态库，并提供示例公开函数。",
+  "description": "生成静态链接库目标和一个示例公开函数。",
   "target_kind": "static",
   "subsystem": "library",
   "has_startup": false,
+  "initial_content": "library",
+  "assembly_name": "库程序集",
+  "code_file_name": "库接口",
+  "routine_name": "示例函数",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

@@ -1,0 +1,16 @@
+{
+  "id": "blank",
+  "name": "空白项目",
+  "description": "不预建程序集、源码文件或入口，适合从零组织工程结构。",
+  "target_kind": "executable",
+  "subsystem": "console",
+  "has_startup": false,
+  "initial_content": "blank",
+  "assembly_name": "",
+  "code_file_name": "",
+  "routine_name": "",
+  "startup_statements": [],
+  "sample_statements": [],
+  "file_embeds": [],
+  "startup_embeds": []
+}

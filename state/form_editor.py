@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
+from typing import Any
 
-from model.ast import Program
+from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Subroutine
+from model.component_events import event_display_name, event_parameters
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
+from project_formats import SOURCE_SUFFIX
 from state.document import ProjectDocument
 
 
@@ -61,6 +65,70 @@ class FormEditor:
 
         return self.document.commit_validated("修改窗体组件", operation)
 
+    def create_event_handler(self, component_id: str, event_name: str) -> tuple[str, str, bool]:
+        """创建并绑定组件事件子程序，返回子程序 ID、名称和是否发生修改。"""
+        handler_id = ""
+        handler_name = ""
+
+        def operation(program: Program) -> None:
+            nonlocal handler_id, handler_name
+            form = self._form(program)
+            component = self._component(form, component_id)
+            definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
+            if definition is None or event_name not in definition.events:
+                raise ValueError(f"组件“{component.name}”不支持事件：{event_name}")
+            current_target = str(component.events.get(event_name, "")).strip()
+            current = program.find_subroutine(current_target) if current_target else None
+            if current is not None:
+                handler_id = current[1].id
+                handler_name = current[1].name
+                return
+
+            assembly = self._event_assembly(program)
+            event_label = event_display_name(event_name)
+            base_name = f"事件_{component.name}_{event_label}"
+            used_names = {item.name.casefold() for item in assembly.subroutines}
+            handler_name = base_name
+            suffix = 2
+            while handler_name.casefold() in used_names:
+                handler_name = f"{base_name}_{suffix}"
+                suffix += 1
+            routine = Subroutine(
+                name=handler_name,
+                return_type=DataType("无返回值"),
+                parameters=[
+                    Parameter(
+                        name=parameter.name,
+                        type=DataType(parameter.type_name),
+                        is_by_ref=parameter.is_by_ref,
+                        is_array=parameter.is_array,
+                        remark=parameter.remark,
+                    )
+                    for parameter in event_parameters(event_name)
+                ],
+            )
+            assembly.subroutines.append(routine)
+            component.events[event_name] = routine.id
+            handler_id = routine.id
+
+        changed = self.document.commit_validated("创建并绑定组件事件", operation)
+        return handler_id, handler_name, changed
+
+    @staticmethod
+    def _event_assembly(program: Program) -> Assembly:
+        """返回窗体事件默认程序集；空白项目首次绑定时补齐源码归属。"""
+        if program.assemblies:
+            return program.assemblies[0]
+        assembly = Assembly(name="窗体事件")
+        code_file = CodeFile(
+            name="窗体事件",
+            relative_path=f"窗体事件{SOURCE_SUFFIX}",
+            assembly_ids=[assembly.id],
+        )
+        program.assemblies.append(assembly)
+        program.code_files.append(code_file)
+        return assembly
+
     def update_form(self, **values) -> bool:
         allowed = {"name", "title", "width", "height", "properties"}
         unknown = set(values) - allowed
@@ -79,32 +147,197 @@ class FormEditor:
         return self.document.commit_validated("修改窗体", operation)
 
     def remove_component(self, component_id: str) -> bool:
+        return self.remove_components((component_id,))
+
+    def remove_components(self, component_ids: Iterable[str]) -> bool:
+        """在单个文档事务中删除多个组件。"""
+        requested_ids = tuple(dict.fromkeys(component_ids))
+        if not requested_ids:
+            return False
+
         def operation(program: Program) -> None:
             form = self._form(program)
-            if not any(item.id == component_id for item in form.components):
-                raise KeyError(f"找不到窗体组件：{component_id}")
-            form.components[:] = [item for item in form.components if item.id != component_id]
+            existing_ids = {item.id for item in form.components}
+            missing_ids = [item for item in requested_ids if item not in existing_ids]
+            if missing_ids:
+                raise KeyError(f"找不到窗体组件：{missing_ids[0]}")
+            selected_ids = set(requested_ids)
+            form.components[:] = [item for item in form.components if item.id not in selected_ids]
 
-        return self.document.commit_validated("删除窗体组件", operation)
+        description = "删除窗体组件" if len(requested_ids) == 1 else "批量删除窗体组件"
+        return self.document.commit_validated(description, operation)
 
     def duplicate_component(self, component_id: str) -> str:
-        duplicated_id = ""
+        duplicated_ids = self.duplicate_components((component_id,))
+        return duplicated_ids[0] if duplicated_ids else ""
+
+    def duplicate_components(
+        self,
+        component_ids: Iterable[str],
+        offset: tuple[int, int] = (16, 16),
+    ) -> list[str]:
+        """复制一组组件，并把整个选区作为一个整体限制在客户区内。"""
+        requested_ids = tuple(dict.fromkeys(component_ids))
+        if not requested_ids:
+            return []
+        duplicated_ids: list[str] = []
 
         def operation(program: Program) -> None:
-            nonlocal duplicated_id
             form = self._form(program)
-            source = self._component(form, component_id)
-            duplicate = WindowComponent.from_dict(source.to_dict())
-            duplicate.id = WindowComponent().id
-            duplicate.name = form.next_component_name(source.kind)
-            duplicate.x = min(source.x + 16, max(0, form.width - source.width))
-            duplicate.y = min(source.y + 16, max(0, form.height - source.height))
-            duplicate.z_order = max((item.z_order for item in form.components), default=-1) + 1
-            form.components.append(duplicate)
-            duplicated_id = duplicate.id
+            requested = set(requested_ids)
+            sources = [item for item in form.components if item.id in requested]
+            if len(sources) != len(requested_ids):
+                existing = {item.id for item in sources}
+                missing = next(item for item in requested_ids if item not in existing)
+                raise KeyError(f"找不到窗体组件：{missing}")
+            delta_x, delta_y = self._bounded_group_offset(form, sources, offset)
+            next_z_order = max((item.z_order for item in form.components), default=-1) + 1
+            id_mapping: dict[str, str] = {}
+            duplicates: list[WindowComponent] = []
+            for index, source in enumerate(sources):
+                duplicate = WindowComponent.from_dict(source.to_dict())
+                duplicate.id = WindowComponent(kind=source.kind).id
+                duplicate.name = form.next_component_name(source.kind)
+                duplicate.x = source.x + delta_x
+                duplicate.y = source.y + delta_y
+                duplicate.z_order = next_z_order + index
+                id_mapping[source.id] = duplicate.id
+                form.components.append(duplicate)
+                duplicates.append(duplicate)
+                duplicated_ids.append(duplicate.id)
+            for source, duplicate in zip(sources, duplicates, strict=True):
+                duplicate.parent_id = id_mapping.get(source.parent_id, "")
 
-        self.document.commit_validated("复制窗体组件", operation)
-        return duplicated_id
+        description = "复制窗体组件" if len(requested_ids) == 1 else "批量复制窗体组件"
+        self.document.commit_validated(description, operation)
+        return duplicated_ids
+
+    def paste_components(
+        self,
+        payloads: Iterable[Mapping[str, Any]],
+        offset: tuple[int, int] = (16, 16),
+    ) -> list[str]:
+        """从剪贴板数据批量创建组件，所有新组件共用一次撤销记录。"""
+        sources = [WindowComponent.from_dict(dict(payload)) for payload in payloads]
+        if not sources:
+            return []
+        invalid_kind = next(
+            (item.kind for item in sources if item.kind not in COMPONENT_DEFINITION_BY_KEY),
+            "",
+        )
+        if invalid_kind:
+            raise ValueError(f"不支持的窗体组件类型：{invalid_kind}")
+        pasted_ids: list[str] = []
+
+        def operation(program: Program) -> None:
+            form = self._form(program)
+            for source in sources:
+                source.width = max(16, min(int(source.width), form.width))
+                source.height = max(16, min(int(source.height), form.height))
+                source.x = max(0, min(int(source.x), form.width - source.width))
+                source.y = max(0, min(int(source.y), form.height - source.height))
+            delta_x, delta_y = self._bounded_group_offset(form, sources, offset)
+            next_z_order = max((item.z_order for item in form.components), default=-1) + 1
+            id_mapping: dict[str, str] = {}
+            pasted: list[WindowComponent] = []
+            for index, source in enumerate(sources):
+                component = WindowComponent.from_dict(source.to_dict())
+                component.id = WindowComponent(kind=source.kind).id
+                component.name = form.next_component_name(source.kind)
+                component.x = source.x + delta_x
+                component.y = source.y + delta_y
+                component.z_order = next_z_order + index
+                id_mapping[source.id] = component.id
+                form.components.append(component)
+                pasted.append(component)
+                pasted_ids.append(component.id)
+            for source, component in zip(sources, pasted, strict=True):
+                component.parent_id = id_mapping.get(source.parent_id, "")
+
+        self.document.commit_validated("粘贴窗体组件", operation)
+        return pasted_ids
+
+    def update_component_geometries(
+        self,
+        changes: Mapping[str, Mapping[str, int]],
+    ) -> bool:
+        """批量更新位置和尺寸，保证对齐或多选拖动可以一次撤销。"""
+        allowed_fields = {"x", "y", "width", "height"}
+        normalized = {
+            component_id: {name: int(value) for name, value in values.items()}
+            for component_id, values in changes.items()
+        }
+        unknown = {
+            name
+            for values in normalized.values()
+            for name in values
+            if name not in allowed_fields
+        }
+        if unknown:
+            raise ValueError(f"不支持的组件几何字段：{', '.join(sorted(unknown))}")
+        if not normalized:
+            return False
+
+        def operation(program: Program) -> None:
+            form = self._form(program)
+            components = {
+                component_id: self._component(form, component_id)
+                for component_id in normalized
+            }
+            for component_id, values in normalized.items():
+                component = components[component_id]
+                for name, value in values.items():
+                    setattr(component, name, value)
+                component.width = max(16, min(component.width, form.width))
+                component.height = max(16, min(component.height, form.height))
+                component.x = max(0, min(component.x, form.width - component.width))
+                component.y = max(0, min(component.y, form.height - component.height))
+
+        return self.document.commit_validated("批量调整窗体组件", operation)
+
+    def reorder_components(self, component_ids: Iterable[str], *, to_front: bool) -> bool:
+        """把选中组件整体移到顶层或底层，并重新生成连续层级。"""
+        requested_ids = tuple(dict.fromkeys(component_ids))
+        if not requested_ids:
+            return False
+
+        def operation(program: Program) -> None:
+            form = self._form(program)
+            requested = set(requested_ids)
+            ordered = sorted(
+                enumerate(form.components),
+                key=lambda pair: (pair[1].z_order, pair[0]),
+            )
+            selected = [item for _, item in ordered if item.id in requested]
+            if len(selected) != len(requested_ids):
+                existing = {item.id for item in selected}
+                missing = next(item for item in requested_ids if item not in existing)
+                raise KeyError(f"找不到窗体组件：{missing}")
+            unselected = [item for _, item in ordered if item.id not in requested]
+            form.components[:] = unselected + selected if to_front else selected + unselected
+            for z_order, component in enumerate(form.components):
+                component.z_order = z_order
+
+        description = "组件置于顶层" if to_front else "组件置于底层"
+        return self.document.commit_validated(description, operation)
+
+    @staticmethod
+    def _bounded_group_offset(
+        form: WindowForm,
+        components: Iterable[WindowComponent],
+        offset: tuple[int, int],
+    ) -> tuple[int, int]:
+        items = list(components)
+        if not items:
+            return 0, 0
+        requested_x, requested_y = map(int, offset)
+        left = min(item.x for item in items)
+        top = min(item.y for item in items)
+        right = max(item.x + item.width for item in items)
+        bottom = max(item.y + item.height for item in items)
+        delta_x = max(-left, min(requested_x, form.width - right))
+        delta_y = max(-top, min(requested_y, form.height - bottom))
+        return delta_x, delta_y
 
     def _form(self, program: Program) -> WindowForm:
         form = program.find_form(self.form_id)

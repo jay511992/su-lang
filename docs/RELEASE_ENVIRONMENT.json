@@ -36,8 +36,48 @@
         "sha256": "e2eb23612154d2da71fa10c53f737ef587a952ae10db586c52b710064a2a78b8",
         "size": 14500878,
         "status": "verified"
+      },
+      {
+        "package": "msvc",
+        "path": "tools/msvc/compiler/bin/HostX64/x64/cl.exe",
+        "reported_version": "14.29.30133",
+        "role": "mfc_compiler",
+        "sha256": "8e4352b523f4ff37b429aea1d340094be1e17bbdf4f687247fc0be92d6eb9440",
+        "size": 402544,
+        "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
+        "path": "tools/msvc/windows_sdk/bin/x64/rc.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "resource_compiler",
+        "sha256": "43da1503c262c30894c851589bf0155f8365d77e63a5f7bc13982320e3a6b42d",
+        "size": 55640,
+        "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
+        "path": "tools/msvc/debuggers/x64/cdb.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "windows_debugger",
+        "sha256": "67c3d1da6a3f2869fee12186d0c27ecb263fd9ed302b3d45d6ab10a32bf586a1",
+        "size": 178536,
+        "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
+        "path": "tools/msvc/debuggers/x64/breakin.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "debug_breakin",
+        "sha256": "ecf44cd29cc9316c33087bd9b266d57741cedbbe70cdfb50df3a7e546248464e",
+        "size": 47448,
+        "status": "verified"
       }
     ],
+    "msvc_bundle": {
+      "msvc_version": "14.29.30133",
+      "windows_sdk_version": "10.0.26100.0"
+    },
     "packages": {
       "cmake": {
         "archive_sha256": "4d52ebab7193a698651639ed80d8d04fd903358843572cf44c7fd234cb7c26ab",

@@ -216,12 +216,28 @@ class AssemblyEditor(StructureEditor):
             raise KeyError(f"找不到程序集：{self.node_id}")
         return assembly
 
-    def add_subroutine(self) -> str:
+    def add_subroutine(self, name: str | None = None) -> str:
         routine = Subroutine()
 
         def operation(program: Program) -> None:
             assembly = self._scope(program)
             used = {node.name for node in assembly.subroutines}
+            requested_name = name.strip() if name is not None else ""
+            if (
+                name is None
+                and program.metadata.get("project_template") == "blank"
+                and program.metadata.get("target_kind", "executable") == "executable"
+                and not any(program.all_subroutines())
+            ):
+                requested_name = "_启动子程序"
+            if name is not None or requested_name:
+                if not requested_name:
+                    raise ValueError("子程序名称不能为空")
+                if requested_name in used:
+                    raise ValueError(f"子程序名称重复：{requested_name}")
+                routine.name = requested_name
+                assembly.subroutines.append(routine)
+                return
             suffix = 1
             while f"子程序{suffix}" in used:
                 suffix += 1

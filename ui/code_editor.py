@@ -23,7 +23,6 @@ from PySide6.QtGui import (
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
-    QTextLayout,
     QTextLine,
     QTextOption,
 )
@@ -67,7 +66,7 @@ from ui.source_line_map import (
     SourceLineMap,
 )
 from ui.text_input import normalize_paste_text, protected_indent_characters
-from ui.text_ranges import identifier_at, selection_in_block
+from ui.text_ranges import identifier_at
 
 KEYWORDS = [
     "如果",
@@ -1278,6 +1277,29 @@ class CodeEditor(QPlainTextEdit):
             self.line_number_area.update()
         self.flow_layout_changed.emit()
 
+    def _apply_visible_flow_text_layout_positions(self, rect: QRect) -> None:
+        """在 Qt 原生绘制前设置可见正文位移，避免扫描整篇文档。"""
+        block = self.firstVisibleBlock()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        while block.isValid() and top <= rect.bottom():
+            number = block.blockNumber()
+            offset = 0.0
+            if self._show_flow_guides and number < len(self._flow_layout.rows):
+                row = self._flow_layout.rows[number]
+                shift = self._aligned_body_shift(block, row)
+                flow_offset = (
+                    FLOW_LANE_OFFSET
+                    if self._external_line_number_area and row.lane_indents
+                    else 0
+                )
+                offset = flow_offset - shift
+            layout = block.layout()
+            position = layout.position()
+            if abs(position.x() - offset) > 0.5:
+                layout.setPosition(QPointF(offset, position.y()))
+            top += max(0, round(self.blockBoundingRect(block).height()))
+            block = block.next()
+
     def toggle_flow_fold(self, start_row: int) -> bool:
         """切换指定流程头的折叠状态，返回该行是否可折叠。"""
         if start_row not in self._flow_layout.fold_ranges:
@@ -1389,11 +1411,11 @@ class CodeEditor(QPlainTextEdit):
 
     def paintEvent(self, event):
         """先绘制原生文本，再补绘视觉正文、光标和流程线。"""
+        self._apply_visible_flow_text_layout_positions(event.rect())
         super().paintEvent(event)
         painter = QPainter(self.viewport())
         painter.setClipRect(event.rect())
         if self._show_flow_guides and self._flow_layout.depth:
-            self._paint_aligned_flow_text(painter, event.rect())
             self._paint_flow_guides(painter, event.rect())
         self._paint_visual_cursor(painter, event.rect())
         painter.end()
@@ -1424,29 +1446,6 @@ class CodeEditor(QPlainTextEdit):
         painter.drawLine(x, cursor_rect.top(), x, cursor_rect.bottom())
         painter.restore()
 
-    def _selection_format_ranges(self, block) -> list[QTextLayout.FormatRange]:
-        """把编辑器选区转换为当前文本布局的局部高亮范围。"""
-        cursor = self.textCursor()
-        if not cursor.hasSelection():
-            return []
-        selection = selection_in_block(
-            cursor.selectionStart(),
-            cursor.selectionEnd(),
-            block.position(),
-            len(block.text()),
-        )
-        if selection is None:
-            return []
-        text_format = QTextCharFormat()
-        palette = self.viewport().palette()
-        text_format.setBackground(palette.highlight())
-        text_format.setForeground(palette.highlightedText())
-        selected = QTextLayout.FormatRange()
-        selected.start = selection.start
-        selected.length = selection.length
-        selected.format = text_format
-        return [selected]
-
     def _flow_text_background(self, block, palette: QPalette) -> QColor:
         """返回擦除原始正文时需要恢复的行背景颜色。"""
         line = self.source_line_number(block.blockNumber())
@@ -1471,94 +1470,6 @@ class CodeEditor(QPlainTextEdit):
         # 文本刚发生变化时流程布局可能仍在延迟刷新，直接读取源码行
         # 避免覆盖编辑层在这段时间把结构命令重新绘制出来。
         return block.isValid() and self._flow_only_text_fallback(block.text())
-
-    def _paint_aligned_flow_text(self, painter: QPainter, rect: QRect) -> None:
-        """按流程布局的当前代码块列重绘文本，源码内容保持不变。"""
-        block = self.firstVisibleBlock()
-        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
-        palette = self.viewport().palette()
-        cursor = self.textCursor()
-        has_selection = cursor.hasSelection()
-        selection_start = cursor.selectionStart() if has_selection else -1
-        selection_end = cursor.selectionEnd() if has_selection else -1
-        flow_offset = FLOW_LANE_OFFSET if self._external_line_number_area else 0
-        while block.isValid() and top <= rect.bottom():
-            height = max(0, round(self.blockBoundingRect(block).height()))
-            number = block.blockNumber()
-            if (height and rect.top() <= top + height and number < len(self._flow_layout.rows)
-                    and block.text().strip()):
-                row = self._flow_layout.rows[number]
-                text = block.text()
-                leading_len = len(text) - len(text.lstrip())
-                if self._is_hidden_embedded_flow_row(number):
-                    # 覆盖原生绘制的整行正文；流程线在后续步骤单独绘制。
-                    painter.fillRect(
-                        QRect(0, top, self.viewport().width(), height),
-                        self._flow_text_background(block, palette),
-                    )
-                    top += height
-                    block = block.next()
-                    continue
-                if row.role in {"body", "start", "branch", "tail"} and row.lane_indents:
-                    leading_columns = len(text[:leading_len].expandtabs(4))
-                    shift = (
-                        leading_columns * self._cached_space_width
-                        - row.visual_level * FLOW_LANE_OFFSET
-                    )
-                    if abs(shift) > 0.5 or flow_offset:
-                        line = block.layout().lineForTextPosition(leading_len)
-                        if not line.isValid():
-                            line = block.layout().lineAt(0)
-                        if not line.isValid():
-                            continue
-                        block_left = (
-                            self.blockBoundingGeometry(block)
-                            .translated(self.contentOffset())
-                            .left()
-                        )
-                        start = block_left + line.cursorToX(leading_len)[0]
-                        # 擦除原始文本及其前导空格，再在目标列重绘，避免
-                        # 原位置和目标位置的字形叠加；选中行和断点行恢复其背景。
-                        target_start = start + flow_offset - shift
-                        text_width = self.fontMetrics().horizontalAdvance(text[leading_len:])
-                        clear_left = min(start, target_start)
-                        clear_right = max(start + text_width + 2, target_start + text_width + 2)
-                        painter.fillRect(
-                            QRect(
-                                round(clear_left),
-                                top,
-                                max(0, round(clear_right) - round(clear_left)),
-                                height,
-                            ),
-                            self._flow_text_background(block, palette),
-                        )
-                        if (has_selection
-                                and selection_start <= block.position() + len(text)
-                                < selection_end):
-                            # 跨行选区会由 Qt 在原始行尾额外绘制换行标记；
-                            # 流程正文视觉左移后，该标记留在旧坐标，看起来
-                            # 像真实的尾随空格。清掉旧标记，选区正文仍由布局重绘。
-                            source_end_x = block_left + line.cursorToX(len(text))[0]
-                            painter.fillRect(
-                                QRect(round(source_end_x), top,
-                                      max(3, self.fontMetrics().horizontalAdvance(" ")), height),
-                                self._flow_text_background(block, palette),
-                            )
-                        # 直接重绘布局，保留语法高亮颜色；选区格式随布局一起
-                        # 移动，避免选中文本跳回源码缩进位置。
-                        painter.setPen(palette.text().color())
-                        # QTextLayout 的 draw 原点必须扣除布局中前导空白的
-                        # 实际 x，而不是再次减去固定字符宽度。否则文本与
-                        # 自绘光标会相差一个字符，输入看起来像插入到下一位。
-                        target_x = target_start
-                        draw_x = target_x - line.cursorToX(leading_len)[0]
-                        block.layout().draw(
-                            painter,
-                            QPointF(round(draw_x), top),
-                            self._selection_format_ranges(block),
-                        )
-            top += height
-            block = block.next()
 
     def paint_line_numbers(self, event):
         if self.line_number_area is None:
@@ -1718,6 +1629,22 @@ class CodeEditor(QPlainTextEdit):
             height = max(0, round(self.blockBoundingRect(block).height()))
             bottom = top + height
             number = block.blockNumber()
+            if (
+                height
+                and bottom >= rect.top()
+                and number < len(self._flow_layout.rows)
+                and block.text().strip()
+                and (
+                    number in self._structural_hidden_flow_rows
+                    or self._flow_only_text_fallback(block.text())
+                )
+                and self._is_hidden_embedded_flow_row(number)
+            ):
+                # 隐藏结构行与流程装饰在同一次可见块遍历中处理。
+                painter.fillRect(
+                    QRect(0, top, self.viewport().width(), height),
+                    self._flow_text_background(block, self.viewport().palette()),
+                )
             structural_projection = (
                 number in self._structural_hidden_flow_rows
                 and number not in self._fold_hidden_flow_rows

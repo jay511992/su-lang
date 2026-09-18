@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from model.window_form import component_property_names
 from modules.core_syntax import CORE_SYNTAX
 from ui.breakpoint_panel import BreakpointPanel
 from ui.form_property_editor import FormPropertyEditor
@@ -75,8 +76,8 @@ class ProjectPanel(QWidget):
     context_node_selected = Signal(str, str)
     node_action_requested = Signal(str, str, str)
     locate_current_requested = Signal()
-    # module_id, symbol_kind (library/function/type/constant/group), symbol_name
-    support_library_selected = Signal(str, str, str)
+    # module_id、节点类型、节点标识；组件接口使用 (component_key, interface_key)。
+    support_library_selected = Signal(str, str, object)
     core_syntax_selected = Signal(str)
 
     def __init__(self):
@@ -90,8 +91,13 @@ class ProjectPanel(QWidget):
         self._last_activation: tuple[str, str, float] | None = None
         self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("WorkspaceTabs")
         self.tabs.setTabPosition(QTabWidget.TabPosition.South)
         self.tabs.setDocumentMode(True)
+        # 左侧停靠栏允许缩窄，三个入口仍应同时可见，不能被滚动按钮遮住。
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.tabBar().setExpanding(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         self.tree = QTreeWidget()
         self.tree.setObjectName("SolutionTree")
         self.tree.setHeaderHidden(True)
@@ -138,7 +144,7 @@ class ProjectPanel(QWidget):
         folder_layout.addWidget(self.search)
         folder_layout.addWidget(self.filter_hint)
         folder_layout.addWidget(self.tree, 1)
-        self.tabs.addTab(folder_page, "解决方案")
+        self.solution_tab_index = self.tabs.addTab(folder_page, "解决方案")
         self.library_tree = QTreeWidget()
         self.library_tree.setHeaderHidden(True)
         self.library_tree.setUniformRowHeights(True)
@@ -162,7 +168,7 @@ class ProjectPanel(QWidget):
         library_hint.setObjectName("PanelHint")
         library_hint.setWordWrap(True)
         library_layout.addWidget(library_hint)
-        self.tabs.addTab(library_page, "支持库")
+        self.support_library_tab_index = self.tabs.addTab(library_page, "支持库")
         syntax_page = QWidget()
         syntax_layout = QVBoxLayout(syntax_page)
         syntax_layout.setContentsMargins(6, 6, 6, 0)
@@ -171,12 +177,12 @@ class ProjectPanel(QWidget):
         syntax_hint.setObjectName("PanelHint")
         syntax_hint.setWordWrap(True)
         syntax_layout.addWidget(syntax_hint)
-        self.tabs.addTab(syntax_page, "系统语法")
+        self.core_syntax_tab_index = self.tabs.addTab(syntax_page, "系统语法")
         self._build_core_syntax()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
-        self.setMinimumWidth(210)
+        self.setMinimumWidth(190)
         self.clear_project()
 
     def clear_project(self) -> None:
@@ -196,6 +202,10 @@ class ProjectPanel(QWidget):
         self.toolbar.setEnabled(False)
         self.locate_action.setEnabled(False)
         self.collapse_action.setEnabled(False)
+
+    def show_support_libraries(self) -> None:
+        """显示支持库选择页，供启动页和视图入口直接调用。"""
+        self.tabs.setCurrentIndex(self.support_library_tab_index)
 
     def _build_library(self) -> None:
         for title, commands in (
@@ -252,8 +262,137 @@ class ProjectPanel(QWidget):
         except (OSError, ValueError) as error:
             return None, error
 
-    def set_support_libraries(self, manifests) -> None:
+    @staticmethod
+    def _component_interface_label(
+        interface_kind: str,
+        interface_key: str,
+        event_definitions: dict,
+        component_definition=None,
+    ) -> str:
+        """返回组件接口的中文节点文字，并保留稳定英文 key。"""
+        if interface_kind == "component_property" and component_definition is not None:
+            display_name = component_definition.property_display_name(interface_key)
+        elif interface_kind == "component_method" and component_definition is not None:
+            display_name = component_definition.method_display_name(interface_key)
+        else:
+            definition = event_definitions.get(interface_key)
+            display_name = getattr(definition, "display_name", "")
+        return (
+            f"{display_name} 〔{interface_key}〕"
+            if display_name and display_name != interface_key
+            else interface_key
+        )
+
+    def _append_component_nodes(
+        self,
+        library_item: QTreeWidgetItem,
+        manifest,
+        component_definitions: list,
+        event_definitions: dict,
+    ) -> None:
+        """把一个支持库注册的组件及其公开接口加入树。"""
+        definitions = sorted(
+            (
+                definition
+                for definition in component_definitions
+                if definition.module_id == manifest.id
+            ),
+            key=lambda definition: (definition.display_name.casefold(), definition.key.casefold()),
+        )
+        if not definitions:
+            return
+        components_group = QTreeWidgetItem([f"组件 ({len(definitions)})"])
+        components_group.setIcon(0, self.icons.icon("component"))
+        components_group.setData(
+            0,
+            NODE_ROLE,
+            ("support_library_group", manifest.id, "components"),
+        )
+        library_item.addChild(components_group)
+        interface_groups = (
+            ("属性", "component_property", "variable", "properties"),
+            ("方法", "component_method", "library_function", "methods"),
+            ("事件", "component_event", "syntax_command", "events"),
+        )
+        for definition in definitions:
+            component_item = QTreeWidgetItem(
+                [f"{definition.display_name} 〔{definition.key}〕"]
+            )
+            component_item.setIcon(0, self.icons.icon("component"))
+            component_item.setToolTip(
+                0,
+                f"组件 key：{definition.key}\n"
+                f"MFC 类：{getattr(definition.mfc, 'class_name', '') or '未声明'}\n"
+                f"默认尺寸：{definition.default_width} × {definition.default_height}",
+            )
+            component_item.setData(
+                0,
+                NODE_ROLE,
+                ("support_library_component", manifest.id, definition.key),
+            )
+            components_group.addChild(component_item)
+            for title, node_kind, icon_name, attribute_name in interface_groups:
+                values = (
+                    component_property_names(definition.key, definition)
+                    if node_kind == "component_property"
+                    else tuple(getattr(definition, attribute_name, ()))
+                )
+                group = QTreeWidgetItem([f"{title} ({len(values)})"])
+                group.setIcon(0, self.icons.icon(icon_name, muted=not values))
+                group.setData(
+                    0,
+                    NODE_ROLE,
+                    (
+                        "support_library_component_group",
+                        manifest.id,
+                        definition.key,
+                        node_kind,
+                    ),
+                )
+                component_item.addChild(group)
+                if not values:
+                    empty_item = QTreeWidgetItem([f"未声明{title}"])
+                    empty_item.setDisabled(True)
+                    group.addChild(empty_item)
+                    continue
+                for interface_key in values:
+                    child = QTreeWidgetItem([
+                        self._component_interface_label(
+                            node_kind,
+                            interface_key,
+                            event_definitions,
+                            definition,
+                        )
+                    ])
+                    child.setIcon(0, self.icons.icon(icon_name))
+                    child.setData(
+                        0,
+                        NODE_ROLE,
+                        (
+                            "support_library_component_interface",
+                            manifest.id,
+                            node_kind,
+                            definition.key,
+                            interface_key,
+                        ),
+                    )
+                    group.addChild(child)
+        components_group.setExpanded(True)
+
+    def set_support_libraries(
+        self,
+        manifests,
+        component_definitions=(),
+        component_event_definitions=None,
+    ) -> None:
         """在支持库树中直接展示已发现的 .sulib 支持库列表。"""
+        manifests = list(manifests)
+        component_definitions = list(component_definitions)
+        component_event_definitions = dict(component_event_definitions or {})
+        self.tabs.setTabToolTip(
+            self.support_library_tab_index,
+            f"已发现 {len(manifests)} 个支持库，点击查看组件、函数、类型和常量",
+        )
         for index in range(self.library_tree.topLevelItemCount() - 1, -1, -1):
             item = self.library_tree.topLevelItem(index)
             if item is None:
@@ -269,6 +408,12 @@ class ProjectPanel(QWidget):
             item.setToolTip(0, f"ID：{manifest.id}\n作者：{manifest.author or '未填写'}\n系统：{', '.join(manifest.systems)}\n目录：{manifest.root}")
             item.setData(0, NODE_ROLE, ("support_library", manifest.id))
             self.library_tree.addTopLevelItem(item)
+            self._append_component_nodes(
+                item,
+                manifest,
+                component_definitions,
+                component_event_definitions,
+            )
             symbols, parse_error = self._parse_library_symbols(manifest)
             if parse_error:
                 error_item = QTreeWidgetItem([f"符号解析失败：{parse_error}"])
@@ -289,13 +434,26 @@ class ProjectPanel(QWidget):
                     continue
                 group = QTreeWidgetItem([f"{title} ({len(values)})"])
                 group.setIcon(0, self.icons.icon(icon_name))
-                group.setData(0, NODE_ROLE, ("support_library_group", f"{manifest.id}:{title}"))
+                group.setData(
+                    0,
+                    NODE_ROLE,
+                    ("support_library_group", manifest.id, title),
+                )
                 item.addChild(group)
                 for value in values:
                     child = QTreeWidgetItem([label(value)])
                     child.setIcon(0, self.icons.icon(icon_name))
                     child.setToolTip(0, getattr(value, "description", "") or label(value))
-                    child.setData(0, NODE_ROLE, ("support_library_symbol", f"{manifest.id}:{icon_name}:{getattr(value, 'name', '')}"))
+                    child.setData(
+                        0,
+                        NODE_ROLE,
+                        (
+                            "support_library_symbol",
+                            manifest.id,
+                            icon_name,
+                            getattr(value, "name", ""),
+                        ),
+                    )
                     group.addChild(child)
                 group.setExpanded(True)
             item.setExpanded(True)
@@ -307,11 +465,23 @@ class ProjectPanel(QWidget):
         if isinstance(data, tuple) and data[0] == "support_library":
             self.support_library_selected.emit(str(data[1]), "library", "")
         elif isinstance(data, tuple) and data[0] == "support_library_group":
-            module_id, _title = str(data[1]).split(":", 1)
-            self.support_library_selected.emit(module_id, "group", "")
+            self.support_library_selected.emit(str(data[1]), "group", "")
         elif isinstance(data, tuple) and data[0] == "support_library_symbol":
-            module_id, kind, name = str(data[1]).split(":", 2)
-            self.support_library_selected.emit(module_id, kind, name)
+            self.support_library_selected.emit(str(data[1]), str(data[2]), str(data[3]))
+        elif (
+            isinstance(data, tuple)
+            and data[0] in {
+                "support_library_component",
+                "support_library_component_group",
+            }
+        ):
+            self.support_library_selected.emit(str(data[1]), "component", str(data[2]))
+        elif isinstance(data, tuple) and data[0] == "support_library_component_interface":
+            self.support_library_selected.emit(
+                str(data[1]),
+                str(data[2]),
+                (str(data[3]), str(data[4])),
+            )
 
     def _select_node(self, item: QTreeWidgetItem | None, previous: QTreeWidgetItem | None) -> None:
         if item is not None:
@@ -555,11 +725,12 @@ class ProjectPanel(QWidget):
 
 class PropertyPanel(QWidget):
     form_property_changed = Signal(str, str, str, object)
+    form_event_handler_requested = Signal(str, str)
 
     def __init__(self):
         super().__init__()
         self.setObjectName("PropertyPanel")
-        self.setMinimumWidth(190)
+        self.setMinimumWidth(180)
         self.title = QLabel("未选择对象")
         self.title.setObjectName("PropertyTitle")
         self.title.setWordWrap(True)
@@ -568,6 +739,7 @@ class PropertyPanel(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.form_editor = FormPropertyEditor()
         self.form_editor.property_changed.connect(self.form_property_changed.emit)
+        self.form_editor.event_handler_requested.connect(self.form_event_handler_requested.emit)
         self.content = QStackedWidget()
         self.content.addWidget(self.table)
         self.content.addWidget(self.form_editor)
@@ -752,8 +924,12 @@ class PropertyPanel(QWidget):
         self.notice.setVisible(pending)
 
     def focus_form_name(self) -> None:
-        if self.content.currentWidget() is self.form_editor:
-            self.form_editor.focus_name()
+        form_editor = self.form_editor
+        if self.content.currentWidget() is not form_editor:
+            return
+        focus_name = getattr(form_editor, "focus_name", None)
+        if callable(focus_name):
+            focus_name()
 
 
 class SupportLibraryPage(QWidget):
@@ -968,19 +1144,42 @@ class SupportLibraryPage(QWidget):
         diagnostics = "".join(f"<li>{escape(item)}</li>" for item in symbol_diagnostics)
         raw = escape(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2))
         homepage = manifest.homepage or "未填写"
+        display_kind = "MFC 组件库" if manifest.is_component_library else manifest.kind
+        component_definitions = []
+        if manifest.is_component_library and self.registry is not None:
+            component_definitions = [
+                definition
+                for definition in self.registry.component_definitions.values()
+                if definition.module_id == manifest.id
+            ]
+        component_rows = "".join(
+            f"<tr><td>{escape(item.display_name)}</td><td><code>{escape(item.key)}</code></td>"
+            f"<td>{escape('、'.join(item.events) or '无')}</td>"
+            f"<td>{escape('、'.join(item.property_display_name(key) for key in component_property_names(item.key, item)))}</td></tr>"
+            for item in component_definitions
+        )
         html = f"""
         <style>{self._theme_css()}</style>
-        <div class='hero'><div><h1>{escape(manifest.name)}</h1><div class='subtitle'>支持库 ID：{escape(manifest.id)} · 版本：{escape(manifest.version)}</div></div><span class='badge'>{escape(manifest.kind)}</span></div>
+        <div class='hero'><div><h1>{escape(manifest.name)}</h1><div class='subtitle'>支持库 ID：{escape(manifest.id)} · 版本：{escape(manifest.version)}</div></div><span class='badge'>{escape(display_kind)}</span></div>
         <h2>基本信息</h2>{self._table([
-            ('名称', manifest.name), ('ID', manifest.id), ('版本', manifest.version), ('类型', manifest.kind),
+            ('名称', manifest.name), ('ID', manifest.id), ('版本', manifest.version), ('类型', display_kind),
+            ('能力', manifest.capabilities or ('普通支持库',)),
+            ('组件接口来源', 'headers 头文件' if manifest.is_component_library else '普通符号'),
+            ('清单版本', manifest.manifest_version), ('API 版本', manifest.api_version),
+            ('IDE 版本范围', manifest.ide_version), ('ABI', manifest.abi),
             ('作者', manifest.author), ('主页', homepage), ('说明', manifest.documentation), ('根目录', manifest.root or ''),
         ])}
         <h2>平台与构建</h2>{self._table([
             ('支持系统', manifest.systems or manifest.platforms), ('包含目录', manifest.include_dirs),
             ('库目录', manifest.library_dirs), ('链接库', manifest.libraries), ('编译宏', manifest.compile_definitions),
-            ('依赖', manifest.dependencies),
+            ('工具链', manifest.toolchains), ('构建配置', manifest.configurations),
+            ('依赖', tuple(
+                dependency + (f' {manifest.dependency_version(dependency)}' if manifest.dependency_version(dependency) else '')
+                for dependency in manifest.dependencies
+            )),
         ])}
-        <h2>文件清单</h2>{self._table([('头文件', manifest.headers), ('源码文件', manifest.sources), ('全部文件', manifest.files), ('运行时文件', manifest.runtime_files)])}
+        <h2>文件清单</h2>{self._table([('头文件', manifest.headers), ('符号索引', manifest.symbol_index), ('源码文件', manifest.sources), ('全部文件', manifest.files), ('运行时文件', manifest.runtime_files)])}
+        {('<h2>组件 (' + str(len(component_definitions)) + ')</h2><table class="symbols"><tr><th>名称</th><th>组件 key</th><th>事件</th><th>属性</th></tr>' + component_rows + '</table>') if component_definitions else ''}
         <h2>导出函数 ({len(functions)})</h2>
         {('<table class="symbols"><tr><th>签名</th><th>参数</th><th>说明</th></tr>' + function_rows + '</table>') if functions else '<p class="muted">未从头文件解析到函数。</p>'}
         <h2>导出类型 ({len(types)})</h2>
@@ -992,14 +1191,186 @@ class SupportLibraryPage(QWidget):
         """
         self.browser.setHtml(html)
 
-    def show_symbol(self, manifest, symbol_kind: str, symbol_name: str) -> None:
-        """显示支持库树中某个函数、类型或常量的详细信息。"""
+    def _find_component_definition(self, module_id: str, component_key: str):
+        """只在指定支持库中查找组件，避免重复 key 显示到错误来源。"""
+        if self.registry is None:
+            return None
+        definition = self.registry.component_definitions.get(component_key)
+        if definition is None or definition.module_id != module_id:
+            return None
+        return definition
+
+    def _show_component_symbol(
+        self,
+        manifest,
+        symbol_kind: str,
+        symbol_name: object,
+    ) -> None:
+        """显示组件、属性、方法或事件的声明性接口信息。"""
+        if symbol_kind == "component":
+            component_key = str(symbol_name)
+            interface_key = ""
+        elif (
+            isinstance(symbol_name, (tuple, list))
+            and len(symbol_name) == 2
+        ):
+            component_key = str(symbol_name[0])
+            interface_key = str(symbol_name[1])
+        else:
+            self.show_manifest(manifest)
+            return
+        definition = self._find_component_definition(manifest.id, component_key)
+        if definition is None:
+            self.browser.setHtml(
+                f"<style>{self._theme_css()}</style><h1>组件接口</h1>"
+                f"<p class='muted'>未找到组件 {escape(component_key)}，可能支持库已重新加载。</p>"
+            )
+            return
+
+        mfc = definition.mfc
+        preview = definition.preview
+        base_rows: list[tuple[str, object]] = [
+            ("所属支持库", manifest.name),
+            ("支持库 ID", manifest.id),
+            ("组件名称", definition.display_name),
+            ("组件 key", definition.key),
+        ]
+        extra = ""
+        if symbol_kind == "component":
+            event_names = []
+            event_definitions = (
+                self.registry.component_event_definitions
+                if self.registry is not None
+                else {}
+            )
+            for event_key in definition.events:
+                event = event_definitions.get(event_key)
+                display_name = getattr(event, "display_name", "")
+                event_names.append(
+                    f"{display_name} ({event_key})" if display_name else event_key
+                )
+            rows = base_rows + [
+                ("说明", definition.description or "未填写"),
+                ("实现方式", manifest.effective_component_mode),
+                ("名称前缀", definition.name_prefix),
+                ("默认文本", definition.default_text),
+                ("默认尺寸", f"{definition.default_width} × {definition.default_height}"),
+                ("属性", tuple(
+                    definition.property_display_name(key)
+                    for key in component_property_names(definition.key, definition)
+                )),
+                ("方法", tuple(
+                    definition.method_display_name(key)
+                    for key in definition.methods
+                ) or ("未声明",)),
+                ("事件", tuple(event_names) or ("未声明",)),
+                ("MFC 类", getattr(mfc, "class_name", "") or "未声明"),
+                ("MFC 头文件", getattr(mfc, "header", "") or "未声明"),
+                ("创建方式", getattr(mfc, "create_mode", "") or "未声明"),
+                ("窗口样式", getattr(mfc, "style", "") or "未声明"),
+                ("设计期预览类", getattr(preview, "qt_class", "") or "默认预览"),
+            ]
+            title = f"组件 · {definition.display_name}"
+            code_labels = {"支持库 ID", "组件 key", "MFC 类", "MFC 头文件", "窗口样式"}
+        elif symbol_kind == "component_property":
+            default_values = dict(definition.property_defaults)
+            interface = definition.property_interface(interface_key)
+            rows = base_rows + [
+                ("接口类型", "属性"),
+                ("中文名称", definition.property_display_name(interface_key)),
+                ("属性 key", interface_key),
+                ("中文类型", getattr(interface, "type_name", "") or "未声明"),
+                ("说明", getattr(interface, "description", "") or "未填写"),
+                ("默认值", default_values.get(interface_key, "未设置")),
+                ("声明来源", getattr(mfc, "header", "") or "组件头文件"),
+            ]
+            title = f"组件属性 · {interface_key}"
+            code_labels = {"支持库 ID", "组件 key", "属性 key"}
+        elif symbol_kind == "component_method":
+            interface = definition.method_interface(interface_key)
+            parameters = tuple(getattr(interface, "parameters", ()))
+            rows = base_rows + [
+                ("接口类型", "方法"),
+                ("中文名称", definition.method_display_name(interface_key)),
+                ("方法 key", interface_key),
+                ("说明", getattr(interface, "description", "") or "未填写"),
+                ("返回值名称", getattr(interface, "return_display_name", "") or "未设置"),
+                ("返回值类型", getattr(interface, "return_display_type", "") or "未设置"),
+                ("实现位置", getattr(mfc, "class_name", "") or "支持库组件类"),
+                ("调用状态", "由支持库实现，IDE 按组件接口调用"),
+            ]
+            parameter_rows = "".join(
+                f"<tr><td>{escape(parameter.name)}</td>"
+                f"<td><code>{escape(parameter.key or '未声明')}</code></td>"
+                f"<td>{escape(parameter.type_name)}</td>"
+                f"<td>{'是' if parameter.is_by_ref else '否'}</td>"
+                f"<td>{'是' if parameter.is_array else '否'}</td>"
+                f"<td>{self._value(parameter.remark)}</td></tr>"
+                for parameter in parameters
+            )
+            extra = (
+                "<h2>方法参数</h2><table class='symbols'><tr><th>中文名称</th>"
+                "<th>参数 key</th><th>类型</th><th>引用</th><th>数组</th><th>说明</th></tr>"
+                f"{parameter_rows}</table>"
+                if parameters
+                else "<h2>方法参数</h2><p class='muted'>该方法没有参数。</p>"
+            )
+            title = f"组件方法 · {interface_key}"
+            code_labels = {"支持库 ID", "组件 key", "方法 key", "实现位置"}
+        else:
+            event = (
+                self.registry.component_event_definitions.get(interface_key)
+                if self.registry is not None
+                else None
+            )
+            parameters = tuple(getattr(event, "parameters", ()))
+            rows = base_rows + [
+                ("接口类型", "事件"),
+                ("事件名称", getattr(event, "display_name", "") or interface_key),
+                ("事件 key", interface_key),
+                ("说明", getattr(event, "description", "") or "未填写"),
+                ("参数数量", len(parameters)),
+                ("实现协议", "支持库通过 SDK 上报事件 key 和 JSON 参数数组"),
+            ]
+            parameter_rows = "".join(
+                f"<tr><td>{escape(parameter.name)}</td>"
+                f"<td><code>{escape(parameter.key or '未声明')}</code></td>"
+                f"<td><code>{escape(parameter.type_name)}</code></td>"
+                f"<td>{'是' if parameter.is_by_ref else '否'}</td>"
+                f"<td>{'是' if parameter.is_array else '否'}</td>"
+                f"<td>{self._value(parameter.remark)}</td></tr>"
+                for parameter in parameters
+            )
+            extra = (
+                "<h2>事件参数</h2><table class='symbols'><tr><th>中文名称</th><th>参数 key</th><th>类型</th>"
+                f"<th>引用</th><th>数组</th><th>说明</th></tr>{parameter_rows}</table>"
+                if parameters
+                else "<h2>事件参数</h2><p class='muted'>该事件没有参数。</p>"
+            )
+            title = f"组件事件 · {getattr(event, 'display_name', '') or interface_key}"
+            code_labels = {"支持库 ID", "组件 key", "事件 key"}
+        self.browser.setHtml(
+            f"<style>{self._theme_css()}</style><h1>{escape(title)}</h1>"
+            f"{self._table(rows, code_labels)}{extra}"
+        )
+
+    def show_symbol(self, manifest, symbol_kind: str, symbol_name: object) -> None:
+        """显示支持库树中的普通符号或组件接口详细信息。"""
         if manifest is None:
             self.show_empty()
             return
         self._current_module_id = manifest.id
         self.action_bar.show()
         self._update_add_action()
+        if symbol_kind in {
+            "component",
+            "component_property",
+            "component_method",
+            "component_event",
+        }:
+            self._show_component_symbol(manifest, symbol_kind, symbol_name)
+            return
+        symbol_name = str(symbol_name)
         symbols, parse_error = self._parse_library_symbols(manifest)
         if parse_error:
             self.browser.setHtml(f"<p>符号解析失败：{escape(str(parse_error))}</p>")

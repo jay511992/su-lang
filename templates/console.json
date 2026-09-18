@@ -1,10 +1,14 @@
 {
   "id": "console",
   "name": "控制台程序",
-  "description": "生成带 main 入口的命令行程序。",
+  "description": "生成可直接运行的命令行程序，并包含输出与等待输入示例。",
   "target_kind": "executable",
   "subsystem": "console",
   "has_startup": true,
+  "initial_content": "startup",
+  "assembly_name": "主程序集",
+  "code_file_name": "程序启动",
+  "routine_name": "_启动子程序",
   "startup_statements": [
     "打印输出（“欢迎使用 **SuLang（速语言）**”）",
     "等待输入（）"
