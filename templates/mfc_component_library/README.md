@@ -15,4 +15,4 @@
 `@name`、`@description`、`@type`、`@default` 和 `@param_*` 描述对应接口。元数据必须紧贴声明，
 空行或其他成员会终止绑定。IDE 显示中文名称，构建与项目文件使用稳定英文 key。
 
-开发和验证流程见 `docs/MFC_COMPONENT_SUPPORT_LIBRARY.md`。
+开发和验证流程见 `docs/MFC组件支持库开发规范.md`。

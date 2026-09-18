@@ -206,7 +206,7 @@ def test_portable_packaging_script_replaces_recognized_package(tmp_path):
 def test_readme_links_only_existing_design_document():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "DESIGN.md" not in readme
-    assert (ROOT / "docs" / "ARCHITECTURE.md").is_file()
+    assert (ROOT / "docs" / "架构设计.md").is_file()
 
 
 def test_release_environment_manifest_matches_current_release():

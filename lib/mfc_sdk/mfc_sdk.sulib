@@ -39,5 +39,5 @@
     "SULANG_MFC_COMPONENT_SDK=1"
   ],
   "dependencies": [],
-  "documentation": "docs/MFC_COMPONENT_SUPPORT_LIBRARY.md"
+  "documentation": "docs/MFC组件支持库开发规范.md"
 }

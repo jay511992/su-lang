@@ -56,7 +56,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe tools\generate_release_manifest.py --require-tools --check
 ```
 
-性能数据只适合同机纵向比较，详见 [性能趋势基线](docs/PERFORMANCE.md)；发布所用的
+性能数据只适合同机纵向比较，详见 [性能趋势基线](docs/性能基线.md)；发布所用的
 Python、依赖和随附工具链版本及校验值见
 [发布环境清单](docs/RELEASE_ENVIRONMENT.json)。
 
@@ -152,8 +152,8 @@ compiler/               # C++ 生成、直接编译、工具链连接器和工�
 modules/                # C++ 支持库清单、发现和依赖解析
 docs/                   # 架构和支持库开发文档
 tests/                  # 核心契约及 Qt 界面回归测试
-docs/ARCHITECTURE.md    # 产品和技术设计基线
-docs/PERFORMANCE.md     # 启动与大型编辑器性能趋势口径
+docs/架构设计.md    # 产品和技术设计基线
+docs/性能基线.md     # 启动与大型编辑器性能趋势口径
 docs/RELEASE_ENVIRONMENT.json # 可复现发布环境及工具链校验清单
 ```
 
@@ -168,7 +168,7 @@ docs/RELEASE_ENVIRONMENT.json # 可复现发布环境及工具链校验清单
 
 ## 界面整理（2026-09-08）
 
-沿用 `docs/ARCHITECTURE.md` 的分层设计和深色主题，保留项目文档、AST 与存储接口。
+沿用 `docs/架构设计.md` 的分层设计和深色主题，保留项目文档、AST 与存储接口。
 
 - 左侧：工作夹 / 支持库标签，支持程序结构筛选；程序树按“代码文件 → 程序集 → 子程序”展示参数、局部变量与类型成员。
 - 中央：每个代码文件对应独立底部代码页 TAB，可拖动排序、关闭与重开；程序集 / 子程序下拉框使用真实节点 ID 跨文件导航，不生成示例节点。
@@ -328,7 +328,7 @@ int NativeAdd(int left, int right) { return left + right; }
 
 ### C++ 转换与构建
 
-`compiler/cpp_generator.py` 将 AST 生成实际参与编译的 `.cpp`；代码页中的“C源码”只在内存中转换当前 `.su`，只包含当前文件实际使用的标准头和支持库头，不写入完整项目。生成代码保留程序集、函数、参数和变量的源码名称，同一 C++ 作用域重名时才追加数字。`converter/pipeline.py` 的 `convert_code_file()` 使用同一单文件入口；`compiler/build_manager.py` 仅在编译或重新构建时生成完整 C++ 文件集并调用 C++ 编译器。显式“导出 C++ 项目”仍用于生成可独立使用的工程。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源；服务接口的预演模式只返回命令计划，不探测工具、创建目录或启动进程。生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/ide_environment.md)。
+`compiler/cpp_generator.py` 将 AST 生成实际参与编译的 `.cpp`；代码页中的“C源码”只在内存中转换当前 `.su`，只包含当前文件实际使用的标准头和支持库头，不写入完整项目。生成代码保留程序集、函数、参数和变量的源码名称，同一 C++ 作用域重名时才追加数字。`converter/pipeline.py` 的 `convert_code_file()` 使用同一单文件入口；`compiler/build_manager.py` 仅在编译或重新构建时生成完整 C++ 文件集并调用 C++ 编译器。显式“导出 C++ 项目”仍用于生成可独立使用的工程。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源；服务接口的预演模式只返回命令计划，不探测工具、创建目录或启动进程。生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/IDE环境说明.md)。
 
 
 
