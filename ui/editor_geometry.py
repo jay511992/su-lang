@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import sqrt
 
 LineSegment = tuple[int, int, int, int]
 PointF = tuple[float, float]
@@ -15,10 +16,11 @@ FLOW_CONNECTOR_LENGTH = 18
 FLOW_TEXT_GAP = 5
 # 单层视觉缩进：连接线长度 + 文字留白，当前为 18 + 5 = 23px。
 FLOW_LANE_OFFSET = FLOW_CONNECTOR_LENGTH + FLOW_TEXT_GAP
-# 实心箭头横向宽度，当前为 6px；横线会在箭头基部收口，不穿过尖端。
-FLOW_ARROW_LENGTH = 6
-# 实心箭头纵向半高；实际可见基部高度为 2 * 4 + 1 = 9px。
-FLOW_ARROW_HALF_HEIGHT = 4
+# 实心箭头三条边的统一长度；否则和结束箭头共用同一个正三角形。
+FLOW_ARROW_LENGTH = 5
+# 正三角形底边半长与行进方向高度。
+FLOW_ARROW_HALF_HEIGHT = FLOW_ARROW_LENGTH / 2
+FLOW_ARROW_ALTITUDE = FLOW_ARROW_LENGTH * sqrt(3) / 2
 # “如果结束”横线中心的出口纵线长度，只从交点向下绘制。
 # 20px 可以明确跨出当前代码行，避免半行长度在界面中几乎不可见。
 FLOW_END_STEM_LENGTH = 20
@@ -92,13 +94,15 @@ def connector_geometry(
     show_arrows: bool = True,
     tip: int | None = None,
     stem_from: int | None = None,
-    down_stem_to: int | None = None,
+    stem_to: int | None = None,
+    down_arrow_to: int | None = None,
     stem_x: int | None = None,
 ) -> FlowConnectorGeometry:
     """返回流程短连接、可选右向箭头及结束节点下行线的几何。
 
     ``stem_from`` 保留为旧调用方的兼容参数；新绘制规则始终从横线中心
-    向下开始，不允许纵线向上越过连接中心。
+    向下开始，不允许纵线向上越过连接中心。``stem_to`` 只控制纵线终点，
+    ``down_arrow_to`` 单独控制向下箭头尖端，避免箭头占用纵线长度。
     """
     minimum_tip = x + FLOW_CONNECTOR_LENGTH
     tip_x = minimum_tip if tip is None else max(minimum_tip, int(tip))
@@ -106,16 +110,16 @@ def connector_geometry(
     points: tuple[PointF, ...] = ()
     if arrow and show_arrows:
         # tip_x 表示箭头最右侧的目标像素；QPolygonF 的右边界本身不
-        # 覆盖该像素，因此尖端边界右移 1px，仍保持恰好 6px 可见宽度。
+        # 覆盖该像素，因此尖端边界右移 1px，保持固定可见宽度。
         arrow_tip = tip_x + 1.0
-        base_x = max(float(x), arrow_tip - FLOW_ARROW_LENGTH)
+        base_x = max(float(x), arrow_tip - FLOW_ARROW_ALTITUDE)
         # 1px 横线落在整数像素行上，其视觉中心位于 y + 0.5。箭头也
         # 围绕这个半像素中心对称，才能真正覆盖上下各 3 行；整数顶点
         # 会少画最下面一行，并让尖端之后露出一截横线。
         points = (
             (arrow_tip, y + 0.5),
-            (base_x, float(y - FLOW_ARROW_HALF_HEIGHT)),
-            (base_x, float(y + FLOW_ARROW_HALF_HEIGHT + 1)),
+            (base_x, y + 0.5 - FLOW_ARROW_HALF_HEIGHT),
+            (base_x, y + 0.5 + FLOW_ARROW_HALF_HEIGHT),
         )
         # 横线只接入三角形基部。继续画到尖端会从抗锯齿三角形中穿出，
         # 在截图中形成额外的两像素“针尖”。
@@ -123,32 +127,29 @@ def connector_geometry(
     stem = None
     down_points: tuple[PointF, ...] = ()
     stem_top = y if stem_from is None else max(y, int(stem_from))
-    stem_tip = y if down_stem_to is None else int(down_stem_to)
-    if stem_tip > stem_top:
+    stem_end = y if stem_to is None else int(stem_to)
+    if stem_end > stem_top:
         # 纵线位于完整横向连接（轨道到箭头尖端）的正中，而不是仅按
         # 箭头前方的横线计算；这样箭头宽度变化不会让 T 形节点偏心。
         # 结束纵线取横向有效线段中心；箭头三角形不计入中心计算，
         # 避免箭头宽度把纵线向右推偏。
         effective_tip = shaft_tip if arrow and show_arrows else tip_x
         stem_position = int(stem_x) if stem_x is not None else round((x + effective_tip) / 2)
-        if show_arrows:
+        stem = (stem_position, stem_top, stem_position, stem_end)
+        arrow_tip = stem_end if down_arrow_to is None else int(down_arrow_to)
+        if show_arrows and arrow_tip > stem_end:
             # 纵向尾部箭头是普通右向箭头顺时针旋转 90° 后的同一几何：
-            # down_stem_to 与普通箭头的 tip 一样表示最后一个可见尖端像素，
+            # down_arrow_to 与普通箭头的 tip 一样表示最后一个可见尖端像素，
             # 多出的 1px 顶点用于 Qt 半开边界栅格化。
-            arrow_tip_y = float(stem_tip + 1)
+            arrow_tip_y = float(arrow_tip + 1)
             arrow_center_x = stem_position + 0.5
-            arrow_base_y = arrow_tip_y - FLOW_ARROW_LENGTH
-            arrow_half_base = FLOW_ARROW_HALF_HEIGHT + 0.5
-            # 与普通横向箭头一致，纵线只接到三角形基部，不能穿入箭头。
-            stem_end = max(stem_top, round(arrow_base_y))
-            stem = (stem_position, stem_top, stem_position, stem_end)
+            arrow_base_y = arrow_tip_y - FLOW_ARROW_ALTITUDE
+            arrow_half_base = FLOW_ARROW_HALF_HEIGHT
             down_points = (
                 (arrow_center_x, arrow_tip_y),
                 (arrow_center_x - arrow_half_base, arrow_base_y),
                 (arrow_center_x + arrow_half_base, arrow_base_y),
             )
-        else:
-            stem = (stem_position, stem_top, stem_position, stem_tip)
     return FlowConnectorGeometry((x, y, shaft_tip, y), points, stem, down_points)
 
 

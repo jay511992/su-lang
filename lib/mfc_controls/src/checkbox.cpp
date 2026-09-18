@@ -1,6 +1,7 @@
 #include <sulang/controls/checkbox.h>
 
 BEGIN_MESSAGE_MAP(CSuCheckBox, CButton)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(BN_CLICKED, &CSuCheckBox::OnClicked)
     ON_CONTROL_REFLECT(BN_SETFOCUS, &CSuCheckBox::OnFocusIn)
     ON_CONTROL_REFLECT(BN_KILLFOCUS, &CSuCheckBox::OnFocusOut)

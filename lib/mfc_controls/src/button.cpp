@@ -1,6 +1,7 @@
 #include <sulang/controls/button.h>
 
 BEGIN_MESSAGE_MAP(CSuButton, CButton)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(BN_CLICKED, &CSuButton::OnClicked)
     ON_CONTROL_REFLECT(BN_DOUBLECLICKED, &CSuButton::OnDoubleClicked)
     ON_CONTROL_REFLECT(BN_SETFOCUS, &CSuButton::OnFocusIn)

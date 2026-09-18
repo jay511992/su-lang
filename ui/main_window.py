@@ -88,6 +88,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         )
         self.current_file: Path | None = None
         self._syncing_page = False
+        self._workspace_location_history: list[QWidget] = []
+        self._current_workspace_location: QWidget | None = None
+        self._restoring_workspace_location = False
         self.process_runner = ProcessRunner(self)
         self.debug_service = DebugService(self.build_service, process_runner=self.process_runner)
         self._process_kind = ""
@@ -365,7 +368,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.build_action = self._action("编译", self.build_cpp_project, "Ctrl+Shift+B")
         self.rebuild_action = self._action("重新构建", lambda: self.build_cpp_project("rebuild"))
         self.clean_action = self._action("清理构建", lambda: self.build_cpp_project("clean"))
-        self.restart_debug_action = self._action("重新启动（不调试）", self.restart_debug, "Ctrl+Shift+F5")
+        self.restart_debug_action = self._action("重新启动", self.restart_debug, "Ctrl+Shift+F5")
+        self.continue_debug_action = self._action("继续", self.continue_debug, "F5")
         self.break_debug_action = self._action("中断调试", self.break_debug)
         self.stop_action = self._action("停止", self.stop_project, "Shift+F5")
         self.stop_action.setEnabled(False)
@@ -425,10 +429,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             (self.cut_action, "cut"), (self.copy_action, "copy"), (self.paste_action, "paste"),
             (self.new_file_action, "code_file"), (self.new_page_action, "subroutine"), (self.add_reference_action, "references_root"),
             (self.run_action, "run"), (self.start_without_debug_action, "run"), (self.stop_action, "stop"),
-            (self.restart_debug_action, "restart"), (self.break_debug_action, "pause"),
+            (self.restart_debug_action, "restart"),
+            (self.continue_debug_action, "continue"),
+            (self.break_debug_action, "pause"),
             (self.step_over_action, "step_over"), (self.step_into_action, "step_into"), (self.step_out_action, "step_out"),
-            (self.breakpoint_action, "breakpoint"), (self.remove_breakpoints_action, "breakpoint"),
-            (self.show_breakpoints_action, "breakpoint"),
+            (self.breakpoint_action, "breakpoint"),
+            (self.remove_breakpoints_action, "breakpoint_remove_all"),
+            (self.show_breakpoints_action, "breakpoint_list"),
             (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
@@ -438,12 +445,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             action.setIcon(icons.icon(icon))
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
         self.run_action.setToolTip("F5 · 使用当前配置启动调试，进度和错误显示在输出日志")
+        self.continue_debug_action.setToolTip("F5 · 从当前断点或单步位置继续运行")
         self.stop_action.setToolTip("Shift+F5 · 停止当前调试、运行或构建")
         for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
                        self.step_out_action):
             action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
         self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
-        self.remove_breakpoints_action.setToolTip("删除当前工程全部断点")
+        self.remove_breakpoints_action.setToolTip("Ctrl+Shift+F9 · 删除当前工程全部断点")
+        self.show_breakpoints_action.setToolTip("Ctrl+Alt+B · 打开断点列表")
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
 
     def _action(
@@ -469,6 +478,20 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         count = self.code_tabs.count()
         if count:
             self.code_tabs.setCurrentIndex((self.code_tabs.currentIndex() + direction) % count)
+
+    def jump_to_previous_location(self) -> None:
+        """按实际访问顺序回到上一个仍然打开的工作区标签。"""
+        current = self.code_tabs.currentWidget()
+        while self._workspace_location_history:
+            target = self._workspace_location_history.pop()
+            if target is current or self.code_tabs.indexOf(target) < 0:
+                continue
+            self._restoring_workspace_location = True
+            try:
+                self.code_tabs.setCurrentWidget(target)
+            finally:
+                self._restoring_workspace_location = False
+            return
 
     def _create_menus(self):
         file_menu = self.menuBar().addMenu("文件(&F)")
@@ -520,6 +543,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         debug_menu.addAction(self.run_action)
         debug_menu.addAction(self.start_without_debug_action)
         debug_menu.addAction(self.restart_debug_action)
+        debug_menu.addAction(self.continue_debug_action)
         debug_menu.addAction(self.break_debug_action)
         debug_menu.addAction(self.stop_action)
         debug_menu.addSeparator()
@@ -609,8 +633,26 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.debug_toolbar.addWidget(self.platform_combo)
         self.debug_toolbar.addSeparator()
         self.debug_toolbar.addAction(self.run_action)
+        self.debug_toolbar.addAction(self.continue_debug_action)
+        self.debug_toolbar.addAction(self.break_debug_action)
         self.debug_toolbar.addAction(self.stop_action)
+        self.debug_toolbar.addAction(self.restart_debug_action)
+        self.debug_toolbar.addSeparator()
+        for action in (
+            self.step_over_action,
+            self.step_into_action,
+            self.step_out_action,
+        ):
+            self.debug_toolbar.addAction(action)
+        self.debug_toolbar.addSeparator()
         self.debug_toolbar.addAction(self.build_action)
+        self.debug_toolbar.addSeparator()
+        for action in (
+            self.breakpoint_action,
+            self.remove_breakpoints_action,
+            self.show_breakpoints_action,
+        ):
+            self.debug_toolbar.addAction(action)
         self.run_button = self.debug_toolbar.widgetForAction(self.run_action)
         for action in (self.run_action, self.stop_action, self.build_action):
             widget = self.debug_toolbar.widgetForAction(action)
@@ -653,8 +695,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.support_library_page.show_syntax(syntax)
         self._ensure_support_library_tab()
         self.code_tabs.setCurrentWidget(self.support_library_page)
-        self.property_panel.display("系统语法", [("命令名称", syntax.name), ("英文名称", syntax.english_name),
-                                                  ("命令类别", syntax.category)])
+        is_data_type = syntax.category == "数据类型"
+        self.property_panel.display("系统语法", [
+            ("类型名称" if is_data_type else "命令名称", syntax.name),
+            ("C++ 类型" if is_data_type else "英文名称", syntax.english_name),
+            ("语法类别", syntax.category),
+        ])
 
     def _ensure_support_library_tab(self) -> None:
         """确保信息页作为中央标签存在，不覆盖其他代码标签。"""
@@ -688,7 +734,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         active = self._execution_active()
         project_open = self.has_open_project
         self.stop_action.setEnabled(active)
-        self.restart_debug_action.setEnabled(project_open and (not active or self._process_kind == "run") and (bool(self.build_configuration.executable) or self.document.program.metadata.get("target_kind", "executable") == "executable"))
+        self.restart_debug_action.setEnabled(
+            project_open
+            and (not active or self._process_kind in {"run", "debug"})
+            and (
+                bool(self.build_configuration.executable)
+                or self.document.program.metadata.get("target_kind", "executable") == "executable"
+            )
+        )
         for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
                        self.clean_action, self.check_action, self.environment_action,
                        self.export_cpp_action, self.save_action, self.save_all_action,
@@ -702,29 +755,49 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             and self.debug_session is not None
             and self.debug_session.state == DebugState.STOPPED
         )
+        self.continue_debug_action.setEnabled(stopped)
         self.break_debug_action.setEnabled(debug_active and not stopped)
         for action in (self.step_over_action, self.step_into_action, self.step_out_action):
             action.setEnabled(stopped)
-            if not debug_active:
+            if stopped:
+                action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
+            elif not debug_active:
                 action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
+            else:
+                action.setToolTip(f"{action.text()}：请先中断程序或等待断点命中")
         current_page = self.current_page()
         current_designer = self.current_form_designer()
         editable_page_open = current_page is not None or current_designer is not None
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
                        self.cut_action, self.copy_action, self.paste_action, self.rename_action):
             action.setEnabled(project_open and editable_page_open)
-        # Breakpoints can be inspected/edited while a debugger is paused,
-        # matching Visual Studio's behavior; while the target is running the
-        # source model remains locked.
+        # 调试暂停时允许编辑断点；程序运行期间保持源码和断点状态稳定。
         breakpoint_editable = (not self.process_runner.active and
                                current_page is not None and current_page.current_editor() is not None and
+                               current_page.mode != "cpp_source" and
                                (not debug_active or stopped))
         self.breakpoint_action.setEnabled(breakpoint_editable)
         if not self.breakpoint_action.isEnabled():
             self.breakpoint_action.setToolTip("F9：请打开代码页，并在程序停止或暂停时设置断点")
         else:
             self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
-        self.remove_breakpoints_action.setEnabled(project_open and not self.process_runner.active and (not debug_active or stopped))
+        has_breakpoints = bool(self.breakpoints.all())
+        self.remove_breakpoints_action.setEnabled(
+            project_open
+            and has_breakpoints
+            and not self.process_runner.active
+            and (not debug_active or stopped)
+        )
+        if not project_open:
+            remove_breakpoints_tooltip = "请先打开项目"
+        elif not has_breakpoints:
+            remove_breakpoints_tooltip = "当前工程没有断点"
+        elif self.process_runner.active or (debug_active and not stopped):
+            remove_breakpoints_tooltip = "请在程序停止或调试暂停时删除全部断点"
+        else:
+            remove_breakpoints_tooltip = "Ctrl+Shift+F9 · 删除当前工程全部断点"
+        self.remove_breakpoints_action.setToolTip(remove_breakpoints_tooltip)
+        self.show_breakpoints_action.setEnabled(project_open)
         if hasattr(self, "configuration_combo"):
             self.configuration_combo.setEnabled(project_open and not active)
             self.platform_combo.setEnabled(project_open and not active)
@@ -1222,6 +1295,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
             page.event_handler_requested.connect(self._create_form_event_handler)
             page.support_library_requested.connect(self.add_support_library)
+            page.support_library_detail_requested.connect(self._show_support_library)
+            page.code_page_requested.connect(self.open_code_page)
+            page.previous_location_requested.connect(self.jump_to_previous_location)
             index = self.code_tabs.addTab(page, page.page_name)
             self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {form.title}")
         self.code_tabs.setCurrentWidget(page)
@@ -1325,6 +1401,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.on_code_tab_changed(self.code_tabs.currentIndex())
 
     def on_code_tab_changed(self, _index):
+        current_widget = self.code_tabs.currentWidget()
+        previous_widget = self._current_workspace_location
+        if current_widget is not previous_widget:
+            if (
+                not self._restoring_workspace_location
+                and previous_widget is not None
+                and self.code_tabs.indexOf(previous_widget) >= 0
+            ):
+                self._workspace_location_history.append(previous_widget)
+            self._current_workspace_location = current_widget
         page = self.current_page()
         designer = self.current_form_designer()
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)

@@ -1,6 +1,7 @@
 #include <sulang/controls/edit.h>
 
 BEGIN_MESSAGE_MAP(CSuEdit, CEdit)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(EN_CHANGE, &CSuEdit::OnTextChanged)
     ON_CONTROL_REFLECT(EN_SETFOCUS, &CSuEdit::OnFocusIn)
     ON_CONTROL_REFLECT(EN_KILLFOCUS, &CSuEdit::OnFocusOut)

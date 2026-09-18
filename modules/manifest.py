@@ -486,6 +486,11 @@ class ModuleManifest:
                     stat.st_mtime_ns,
                     stat.st_size,
                 )
+                if self.is_component_library:
+                    # 组件头文件同时包含实现辅助代码；只有带中文名称的普通符号才是公开接口。
+                    functions = tuple(item for item in functions if item.display_name.strip())
+                    types = tuple(item for item in types if item.display_name.strip())
+                    constants = tuple(item for item in constants if item.display_name.strip())
                 symbols.functions.extend(functions)
                 symbols.types.extend(types)
                 symbols.constants.extend(constants)

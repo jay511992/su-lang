@@ -828,13 +828,13 @@ class CppGenerator:
                 rendered = self._render_statement(statement) if statement is not None else f"// E: {node.text}"
                 result.extend(f"{pad}{line}" for line in rendered.splitlines() or [""])
             elif isinstance(node, FlowWhile):
-                result.append(f"{pad}while ({self._expression(node.condition) or 'true'}) {{")
+                result.append(f"{pad}while ({self._expression(node.condition, condition=True) or 'true'}) {{")
                 result.extend(self._render_flow_nodes(node.body, indent + 1))
                 result.append(f"{pad}}}")
             elif isinstance(node, FlowDoWhile):
                 result.append(f"{pad}do {{")
                 result.extend(self._render_flow_nodes(node.body, indent + 1))
-                condition = self._expression(node.condition) or "true"
+                condition = self._expression(node.condition, condition=True) or "true"
                 result.append(f"{pad}}} while ({condition});")
             elif isinstance(node, FlowCountLoop):
                 token = self._loop_token(node.statement_id)
@@ -880,7 +880,7 @@ class CppGenerator:
                 statement = self._flow_statement_map.get(branch.statement_id)
                 if statement is not None:
                     result.append(self._source_marker(statement, pad))
-            condition = self._expression(branch.condition) or "true"
+            condition = self._expression(branch.condition, condition=True) or "true"
             keyword = "if" if index == 0 else "else if"
             result.append(f"{pad}{keyword} ({condition}) {{")
             result.extend(self._render_flow_nodes(branch.body, indent + 1))
@@ -900,7 +900,7 @@ class CppGenerator:
         current = node
         first = True
         while True:
-            condition = self._expression(current.condition) or "true"
+            condition = self._expression(current.condition, condition=True) or "true"
             if not first:
                 statement = self._flow_statement_map.get(current.statement_id)
                 if statement is not None:
@@ -1156,7 +1156,12 @@ class CppGenerator:
             return "return;" if not value else f"return {self._expression(value)};"
         if stripped.startswith(("//", "#")):
             return stripped
-        for prefix, function in (("打印输出", "std::cout"), ("打印", "std::cout"), ("调试输出", "std::cout")):
+        for prefix, function in (
+            ("打印输出", "std::cout"),
+            ("输出", "std::cout"),
+            ("打印", "std::cout"),
+            ("调试输出", "std::cout"),
+        ):
             if stripped.startswith(prefix):
                 value = self._unwrap_parentheses(stripped[len(prefix):].strip())
                 return f"{function} << {self._expression(value)} << std::endl;"
@@ -1177,7 +1182,7 @@ class CppGenerator:
             value,
         ) is not None
 
-    def _expression(self, value: str) -> str:
+    def _expression(self, value: str, *, condition: bool = False) -> str:
         # SuLang string literals may use Chinese quotation marks. Normalize
         # only the delimiters so user text such as the welcome message keeps
         # its full-width punctuation and Markdown emphasis unchanged.
@@ -1198,7 +1203,38 @@ class CppGenerator:
         converted = self._normalize_expression_punctuation(converted)
         converted = self._translate_system_calls(converted)
         converted = self._replace_expression_symbols(converted)
+        if condition:
+            # 易源码条件使用单个“＝”表示比较；赋值语句仍由调用方单独处理。
+            converted = self._normalize_condition_equality(converted)
         return self._normalize_argument_spacing(converted)
+
+    @staticmethod
+    def _normalize_condition_equality(value: str) -> str:
+        """只把字符串外的单等号转换为条件比较符。"""
+        result: list[str] = []
+        quote = ""
+        escaped = False
+        for index, character in enumerate(value):
+            if quote:
+                result.append(character)
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == quote:
+                    quote = ""
+                continue
+            if character in {'"', "'"}:
+                quote = character
+                result.append(character)
+                continue
+            previous = value[index - 1] if index else ""
+            following = value[index + 1] if index + 1 < len(value) else ""
+            if character == "=" and previous not in "=!<>" and following != "=":
+                result.append("==")
+            else:
+                result.append(character)
+        return "".join(result)
 
     @staticmethod
     def _normalize_expression_punctuation(value: str) -> str:

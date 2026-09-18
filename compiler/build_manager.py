@@ -26,6 +26,7 @@ from model.module_fields import (
     validate_package_name,
 )
 from modules.compatibility import compatibility_issues, detect_toolchain
+from modules.reference_sync import refresh_references_from_paths
 
 
 @dataclass(slots=True)
@@ -182,6 +183,9 @@ class BuildManager:
 
     def _compile(self, program: Program, root: Path, config: BuildConfiguration) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
+        # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
+        # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
+        program, reference_messages = refresh_references_from_paths(program, root)
         compatibility_error = self._module_compatibility_error(program, config)
         if compatibility_error:
             return BuildResult(
@@ -243,7 +247,7 @@ class BuildManager:
         if not compiler:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
-        return self._run_compile(
+        result = self._run_compile(
             config,
             root,
             build_dir,
@@ -256,6 +260,9 @@ class BuildManager:
             runtime_files,
             environment=environment,
         )
+        if reference_messages:
+            result.output = "\n".join((*reference_messages, result.output)).strip()
+        return result
 
     @staticmethod
     def _module_compatibility_error(program: Program, config: BuildConfiguration) -> str:

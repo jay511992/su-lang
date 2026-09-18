@@ -102,6 +102,8 @@ class SyntaxRegistry:
                     continue
                 names = entry.names
                 primary_name = entry.name
+                if category == "builtin_type" and entry.source == "system:数据类型":
+                    category_label = "数据类型"
                 parent = category_label
                 is_flow_command = entry.source.startswith("system:流程控制")
                 display_name = (
@@ -127,7 +129,7 @@ class SyntaxRegistry:
 
 
 def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[SyntaxEntry, ...]:
-    """生成系统语法项，流程命令名称和别名以统一注册表为准。"""
+    """生成系统语法项，并将数据类型注册到专用高亮类别。"""
     result: list[SyntaxEntry] = []
     for syntax in syntaxes:
         spec = flow_command_spec(syntax.name) if syntax.category == "流程控制" else None
@@ -139,7 +141,7 @@ def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[S
         ))
         result.append(SyntaxEntry(
             name,
-            "system_command",
+            "builtin_type" if syntax.category == "数据类型" else "system_command",
             aliases,
             syntax.description,
             f"system:{syntax.category}",
@@ -154,10 +156,6 @@ def build_syntax_registry(
     """构建语法注册表；可将支持库符号限制在指定模块范围内。"""
     registry = SyntaxRegistry()
     registry.register_many(core_syntax_entries())
-    registry.register_many(
-        SyntaxEntry(name, "builtin_type")
-        for name in ("整数型", "小数型", "文本型", "逻辑型", "无返回值", "通用型", "字节型", "短整数型", "长整数型", "双精度小数型", "字节集")
-    )
     if module_registry is None:
         return registry
     enabled_ids = None if module_ids is None else set(module_ids)

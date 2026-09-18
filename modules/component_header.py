@@ -103,6 +103,7 @@ def _build_definition(
             display_name=item.display_name,
             description=item.description,
             type_name=item.type_name,
+            group_name=item.group_name,
         )
         for item in component.properties
     )
@@ -124,6 +125,7 @@ def _build_definition(
             ),
             return_display_name=item.return_display_name,
             return_display_type=item.return_display_type,
+            group_name=item.group_name,
         )
         for item in component.methods
     )
@@ -143,6 +145,7 @@ def _build_definition(
                 for parameter in item.parameters
             ),
             item.description,
+            item.group_name,
         )
         for item in component.events
     )

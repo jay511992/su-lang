@@ -74,3 +74,20 @@ def test_source_line_map_uses_stable_statement_id_and_pairs_flow_bounds():
     tail = mapping.statement_to_editor("stmt-tail")
     assert head is not None and head.paired_row == 2
     assert tail is not None and tail.paired_row == 0
+
+
+def test_source_line_map_keeps_unpaired_hidden_commands_visible():
+    """孤立结构命令必须显示并允许编辑，不能仅按名称隐藏。"""
+    lines = ["如果结束", "否则"]
+    layout = build_flow_guides(lines)
+
+    mapping = SourceLineMap.from_flow_layout(lines, layout, embedded=True)
+
+    assert [item.display_mode for item in mapping.refs] == [
+        FlowDisplayMode.NORMAL,
+        FlowDisplayMode.NORMAL,
+    ]
+    assert [item.edit_policy for item in mapping.refs] == [
+        FlowEditPolicy.EDITABLE,
+        FlowEditPolicy.EDITABLE,
+    ]

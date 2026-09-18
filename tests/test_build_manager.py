@@ -547,6 +547,49 @@ def test_mfc_component_sdk_and_source_library_feed_direct_msvc_build_flags(tmp_p
     assert "-DSULANG_MFC_COMPONENT_SDK=1" in definitions
 
 
+def test_build_refreshes_stale_component_reference_from_manifest(tmp_path, monkeypatch):
+    """旧项目缺少组件目录和源码字段时，构建应读取当前支持库清单。"""
+    from modules.loader import ModuleLoader
+    from modules.reference_sync import refresh_references_from_paths
+
+    registry = ModuleLoader().discover([Path("lib")])
+    manifest = registry.get("sulang-mfc-controls")
+    assert manifest is not None
+    stale = ModuleReference(
+        name="旧组件引用",
+        kind="dynamic_library",
+        path=str(manifest.root),
+        module_id=manifest.id,
+        module_version="0.1.0",
+        module_api_version=manifest.api_version,
+        module_ide_version=manifest.ide_version,
+        module_manifest_version=manifest.manifest_version,
+        module_abi=manifest.abi,
+        module_systems=list(manifest.systems),
+        module_toolchains=list(manifest.toolchains),
+        module_configurations=list(manifest.configurations),
+    )
+    program = Program(module_references=[stale])
+
+    refreshed, messages = refresh_references_from_paths(program, tmp_path)
+    reference = refreshed.module_references[0]
+    sources, error = BuildManager._module_source_files(refreshed, tmp_path)
+    include_flags, _library_flags, _libraries, _definitions = BuildManager._module_build_flags(
+        refreshed,
+        tmp_path,
+    )
+
+    assert reference.id == stale.id
+    assert reference.name == "旧组件引用"
+    assert reference.module_version == manifest.version
+    assert reference.module_component_mode == "source"
+    assert reference.include_dirs == [str(manifest.resolved_include_dirs()[0])]
+    assert len(sources) == 9
+    assert error == ""
+    assert f"-I{manifest.resolved_include_dirs()[0]}" in include_flags
+    assert messages == (f"已按当前清单刷新支持库：{manifest.id} {manifest.version}",)
+
+
 def test_module_source_files_are_resolved_and_missing_file_blocks_build(tmp_path):
     source = tmp_path / "support" / "src" / "sample.cpp"
     source.parent.mkdir(parents=True)

@@ -24,7 +24,7 @@ class TableColumn:
 
 TABLE_COLUMNS = {
     "assembly": (
-        TableColumn("窗口程序集名", "name", width=210),
+        TableColumn("程序集名", "name", width=210),
         TableColumn("保留", "", "reserved", 48), TableColumn("保留", "", "reserved", 48),
         TableColumn("备注", "remark", width=140),
     ),

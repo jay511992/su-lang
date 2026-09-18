@@ -1,6 +1,7 @@
 #include <sulang/controls/listbox.h>
 
 BEGIN_MESSAGE_MAP(CSuListBox, CListBox)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(LBN_SELCHANGE, &CSuListBox::OnSelectionChanged)
     ON_CONTROL_REFLECT(LBN_SETFOCUS, &CSuListBox::OnFocusIn)
     ON_CONTROL_REFLECT(LBN_KILLFOCUS, &CSuListBox::OnFocusOut)

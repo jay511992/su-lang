@@ -47,6 +47,8 @@ class FakeSession:
         return self.events
 
     def pause(self): pass
+    def continue_execution(self):
+        self.continued = True
     def step_over(self): pass
     def step_into(self): pass
     def step_out(self): pass
@@ -83,6 +85,8 @@ def test_session_lifecycle_and_location_mapping(tmp_path, monkeypatch):
     assert service.map_location(generated_path, 1).source_file_id == "file_a"
     assert service.add_breakpoint("file_a", 3) == "2"
     assert service.session.added_breakpoints == [("nested/main.cpp", 1)]
+    service.continue_execution()
+    assert service.session.continued is True
     service.stop()
     assert service.session is None
 

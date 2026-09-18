@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFontComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from model.editor_settings import EditorSettings
+from ui.font_controls import LimitedFontComboBox
 
 _FLOW_STYLE_LABELS = {
     "solid": "实线",
@@ -250,7 +250,7 @@ class EditorOptionsDialog(QDialog):
             "代码字体和每类语法颜色同时用于源码模式与表格模式中的代码正文。",
         )
         group, form = self._group("文本编辑器字体")
-        self.font_family = QFontComboBox()
+        self.font_family = LimitedFontComboBox()
         self.font_size = QSpinBox()
         self.font_size.setRange(8, 36)
         self.font_size.setSuffix(" pt")

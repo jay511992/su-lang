@@ -21,7 +21,6 @@ ui = ["theme.qss", "assets/*.svg"]
 
 [tool.setuptools.data-files]
 "share/sulang-ide" = ["docs/RELEASE_ENVIRONMENT.json"]
-"share/sulang-ide/system-syntax" = ["系统语法/*.txt"]
 "share/sulang-ide/templates" = ["templates/*.json", "templates/README.md"]
 "share/sulang-ide/templates/mfc_component_library" = ["templates/mfc_component_library/README.md"]
 "share/sulang-ide/templates/mfc_component_library/my_component" = ["templates/mfc_component_library/my_component/*.sulib", "templates/mfc_component_library/my_component/*.json"]

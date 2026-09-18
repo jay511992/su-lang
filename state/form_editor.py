@@ -15,7 +15,7 @@ class FormEditor:
     """以项目文档事务修改窗体，避免 Qt 控件直接操作持久化对象。"""
 
     EDITABLE_COMPONENT_FIELDS = frozenset({
-        "name", "text", "x", "y", "width", "height", "parent_id", "z_order", "events", "properties",
+        "name", "text", "x", "y", "width", "height", "parent_id", "z_order", "locked", "events", "properties",
     })
 
     def __init__(self, document: ProjectDocument, form_id: str):
@@ -29,8 +29,16 @@ class FormEditor:
             raise KeyError(f"找不到窗体：{self.form_id}")
         return form
 
-    def add_component(self, kind: str, x: int, y: int) -> str:
-        if kind not in COMPONENT_DEFINITION_BY_KEY:
+    def add_component(
+        self,
+        kind: str,
+        x: int,
+        y: int,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> str:
+        definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+        if definition is None:
             raise ValueError(f"不支持的窗体组件类型：{kind}")
         component_id = ""
 
@@ -38,6 +46,16 @@ class FormEditor:
             nonlocal component_id
             form = self._form(program)
             component = form.create_component(kind, x, y)
+            if width is not None:
+                component.width = min(
+                    form.width,
+                    max(definition.default_width, int(width)),
+                )
+            if height is not None:
+                component.height = min(
+                    form.height,
+                    max(definition.default_height, int(height)),
+                )
             component.x = min(component.x, max(0, form.width - component.width))
             component.y = min(component.y, max(0, form.height - component.height))
             form.components.append(component)
@@ -54,9 +72,14 @@ class FormEditor:
         def operation(program: Program) -> None:
             form = self._form(program)
             component = self._component(form, component_id)
+            geometry_fields = {"x", "y", "width", "height", "parent_id", "z_order"}
+            if component.locked and geometry_fields.intersection(values):
+                raise ValueError(f"组件已锁定，不能调整位置或尺寸：{component.name}")
             for name, value in values.items():
                 if name in {"x", "y", "width", "height", "z_order"}:
                     value = int(value)
+                elif name == "locked":
+                    value = bool(value)
                 elif name in {"events", "properties"}:
                     value = deepcopy(value)
                 setattr(component, name, value)
@@ -162,6 +185,12 @@ class FormEditor:
             if missing_ids:
                 raise KeyError(f"找不到窗体组件：{missing_ids[0]}")
             selected_ids = set(requested_ids)
+            locked = next(
+                (item for item in form.components if item.id in selected_ids and item.locked),
+                None,
+            )
+            if locked is not None:
+                raise ValueError(f"组件已锁定，不能删除：{locked.name}")
             form.components[:] = [item for item in form.components if item.id not in selected_ids]
 
         description = "删除窗体组件" if len(requested_ids) == 1 else "批量删除窗体组件"
@@ -201,6 +230,7 @@ class FormEditor:
                 duplicate.x = source.x + delta_x
                 duplicate.y = source.y + delta_y
                 duplicate.z_order = next_z_order + index
+                duplicate.locked = False
                 id_mapping[source.id] = duplicate.id
                 form.components.append(duplicate)
                 duplicates.append(duplicate)
@@ -247,6 +277,7 @@ class FormEditor:
                 component.x = source.x + delta_x
                 component.y = source.y + delta_y
                 component.z_order = next_z_order + index
+                component.locked = False
                 id_mapping[source.id] = component.id
                 form.components.append(component)
                 pasted.append(component)
@@ -286,6 +317,8 @@ class FormEditor:
             }
             for component_id, values in normalized.items():
                 component = components[component_id]
+                if component.locked:
+                    raise ValueError(f"组件已锁定，不能调整位置或尺寸：{component.name}")
                 for name, value in values.items():
                     setattr(component, name, value)
                 component.width = max(16, min(component.width, form.width))
@@ -294,6 +327,25 @@ class FormEditor:
                 component.y = max(0, min(component.y, form.height - component.height))
 
         return self.document.commit_validated("批量调整窗体组件", operation)
+
+    def set_components_locked(
+        self,
+        component_ids: Iterable[str],
+        locked: bool,
+    ) -> bool:
+        """在单个文档事务中锁定或解除锁定多个组件。"""
+        requested_ids = tuple(dict.fromkeys(component_ids))
+        if not requested_ids:
+            return False
+
+        def operation(program: Program) -> None:
+            form = self._form(program)
+            components = [self._component(form, component_id) for component_id in requested_ids]
+            for component in components:
+                component.locked = bool(locked)
+
+        description = "锁定窗体组件" if locked else "解除锁定窗体组件"
+        return self.document.commit_validated(description, operation)
 
     def reorder_components(self, component_ids: Iterable[str], *, to_front: bool) -> bool:
         """把选中组件整体移到顶层或底层，并重新生成连续层级。"""
@@ -313,6 +365,9 @@ class FormEditor:
                 existing = {item.id for item in selected}
                 missing = next(item for item in requested_ids if item not in existing)
                 raise KeyError(f"找不到窗体组件：{missing}")
+            locked = next((item for item in selected if item.locked), None)
+            if locked is not None:
+                raise ValueError(f"组件已锁定，不能调整层级：{locked.name}")
             unselected = [item for _, item in ordered if item.id not in requested]
             form.components[:] = unselected + selected if to_front else selected + unselected
             for z_order, component in enumerate(form.components):

@@ -1,6 +1,7 @@
 #include <sulang/controls/multiline_edit.h>
 
 BEGIN_MESSAGE_MAP(CSuMultilineEdit, CEdit)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(EN_CHANGE, &CSuMultilineEdit::OnTextChanged)
     ON_CONTROL_REFLECT(EN_SETFOCUS, &CSuMultilineEdit::OnFocusIn)
     ON_CONTROL_REFLECT(EN_KILLFOCUS, &CSuMultilineEdit::OnFocusOut)

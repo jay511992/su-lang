@@ -266,12 +266,14 @@ class CSuSampleButton final : public sulang::mfc::ComponentControl<CButton> {
 public:
     // @name 强调色
     // @description 按钮强调色
+    // @group 外观
     // @type 文本型
     // @default "#0078d7"
     SULANG_MFC_PROPERTY(accent);
 
     // @name 设置强调色
     // @description 修改按钮强调色
+    // @group 方法
     // @param_name value 颜色
     // @param_type value 文本型
     // @param value 新颜色
@@ -281,6 +283,7 @@ public:
 
     // @name 被激活
     // @description 用户激活按钮时触发
+    // @group 事件
     // @param_name sender 发送者
     // @param_type sender 文本型
     // @param sender 触发事件的组件
@@ -290,14 +293,27 @@ public:
 
 - `@component` 后填写稳定英文组件 `key`；
 - `@name` 是组件类中文名称；
+- `@group` 由支持库定义接口在属性面板中的中文分组。未声明时，属性默认进入“基本”，方法默认进入
+  “方法”，事件默认进入“事件”。建议字体、字号、加粗、斜体、下划线、文字颜色、背景颜色和对齐方式
+  统一使用“字体”组；
 - `SULANG_MFC_PROPERTY(key)` 声明属性，使用 `@type` 描述中文类型，使用 `@default` 声明合法
   JSON 默认值；
+- 可显示文字的组件建议统一声明 `font_family`（中文名“字体”，字体型）、`font_size`
+  （中文名“字号”，整数型）、`font_bold`、`font_italic`、`font_underline`（逻辑型）、
+  `text_color` 与 `background_color`（颜色型）属性。字体型在 IDE 中使用不可手输的字体选择器，
+  颜色型使用系统颜色选择器；加粗、斜体、下划线和对齐方式在 IDE 中使用图标按钮。支持库必须持有实际
+  `CFont` 与 `CBrush` 对象，并在
+  `set_property_json()` 中应用字体和颜色；不能把临时 GDI 对象交给控件后立即销毁；
 - `SULANG_MFC_METHOD(key, ...)` 声明方法，宏参数中方法 key 后的参数 key 按顺序对应
   `@param_name`、`@param_type` 和 `@param`；可用 `@return_name`、`@return_type` 声明返回信息；
 - `SULANG_MFC_EVENT(key, ...)` 声明事件，参数规则与方法相同；
+- IDE 中每个事件只能绑定一个处理函数。事件行只读显示“未绑定”或当前函数，双击未绑定事件会
+  自动创建并绑定函数，双击已绑定事件会打开原函数，不提供任意函数下拉切换；
 - `@param_by_ref 参数key true` 和 `@param_array 参数key true` 可分别声明引用参数和数组参数；
 - 元数据块必须紧贴其类或声明宏，空行、普通成员或其他声明会终止绑定；
 - IDE 调用和工程文件仍保存稳定英文 key，修改中文名称不会破坏已有项目。
+- 头文件只声明组件运行时确实支持的属性。IDE、项目默认值和生成器均以声明为准；控件无法应用的
+  属性不要为了界面统一而占位声明。旧项目残留但支持库已删除的属性不会显示，也不会进入生成代码。
 
 三个 `SULANG_MFC_*` 宏由系统 SDK 定义为空宏，不产生 C++ 成员，也不改变支持库实现方式。组件仍在
 `set_property_json()`、`call_method_json()` 和消息处理代码中实现实际功能。普通支持库的常量、函数、
@@ -378,4 +394,3 @@ IDE 只保存布局坐标、尺寸、组件实例名称、属性值和事件绑�
 
 确认 `.sulib` 的 `files` 覆盖所有实际发布文件，使用 MSVC 编译一个包含自定义控件的最小
 MFC 项目，并在 IDE 中验证工具箱、拖放、属性和事件生成结果。
-

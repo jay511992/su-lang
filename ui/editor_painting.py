@@ -14,9 +14,10 @@ def paint_flow_connector(
     arrow_color: QColor,
     *,
     draw_shaft: bool = True,
+    draw_stem: bool = True,
 ) -> None:
     """绘制横向流程连接及与其衔接的抗锯齿实心箭头。"""
-    if geometry.stem is not None:
+    if draw_stem and geometry.stem is not None:
         painter.drawLine(*geometry.stem)
     if draw_shaft:
         painter.drawLine(*geometry.shaft)

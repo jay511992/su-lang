@@ -12,7 +12,14 @@
 组件类头文件是接口定义的唯一来源。组件元数据使用紧贴类声明的 `@component`、`@name`、
 `@description`、`@default_size`、`@preview`、`@mfc_create` 和 `@mfc_style`。属性、方法和事件分别
 使用 `SULANG_MFC_PROPERTY`、`SULANG_MFC_METHOD`、`SULANG_MFC_EVENT` 空声明宏；每个宏前用
-`@name`、`@description`、`@type`、`@default` 和 `@param_*` 描述对应接口。元数据必须紧贴声明，
+`@name`、`@description`、`@group`、`@type`、`@default` 和 `@param_*` 描述对应接口。`@group`
+由支持库决定属性面板中的分组名称；未填写时，属性、方法、事件分别显示在“基本”“方法”“事件”组。
+元数据必须紧贴声明，
 空行或其他成员会终止绑定。IDE 显示中文名称，构建与项目文件使用稳定英文 key。
+
+模板同时声明 `font_family`、`font_size`、`font_bold`、`font_italic` 和 `font_underline`，用于演示
+组件字体接口；`accent` 使用“颜色型”，IDE 会自动提供颜色选择器。实际组件必须在
+`set_property_json()` 中解析这些属性，并由组件对象长期持有 `CFont`、`CBrush` 等 GDI 对象；
+仅声明而不实现会导致设计期样式与运行时样式不一致。
 
 开发和验证流程见 `docs/MFC组件支持库开发规范.md`。

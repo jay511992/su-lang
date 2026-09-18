@@ -23,6 +23,7 @@ from model.editor_symbols import EditorSymbolSet, collect_editor_symbols
 from state.document import ProjectDocument
 from storage.editor_settings import EditorSettingsStore
 from ui.code_editor import CodeEditor
+from ui.font_controls import FONT_COMBO_VISIBLE_ROWS, LimitedFontComboBox
 from ui.main_window import MainWindow
 from ui.options_dialog import EditorOptionsDialog
 from ui.structured_editor import StructuredCodeEditor
@@ -85,6 +86,9 @@ def test_editor_settings_store_round_trip(tmp_path):
 def test_options_dialog_applies_all_editor_groups(qapp):
     applied = []
     dialog = EditorOptionsDialog(EditorSettings.defaults(), apply_callback=applied.append)
+    assert isinstance(dialog.font_family, LimitedFontComboBox)
+    assert dialog.font_family.maxVisibleItems() == FONT_COMBO_VISIBLE_ROWS
+    assert "combobox-popup: 0" in dialog.font_family.styleSheet()
     dialog.font_size.setValue(15)
     dialog.tab_width.setValue(2)
     dialog.word_wrap.setChecked(True)
@@ -264,9 +268,7 @@ def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
 
     assert active_text_editor.font().family() == font_family
     assert active_text_editor.font().pointSize() == 18
-    text_completer = active_text_editor.property("smart_completer")
-    assert text_completer.popup().font().family() == font_family
-    assert text_completer.popup().font().pointSize() == 18
+    assert active_text_editor.property("smart_completer") is None
 
     variable_table.cell_delegate.cancel()
     qapp.processEvents()
@@ -279,9 +281,8 @@ def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
     assert active_type_editor.lineEdit() is not None
     assert active_type_editor.lineEdit().font().family() == font_family
     assert active_type_editor.lineEdit().font().pointSize() == 18
-    type_completer = active_type_editor.lineEdit().property("smart_completer")
-    assert type_completer.popup().font().family() == font_family
-    assert type_completer.popup().font().pointSize() == 18
+    assert active_type_editor.completer() is None
+    assert active_type_editor.lineEdit().property("smart_completer") is None
 
     body = editor.blocks[routine.id].body
     assert body.font().family() == font_family

@@ -35,6 +35,12 @@ from state.breakpoint_binding import BreakpointBinding
 from state.history import History
 from storage.project_store import ProjectStore
 from storage.source_file_store import SourceFileStore
+from storage.source_identity import (
+    cpp_embed_match_key,
+    name_match_key,
+    normalize_statement_text,
+    statement_match_key,
+)
 from storage.source_serializer import SourceSerializer
 
 
@@ -50,6 +56,9 @@ class ProjectDocument:
 
     def __init__(self, program: Program | None = None):
         self.program = program or Program.create_default()
+        # 旧版伪 C++ 源码只作为导入格式兼容。进入文档模型后立即迁移，
+        # 防止历史标记再次控制“易源码”页面或项目侧车文件的输出。
+        self.program.metadata.pop("source_format", None)
         self.program.ensure_code_files()
         self.path: Path | None = None
         self.history = History(limit=50)
@@ -76,6 +85,7 @@ class ProjectDocument:
         document = cls()
         project_file = project_path(path)
         document.program, is_manifest = document.store.load_manifest(project_file)
+        document.program.metadata.pop("source_format", None)
         document.program.ensure_code_files()
         document.path = project_file
         if is_legacy_project_path(project_file):
@@ -140,6 +150,7 @@ class ProjectDocument:
         if not target or not self.has_autosave():
             return False
         restored, _ = self.store.load_manifest(target)
+        restored.metadata.pop("source_format", None)
         self.program = restored
         self.program.ensure_code_files()
         self.dirty = True
@@ -194,6 +205,7 @@ class ProjectDocument:
         self._migrate_debug_breakpoints()
         before = self.snapshot()
         after = Program.from_dict(program.to_dict())
+        after.metadata.pop("source_format", None)
         previous = {(str(item.get("file_id")), str(item.get("line"))): item.get("statement_id")
                     for item in self.get_debug_breakpoints() if item.get("statement_id")}
         incoming = after.metadata.get("debug_breakpoints", [])
@@ -299,12 +311,6 @@ class ProjectDocument:
         if found is None:
             raise KeyError(f"找不到子程序：{subroutine_id}")
         assembly, subroutine = found
-        if self._serialization_program().metadata.get("source_format") == "cpp":
-            lines = [self.serializer.CPP_HEADER, f"// project: {self.program.name}", "",
-                     f"namespace {assembly.name} {{"]
-            lines.extend(self.serializer._serialize_cpp_subroutine_lines(subroutine))
-            lines.append("}")
-            return "\n".join(lines) + "\n"
         return self.serializer.serialize_subroutine(subroutine, assembly.name)
 
     def write_subroutine_source(self, subroutine_id: str, source: str) -> None:
@@ -355,7 +361,7 @@ class ProjectDocument:
 
         return self.commit_validated("写入子程序源码", operation)
 
-    def save(self, path: str | Path | None = None, write_source_sidecar: bool = True, *, validate: bool = True) -> Path:
+    def save(self, path: str | Path | None = None, write_source_sidecar: bool = False, *, validate: bool = True) -> Path:
         target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
         before = self.snapshot()
         previous_path = self.path
@@ -405,6 +411,8 @@ class ProjectDocument:
             temporary_project = temporary_root / target.name
             stored_program = deepcopy(self.program)
             self._save_code_file_sidecars(temporary_project, stored_program)
+            # 汇总源码只由“导出源码”显式生成；普通项目保存仅发布清单和
+            # code_files 中列出的单文件源码。该参数仅保留给兼容调用方。
             if write_source_sidecar:
                 self._atomic_write(
                     temporary_project.with_suffix(source_suffix_for_project(target)),
@@ -447,6 +455,17 @@ class ProjectDocument:
                     else:
                         published.append((destination, None))
                     staged.replace(destination)
+                if not write_source_sidecar:
+                    aggregate = root / target.with_suffix(source_suffix_for_project(target)).name
+                    source_targets = self._code_file_source_targets(target, stored_program)
+                    if aggregate.resolve(strict=False) not in source_targets and (
+                        aggregate.exists() or aggregate.is_symlink()
+                    ):
+                        relative = aggregate.relative_to(root)
+                        backup = backup_root / relative
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        aggregate.replace(backup)
+                        published.append((aggregate, backup))
             except Exception as error:
                 rollback_errors = self._rollback_saved_files(published, created_directories)
                 if rollback_errors:
@@ -538,17 +557,8 @@ class ProjectDocument:
         return self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
 
     def _serialization_program(self) -> Program:
-        # 源码格式由实际解析结果决定；项目扩展名不能把易语言源码强制
-        # 改写成 C++。真正的 C++ 源码会在解析时写入 source_format=cpp。
-        source_format = self.program.metadata.get("source_format")
-        if source_format == self.program.metadata.get("source_format"):
-            return self.program
-        program = deepcopy(self.program)
-        if source_format:
-            program.metadata["source_format"] = source_format
-        else:
-            program.metadata.pop("source_format", None)
-        return program
+        """返回统一按易源码序列化的当前项目。"""
+        return self.program
 
     def parse_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> Program:
         code_file = self.get_code_file(code_file_id)
@@ -578,7 +588,12 @@ class ProjectDocument:
         replacements: list[Assembly] = []
         for index, new_assembly in enumerate(parsed.assemblies):
             old_assembly = next(
-                (candidate for candidate in old_assemblies if candidate.name == new_assembly.name and candidate.id not in {item.id for item in replacements}),
+                (
+                    candidate
+                    for candidate in old_assemblies
+                    if name_match_key(candidate.name) == name_match_key(new_assembly.name)
+                    and candidate.id not in {item.id for item in replacements}
+                ),
                 old_assemblies[index] if index < len(old_assemblies) else None,
             )
             if old_assembly is not None:
@@ -592,10 +607,8 @@ class ProjectDocument:
         insertion = min(insertion, len(program.assemblies))
         program.assemblies[insertion:insertion] = replacements
         code_file.assembly_ids = [assembly.id for assembly in replacements]
-        if parsed.metadata.get("source_format") == "cpp":
-            program.metadata["source_format"] = "cpp"
-        else:
-            program.metadata.pop("source_format", None)
+        # 旧版伪 C++ 文件允许导入，但导入后统一迁移为易源码项目。
+        program.metadata.pop("source_format", None)
         parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get("cpp_embeds", [])]
         ProjectDocument._preserve_cpp_embed_ids(code_file.cpp_embeds, parsed_embeds)
         code_file.cpp_embeds = parsed_embeds
@@ -623,7 +636,11 @@ class ProjectDocument:
 
     @staticmethod
     def _preserve_cpp_embed_ids(old: list[CppEmbed], new: list[CppEmbed]) -> None:
-        for old_embed, new_embed in ProjectDocument._match_nodes(old, new, lambda item: (item.name, item.mode, item.path)):
+        for old_embed, new_embed in ProjectDocument._match_nodes(
+            old,
+            new,
+            lambda item: cpp_embed_match_key(item.mode, item.name, item.path),
+        ):
             new_embed.id = old_embed.id
             new_embed.enabled = old_embed.enabled
             new_embed.compile_only = old_embed.compile_only
@@ -631,15 +648,23 @@ class ProjectDocument:
     @staticmethod
     def _preserve_assembly_ids(old: Assembly, new: Assembly) -> None:
         new.id = old.id
-        for old_variable, new_variable in ProjectDocument._match_nodes(old.global_variables, new.global_variables, lambda item: item.name):
+        for old_variable, new_variable in ProjectDocument._match_nodes(
+            old.global_variables, new.global_variables, lambda item: name_match_key(item.name)
+        ):
             new_variable.id = old_variable.id
             if new_variable.type.name == old_variable.type.name:
                 new_variable.type = old_variable.type
-        for old_type, new_type in ProjectDocument._match_nodes(old.type_definitions, new.type_definitions, lambda item: item.name):
+        for old_type, new_type in ProjectDocument._match_nodes(
+            old.type_definitions, new.type_definitions, lambda item: name_match_key(item.name)
+        ):
             new_type.id = old_type.id
-            for old_member, new_member in ProjectDocument._match_nodes(old_type.members, new_type.members, lambda item: item.name):
+            for old_member, new_member in ProjectDocument._match_nodes(
+                old_type.members, new_type.members, lambda item: name_match_key(item.name)
+            ):
                 new_member.id = old_member.id
-        for old_subroutine, new_subroutine in ProjectDocument._match_nodes(old.subroutines, new.subroutines, lambda item: item.name):
+        for old_subroutine, new_subroutine in ProjectDocument._match_nodes(
+            old.subroutines, new.subroutines, lambda item: name_match_key(item.name)
+        ):
             ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
 
     def write_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> bool:
@@ -1067,7 +1092,6 @@ class ProjectDocument:
 
     def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None) -> None:
         root = project_path.parent.resolve()
-        aggregate = project_path.with_suffix(source_suffix_for_project(project_path)).resolve()
         program = program or self.program
         for code_file in program.code_files:
             relative = Path(code_file.relative_path)
@@ -1080,11 +1104,22 @@ class ProjectDocument:
             source = self.serializer.serialize_code_file(program, code_file.id)
             for relative_target in targets:
                 target = (root / relative_target).resolve()
-                if str(target).casefold() == str(aggregate).casefold():
-                    raise ValueError(f"代码文件不能覆盖项目汇总源码：{code_file.relative_path}")
                 if root not in target.parents:
                     raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
                 self._atomic_write(target, source)
+
+    @staticmethod
+    def _code_file_source_targets(project_path: Path, program: Program) -> set[Path]:
+        """返回项目保存会发布的全部单文件源码绝对路径。"""
+        root = project_path.parent.resolve()
+        suffix = source_suffix_for_project(project_path)
+        targets: set[Path] = set()
+        for code_file in program.code_files:
+            relative = Path(code_file.relative_path)
+            targets.add((root / relative.with_suffix(suffix)).resolve())
+            if suffix == LEGACY_SOURCE_SUFFIX:
+                targets.add((root / relative.with_suffix(SOURCE_SUFFIX)).resolve())
+        return targets
 
     @staticmethod
     def _normalize_code_file_suffixes(program: Program, project_path: Path) -> None:
@@ -1096,12 +1131,8 @@ class ProjectDocument:
 
     @classmethod
     def _apply_source_format(cls, project_path: Path, program: Program) -> None:
-        if is_legacy_project_path(project_path):
-            program.metadata.pop("source_format", None)
-        elif program.metadata.get("source_format") == "cpp":
-            program.metadata["source_format"] = "cpp"
-        else:
-            program.metadata.pop("source_format", None)
+        _ = project_path
+        program.metadata.pop("source_format", None)
 
     @staticmethod
     def _remove_tree(path: Path) -> None:
@@ -1153,18 +1184,28 @@ class ProjectDocument:
             new.module_references = deepcopy(old.module_references)
         if not new.forms:
             new.forms = deepcopy(old.forms)
-        assembly_pairs = list(ProjectDocument._match_nodes(old.assemblies, new.assemblies, lambda item: item.name))
+        assembly_pairs = list(ProjectDocument._match_nodes(
+            old.assemblies, new.assemblies, lambda item: name_match_key(item.name)
+        ))
         assembly_id_map: dict[str, str] = {}
         for old_assembly, new_assembly in assembly_pairs:
             new_assembly.id = old_assembly.id
             assembly_id_map[old_assembly.id] = new_assembly.id
-            for old_variable, new_variable in ProjectDocument._match_nodes(old_assembly.global_variables, new_assembly.global_variables, lambda item: item.name):
+            for old_variable, new_variable in ProjectDocument._match_nodes(
+                old_assembly.global_variables, new_assembly.global_variables, lambda item: name_match_key(item.name)
+            ):
                 new_variable.id = old_variable.id
-            for old_type, new_type in ProjectDocument._match_nodes(old_assembly.type_definitions, new_assembly.type_definitions, lambda item: item.name):
+            for old_type, new_type in ProjectDocument._match_nodes(
+                old_assembly.type_definitions, new_assembly.type_definitions, lambda item: name_match_key(item.name)
+            ):
                 new_type.id = old_type.id
-                for old_member, new_member in ProjectDocument._match_nodes(old_type.members, new_type.members, lambda item: item.name):
+                for old_member, new_member in ProjectDocument._match_nodes(
+                    old_type.members, new_type.members, lambda item: name_match_key(item.name)
+                ):
                     new_member.id = old_member.id
-            for old_subroutine, new_subroutine in ProjectDocument._match_nodes(old_assembly.subroutines, new_assembly.subroutines, lambda item: item.name):
+            for old_subroutine, new_subroutine in ProjectDocument._match_nodes(
+                old_assembly.subroutines, new_assembly.subroutines, lambda item: name_match_key(item.name)
+            ):
                 ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
 
         unmatched_files = list(new.code_files)
@@ -1197,11 +1238,15 @@ class ProjectDocument:
         new.id = old.id
         if new.return_type.name == old.return_type.name:
             new.return_type = old.return_type
-        for old_parameter, new_parameter in ProjectDocument._match_nodes(old.parameters, new.parameters, lambda item: item.name):
+        for old_parameter, new_parameter in ProjectDocument._match_nodes(
+            old.parameters, new.parameters, lambda item: name_match_key(item.name)
+        ):
             new_parameter.id = old_parameter.id
             if new_parameter.type.name == old_parameter.type.name:
                 new_parameter.type = old_parameter.type
-        for old_variable, new_variable in ProjectDocument._match_nodes(old.variables, new.variables, lambda item: item.name):
+        for old_variable, new_variable in ProjectDocument._match_nodes(
+            old.variables, new.variables, lambda item: name_match_key(item.name)
+        ):
             new_variable.id = old_variable.id
             if new_variable.type.name == old_variable.type.name:
                 new_variable.type = old_variable.type
@@ -1253,10 +1298,17 @@ class ProjectDocument:
 
     @staticmethod
     def _preserve_statement_ids(old_items: list[Statement], new_items: list[Statement]) -> None:
-        for old_index, new_index in ProjectDocument._match_indices(old_items, new_items, lambda item: item.text):
+        for old_index, new_index in ProjectDocument._match_indices(
+            old_items,
+            new_items,
+            ProjectDocument._statement_match_key,
+        ):
             previous, current = old_items[old_index], new_items[new_index]
             current.id = previous.id
-            current.metadata = deepcopy(previous.metadata)
-            if current.text == previous.text:
-                current.kind = previous.kind
-                current.source_position = previous.source_position
+            # 语句类型、位置和内嵌源码元数据均由当前 .su 重新解析；项目
+            # 清单只负责恢复稳定 ID，不能覆盖单文件源码内容。
+
+    @staticmethod
+    def _statement_match_key(statement: Statement) -> str:
+        """按规范化源码匹配语句，避免括号样式变化导致 ID 丢失。"""
+        return statement_match_key(normalize_statement_text(statement.text))

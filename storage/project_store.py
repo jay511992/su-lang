@@ -12,7 +12,6 @@ from model.ast import (
     ModuleReference,
     Parameter,
     Program,
-    SourcePosition,
     Statement,
     Subroutine,
     TypeDefinition,
@@ -21,6 +20,12 @@ from model.ast import (
 from model.window_form import WindowForm
 from project_formats import project_path
 from storage.atomic_file import atomic_write_text
+from storage.source_identity import (
+    cpp_embed_fingerprint,
+    encode_index_value,
+    name_fingerprint,
+    statement_fingerprint,
+)
 
 
 class ProjectStore:
@@ -29,7 +34,7 @@ class ProjectStore:
     FORMAT = "sulang-project"
     LEGACY_FORMAT = "eide-project"
     VERSION = 2
-    MANIFEST_VERSION = 5
+    MANIFEST_VERSION = 6
 
     @staticmethod
     def _object(value: object, label: str) -> dict:
@@ -53,7 +58,8 @@ class ProjectStore:
             for key, label in (("parameters", "参数"), ("variables", "局部变量"), ("statements", "代码语句")):
                 cls._object_list(subroutine.get(key, []), label)
             for statement in cls._object_list(subroutine.get("statements", []), "代码语句"):
-                cls._object(statement.get("metadata", {}), "代码语句 metadata")
+                if "metadata" in statement:
+                    cls._object(statement.get("metadata"), "代码语句 metadata")
 
     @staticmethod
     def _backup(target: Path) -> Path | None:
@@ -98,7 +104,7 @@ class ProjectStore:
         payload = {
             "format": self.FORMAT,
             "version": self.MANIFEST_VERSION,
-            "source_format": "cpp-source",
+            "source_format": "sulang-source-v2",
             "project": {
                 "id": program.id,
                 "name": program.name,
@@ -106,8 +112,10 @@ class ProjectStore:
                 "metadata": dict(program.metadata),
                 "module_references": [item.to_dict() for item in program.module_references],
             },
-            "assemblies": [self._assembly_manifest_entry(assembly) for assembly in program.assemblies],
-            "code_files": [item.to_dict() for item in program.code_files],
+            # 源码节点区只保存稳定 ID 与不可逆指纹，用于从 .su 重建 AST 后
+            # 恢复窗体事件、断点等引用；不在项目清单复制任何源码正文。
+            "source_index": [self._source_index_entry(assembly) for assembly in program.assemblies],
+            "code_files": [self._code_file_manifest_entry(item) for item in program.code_files],
             "forms": [item.to_dict() for item in program.forms],
         }
         return atomic_write_text(
@@ -148,12 +156,20 @@ class ProjectStore:
         project = self._object(payload.get("project", {}), "项目清单 project")
         project_metadata = self._object(project.get("metadata", {}), "项目 metadata")
         module_references = self._object_list(project.get("module_references", []), "模块引用")
-        assemblies = self._object_list(payload.get("assemblies", []), "程序集")
+        source_index_key = "source_index" if "source_index" in payload else "assemblies"
+        source_index_label = "源码 ID 索引" if source_index_key == "source_index" else "程序集"
+        assemblies = self._object_list(payload.get(source_index_key, []), source_index_label)
         code_files = self._object_list(payload.get("code_files", []), "代码文件")
         forms = self._object_list(payload.get("forms", []), "窗体")
         for assembly in assemblies:
             self._validate_manifest_assembly(assembly)
-        required_sections = [key for key in ("assemblies", "code_files") if key not in payload]
+        required_sections = [
+            key for key, present in (
+                ("source_index/assemblies", "source_index" in payload or "assemblies" in payload),
+                ("code_files", "code_files" in payload),
+            )
+            if not present
+        ]
         if required_sections:
             raise ValueError(f"项目清单缺少必需区段：{', '.join(required_sections)}")
         program = Program(
@@ -162,68 +178,7 @@ class ProjectStore:
             description=str(project.get("description", "")),
             metadata=dict(project_metadata),
             module_references=[ModuleReference.from_dict(item) for item in module_references],
-            assemblies=[
-                Assembly(
-                    id=str(item.get("id") or ""),
-                    name=str(item.get("name", "程序集1")),
-                    remark=str(item.get("remark", "")),
-                    global_variables=[
-                        Variable(
-                            id=str(variable.get("id") or ""),
-                            name=str(variable.get("name", "")),
-                        )
-                        for variable in item.get("global_variables", [])
-                    ],
-                    type_definitions=[
-                        TypeDefinition(
-                            id=str(type_definition.get("id") or ""),
-                            name=str(type_definition.get("name", "新数据类型")),
-                            kind=str(type_definition.get("kind", "struct")),
-                            members=[
-                                Variable(
-                                    id=str(member.get("id") or ""),
-                                    name=str(member.get("name", "")),
-                                )
-                                for member in type_definition.get("members", [])
-                            ],
-                        )
-                        for type_definition in item.get("type_definitions", [])
-                    ],
-                    subroutines=[
-                        Subroutine(
-                            id=str(subroutine.get("id") or ""),
-                            name=str(subroutine.get("name", "新子程序")),
-                            parameters=[
-                                Parameter(
-                                    id=str(parameter.get("id") or ""),
-                                    name=str(parameter.get("name", "")),
-                                    type=DataType("通用型"),
-                                )
-                                for parameter in subroutine.get("parameters", [])
-                            ],
-                            variables=[
-                                Variable(
-                                    id=str(variable.get("id") or ""),
-                                    name=str(variable.get("name", "")),
-                                )
-                                for variable in subroutine.get("variables", [])
-                            ],
-                            statements=[
-                                Statement(
-                                    id=str(statement.get("id") or ""),
-                                    text=str(statement.get("text", "")),
-                                    kind=str(statement.get("kind", "raw")),
-                                    source_position=SourcePosition.from_dict(statement.get("source_position")),
-                                    metadata=dict(statement.get("metadata", {})),
-                                )
-                                for statement in subroutine.get("statements", [])
-                            ],
-                        )
-                        for subroutine in item.get("subroutines", [])
-                    ],
-                )
-                for item in assemblies
-            ],
+            assemblies=[self._assembly_from_manifest_index(item) for item in assemblies],
             code_files=[CodeFile.from_dict(item) for item in code_files],
             forms=[WindowForm.from_dict(item) for item in forms],
         )
@@ -233,22 +188,20 @@ class ProjectStore:
         return program, True
 
     @staticmethod
-    def _assembly_manifest_entry(assembly) -> dict:
+    def _source_index_entry(assembly) -> dict:
         return {
             "id": assembly.id,
-            "name": assembly.name,
-            "remark": assembly.remark,
+            "fingerprint": name_fingerprint(assembly.name),
             "global_variables": [
-                {"id": variable.id, "name": variable.name}
+                {"id": variable.id, "fingerprint": name_fingerprint(variable.name)}
                 for variable in assembly.global_variables
             ],
             "type_definitions": [
                 {
                     "id": type_definition.id,
-                    "name": type_definition.name,
-                    "kind": type_definition.kind,
+                    "fingerprint": name_fingerprint(type_definition.name),
                     "members": [
-                        {"id": member.id, "name": member.name}
+                        {"id": member.id, "fingerprint": name_fingerprint(member.name)}
                         for member in type_definition.members
                     ],
                 }
@@ -257,27 +210,97 @@ class ProjectStore:
             "subroutines": [
                 {
                     "id": subroutine.id,
-                    "name": subroutine.name,
+                    "fingerprint": name_fingerprint(subroutine.name),
                     "parameters": [
-                        {"id": parameter.id, "name": parameter.name}
+                        {"id": parameter.id, "fingerprint": name_fingerprint(parameter.name)}
                         for parameter in subroutine.parameters
                     ],
                     "variables": [
-                        {"id": variable.id, "name": variable.name}
+                        {"id": variable.id, "fingerprint": name_fingerprint(variable.name)}
                         for variable in subroutine.variables
                     ],
                     "statements": [
-                        {
-                            "id": statement.id,
-                            "text": statement.text,
-                            "kind": statement.kind,
-                            "source_position": statement.source_position.to_dict() if statement.source_position else None,
-                            "metadata": dict(statement.metadata),
-                        }
+                        {"id": statement.id, "fingerprint": statement_fingerprint(statement.text)}
                         for statement in subroutine.statements
                     ],
                 }
                 for subroutine in assembly.subroutines
             ],
         }
+
+    @staticmethod
+    def _code_file_manifest_entry(code_file: CodeFile) -> dict:
+        """返回不包含内嵌 C++ 正文的代码文件索引。"""
+        return {
+            "id": code_file.id,
+            "name": code_file.name,
+            "relative_path": code_file.relative_path,
+            "assembly_ids": list(code_file.assembly_ids),
+            "cpp_embeds": [
+                {
+                    "id": embed.id,
+                    "name": encode_index_value(cpp_embed_fingerprint(embed.mode, embed.name, embed.path)),
+                    "mode": embed.mode,
+                    "content": "",
+                    "path": "",
+                    "language": embed.language,
+                    "compile_only": embed.compile_only,
+                    "enabled": embed.enabled,
+                }
+                for embed in code_file.cpp_embeds
+            ],
+        }
+
+    @staticmethod
+    def _assembly_from_manifest_index(item: dict) -> Assembly:
+        """把 ID 索引还原为仅供源码载入匹配的占位 AST。"""
+        def placeholder(node: dict, legacy_key: str = "name") -> str:
+            fingerprint = str(node.get("fingerprint", ""))
+            return encode_index_value(fingerprint) if fingerprint else str(node.get(legacy_key, ""))
+
+        return Assembly(
+            id=str(item.get("id") or ""),
+            name=placeholder(item),
+            global_variables=[
+                Variable(id=str(variable.get("id") or ""), name=placeholder(variable))
+                for variable in item.get("global_variables", [])
+            ],
+            type_definitions=[
+                TypeDefinition(
+                    id=str(type_definition.get("id") or ""),
+                    name=placeholder(type_definition),
+                    members=[
+                        Variable(id=str(member.get("id") or ""), name=placeholder(member))
+                        for member in type_definition.get("members", [])
+                    ],
+                )
+                for type_definition in item.get("type_definitions", [])
+            ],
+            subroutines=[
+                Subroutine(
+                    id=str(subroutine.get("id") or ""),
+                    name=placeholder(subroutine),
+                    parameters=[
+                        Parameter(
+                            id=str(parameter.get("id") or ""),
+                            name=placeholder(parameter),
+                            type=DataType("通用型"),
+                        )
+                        for parameter in subroutine.get("parameters", [])
+                    ],
+                    variables=[
+                        Variable(id=str(variable.get("id") or ""), name=placeholder(variable))
+                        for variable in subroutine.get("variables", [])
+                    ],
+                    statements=[
+                        Statement(
+                            id=str(statement.get("id") or ""),
+                            text=placeholder(statement, "text"),
+                        )
+                        for statement in subroutine.get("statements", [])
+                    ],
+                )
+                for subroutine in item.get("subroutines", [])
+            ],
+        )
 

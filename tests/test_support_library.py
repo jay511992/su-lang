@@ -437,6 +437,71 @@ int SuTestAdd(int left, int right);
     assert symbols.functions[0].return_display_name == "计算结果"
 
 
+def test_regular_symbol_parser_skips_component_interface_macros():
+    """组件接口宏只进入组件树，不能重复成为普通支持库函数。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 标题
+// @type 文本型
+SULANG_MFC_PROPERTY(text);
+
+// @name 清空
+SULANG_MFC_METHOD(clear);
+
+// @name 被单击
+SULANG_MFC_EVENT(click, sender);
+"""
+    )
+
+    assert symbols.functions == []
+
+
+def test_component_manifest_only_exposes_named_regular_symbols(tmp_path):
+    """组件支持库隐藏实现辅助符号，并保留明确标注中文名称的普通接口。"""
+    header = tmp_path / "component.h"
+    header.write_text(
+        """
+#pragma once
+
+inline int internal_helper(int value) {
+    const int parsed = value;
+    return call_common_method(value);
+}
+
+// @name 获取组件版本
+// @return_name 版本号
+// @return_type 整数型
+int SuComponentVersion();
+
+// @name 默认组件数量
+#define SU_COMPONENT_DEFAULT_COUNT 8
+
+// @name 组件坐标
+struct SuComponentPoint { int x; int y; };
+""",
+        encoding="utf-8",
+    )
+    manifest = _manifest(
+        tmp_path,
+        kind="component",
+        capabilities=("mfc_components",),
+        headers=("component.h",),
+        files=("component.h",),
+    )
+
+    symbols = manifest.parse_symbols()
+
+    assert [item.name for item in symbols.functions] == ["SuComponentVersion"]
+    assert [item.display_name for item in symbols.functions] == ["获取组件版本"]
+    assert [item.name for item in symbols.constants] == ["SU_COMPONENT_DEFAULT_COUNT"]
+    assert [item.name for item in symbols.types] == ["SuComponentPoint"]
+    assert "internal_helper" not in symbols.all_names()
+    assert "call_common_method" not in symbols.all_names()
+    assert "parsed" not in symbols.all_names()
+
+
 def test_manifest_prefers_prebuilt_symbol_index_for_complex_cpp_declarations(tmp_path):
     """复杂模板、重载等声明可由离线索引提供，不依赖轻量头文件解析器。"""
     index = tmp_path / "symbols.json"
@@ -554,6 +619,7 @@ public:
     // @description 树组件项目
     // @type 文本型数组
     // @default []
+    // @group 数据
     SULANG_MFC_PROPERTY(items);
 
     // @name 外观主题
@@ -563,9 +629,11 @@ public:
 
     // @name 清空项目
     // @description 清空全部项目
+    // @group 操作
     SULANG_MFC_METHOD(clear);
 
     // @name 项目被激活
+    // @group 交互事件
     // @param_name sender 发送者
     // @param_type sender 文本型
     SULANG_MFC_EVENT(item_activated, sender);
@@ -585,7 +653,9 @@ public:
     assert definition.property_display_name("items") == "项目列表"
     assert definition.property_display_name("theme") == "外观主题"
     assert definition.property_interface("items").type_name == "文本型数组"
+    assert definition.property_interface("items").group_name == "数据"
     assert definition.method_interface("clear").description == "清空全部项目"
+    assert definition.method_interface("clear").group_name == "操作"
     assert definition.property_defaults == (("items", []), ("theme", "light"))
     assert definition.preview.qt_class == "QTreeWidget"
     assert definition.preview.placeholder == "树组件"
@@ -595,6 +665,7 @@ public:
     assert definition.mfc.header == "my_widgets.h"
     assert component_definition("custom_tree") == definition
     assert event_definition("item_activated").display_name == "项目被激活"
+    assert event_definition("item_activated").group_name == "交互事件"
 
 
 def test_component_header_does_not_require_ide_event_mapping(tmp_path):
@@ -638,6 +709,13 @@ def test_bundled_mfc_controls_load_from_support_library_manifest():
         "visible",
         "enabled",
         "tab_stop",
+        "font_family",
+        "font_size",
+        "font_bold",
+        "font_italic",
+        "font_underline",
+        "text_color",
+        "background_color",
         "alignment",
     )
     assert registry.component_definitions["button"].methods == (
@@ -647,8 +725,55 @@ def test_bundled_mfc_controls_load_from_support_library_manifest():
         "click",
     )
     assert registry.component_definitions["button"].property_display_name("text") == "标题"
+    assert registry.component_definitions["button"].property_display_name("font_family") == "字体"
+    assert registry.component_definitions["button"].property_display_name("font_size") == "字号"
+    assert registry.component_definitions["button"].property_interface("text").group_name == "基本"
+    assert registry.component_definitions["button"].property_interface("font_family").group_name == "字体"
+    assert registry.component_definitions["button"].method_interface("click").group_name == "方法"
+    assert dict(registry.component_definitions["button"].property_defaults) == {
+        "text": "按钮",
+        "visible": True,
+        "enabled": True,
+        "tab_stop": True,
+        "font_family": "Microsoft YaHei UI",
+        "font_size": 9,
+        "font_bold": False,
+        "font_italic": False,
+        "font_underline": False,
+        "text_color": "#202124",
+        "background_color": "#f5f5f5",
+        "alignment": "center",
+    }
     assert registry.component_definitions["button"].method_display_name("click") == "单击"
     assert registry.component_definitions["button"].mfc.events == ()
+    for definition in registry.component_definitions.values():
+        assert "font_family" in definition.properties
+        assert "font_size" in definition.properties
+        assert dict(definition.property_defaults)["font_family"] == "Microsoft YaHei UI"
+        assert dict(definition.property_defaults)["font_size"] == 9
+        assert dict(definition.property_defaults)["font_bold"] is False
+        assert dict(definition.property_defaults)["font_italic"] is False
+        assert dict(definition.property_defaults)["font_underline"] is False
+        expected_background = (
+            "#f5f5f5" if definition.key == "button"
+            else "#f0f0f0" if definition.key in {"label", "checkbox", "radio"}
+            else "#ffffff"
+        )
+        assert dict(definition.property_defaults)["background_color"] == expected_background
+        expected_text_color = "#6b6b6b" if definition.key == "picture" else "#202124"
+        assert dict(definition.property_defaults)["text_color"] == expected_text_color
+    unsupported_properties = {
+        "label": {"tab_stop"},
+        "picture": {"tab_stop"},
+        "checkbox": {"alignment"},
+        "radio": {"alignment"},
+        "combo": {"text", "alignment"},
+        "listbox": {"text", "alignment"},
+    }
+    for component_key, property_names in unsupported_properties.items():
+        assert property_names.isdisjoint(
+            registry.component_definitions[component_key].properties
+        )
     assert event_definition("click").display_name == "被单击"
     reference = registry.get("sulang-mfc-controls").to_reference()
     assert reference.module_component_mode == "source"

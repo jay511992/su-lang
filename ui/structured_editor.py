@@ -316,7 +316,8 @@ class StructuredCodeEditor(QScrollArea):
     def __init__(self, document: ProjectDocument, assembly_id: str, parent=None,
                  syntax_registry: SyntaxRegistry | None = None,
                  editor_settings: EditorSettings | None = None,
-                 source_file_id: str = ""):
+                 source_file_id: str = "", active_subroutine_id: str = "",
+                 lazy_routines: bool = False):
         super().__init__(parent)
         self.document = document
         self.syntax_registry = syntax_registry or build_syntax_registry()
@@ -324,7 +325,8 @@ class StructuredCodeEditor(QScrollArea):
         self.assembly_id = assembly_id
         self.source_file_id = str(source_file_id)
         self.commands = AssemblyEditor(document, assembly_id)
-        self.active_id = ""
+        self.active_id = str(active_subroutine_id)
+        self._lazy_routines = bool(lazy_routines)
         self.last_table: StructureTableView | None = None
         self.blocks: dict[str, RoutineBlock] = {}
         self._statement_breakpoint_offsets: dict[str, set[int]] = {}
@@ -334,6 +336,7 @@ class StructuredCodeEditor(QScrollArea):
         self._completion_entries = tuple(
             self.syntax_registry.completion_entries(flow_source_prefix=False)
         )
+        self._completion_entries_by_routine: dict[str, tuple] = {}
         self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
         self._committing_body_layout = False
         self.setObjectName("StructuredCodeEditor")
@@ -392,11 +395,24 @@ class StructuredCodeEditor(QScrollArea):
             for table in block.tables.values()
         ]
 
-    def set_completion_entries(self, entries) -> None:
-        """把统一候选项同步到所有子程序正文编辑框。"""
+    def set_completion_entries(
+        self,
+        entries,
+        entries_by_routine: dict[str, tuple | list] | None = None,
+    ) -> None:
+        """同步公共候选，并为每个子程序追加其已声明符号。"""
         self._completion_entries = tuple(entries)
-        for block in self.blocks.values():
-            block.body.set_completion_entries(entries)
+        self._completion_entries_by_routine = {
+            routine_id: tuple(routine_entries)
+            for routine_id, routine_entries in (entries_by_routine or {}).items()
+        }
+        for routine_id, block in self.blocks.items():
+            block.body.set_completion_entries(
+                self._completion_entries_by_routine.get(
+                    routine_id,
+                    self._completion_entries,
+                )
+            )
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """将项目语法范围同步到声明表格和全部正文编辑器。"""
@@ -450,7 +466,7 @@ class StructuredCodeEditor(QScrollArea):
 
     def set_routine_collapsed(self, subroutine_id: str, collapsed: bool) -> bool:
         """设置单个函数的收起状态，并在一次绘制前完成全部布局。"""
-        block = self.blocks.get(subroutine_id)
+        block = self._ensure_routine_block(subroutine_id)
         if block is None or block.collapsed == bool(collapsed):
             return False
         updates_enabled = self.updatesEnabled()
@@ -467,8 +483,10 @@ class StructuredCodeEditor(QScrollArea):
         return True
 
     def activate(self, subroutine_id: str) -> None:
-        if subroutine_id not in self.blocks:
+        block = self._ensure_routine_block(subroutine_id)
+        if block is None:
             return
+        self._show_routine_block(subroutine_id)
         if self.active_id == subroutine_id:
             # 正文编辑区会在获得焦点和光标移动时重复请求激活；
             # 当前子程序未改变时无需重建导航和补全候选，避免点击造成卡顿。
@@ -477,10 +495,11 @@ class StructuredCodeEditor(QScrollArea):
         self.active_changed.emit(subroutine_id)
 
     def focus_subroutine(self, subroutine_id: str) -> None:
-        if subroutine_id not in self.blocks:
+        block = self._ensure_routine_block(subroutine_id)
+        if block is None:
             return
         self.activate(subroutine_id)
-        table = self.blocks[subroutine_id].tables["declaration"]
+        table = block.tables["declaration"]
         table.setCurrentIndex(table.model().index(0, 0))
         table.setFocus()
         self.ensureWidgetVisible(table, 20, 30)
@@ -493,14 +512,61 @@ class StructuredCodeEditor(QScrollArea):
         self.cursor_changed.emit()
 
     def _ordered_routine_blocks(self) -> list[RoutineBlock]:
-        """按内容布局顺序返回所有子程序块。"""
+        """按内容布局顺序返回当前显示的子程序块。"""
         return [
             widget for widget in (
                 self.content_layout.itemAt(index).widget()
                 for index in range(self.content_layout.count())
             )
-            if isinstance(widget, RoutineBlock)
+            if isinstance(widget, RoutineBlock) and not widget.isHidden()
         ]
+
+    def _ensure_routine_block(self, subroutine_id: str) -> RoutineBlock | None:
+        """按需创建子程序编辑块，避免打开项目时构造全部编辑器。"""
+        block = self.blocks.get(subroutine_id)
+        if block is not None:
+            return block
+        assembly = self.commands.snapshot()
+        routine = next(
+            (node for node in assembly.subroutines if node.id == subroutine_id),
+            None,
+        )
+        if routine is None:
+            return None
+        block = RoutineBlock(self, routine.id, self.syntax_registry)
+        block.body.set_completion_entries(
+            self._completion_entries_by_routine.get(
+                routine.id,
+                self._completion_entries,
+            )
+        )
+        block.body.set_project_symbols(
+            self._project_symbols_by_routine.get(routine.id)
+        )
+        block.hide()
+        self.blocks[routine.id] = block
+        self._place_cached_blocks(assembly)
+        return block
+
+    def _place_cached_blocks(self, assembly=None) -> None:
+        """让已访问的缓存块保持模型顺序，未访问子程序不创建控件。"""
+        assembly = assembly or self.commands.snapshot()
+        position = 1
+        for routine in assembly.subroutines:
+            block = self.blocks.get(routine.id)
+            if block is None:
+                continue
+            if self.content_layout.indexOf(block) != position:
+                self.content_layout.insertWidget(position, block)
+            position += 1
+
+    def _show_routine_block(self, subroutine_id: str) -> None:
+        """只显示活动子程序，已访问块留在内存中供再次切换。"""
+        for routine_id, block in self.blocks.items():
+            block.setVisible(
+                not self._lazy_routines or routine_id == subroutine_id
+            )
+        self.refresh_line_numbers()
 
     def refresh_shared_line_numbers(self) -> None:
         """刷新共享行号栏的覆盖位置和绘制内容。"""
@@ -556,7 +622,12 @@ class StructuredCodeEditor(QScrollArea):
                     count = table.model().rowCount()
                     segments.append(("table", table, count, count))
             segments.append(
-                ("body", block.body, block.body.blockCount(), block.body.line_number_span())
+                (
+                    "body",
+                    block.body,
+                    block.body.source_line_span(),
+                    block.body.line_number_span(),
+                )
             )
         return segments
 
@@ -621,8 +692,10 @@ class StructuredCodeEditor(QScrollArea):
             local_line = 1
             try:
                 statements = self.document.get_subroutine(block.subroutine_id).statements
+                source = block.commands.read_body()
             except KeyError:
-                statements = []
+                block.body.set_breakpoint_lines(set())
+                continue
             for statement in statements:
                 count = max(1, len(self.document.serializer.statement_source(statement).split("\n")))
                 for offset in self._statement_breakpoint_offsets.get(statement.id, ()):
@@ -630,7 +703,7 @@ class StructuredCodeEditor(QScrollArea):
                         lines.add(local_line + offset)
                 local_line += count
             draft_lines = remap_line_numbers(
-                block.commands.read_body(), block.body.to_source_text(), lines
+                source, block.body.to_source_text(), lines
             )
             block.body.set_breakpoint_lines(
                 {block.body.source_line_number(line - 1) for line in draft_lines}
@@ -642,11 +715,13 @@ class StructuredCodeEditor(QScrollArea):
         owner = next((routine for assembly in self.document.program.assemblies
                       for routine in assembly.subroutines
                       if any(statement.id == statement_id for statement in routine.statements)), None)
-        if owner is None or owner.id not in self.blocks:
+        if owner is None:
+            return
+        block = self._ensure_routine_block(owner.id)
+        if block is None:
             return
         self.set_routine_collapsed(owner.id, False)
         self.activate(owner.id)
-        block = self.blocks[owner.id]
         local_line = 1
         try:
             code_file = self.document.code_file_for_node(self.assembly_id)
@@ -694,32 +769,43 @@ class StructuredCodeEditor(QScrollArea):
                 block = self.blocks.pop(node_id)
                 if self.last_table in block.tables.values():
                     self.last_table = None
-                block.body.timer.stop()
+                block.body.stop_deferred_updates()
                 self.content_layout.removeWidget(block)
                 block.hide()
                 block.deleteLater()
-        for position, routine in enumerate(assembly.subroutines, 1):
-            if routine.id not in self.blocks:
-                self.blocks[routine.id] = RoutineBlock(self, routine.id, self.syntax_registry)
-            block = self.blocks[routine.id]
-            block.body.set_completion_entries(self._completion_entries)
+        if self.active_id not in existing_ids:
+            self.active_id = assembly.subroutines[0].id if assembly.subroutines else ""
+        active_block = self._ensure_routine_block(self.active_id) if self.active_id else None
+        if not self._lazy_routines:
+            for routine in assembly.subroutines:
+                self._ensure_routine_block(routine.id)
+        for routine in assembly.subroutines:
+            block = self.blocks.get(routine.id)
+            if block is None:
+                continue
+            block.body.set_completion_entries(
+                self._completion_entries_by_routine.get(
+                    routine.id,
+                    self._completion_entries,
+                )
+            )
             block.body.set_project_symbols(self._project_symbols_by_routine.get(routine.id))
-            if self.content_layout.indexOf(block) != position:
-                self.content_layout.insertWidget(position, block)
             block.refresh()
+        self._place_cached_blocks(assembly)
+        if active_block is not None:
+            self._show_routine_block(active_block.subroutine_id)
         for table in self.tables.values():
             table.refresh_from_document()
         self.tables["global_variables"].setVisible(bool(assembly.global_variables))
-        if self.active_id not in self.blocks:
-            self.active_id = next(iter(self.blocks), "")
         self.refresh_line_numbers()
 
     def add_row(self, section: str) -> None:
         self.submit()
         table = self.tables.get(section)
-        if table is None and self.active_id in self.blocks:
+        if table is None and self.active_id:
+            block = self._ensure_routine_block(self.active_id)
             self.set_routine_collapsed(self.active_id, False)
-            table = self.blocks[self.active_id].tables.get(section)
+            table = block.tables.get(section) if block is not None else None
         if table is None:
             raise ValueError("请先选择或新建一个子程序")
         table.add_row()

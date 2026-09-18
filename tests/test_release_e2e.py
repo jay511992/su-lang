@@ -28,7 +28,7 @@ def test_project_service_save_and_reopen_roundtrip(tmp_path):
 
     assert reopened.program.name == "发布验证"
     assert SubroutineEditor(reopened, routine.id).read_body() == (
-        '打印输出（"ROUNDTRIP_OK"）\n.返回（）'
+        '打印输出 ("ROUNDTRIP_OK")\n返回 ()'
     )
     assert reopened.source_path_for_code_file(reopened.program.code_files[0].id).is_file()
     assert not [issue for issue in reopened.validate() if issue.level == "error"]
@@ -74,7 +74,6 @@ def test_built_wheel_contains_runtime_resources(tmp_path):
     assert "ui/theme.qss" in names
     assert any(name.endswith("/share/sulang-ide/RELEASE_ENVIRONMENT.json") for name in names)
     assert any(name.endswith("/share/sulang-ide/templates/console.json") for name in names)
-    assert any("/share/sulang-ide/system-syntax/" in name and name.endswith(".txt") for name in names)
     assert any(name.endswith("/share/sulang-ide/lib/testlib/testlib.sulib") for name in names)
 
 
@@ -130,8 +129,6 @@ def test_portable_package_runs_from_isolated_directory(tmp_path):
         "tools/msvc/manifest.json",
     ):
         assert (output / relative).is_file()
-    assert list((output / "系统语法").glob("*.txt"))
-
     probe = subprocess.run(
         [
             sys.executable,

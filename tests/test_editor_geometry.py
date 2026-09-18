@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from math import dist
+
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
 from ui.editor_geometry import (
+    FLOW_ARROW_ALTITUDE,
     FLOW_ARROW_HALF_HEIGHT,
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
@@ -55,18 +58,24 @@ def test_flow_lane_x_for_level_aligns_each_lane_with_parent_text(
 def test_connector_geometry_includes_fixed_length_solid_right_arrow():
     geometry = connector_geometry(10, 20, arrow=True)
     tip = 10 + FLOW_CONNECTOR_LENGTH
-    arrow_base = tip + 1 - FLOW_ARROW_LENGTH
+    arrow_base = tip + 1 - FLOW_ARROW_ALTITUDE
 
-    assert geometry.shaft == (10, 20, arrow_base, 20)
+    assert geometry.shaft == (10, 20, round(arrow_base), 20)
     assert geometry.arrow == (
         (tip + 1.0, 20.5),
-        (arrow_base, 20 - FLOW_ARROW_HALF_HEIGHT),
-        (arrow_base, 20 + FLOW_ARROW_HALF_HEIGHT + 1),
+        (arrow_base, 20.5 - FLOW_ARROW_HALF_HEIGHT),
+        (arrow_base, 20.5 + FLOW_ARROW_HALF_HEIGHT),
     )
     # 参考界面需要明显的括号横臂，不能退回几乎不可见的短线。
     assert FLOW_CONNECTOR_LENGTH == 18
     assert FLOW_TEXT_GAP == 5
-    assert FLOW_ARROW_LENGTH == 6
+    assert FLOW_ARROW_LENGTH == 5
+    assert FLOW_ARROW_ALTITUDE == pytest.approx(4.3301270189)
+    assert all(
+        dist(geometry.arrow[index], geometry.arrow[(index + 1) % 3])
+        == pytest.approx(FLOW_ARROW_LENGTH)
+        for index in range(3)
+    )
 
 
 @pytest.mark.parametrize(
@@ -84,7 +93,7 @@ def test_connector_geometry_keeps_minimum_length_for_nearby_text_boundary():
     geometry = connector_geometry(10, 20, tip=14, arrow=True)
 
     tip = 10 + FLOW_CONNECTOR_LENGTH
-    assert geometry.shaft == (10, 20, tip + 1 - FLOW_ARROW_LENGTH, 20)
+    assert geometry.shaft == (10, 20, round(tip + 1 - FLOW_ARROW_ALTITUDE), 20)
     assert geometry.arrow[0] == (tip + 1.0, 20.5)
 
 
@@ -94,26 +103,28 @@ def test_end_if_connector_adds_down_stem_at_horizontal_midpoint():
         10,
         20,
         arrow=True,
-        down_stem_to=20 + FLOW_END_STEM_LENGTH,
+        stem_to=20 + FLOW_END_STEM_LENGTH,
+        down_arrow_to=20 + FLOW_END_STEM_LENGTH + FLOW_ARROW_LENGTH,
     )
 
     tip = 10 + FLOW_CONNECTOR_LENGTH
     # 结束纵线中心排除右侧箭头宽度，只取有效横线段中心。
-    midpoint = round((10 + tip - FLOW_ARROW_LENGTH) / 2)
-    arrow_tip = 20 + FLOW_END_STEM_LENGTH
-    arrow_base = arrow_tip + 1 - FLOW_ARROW_LENGTH
-    assert geometry.stem == (midpoint, 20, midpoint, arrow_base)
+    midpoint = round((10 + round(tip + 1 - FLOW_ARROW_ALTITUDE)) / 2)
+    stem_end = 20 + FLOW_END_STEM_LENGTH
+    arrow_tip = stem_end + FLOW_ARROW_LENGTH
+    arrow_base = arrow_tip + 1 - FLOW_ARROW_ALTITUDE
+    assert geometry.stem == (midpoint, 20, midpoint, stem_end)
     assert geometry.down_arrow[0] == (
         float(midpoint) + 0.5,
         float(arrow_tip + 1),
     )
     assert geometry.down_arrow[1:] == (
         (
-            float(midpoint - FLOW_ARROW_HALF_HEIGHT),
+            float(midpoint) + 0.5 - FLOW_ARROW_HALF_HEIGHT,
             float(arrow_base),
         ),
         (
-            float(midpoint + FLOW_ARROW_HALF_HEIGHT + 1),
+            float(midpoint) + 0.5 + FLOW_ARROW_HALF_HEIGHT,
             float(arrow_base),
         ),
     )
@@ -125,12 +136,13 @@ def test_end_if_connector_can_follow_main_lane_without_horizontal_shaft():
         10,
         20,
         arrow=False,
-        down_stem_to=20 + FLOW_END_STEM_LENGTH,
+        stem_to=20 + FLOW_END_STEM_LENGTH,
+        down_arrow_to=20 + FLOW_END_STEM_LENGTH + FLOW_ARROW_LENGTH,
         stem_x=10,
     )
-    arrow_tip = 20 + FLOW_END_STEM_LENGTH
-    arrow_base = arrow_tip + 1 - FLOW_ARROW_LENGTH
-    assert geometry.stem == (10, 20, 10, arrow_base)
+    stem_end = 20 + FLOW_END_STEM_LENGTH
+    arrow_tip = stem_end + FLOW_ARROW_LENGTH
+    assert geometry.stem == (10, 20, 10, stem_end)
     assert geometry.down_arrow[0] == (10.5, float(arrow_tip + 1))
 
 
@@ -141,7 +153,8 @@ def test_end_if_down_arrow_is_regular_arrow_rotated_clockwise():
         10,
         20,
         arrow=False,
-        down_stem_to=20 + FLOW_END_STEM_LENGTH,
+        stem_to=20 + FLOW_END_STEM_LENGTH,
+        down_arrow_to=20 + FLOW_END_STEM_LENGTH + FLOW_ARROW_LENGTH,
         stem_x=14,
     ).down_arrow
 
@@ -165,7 +178,8 @@ def test_end_if_down_arrow_obeys_show_arrows_setting():
         20,
         arrow=False,
         show_arrows=False,
-        down_stem_to=20 + FLOW_END_STEM_LENGTH,
+        stem_to=20 + FLOW_END_STEM_LENGTH,
+        down_arrow_to=20 + FLOW_END_STEM_LENGTH + FLOW_ARROW_LENGTH,
         stem_x=14,
     )
     assert geometry.stem == (14, 20, 14, 20 + FLOW_END_STEM_LENGTH)
@@ -174,12 +188,30 @@ def test_end_if_down_arrow_obeys_show_arrows_setting():
 
 def test_connector_omits_invalid_or_upward_stem():
     assert connector_geometry(10, 20, arrow=True).stem is None
-    assert connector_geometry(10, 20, arrow=True, down_stem_to=20).stem is None
-    assert connector_geometry(10, 20, arrow=True, down_stem_to=12).stem is None
+    assert connector_geometry(10, 20, arrow=True, stem_to=20).stem is None
+    assert connector_geometry(10, 20, arrow=True, stem_to=12).stem is None
 
 
-def test_solid_arrow_renders_as_symmetric_six_by_nine_triangle_without_spike():
-    """实心箭头应为对称 6×9px，横线不能从尖端穿出。"""
+def test_end_if_stem_and_down_arrow_have_independent_lengths():
+    """结束纵线必须到目标位置，向下箭头从纵线末端单独绘制。"""
+    geometry = connector_geometry(
+        10,
+        20,
+        arrow=False,
+        stem_to=42,
+        down_arrow_to=42 + FLOW_ARROW_LENGTH,
+        stem_x=14,
+    )
+
+    assert geometry.stem == (14, 20, 14, 42)
+    assert geometry.down_arrow[1][1] == pytest.approx(
+        42 + FLOW_ARROW_LENGTH + 1 - FLOW_ARROW_ALTITUDE
+    )
+    assert geometry.down_arrow[0][1] == float(42 + FLOW_ARROW_LENGTH + 1)
+
+
+def test_solid_arrow_renders_as_equilateral_triangle_without_spike():
+    """实心箭头应为三边等长的正三角形，横线不能从尖端穿出。"""
     color = QColor("#ffb000")
     image = QImage(48, 48, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
@@ -193,9 +225,9 @@ def test_solid_arrow_renders_as_symmetric_six_by_nine_triangle_without_spike():
     painter.end()
 
     tip = 4 + FLOW_CONNECTOR_LENGTH
-    arrow_base = tip + 1 - FLOW_ARROW_LENGTH
+    arrow_base = round(tip + 1 - FLOW_ARROW_ALTITUDE)
     # 抗锯齿覆盖率也必须关于中间像素行完全对称。
-    for offset in range(1, FLOW_ARROW_HALF_HEIGHT + 1):
+    for offset in range(1, round(FLOW_ARROW_HALF_HEIGHT) + 1):
         upper = [image.pixelColor(x, 20 - offset).alpha() for x in range(arrow_base, tip + 1)]
         lower = [image.pixelColor(x, 20 + offset).alpha() for x in range(arrow_base, tip + 1)]
         # Qt 不同平台的抗锯齿舍入可能相差 1 个透明度单位，但几何
@@ -209,8 +241,8 @@ def test_solid_arrow_renders_as_symmetric_six_by_nine_triangle_without_spike():
     }
     assert min(x for x, _y in visible_arrow) == arrow_base
     assert max(x for x, _y in visible_arrow) == tip
-    assert min(y for _x, y in visible_arrow) == 20 - FLOW_ARROW_HALF_HEIGHT
-    assert max(y for _x, y in visible_arrow) == 20 + FLOW_ARROW_HALF_HEIGHT
+    assert min(y for _x, y in visible_arrow) >= 20 - round(FLOW_ARROW_HALF_HEIGHT)
+    assert max(y for _x, y in visible_arrow) <= 20 + round(FLOW_ARROW_HALF_HEIGHT)
     assert image.pixelColor(tip + 1, 20).alpha() == 0
 
 

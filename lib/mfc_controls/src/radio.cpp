@@ -1,6 +1,7 @@
 #include <sulang/controls/radio.h>
 
 BEGIN_MESSAGE_MAP(CSuRadioButton, CButton)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(BN_CLICKED, &CSuRadioButton::OnClicked)
     ON_CONTROL_REFLECT(BN_SETFOCUS, &CSuRadioButton::OnFocusIn)
     ON_CONTROL_REFLECT(BN_KILLFOCUS, &CSuRadioButton::OnFocusOut)

@@ -240,10 +240,18 @@ class SmartCompleter(QCompleter):
             icon_names = {
                 "系统语法": "syntax_command",
                 "内置类型": "type_definition",
+                "数据类型": "type_definition",
                 "支持库函数": "library_function",
                 "支持库类型": "type_definition",
                 "支持库常量": "library_constant",
                 "项目符号": "code_file",
+                "程序集": "assembly",
+                "函数": "subroutine",
+                "类型": "type_definition",
+                "参数": "parameter",
+                "局部变量": "variable",
+                "全局变量": "global_variable",
+                "成员变量": "type_member",
             }
             for current in grouped.values():
                 category = str(current["category"])
@@ -350,10 +358,18 @@ class _CompletionDelegate(QStyledItemDelegate):
         name_color = {
             "系统语法": "#dcdcaa",
             "内置类型": "#4ec9b0",
+            "数据类型": "#4ec9b0",
             "支持库函数": "#7fc98d",
             "支持库类型": "#4ec9b0",
             "支持库常量": "#d7ba7d",
             "项目符号": "#75bfff",
+            "程序集": "#e4b179",
+            "函数": "#c3a0e8",
+            "类型": "#4ec9b0",
+            "参数": "#9cdcfe",
+            "局部变量": "#79b9e8",
+            "全局变量": "#7ec6df",
+            "成员变量": "#8cc7ea",
         }.get(category, "#d7e2ee")
         painter.setPen(QColor(name_color))
         painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)

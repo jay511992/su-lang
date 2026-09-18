@@ -85,6 +85,7 @@ END
     def _render_application(self, program: Program) -> str:
         form = program.forms[0]
         components = sorted(form.components, key=lambda item: (item.z_order, item.id))
+        menu_items = self._normalize_menu_items(form.properties.get("menu_items", []))
         declarations, calls = self._event_targets(program, components)
         startup = self.cpp_generator._find_startup(program)
         startup_declaration = ""
@@ -176,6 +177,7 @@ END
             "    DECLARE_MESSAGE_MAP()",
             "",
             "private:",
+            *( ["    CMenu suMainMenu;", *self._menu_member_lines(menu_items)] if menu_items else [] ),
             *member_lines,
             "};",
             "",
@@ -185,6 +187,7 @@ END
             "",
             f"{form_class}::{form_class}() {{",
             f"    Create(nullptr, {self._wide(form.title)}, {self._form_style(form.properties)}, CRect(0, 0, {form.width}, {form.height}));",
+            *self._menu_create_lines(menu_items),
             *( ["    CenterWindow();"] if form.properties.get("start_centered", True) else [] ),
             "}",
             *(
@@ -227,6 +230,80 @@ END
             "SuApplication suApplication;",
             "",
         ]).replace("\n\n\n", "\n\n")
+
+    @staticmethod
+    def _normalize_menu_items(value: object) -> list[dict[str, object]]:
+        """清理窗体菜单树，忽略无标题和无效子节点。"""
+        if not isinstance(value, list):
+            return []
+        result: list[dict[str, object]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title", "")).strip()
+            if not title:
+                continue
+            result.append({
+                "title": title,
+                "children": MfcProjectGenerator._normalize_menu_items(item.get("children", [])),
+            })
+        return result
+
+    def _menu_member_lines(self, menu_items: list[dict[str, object]]) -> list[str]:
+        """为包含子项的菜单节点生成稳定的 CMenu 成员。"""
+        lines: list[str] = []
+
+        def visit(items: list[dict[str, object]], path: tuple[int, ...]) -> None:
+            for index, item in enumerate(items):
+                child_path = (*path, index)
+                children = item.get("children", [])
+                if not isinstance(children, list) or not children:
+                    continue
+                token = "_".join(map(str, child_path))
+                lines.append(f"    CMenu suMenu_{token};")
+                visit(children, child_path)
+
+        visit(menu_items, ())
+        return lines
+
+    def _menu_create_lines(self, menu_items: list[dict[str, object]]) -> list[str]:
+        """生成运行时 MFC 菜单，叶子项使用稳定命令 ID。"""
+        if not menu_items:
+            return []
+        lines = ["    suMainMenu.CreateMenu();"]
+        command_id = 40000
+
+        def append_items(
+            items: list[dict[str, object]],
+            parent: str,
+            path: tuple[int, ...],
+        ) -> None:
+            nonlocal command_id
+            for index, item in enumerate(items):
+                child_path = (*path, index)
+                children = item.get("children", [])
+                title = self._wide(str(item.get("title", "")))
+                if isinstance(children, list) and children:
+                    token = "_".join(map(str, child_path))
+                    member = f"suMenu_{token}"
+                    lines.append(f"    {member}.CreatePopupMenu();")
+                    append_items(children, member, child_path)
+                    lines.append(
+                        f"    {parent}.AppendMenuW(MF_POPUP, "
+                        f"reinterpret_cast<UINT_PTR>({member}.GetSafeHmenu()), {title});"
+                    )
+                    lines.append(f"    {member}.Detach();")
+                    continue
+                lines.append(f"    {parent}.AppendMenuW(MF_STRING, {command_id}, {title});")
+                command_id += 1
+
+        append_items(menu_items, "suMainMenu", ())
+        lines.extend((
+            "    SetMenu(&suMainMenu);",
+            "    suMainMenu.Detach();",
+            "    DrawMenuBar();",
+        ))
+        return lines
 
     def _event_targets(
         self,

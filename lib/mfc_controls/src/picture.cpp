@@ -1,6 +1,7 @@
 #include <sulang/controls/picture.h>
 
 BEGIN_MESSAGE_MAP(CSuPicture, CStatic)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(STN_CLICKED, &CSuPicture::OnClicked)
     ON_CONTROL_REFLECT(STN_DBLCLK, &CSuPicture::OnDoubleClicked)
 END_MESSAGE_MAP()

@@ -477,6 +477,27 @@ def test_structured_flow_combination_renders_clean_cpp_and_source_mappings():
         assert generated_lines[mapping.generated_line - 1].strip()
 
 
+def test_e_source_output_alias_and_equality_condition_generate_cpp():
+    """易源码的“输出”和单等号条件应生成可用 C++，字符串内容保持原样。"""
+    statements = [
+        Statement(text='.如果 (变量1 ＝ “a=b”)'),
+        Statement(text='    输出 (“命中”)'),
+        Statement(text='.如果结束'),
+    ]
+    routine = Subroutine(
+        name="检查",
+        variables=[Variable(name="变量1", type=DataType("文本型"))],
+        statements=statements,
+    )
+    program = Program(assemblies=[Assembly(subroutines=[routine])])
+    program.ensure_code_files()
+
+    source = CppGenerator().generate_code_file(program, program.code_files[0].id).content
+
+    assert 'if (变量1 == "a=b") {' in source
+    assert 'std::cout << "命中" << std::endl;' in source
+
+
 def test_embedded_cpp_main_suppresses_generated_main():
     program = Program(assemblies=[Assembly(subroutines=[Subroutine(name="_启动子程序")])])
     program.ensure_code_files()

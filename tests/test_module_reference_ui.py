@@ -243,11 +243,42 @@ def test_project_panel_keeps_support_library_tab_visible_when_narrow(qtbot, tmp_
 
 
 @pytest.mark.ui
+def test_project_panel_does_not_add_builtin_commands_to_support_library_tree(qtbot):
+    """流程控制、调试命令和数据类型只属于系统语法，不伪装成支持库节点。"""
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+
+    assert panel.library_tree.topLevelItemCount() == 0
+
+    categories = {
+        panel.syntax_tree.topLevelItem(i).text(0)
+        for i in range(panel.syntax_tree.topLevelItemCount())
+    }
+    assert categories == {"流程控制", "数据类型", "核心函数"}
+
+
+@pytest.mark.ui
 def test_support_library_tree_shows_component_interfaces_and_routes_selection(
     qtbot,
     tmp_path,
 ):
     """组件支持库应在左侧树中公开组件、属性、方法和事件。"""
+    (tmp_path / "sample_button.h").write_text(
+        """
+#pragma once
+inline int internal_helper(int value) {
+    return call_common_method(value);
+}
+// @component sample_button
+// @name 示例按钮
+class CSampleButton {
+public:
+    // @name 强调色
+    SULANG_MFC_PROPERTY(accent);
+};
+""",
+        encoding="utf-8",
+    )
     manifest = ModuleManifest(
         id="sample-widgets",
         name="示例组件库",
@@ -306,6 +337,8 @@ def test_support_library_tree_shows_component_interfaces_and_routes_selection(
     assert "设置强调色 〔set_accent〕" in texts
     assert "事件 (1)" in texts
     assert "被单击 〔click〕" in texts
+    assert not any(text.startswith("函数 (") for text in texts)
+    assert not any("internal_helper" in text or "call_common_method" in text for text in texts)
 
     selections: list[tuple[str, str, object]] = []
     panel.support_library_selected.connect(

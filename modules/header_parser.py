@@ -148,6 +148,14 @@ class HeaderParser:
             if stripped.startswith(("#", "//", "/*", "*")):
                 continue
 
+            # 组件属性、方法和事件由组件接口解析器负责，不能重复识别为普通函数。
+            if _COMPONENT_INTERFACE_RE.match(stripped):
+                pending_meta = {}
+                pending_params = {}
+                pending_param_names = {}
+                buffer = ""
+                continue
+
             # 累积多行声明
             buffer = (buffer + " " + stripped).strip() if buffer else stripped
             if not buffer.endswith(";") and "{" not in buffer:
@@ -269,6 +277,7 @@ class HeaderParser:
                 return_display_type=(
                     interface_meta.get("return_type", "") if kind == "method" else ""
                 ),
+                group_name=interface_meta.get("group", ""),
             ))
             reset_interface_meta()
 

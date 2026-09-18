@@ -1,6 +1,7 @@
 #include <sulang/controls/combo.h>
 
 BEGIN_MESSAGE_MAP(CSuComboBox, CComboBox)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(CBN_SELCHANGE, &CSuComboBox::OnSelectionChanged)
     ON_CONTROL_REFLECT(CBN_SETFOCUS, &CSuComboBox::OnFocusIn)
     ON_CONTROL_REFLECT(CBN_KILLFOCUS, &CSuComboBox::OnFocusOut)

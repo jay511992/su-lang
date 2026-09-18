@@ -1,6 +1,7 @@
 #include <sulang/controls/label.h>
 
 BEGIN_MESSAGE_MAP(CSuLabel, CStatic)
+    ON_WM_CTLCOLOR_REFLECT()
     ON_CONTROL_REFLECT(STN_CLICKED, &CSuLabel::OnClicked)
     ON_CONTROL_REFLECT(STN_DBLCLK, &CSuLabel::OnDoubleClicked)
 END_MESSAGE_MAP()

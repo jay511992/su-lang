@@ -57,6 +57,7 @@ class ComponentInterfaceDefinition:
     parameters: tuple[EventParameterDefinition, ...] = ()
     return_display_name: str = ""
     return_display_type: str = ""
+    group_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +185,7 @@ DEFAULT_FORM_PROPERTIES: dict[str, Any] = {
     "minimize_button": True,
     "maximize_button": True,
     "start_centered": True,
+    "menu_items": [],
 }
 
 def default_component_properties(kind: str) -> dict[str, Any]:
@@ -209,7 +211,7 @@ def component_property_names(
 
 def default_form_properties() -> dict[str, Any]:
     """返回窗体运行属性默认值。"""
-    return dict(DEFAULT_FORM_PROPERTIES)
+    return deepcopy(DEFAULT_FORM_PROPERTIES)
 
 
 @dataclass(slots=True)
@@ -226,6 +228,7 @@ class WindowComponent:
     height: int = 24
     parent_id: str = ""
     z_order: int = 0
+    locked: bool = False
     events: dict[str, str] = field(default_factory=dict)
     properties: dict[str, Any] = field(default_factory=dict)
 
@@ -247,6 +250,7 @@ class WindowComponent:
             "height": self.height,
             "parent_id": self.parent_id,
             "z_order": self.z_order,
+            "locked": self.locked,
             "events": dict(self.events),
             "properties": deepcopy(self.properties),
         }
@@ -284,6 +288,7 @@ class WindowComponent:
             height=geometry["height"],
             parent_id=str(data.get("parent_id", "")),
             z_order=geometry["z_order"],
+            locked=bool(data.get("locked", False)),
             events=dict(events),
             properties=normalized_properties,
         )

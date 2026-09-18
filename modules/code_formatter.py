@@ -18,7 +18,7 @@ _CPP_MARKERS = ("#嵌入C开始", "#嵌入C结束", ".嵌入C++ 开始", ".嵌�
 _COMMAND_NAMES = frozenset(
     name.casefold()
     for syntax in CORE_SYNTAX
-    if syntax.category in {"流程控制", "常用函数"}
+    if syntax.category == "流程控制"
     for name in (syntax.name, syntax.english_name)
     if name
 )

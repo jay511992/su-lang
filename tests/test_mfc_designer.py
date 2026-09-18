@@ -4,13 +4,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QDropEvent
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QDropEvent, QMouseEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFontComboBox,
     QLabel,
     QLineEdit,
     QListView,
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QToolButton,
+    QWidget,
 )
 
 import compiler.build_manager as build_manager_module
@@ -43,6 +46,7 @@ from model.window_form import (
 from state.document import ProjectDocument
 from state.form_editor import FormEditor
 from storage.project_store import ProjectStore
+from ui.font_controls import FONT_COMBO_VISIBLE_ROWS, LimitedFontComboBox
 from ui.form_designer import (
     COMPONENT_ICON_BY_KIND,
     COMPONENT_MIME,
@@ -52,6 +56,7 @@ from ui.form_designer import (
     HANDLE_SIZE,
     FormDesignerPage,
 )
+from ui.form_menu_editor import menu_item_lines, menu_items_from_lines
 
 
 @pytest.fixture(autouse=True)
@@ -141,7 +146,14 @@ def test_direct_component_construction_uses_independent_component_defaults():
     first = WindowComponent(kind="combo")
     second = WindowComponent(kind="combo")
 
-    assert first.properties["alignment"] == "left"
+    assert "alignment" not in first.properties
+    assert first.properties["font_family"] == "Microsoft YaHei UI"
+    assert first.properties["font_size"] == 9
+    assert first.properties["font_bold"] is False
+    assert first.properties["font_italic"] is False
+    assert first.properties["font_underline"] is False
+    assert first.properties["text_color"] == "#202124"
+    assert first.properties["background_color"] == "#ffffff"
     assert "resizable" not in first.properties
     first.properties["items"].append("第一项")
     assert second.properties["items"] == []
@@ -224,10 +236,28 @@ def test_mfc_generator_emits_component_properties_and_multiple_events():
     startup = next(program.all_subroutines())
     form = program.forms[0]
     edit = form.create_component("edit", 8, 8)
-    edit.properties.update({"read_only": True, "password": True, "enabled": False, "alignment": "right"})
+    edit.properties.update({
+        "read_only": True,
+        "password": True,
+        "enabled": False,
+        "alignment": "right",
+        "font_family": "SimSun",
+        "font_size": 14,
+        "font_bold": True,
+        "font_italic": True,
+        "font_underline": True,
+        "text_color": "#123456",
+        "background_color": "#fedcba",
+    })
     edit.events.update({"text_changed": startup.id, "focus_in": startup.id})
     combo = form.create_component("combo", 8, 48)
-    combo.properties.update({"items": ["一", "二"], "current_index": 1, "tab_stop": False})
+    combo.properties.update({
+        "items": ["一", "二"],
+        "current_index": 1,
+        "tab_stop": False,
+        # 模拟旧项目残留；当前支持库未声明的属性不得进入生成代码。
+        "alignment": "right",
+    })
     combo.events["selection_changed"] = startup.id
     form.components.extend((edit, combo))
 
@@ -239,8 +269,16 @@ def test_mfc_generator_emits_component_properties_and_multiple_events():
     assert '.set_property_json("read_only", "true")' in application
     assert '.set_property_json("password", "true")' in application
     assert '.set_property_json("enabled", "false")' in application
+    assert '.set_property_json("font_family", "\\"SimSun\\"")' in application
+    assert '.set_property_json("font_size", "14")' in application
+    assert '.set_property_json("font_bold", "true")' in application
+    assert '.set_property_json("font_italic", "true")' in application
+    assert '.set_property_json("font_underline", "true")' in application
+    assert '.set_property_json("text_color", "\\"#123456\\"")' in application
+    assert '.set_property_json("background_color", "\\"#fedcba\\"")' in application
     assert '.set_property_json("items", "[\\\"一\\\",\\\"二\\\"]")' in application
     assert '.set_property_json("current_index", "1")' in application
+    assert application.count('.set_property_json("alignment",') == 1
     assert 'std::strcmp(eventKey, "text_changed")' in application
     assert 'std::strcmp(eventKey, "focus_in")' in application
     assert "SetReadOnly(TRUE)" not in application
@@ -616,6 +654,152 @@ def test_form_designer_accepts_toolbox_drop_and_refreshes_model(qtbot):
     assert page.selected_component_id == document.program.forms[0].components[0].id
 
 
+@pytest.mark.ui
+def test_form_designer_toolbox_click_places_default_size_once(qtbot):
+    """工具箱单击后，画布单击只创建一次默认尺寸组件。"""
+    document = ProjectDocument(create_project("window", "单击创建测试"))
+    form = document.program.forms[0]
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.wait(20)
+    button_item = next(
+        page.toolbox.item(index)
+        for index in range(page.toolbox.count())
+        if page.toolbox.item(index).data(Qt.ItemDataRole.UserRole) == "button"
+    )
+
+    qtbot.mouseClick(
+        page.toolbox.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=page.toolbox.visualItemRect(button_item).center(),
+    )
+    assert page.canvas.pending_component_kind == "button"
+
+    qtbot.mouseClick(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(120, 88))
+
+    component = document.program.forms[0].components[0]
+    assert (component.x, component.y, component.width, component.height) == (120, 88, 96, 32)
+    assert page.canvas.pending_component_kind == ""
+    assert page.toolbox.currentItem() is None
+
+    qtbot.mouseClick(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(280, 180))
+    assert len(document.program.forms[0].components) == 1
+
+
+@pytest.mark.ui
+def test_form_designer_placement_preview_waits_for_drag_threshold(qtbot):
+    """按下和轻微移动不显示放置框，超过拖动阈值后才显示。"""
+    document = ProjectDocument(create_project("window", "放置预览阈值测试"))
+    form = document.program.forms[0]
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.wait(20)
+    button_item = next(
+        page.toolbox.item(index)
+        for index in range(page.toolbox.count())
+        if page.toolbox.item(index).data(Qt.ItemDataRole.UserRole) == "button"
+    )
+
+    qtbot.mouseClick(
+        page.toolbox.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=page.toolbox.visualItemRect(button_item).center(),
+    )
+    origin = QPoint(120, 88)
+    qtbot.mousePress(page.canvas, Qt.MouseButton.LeftButton, pos=origin)
+
+    assert page.canvas._placement_band.isVisible() is False
+    assert len(form.components) == 0
+
+    qtbot.mouseMove(page.canvas, origin + QPoint(2, 2))
+    assert page.canvas._placement_band.isVisible() is False
+
+    qtbot.mouseMove(page.canvas, origin + QPoint(20, 20))
+    assert page.canvas._placement_band.isVisible() is True
+    assert page.canvas._placement_band.geometry() == QRect(120, 88, 20, 20)
+
+    qtbot.mouseMove(page.canvas, origin + QPoint(60, 24))
+    assert page.canvas._placement_band.geometry() == QRect(120, 88, 60, 24)
+
+    qtbot.mouseRelease(
+        page.canvas,
+        Qt.MouseButton.LeftButton,
+        pos=origin + QPoint(60, 24),
+    )
+    assert page.canvas._placement_band.isVisible() is False
+    assert len(form.components) == 1
+    component = form.components[0]
+    assert (component.x, component.y, component.width, component.height) == (120, 88, 96, 32)
+
+
+@pytest.mark.ui
+def test_form_designer_toolbox_drag_uses_rectangle_and_default_minimum(qtbot):
+    """拖动尺寸按网格创建，任一方向小于默认值时只回退该方向。"""
+    document = ProjectDocument(create_project("window", "拖动创建测试"))
+    form = document.program.forms[0]
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.wait(20)
+    button_item = next(
+        page.toolbox.item(index)
+        for index in range(page.toolbox.count())
+        if page.toolbox.item(index).data(Qt.ItemDataRole.UserRole) == "button"
+    )
+
+    qtbot.mouseClick(
+        page.toolbox.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=page.toolbox.visualItemRect(button_item).center(),
+    )
+    qtbot.mousePress(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(40, 48))
+    qtbot.mouseMove(page.canvas, QPoint(180, 58), 50)
+    assert page.canvas._placement_band.geometry() == QRect(40, 48, 140, 10)
+    qtbot.mouseRelease(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(180, 58))
+
+    component = document.program.forms[0].components[0]
+    assert (component.x, component.y) == (40, 48)
+    assert (component.width, component.height) == (144, 32)
+
+    qtbot.mouseClick(
+        page.toolbox.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=page.toolbox.visualItemRect(button_item).center(),
+    )
+    qtbot.mousePress(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(320, 240))
+    qtbot.mouseMove(page.canvas, QPoint(190, 160), 50)
+    assert page.canvas._placement_band.geometry() == QRect(190, 160, 130, 80)
+    qtbot.mouseRelease(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(190, 160))
+
+    reverse = document.program.forms[0].components[1]
+    assert (reverse.x, reverse.y, reverse.width, reverse.height) == (192, 160, 136, 80)
+    assert page.canvas._placement_band.isVisible() is False
+
+
+@pytest.mark.ui
+def test_form_designer_preview_cancels_pending_component_placement(qtbot):
+    """进入预览模式时必须清除工具箱和画布的一次性放置状态。"""
+    document = ProjectDocument(create_project("window", "预览取消创建测试"))
+    form = document.program.forms[0]
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    label_item = next(
+        page.toolbox.item(index)
+        for index in range(page.toolbox.count())
+        if page.toolbox.item(index).data(Qt.ItemDataRole.UserRole) == "label"
+    )
+    page.toolbox.setCurrentItem(label_item)
+    page._select_toolbox_component(label_item)
+
+    page.set_preview_mode(True)
+
+    assert page.canvas.pending_component_kind == ""
+    assert page.toolbox.currentItem() is None
+    assert page.canvas.cursor().shape() == Qt.CursorShape.ArrowCursor
+
+
 def test_form_designer_loads_registered_component_and_requests_its_support_library(qtbot):
     """支持库组件进入设计器时应自动请求项目引用，也允许工具栏再次显式加载。"""
     document = ProjectDocument(create_project("window", "窗口示例"))
@@ -694,6 +878,7 @@ def test_form_designer_uses_real_preview_controls_and_preview_mode(qtbot):
     form = document.program.forms[0]
     button = form.create_component("button", 24, 32)
     button.text = "确定"
+    button.properties["font_size"] = 15
     edit = form.create_component("edit", 24, 80)
     edit.text = "初始值"
     form.components.extend((button, edit))
@@ -708,6 +893,7 @@ def test_form_designer_uses_real_preview_controls_and_preview_mode(qtbot):
     assert isinstance(button_item.preview, QPushButton)
     assert isinstance(edit_item.preview, QLineEdit)
     assert button_item.preview.text() == "确定"
+    assert button_item.preview.font().pointSize() == 15
     assert edit_item.preview.text() == "初始值"
 
     page.set_preview_mode(True)
@@ -831,8 +1017,8 @@ def test_selected_component_overlay_keeps_real_preview_visible(qtbot):
 
 
 @pytest.mark.ui
-def test_property_event_row_requests_handler_on_double_click(qtbot):
-    """属性面板双击未绑定事件只发出创建请求，已有绑定不重复请求。"""
+def test_property_event_row_is_read_only_and_requests_handler_on_double_click(qtbot):
+    """事件绑定只读显示唯一函数，双击负责创建或打开事件函数。"""
     from ui.form_property_editor import FormPropertyEditor
 
     document = ProjectDocument(create_project("window", "事件属性测试"))
@@ -844,16 +1030,21 @@ def test_property_event_row_requests_handler_on_double_click(qtbot):
     editor.show_node(document.program, "form_component", component.id)
 
     requests = QSignalSpy(editor.event_handler_requested)
-    combo = editor._event_controls[0]
-    assert combo.currentData() == ""
-    combo.double_clicked.emit()
+    binding = editor._event_controls[0]
+    assert not isinstance(binding, QComboBox)
+    assert binding.isReadOnly() is True
+    assert binding.property("eventTarget") == ""
+    assert binding.placeholderText() == "未绑定（双击创建）"
+    binding.double_clicked.emit()
     assert requests.count() == 1
     assert requests.at(0) == [component.id, "click"]
 
     component.events["click"] = next(document.program.all_subroutines()).id
     editor.show_node(document.program, "form_component", component.id)
+    assert editor._event_controls[0].text().endswith("._启动子程序")
+    assert editor._event_controls[0].property("eventTarget") == component.events["click"]
     editor._event_controls[0].double_clicked.emit()
-    assert requests.count() == 1
+    assert requests.count() == 2
 
 
 @pytest.mark.ui
@@ -898,6 +1089,203 @@ def test_property_panel_uses_chinese_component_interfaces_and_keeps_stable_keys(
         "property:accent",
         "red",
     ]
+
+
+@pytest.mark.ui
+def test_property_panel_uses_library_groups_and_keeps_fields_inside_parent(qtbot):
+    """支持库自定义分组应进入独立分组，窄面板中的字段不得越过父容器。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    register_component_definition(ComponentDefinition(
+        key="grouped_widget",
+        display_name="分组组件",
+        name_prefix="分组组件",
+        default_text="",
+        default_width=120,
+        default_height=32,
+        properties=("accent",),
+        property_defaults=(("accent", "blue"),),
+        property_interfaces=(
+            ComponentInterfaceDefinition("accent", "强调色", group_name="外观"),
+        ),
+    ))
+    document = ProjectDocument(create_project("window", "属性分组测试"))
+    form = document.program.forms[0]
+    component = form.create_component("grouped_widget", 24, 24)
+    form.components.append(component)
+    editor = FormPropertyEditor()
+    qtbot.addWidget(editor)
+    editor.resize(220, 480)
+    editor.show()
+
+    editor.show_node(document.program, "form_component", component.id)
+    QApplication.processEvents()
+
+    control = editor._dynamic_rows["custom_property:accent"][1]
+    assert editor._dynamic_row_groups["custom_property:accent"] == "外观"
+    assert editor._group_boxes["外观"].isVisible() is True
+    assert editor.position_layout.itemAtPosition(0, 1).widget() is editor.x_spin
+    assert editor.position_layout.itemAtPosition(0, 3).widget() is editor.width_spin
+    assert editor.position_layout.itemAtPosition(1, 1).widget() is editor.y_spin
+    assert editor.position_layout.itemAtPosition(1, 3).widget() is editor.height_spin
+    control_right = control.mapTo(editor._scroll_content, control.rect().bottomRight()).x()
+    assert control_right <= editor._scroll_content.contentsRect().right()
+
+
+@pytest.mark.ui
+def test_property_panel_uses_header_types_for_custom_font_and_color_selectors(qtbot):
+    """第三方支持库的字体型和颜色型属性应使用专用选择器。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    register_component_definition(ComponentDefinition(
+        key="typed_widget",
+        display_name="类型组件",
+        name_prefix="类型组件",
+        default_text="",
+        default_width=120,
+        default_height=32,
+        properties=("custom_font", "accent"),
+        property_defaults=(("custom_font", "Segoe UI"), ("accent", "#123456")),
+        property_interfaces=(
+            ComponentInterfaceDefinition("custom_font", "自定义字体", type_name="字体型"),
+            ComponentInterfaceDefinition("accent", "强调色", type_name="颜色型"),
+        ),
+    ))
+    document = ProjectDocument(create_project("window", "类型选择器测试"))
+    form = document.program.forms[0]
+    component = form.create_component("typed_widget", 24, 24)
+    form.components.append(component)
+    editor = FormPropertyEditor()
+    qtbot.addWidget(editor)
+
+    editor.show_node(document.program, "form_component", component.id)
+
+    font_control = editor._dynamic_rows["custom_property:custom_font"][1]
+    color_control = editor._dynamic_rows["custom_property:accent"][1]
+    assert isinstance(font_control, QFontComboBox)
+    assert isinstance(font_control, LimitedFontComboBox)
+    assert font_control.isEditable() is False
+    assert font_control.maxVisibleItems() == FONT_COMBO_VISIBLE_ROWS
+    assert "combobox-popup: 0" in font_control.styleSheet()
+    assert isinstance(color_control, QPushButton)
+    assert color_control.text() == "#123456".upper()
+
+
+@pytest.mark.ui
+def test_property_panel_edits_supported_component_font_properties(qtbot):
+    """基础组件字体使用专用选择控件，并提交支持库声明的稳定 key。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    document = ProjectDocument(create_project("window", "组件字体属性测试"))
+    form = document.program.forms[0]
+    component = form.create_component("button", 24, 24)
+    form.components.append(component)
+    editor = FormPropertyEditor()
+    qtbot.addWidget(editor)
+    changes = QSignalSpy(editor.property_changed)
+
+    editor.show_node(document.program, "form_component", component.id)
+
+    assert editor._dynamic_rows["component:font_family"][0].text() == "字体"
+    assert editor._dynamic_rows["component:font_size"][0].text() == "字号"
+    assert editor._font_family_combo.isHidden() is False
+    assert editor._font_family_combo.isEditable() is False
+    assert isinstance(editor._font_family_combo, LimitedFontComboBox)
+    assert editor._font_family_combo.maxVisibleItems() == FONT_COMBO_VISIBLE_ROWS
+    assert "combobox-popup: 0" in editor._font_family_combo.styleSheet()
+    assert editor._font_size_spin.isHidden() is False
+    assert editor._font_size_spin.value() == 9
+    assert editor._component_checks["font_bold"].isHidden() is False
+    assert editor._component_checks["font_italic"].isHidden() is False
+    assert editor._component_checks["font_underline"].isHidden() is False
+    assert editor._text_color_button.isHidden() is False
+    assert editor._background_color_button.isHidden() is False
+    assert editor._text_color_button.color == "#202124"
+    assert editor._background_color_button.color == "#f5f5f5"
+    for field in ("font_bold", "font_italic", "font_underline"):
+        assert isinstance(editor._component_checks[field], QToolButton)
+        assert editor._component_checks[field].text() == ""
+        assert editor._component_checks[field].icon().isNull() is False
+    assert editor._dynamic_row_groups["component:font_styles"] == "字体"
+    assert editor._dynamic_row_groups["component:alignment"] == "字体"
+    assert all(button.text() == "" for button in editor._alignment_buttons.values())
+    assert all(not button.icon().isNull() for button in editor._alignment_buttons.values())
+
+    editor._font_size_spin.setValue(15)
+    editor._font_size_spin.editingFinished.emit()
+    assert changes.at(changes.count() - 1) == [
+        "form_component",
+        component.id,
+        "property:font_size",
+        15,
+    ]
+
+    editor._text_color_button.color_changed.emit("#123456")
+    assert changes.at(changes.count() - 1) == [
+        "form_component",
+        component.id,
+        "property:text_color",
+        "#123456",
+    ]
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize(
+    ("kind", "hidden_rows"),
+    (
+        ("label", ("component:tab_stop",)),
+        ("picture", ("component:tab_stop",)),
+        ("checkbox", ("component:alignment",)),
+        ("radio", ("component:alignment",)),
+        ("combo", ("core:text", "component:alignment")),
+        ("listbox", ("core:text", "component:alignment")),
+    ),
+)
+def test_property_panel_hides_properties_unsupported_by_component_library(
+    qtbot,
+    kind,
+    hidden_rows,
+):
+    """属性面板只显示当前组件支持库头文件实际声明的属性。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    document = ProjectDocument(create_project("window", "组件属性能力测试"))
+    form = document.program.forms[0]
+    component = form.create_component(kind, 24, 24)
+    form.components.append(component)
+    editor = FormPropertyEditor()
+    qtbot.addWidget(editor)
+
+    editor.show_node(document.program, "form_component", component.id)
+
+    for row_key in hidden_rows:
+        assert editor._dynamic_rows[row_key][1].isHidden() is True
+
+
+@pytest.mark.ui
+def test_designer_preview_applies_supported_font_styles_and_colors(qtbot):
+    """设计预览应使用支持库声明的字体样式、文字颜色和背景颜色。"""
+    document = ProjectDocument(create_project("window", "组件外观预览测试"))
+    form = document.program.forms[0]
+    component = form.create_component("label", 24, 24)
+    component.properties.update({
+        "font_bold": True,
+        "font_italic": True,
+        "font_underline": True,
+        "text_color": "#123456",
+        "background_color": "#fedcba",
+    })
+    form.components.append(component)
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.show()
+
+    preview = page.canvas.items[component.id].preview
+    assert preview.font().bold() is True
+    assert preview.font().italic() is True
+    assert preview.font().underline() is True
+    assert "color: #123456" in preview.styleSheet()
+    assert "background: #fedcba" in preview.styleSheet()
 
 
 @pytest.mark.ui
@@ -953,6 +1341,62 @@ def test_resize_handles_are_outside_colored_and_single_selection_has_no_border(q
     handle_color = overlay_image.pixelColor(handles["rb"].center()).name()
     assert handle_color == "#3d9bf2"
     assert HANDLE_SIZE == 7
+
+
+@pytest.mark.ui
+def test_designer_component_and_resize_handles_use_matching_cursors(qtbot):
+    """组件本体显示移动指针，八个缩放点显示对应方向的调整指针。"""
+    document = ProjectDocument(create_project("window", "设计器鼠标指针测试"))
+    form = document.program.forms[0]
+    component = form.create_component("button", 48, 48)
+    component.width = 80
+    component.height = 32
+    form.components.append(component)
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.show()
+    page.select_component(component.id)
+    qtbot.wait(20)
+
+    item = page.canvas.items[component.id]
+    expected_cursors = {
+        "lt": Qt.CursorShape.SizeFDiagCursor,
+        "t": Qt.CursorShape.SizeVerCursor,
+        "rt": Qt.CursorShape.SizeBDiagCursor,
+        "l": Qt.CursorShape.SizeHorCursor,
+        "r": Qt.CursorShape.SizeHorCursor,
+        "lb": Qt.CursorShape.SizeBDiagCursor,
+        "b": Qt.CursorShape.SizeVerCursor,
+        "rb": Qt.CursorShape.SizeFDiagCursor,
+    }
+    for handle, cursor in expected_cursors.items():
+        position = item._handle_rects()[handle].center()
+        move_event = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(position),
+            QPointF(item.overlay.mapToGlobal(position)),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(item.overlay, move_event)
+        assert item.overlay.cursor().shape() == cursor
+
+    component_center = QPoint(
+        HANDLE_MARGIN + item.width() // 2,
+        HANDLE_MARGIN + item.height() // 2,
+    )
+    move_event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(component_center),
+        QPointF(item.overlay.mapToGlobal(component_center)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(item.overlay, move_event)
+    assert item.overlay.cursor().shape() == Qt.CursorShape.SizeAllCursor
+    assert item.cursor().shape() == Qt.CursorShape.SizeAllCursor
 
 
 @pytest.mark.ui
@@ -1194,6 +1638,116 @@ def test_form_designer_common_layout_commands_and_group_drag(qtbot):
 
 
 @pytest.mark.ui
+def test_form_designer_context_menu_tracks_selection_and_lock_state(qtbot):
+    """右键菜单应提供完整设计命令，并随锁定状态更新可用性。"""
+    document = ProjectDocument(create_project("window", "右键菜单测试"))
+    form = document.program.forms[0]
+    component_id = FormEditor(document, form.id).add_component("button", 24, 32)
+    page = FormDesignerPage(document, form.id)
+    qtbot.addWidget(page)
+    page.select_component(component_id)
+
+    menu = page.build_context_menu()
+    actions = {action.text(): action for action in menu.actions() if action.text()}
+
+    assert {
+        "查看数据类型定义", "撤销", "重做", "删除", "复制", "剪切", "粘贴",
+        "位置及尺寸", "置于顶层", "置于底层", "锁定", "解除锁定",
+        "菜单编辑器", "预览", "跳回先前位置", "到对应窗口程序集",
+    }.issubset(actions)
+    position_menu = actions["位置及尺寸"].menu()
+    assert position_menu is not None
+    assert {action.text() for action in position_menu.actions()} >= {
+        "左对齐", "水平居中", "右对齐", "顶对齐", "垂直居中", "底对齐",
+        "等宽", "等高", "横向等距", "纵向等距",
+    }
+    assert actions["锁定"].isEnabled() is True
+    assert actions["解除锁定"].isEnabled() is False
+
+    page.set_selected_locked(True)
+    locked = document.program.forms[0].find_component(component_id)
+    assert locked is not None and locked.locked is True
+    locked_menu = page.build_context_menu()
+    locked_actions = {action.text(): action for action in locked_menu.actions() if action.text()}
+    assert locked_actions["删除"].isEnabled() is False
+    assert locked_actions["剪切"].isEnabled() is False
+    assert locked_actions["置于顶层"].isEnabled() is False
+    assert locked_actions["锁定"].isEnabled() is False
+    assert locked_actions["解除锁定"].isEnabled() is True
+    assert page.canvas.items[component_id].locked is True
+
+    page.set_selected_locked(False)
+    assert document.program.forms[0].find_component(component_id).locked is False
+
+
+def test_locked_component_rejects_geometry_layer_and_delete_edits():
+    """锁定组件仍可复制查看，但不能移动、调整层级或删除。"""
+    document = ProjectDocument(create_project("window", "锁定事务测试"))
+    form = document.program.forms[0]
+    editor = FormEditor(document, form.id)
+    component_id = editor.add_component("button", 24, 32)
+    assert editor.set_components_locked((component_id,), True) is True
+
+    with pytest.raises(ValueError, match="已锁定"):
+        editor.update_component_geometries({component_id: {"x": 80}})
+    with pytest.raises(ValueError, match="已锁定"):
+        editor.reorder_components((component_id,), to_front=True)
+    with pytest.raises(ValueError, match="已锁定"):
+        editor.remove_components((component_id,))
+
+    payload = document.program.forms[0].find_component(component_id).to_dict()
+    pasted_id = editor.paste_components((payload,))[0]
+    assert document.program.forms[0].find_component(pasted_id).locked is False
+
+
+def test_form_menu_paths_roundtrip_and_generate_mfc_menu():
+    """菜单编辑器保存层级后，MFC 生成器应创建同样的运行时菜单。"""
+    lines = ["文件/打开", "文件/退出", "帮助/关于"]
+    items = menu_items_from_lines(lines)
+
+    assert menu_item_lines(items) == lines
+
+    program = create_project("window", "菜单生成测试")
+    program.forms[0].properties["menu_items"] = items
+    source = next(
+        item.content
+        for item in MfcProjectGenerator().generate(program).files
+        if item.relative_path == "SuMfcApplication.cpp"
+    )
+
+    assert "suMainMenu.CreateMenu();" in source
+    assert 'AppendMenuW(MF_STRING, 40000, L"打开")' in source
+    assert 'AppendMenuW(MF_STRING, 40001, L"退出")' in source
+    assert 'AppendMenuW(MF_POPUP' in source
+    assert 'L"文件"' in source
+    assert 'L"帮助"' in source
+    assert "SetMenu(&suMainMenu);" in source
+    assert "suMainMenu.Detach();" in source
+    assert "DrawMenuBar();" in source
+
+
+@pytest.mark.ui
+def test_main_window_previous_location_uses_visit_history(qtbot):
+    """设计器的“跳回先前位置”应返回实际访问的上一个标签。"""
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    first = QWidget()
+    second = QWidget()
+    window.code_tabs.addTab(first, "位置一")
+    window.code_tabs.addTab(second, "位置二")
+    window.code_tabs.setCurrentWidget(first)
+    window._workspace_location_history.clear()
+    window._current_workspace_location = first
+
+    window.code_tabs.setCurrentWidget(second)
+    window.jump_to_previous_location()
+
+    assert window.code_tabs.currentWidget() is first
+
+
+@pytest.mark.ui
 def test_existing_property_panel_edits_designer_selection_with_history(qtbot):
     """验证设计器复用 IDE 属性面板，并通过文档事务支持撤销。"""
     from ui.main_window import MainWindow
@@ -1214,16 +1768,12 @@ def test_existing_property_panel_edits_designer_selection_with_history(qtbot):
     editor.text_edit.editingFinished.emit()
 
     assert document.program.forms[0].find_component(component_id).text == "确定"
-    startup = next(document.program.all_subroutines())
-    assert editor.event_combo is not None
-    stable_event_combo = editor.event_combo
-    editor.event_combo.setCurrentIndex(editor.event_combo.findData(startup.id))
-    assert document.program.forms[0].find_component(component_id).events == {"click": startup.id}
+    editor._component_checks["font_bold"].setChecked(True)
+    assert document.program.forms[0].find_component(component_id).properties["font_bold"] is True
 
     window.undo_current()
-    assert document.program.forms[0].find_component(component_id).events == {}
-    assert editor.event_combo is stable_event_combo
-    assert editor.event_combo.findData(startup.id) >= 0
+    assert document.program.forms[0].find_component(component_id).properties["font_bold"] is False
+    assert editor._component_checks["font_bold"].isChecked() is False
 
     # 这是内存中的临时项目，测试结束时不应触发主窗口的“另存为”对话框。
     # 真实项目仍由 closeEvent 按未保存状态执行保存确认。
@@ -1243,8 +1793,8 @@ def test_main_window_creates_event_handler_from_property_panel(qtbot):
     window._activate_project_document(document)
     window.open_form_designer(component_id)
 
-    combo = window.property_panel.form_editor._event_controls[0]
-    combo.double_clicked.emit()
+    binding = window.property_panel.form_editor._event_controls[0]
+    binding.double_clicked.emit()
 
     component = document.program.forms[0].find_component(component_id)
     assert component is not None

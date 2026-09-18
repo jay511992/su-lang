@@ -45,6 +45,7 @@ from modules.flow_commands import FlowPaintType, flow_command_key, flow_pair_tai
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion import SmartCompleter, configure_line_edit_completion
 from ui.editor_geometry import (
+    FLOW_ARROW_ALTITUDE,
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
@@ -984,6 +985,10 @@ class CodeEditor(QPlainTextEdit):
         """返回当前编辑器在共享可见编号中占用的行数。"""
         return self.blockCount()
 
+    def source_line_span(self) -> int:
+        """返回当前编辑器实际源码占用的物理行数。"""
+        return self.blockCount()
+
     @property
     def source_line_map(self) -> SourceLineMap:
         """返回当前文本快照对应的源码双向映射。"""
@@ -1038,9 +1043,13 @@ class CodeEditor(QPlainTextEdit):
         """返回需要实际隐藏的流程命令；由表格代码框按需提供。"""
         return frozenset()
 
-    def _flow_only_text_fallback(self, text: str) -> bool:
+    def _flow_only_text_fallback(
+        self,
+        text: str,
+        block_number: int | None = None,
+    ) -> bool:
         """布局延迟时是否按源码文本隐藏结构行。"""
-        del text
+        del text, block_number
         return False
 
     def _hold_flow_layout_during_edit(
@@ -1324,7 +1333,11 @@ class CodeEditor(QPlainTextEdit):
         structural_hidden_rows = {
             index
             for index, row in enumerate(self._flow_layout.rows)
-            if row.command in hidden_commands
+            if (
+                row.command in hidden_commands
+                and row.role in {"branch", "tail"}
+                and row.lane >= 0
+            )
         }
         self._fold_hidden_flow_rows = fold_hidden_rows
         self._structural_hidden_flow_rows = structural_hidden_rows
@@ -1462,14 +1475,14 @@ class CodeEditor(QPlainTextEdit):
     def _is_hidden_embedded_flow_row(self, block_number: int) -> bool:
         """判断表格正文中是否为仅显示流程线的条件节点行。"""
         block = self.document().findBlockByNumber(block_number)
-        if block.isValid() and self._flow_only_text_fallback(block.text()):
-            return True
         ref = self._source_line_map.editor_to_source(block_number)
-        if ref is not None:
-            return ref.display_mode.value == "flow_only"
+        if ref is not None and ref.display_mode.value == "flow_only":
+            return True
         # 文本刚发生变化时流程布局可能仍在延迟刷新，直接读取源码行
         # 避免覆盖编辑层在这段时间把结构命令重新绘制出来。
-        return block.isValid() and self._flow_only_text_fallback(block.text())
+        return block.isValid() and self._flow_only_text_fallback(
+            block.text(), block_number
+        )
 
     def paint_line_numbers(self, event):
         if self.line_number_area is None:
@@ -1603,8 +1616,10 @@ class CodeEditor(QPlainTextEdit):
             y: int,
             *,
             arrow: bool,
-            down_stem_to: int | None = None,
+            stem_to: int | None = None,
+            down_arrow_to: int | None = None,
             draw_shaft: bool = True,
+            draw_stem: bool = True,
             stem_x: int | None = None,
         ) -> None:
             """绘制流程轨道到代码方向的连接、箭头及可选下行线。"""
@@ -1613,12 +1628,19 @@ class CodeEditor(QPlainTextEdit):
                 y,
                 arrow=arrow,
                 show_arrows=self._flow_show_arrows,
-                down_stem_to=down_stem_to,
+                stem_to=stem_to,
+                down_arrow_to=down_arrow_to,
                 stem_x=stem_x,
             )
             # 线段始终服从用户配置的实线、虚线或点线；只有实心箭头由
             # 共用绘制函数单独填充，不能在结束节点临时把纵线改为实线。
-            paint_flow_connector(painter, geometry, pen.color(), draw_shaft=draw_shaft)
+            paint_flow_connector(
+                painter,
+                geometry,
+                pen.color(),
+                draw_shaft=draw_shaft,
+                draw_stem=draw_stem,
+            )
 
         while block.isValid() and top <= rect.bottom():
             # 流程线绘制步骤 1：定位当前可见源码块，并计算该行的屏幕
@@ -1636,7 +1658,7 @@ class CodeEditor(QPlainTextEdit):
                 and block.text().strip()
                 and (
                     number in self._structural_hidden_flow_rows
-                    or self._flow_only_text_fallback(block.text())
+                    or self._flow_only_text_fallback(block.text(), number)
                 )
                 and self._is_hidden_embedded_flow_row(number)
             ):
@@ -1684,14 +1706,19 @@ class CodeEditor(QPlainTextEdit):
                 ends = set(row.ends)
                 collapsed = number in self._collapsed_flow_starts
                 end_if_stem_to = paint_bottom
+                end_if_arrow_to = end_if_stem_to
                 # 布局层和源码统一使用标准命令名“如果结束”。
                 if row.paint_type == FlowPaintType.CONDITIONAL_TAIL:
-                    # 尾部箭头的 down_stem_to 表示最后一个可见尖端像素；
-                    # 隐藏尾部必须停在下一可见行边界之前。
-                    end_if_stem_to = (
-                        max(0, top - 1)
-                        if is_hidden_tail
-                        else max(middle + 1, paint_bottom - 1)
+                    # 箭头以当前行和下一行的边界为中心分布。5px 长度无法
+                    # 绝对二等分，因此按上方 2px、下方 3px 均匀落位。
+                    line_boundary = top if is_hidden_tail else paint_bottom
+                    end_if_arrow_to = max(
+                        middle + 1,
+                        line_boundary + FLOW_ARROW_LENGTH // 2,
+                    )
+                    end_if_stem_to = max(
+                        middle + 1,
+                        round(end_if_arrow_to + 1 - FLOW_ARROW_ALTITUDE),
                     )
                 if collapsed:
                     # 父块若也在隐藏区域结束，收口随最后一个可见头部上移。
@@ -1740,16 +1767,9 @@ class CodeEditor(QPlainTextEdit):
                         clip_top = min(clip_top, middle)
                     clip_height = max(
                         paint_height,
-                        end_if_stem_to - clip_top + 1,
+                        end_if_arrow_to - clip_top + 2,
                         1 if is_hidden_tail else 0,
                     )
-                    if is_hidden_tail:
-                        # 向下箭头顶点比最后一个可见像素多 1px，裁剪区域
-                        # 包含半开边界，同时严格停在下一可见行之前。
-                        clip_height = max(
-                            clip_height,
-                            end_if_stem_to + 2 - clip_top,
-                        )
                     painter.setClipRect(QRect(0, clip_top, max(0, right + 1), clip_height),
                                         Qt.ClipOperation.IntersectClip)
                 # 结束纵向线绘制：从“否则”中心上方 20px 开始，横向
@@ -1757,7 +1777,7 @@ class CodeEditor(QPlainTextEdit):
                 closing_stem_lanes = set(row.closing_lanes_before)
                 closing_stem_x = {
                     closing_lane: lane_x(closing_lane, row)
-                    + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+                    + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
                     for closing_lane in closing_stem_lanes
                 }
                 if row.role == "branch" and row.lane >= 0:
@@ -1765,7 +1785,7 @@ class CodeEditor(QPlainTextEdit):
                     # 结束出口线从该节点旁侧另行开启。
                     painter.drawLine(lane_x(row.lane, row), top, lane_x(row.lane, row), middle)
                     closing_stem_x[row.lane] = lane_x(row.lane, row) + round(
-                        (FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2
+                        (FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2
                     )
                     closing_start_y = previous_middle if previous_middle is not None else middle
                     # 结束路径起点横线与“如果”横向线终点对齐。
@@ -1787,6 +1807,15 @@ class CodeEditor(QPlainTextEdit):
                 else:
                     for closing_lane in tuple(closing_stem_lanes):
                         x = closing_stem_x[closing_lane]
+                        # 表格模式会把“如果结束”隐藏并投影到上一条可见正文
+                        # 底部。该段纵线随后由结束连接器完整绘制；若这里再
+                        # 反向重复绘制一次，虚线相位会互相填补成一截实线。
+                        if (
+                            is_hidden_tail
+                            and row.paint_type == FlowPaintType.CONDITIONAL_TAIL
+                            and row.lane == closing_lane
+                        ):
+                            continue
                         next_row = number + 1
                         closes_on_hidden_tail = (
                             next_row < len(self._flow_layout.rows)
@@ -1798,7 +1827,13 @@ class CodeEditor(QPlainTextEdit):
                         end = (
                             middle
                             if row.role == "tail" and row.lane == closing_lane
-                            else max(top, paint_bottom - 1)
+                            else max(
+                                top,
+                                paint_bottom
+                                + FLOW_ARROW_LENGTH // 2
+                                + 1
+                                - FLOW_ARROW_ALTITUDE,
+                            )
                             if closes_on_hidden_tail
                             else paint_bottom
                         )
@@ -1806,6 +1841,11 @@ class CodeEditor(QPlainTextEdit):
                         # 在行边界形成断节。
                         segment_start = top - 1
                         segment_end = end if closes_on_hidden_tail else end + 1
+                        if closes_on_hidden_tail and pen.style() != Qt.PenStyle.SolidLine:
+                            # 隐藏尾节点的实心箭头均匀跨过行边界。虚线
+                            # 在箭头基部前固定留出一个短间隔，避免最后一个
+                            # 笔画与箭头连成截图中那段明显的实线。
+                            segment_end -= max(3, pen.width() + 2)
                         painter.drawLine(x, segment_start, x, segment_end)
                 for level in set(row.active_lanes) | ends:
                     if collapsed and level == row.lane:
@@ -1862,14 +1902,26 @@ class CodeEditor(QPlainTextEdit):
                                 row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
                             ),
+                            draw_stem=not (
+                                is_hidden_tail
+                                and row.paint_type == FlowPaintType.CONDITIONAL_TAIL
+                                and level == row.lane
+                            ),
                             stem_x=(
-                                x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+                                x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
                                 if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
                                 else None
                             ),
-                            down_stem_to=(
+                            stem_to=(
                                 end_if_stem_to
+                                if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
+                                and level == row.lane
+                                and end_if_stem_to > middle
+                                else None
+                            ),
+                            down_arrow_to=(
+                                end_if_arrow_to
                                 if row.paint_type == FlowPaintType.CONDITIONAL_TAIL
                                 and level == row.lane
                                 and end_if_stem_to > middle
@@ -2364,6 +2416,9 @@ class CodeEditor(QPlainTextEdit):
                 try:
                     edit.removeSelectedText()
                     self.setTextCursor(edit)
+                    if editable_flow_head and self._delete_structural_flow_group_now():
+                        event.accept()
+                        return
                     after_start, after_end = self._cursor_row_span()
                     self._post_edit_cursor_sync(
                         event,

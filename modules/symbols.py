@@ -152,6 +152,7 @@ class LibraryComponentInterface:
     parameters: tuple[LibraryComponentParameter, ...] = ()
     return_display_name: str = ""
     return_display_type: str = ""
+    group_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

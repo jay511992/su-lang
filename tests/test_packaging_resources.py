@@ -10,8 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_runtime_resource_directories_are_present():
-    assert (ROOT / "系统语法").is_dir()
-    assert list((ROOT / "系统语法").glob("*.txt"))
     assert (ROOT / "templates").is_dir()
     assert list((ROOT / "templates").glob("*.json"))
     assert (ROOT / "lib").is_dir()
@@ -30,7 +28,6 @@ def test_portable_packaging_script_copies_runtime_resources():
     script = (ROOT / "tools" / "package_windows.ps1").read_text(encoding="utf-8")
     for resource in ("docs", "templates", "lib"):
         assert resource in script
-    assert "0x7CFB" in script and "0x6CD5" in script
     for tool in (
         "cmake/bin/cmake.exe",
         "ninja/ninja.exe",
@@ -75,9 +72,6 @@ def _complete_isolated_package_project(tmp_path: Path) -> tuple[Path, Path]:
         directory = project / name
         directory.mkdir()
         (directory / "keep.txt").write_text(name, encoding="utf-8")
-    syntax = project / "系统语法"
-    syntax.mkdir()
-    (syntax / "基础.txt").write_text("语法", encoding="utf-8")
     for relative in (
         "cmake/bin/cmake.exe",
         "ninja/ninja.exe",

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 from compiler.environment import ide_application_root
 from model.project_templates import create_project, template_by_id
 from modules.compatibility import detect_toolchain
+from modules.reference_sync import synchronize_module_references
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
 from state.document import ProjectDocument
 from ui.code_page import CodePage
@@ -142,6 +143,12 @@ class ProjectLifecycleMixin:
         self._restore_workspace_panels()
         self._close_all_tabs_without_prompt()
         self._reload_support_library_registry(discover_root)
+        synchronized, reference_changes = synchronize_module_references(
+            self.document.program,
+            self.module_registry.modules,
+        )
+        if reference_changes:
+            self.document.replace_program(synchronized, "同步支持库清单")
         self._refresh_project_syntax_registry()
         diagnostics = [
             *(f"[代码] {message}" for message in document.load_diagnostics),
@@ -154,6 +161,10 @@ class ProjectLifecycleMixin:
             )
             self.output_panel.errors.appendPlainText("\n".join(diagnostics))
             self.show_output_tab("错误列表")
+        if reference_changes:
+            self.output_message(
+                "[支持库] 已同步当前清单：" + "、".join(reference_changes)
+            )
         self.refresh_project_tree()
         first_file = next(iter(self.document.program.code_files), None)
         if first_file:

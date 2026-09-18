@@ -16,6 +16,7 @@ from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
 from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor
 from ui.editor_geometry import (
+    FLOW_ARROW_ALTITUDE,
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
 )
@@ -202,11 +203,11 @@ def test_embedded_plain_body_physically_hides_structural_source_rows(qapp):
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
     editor.resize(520, 300)
@@ -221,20 +222,20 @@ def test_embedded_plain_body_physically_hides_structural_source_rows(qapp):
         assert block.lineCount() == 0
         assert ref is not None and ref.hidden
         assert ref.visual_row is None
-    assert body.visible_block_count() == 3
+    assert body.visible_block_count() == 4
     assert body.toPlainText().splitlines() == [
-        "如果（）",
-        "真分支（）",
-        "否则（）",
-        "假分支（）",
-        "如果结束（）",
+        "如果 ()",
+        "真分支 ()",
+        "否则",
+        "假分支 ()",
+        "如果结束",
     ]
     assert body.to_source_text().splitlines() == [
-        ".如果（）",
-        "    真分支（）",
-        ".否则（）",
-        "    假分支（）",
-        ".如果结束（）",
+        ".如果 ()",
+        "    真分支 ()",
+        ".否则",
+        "    假分支 ()",
+        ".如果结束",
     ]
     editor.stop_timers()
     editor.close()
@@ -245,11 +246,11 @@ def test_embedded_plain_body_visible_line_numbers_do_not_skip_hidden_structure(q
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
         Statement(text="后续代码（）"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
@@ -276,11 +277,11 @@ def test_hidden_structure_line_number_click_keeps_physical_breakpoint_line(qapp)
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
     editor.resize(520, 300)
@@ -317,11 +318,11 @@ def test_next_routine_line_numbers_follow_visible_flow_rows(qapp):
     assembly = document.program.assemblies[0]
     first = assembly.subroutines[0]
     first.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     second = Subroutine(name="第二个子程序", statements=[Statement(text="后续代码（）")])
     assembly.subroutines.append(second)
@@ -341,7 +342,63 @@ def test_next_routine_line_numbers_follow_visible_flow_rows(qapp):
         + first_body.line_number_span()
         + declaration_rows
     )
-    assert first_body.line_number_span() == 3
+    assert first_body.line_number_span() == 4
+    assert first_body.source_line_span() == 5
+    assert second_body.source_line_number(0) == (
+        first_body.source_line_number(0)
+        + first_body.source_line_span()
+        + declaration_rows
+    )
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_tail_flow_completion_keeps_only_numbered_editable_rows(qapp):
+    """末尾补全流程后不应留下无行号出口区，并可继续增加分支正文。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text="第一行"), Statement(text="第二行")]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(620, 420)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    body.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClick(body, Qt.Key.Key_Return)
+    body._insert_completion("如果")
+    qapp.processEvents()
+
+    last_visible = body.document().lastBlock()
+    while last_visible.isValid() and not last_visible.isVisible():
+        last_visible = last_visible.previous()
+    visible_bottom = round(
+        body.blockBoundingGeometry(last_visible)
+        .translated(body.contentOffset())
+        .bottom()
+    )
+    assert body.viewport().height() - visible_bottom <= 2
+
+    before_span = body.line_number_span()
+    QTest.keyClick(body, Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    assert body.line_number_span() == before_span
+    assert body.textCursor().blockNumber() == 5
+
+    QTest.keyClick(body, Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    current_row = body.textCursor().blockNumber()
+    current_ref = body.source_line_map.editor_to_source(current_row)
+    assert current_ref is not None
+    assert current_ref.visual_row is not None
+    assert body.document().findBlockByNumber(current_row).isVisible()
+    assert body.line_number_span() == before_span + 1
+    assert body.display_line_number(current_row) == (
+        body.display_line_number(current_row - 1) + 1
+    )
 
     editor.stop_timers()
     editor.close()
@@ -352,11 +409,11 @@ def test_embedded_plain_body_keeps_structural_rows_hidden_after_fold_cycle(qapp)
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
         Statement(text="后续代码（）"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
@@ -385,11 +442,11 @@ def test_hidden_else_projects_horizontal_connector_and_arrow_to_visible_branch(q
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
     editor.resize(520, 300)
@@ -412,7 +469,21 @@ def test_hidden_else_projects_horizontal_connector_and_arrow_to_visible_branch(q
 
     # 顶层轨道位于视口左侧，连接段和箭头必须延伸到完整连接宽度。
     assert row_pixels
-    assert max(row_pixels) >= FLOW_CONNECTOR_LENGTH
+    arrow_pixels = [
+        (x, y)
+        for y in range(branch_middle - 3, branch_middle + 4)
+        for x in range(
+            max(0, round(FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE)),
+            FLOW_CONNECTOR_LENGTH + 2,
+        )
+        if (color := image.pixelColor(x, y)).red() > 200
+        and color.green() < 250
+        and color.blue() < 200
+    ]
+    assert arrow_pixels
+    assert max(x for x, _y in arrow_pixels) >= round(
+        FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE / 2
+    )
     assert any(
         image.pixelColor(x, y) == yellow
         for x in range(max(0, FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH), FLOW_CONNECTOR_LENGTH + 2)
@@ -427,11 +498,11 @@ def test_hidden_else_closing_stem_is_not_double_painted_as_solid(qapp):
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
     editor.resize(520, 300)
@@ -447,7 +518,7 @@ def test_hidden_else_closing_stem_is_not_double_painted_as_solid(qapp):
         body.blockBoundingGeometry(false_body).translated(body.contentOffset()).top()
     )
     false_bottom = false_top + round(body.blockBoundingRect(false_body).height())
-    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
     image = body.viewport().grab().toImage()
     yellow = QColor("#ffb000")
     # 只检查“否则”交叉后的上半行；下半行包含“如果结束”的实心箭头，
@@ -468,16 +539,16 @@ def test_hidden_else_closing_stem_is_not_double_painted_as_solid(qapp):
     editor.close()
 
 
-def test_hidden_if_end_stem_stops_before_following_visible_row(qapp):
-    """隐藏“如果结束”的出口线和箭头不能进入后续代码行。"""
+def test_hidden_if_end_arrow_is_centered_across_line_boundary(qapp):
+    """隐藏“如果结束”的箭头应均匀跨过当前行与下一行边界。"""
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text="    真分支（）"),
-        Statement(text="否则（）"),
+        Statement(text="否则"),
         Statement(text="    假分支（）"),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
         Statement(text="后续代码（）"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
@@ -492,19 +563,78 @@ def test_hidden_if_end_stem_stops_before_following_visible_row(qapp):
     following_top = round(
         body.blockBoundingGeometry(following).translated(body.contentOffset()).top()
     )
-    following_bottom = following_top + round(body.blockBoundingRect(following).height())
     image = body.viewport().grab().toImage()
     yellow = QColor("#ffb000")
-    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
 
     assert any(
         image.pixelColor(stem_x, y) == yellow
         for y in range(max(0, following_top - body.fontMetrics().height()), following_top)
     )
+    assert any(
+        image.pixelColor(stem_x, y) == yellow
+        for y in range(max(0, following_top - 2), following_top)
+    )
+    assert any(
+        image.pixelColor(stem_x, y) == yellow
+        for y in range(
+            following_top,
+            min(image.height(), following_top + 3),
+        )
+    )
     assert all(
         image.pixelColor(stem_x, y) != yellow
-        for y in range(following_top, min(image.height(), following_bottom))
+        for y in range(following_top + 3, min(image.height(), following_top + 5))
     )
+    editor.stop_timers()
+    editor.close()
+
+
+def test_hidden_if_end_dash_stem_keeps_gap_before_solid_arrow(qapp):
+    """隐藏结束节点的虚线在实心箭头前保留间隔，不能连成一节实线。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [
+        Statement(text="如果 ()"),
+        Statement(text="    真分支（）"),
+        Statement(text="否则"),
+        Statement(text="    假分支（）"),
+        Statement(text="如果结束"),
+        Statement(text="后续代码（）"),
+    ]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(520, 300)
+    editor.show()
+    qapp.processEvents()
+    body = editor.blocks[routine.id].body
+    body._flow_line_style = "dash"
+    body.viewport().repaint()
+    qapp.processEvents()
+
+    tail = body.document().findBlockByNumber(4)
+    following = body.document().findBlockByNumber(5)
+    assert not tail.isVisible() and tail.lineCount() == 0
+    following_top = round(
+        body.blockBoundingGeometry(following).translated(body.contentOffset()).top()
+    )
+    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
+    image = body.viewport().grab().toImage()
+    yellow = QColor("#ffb000")
+    assert any(
+        image.pixelColor(stem_x, y) == yellow
+        for y in range(
+            max(0, following_top - body.fontMetrics().height()),
+            max(0, following_top - 2),
+        )
+    )
+    arrow_base = following_top - 2
+    assert image.pixelColor(stem_x, arrow_base - 1) != yellow
+    assert image.pixelColor(stem_x, following_top - 4) != yellow
+    assert image.pixelColor(stem_x, following_top - 3) != yellow
+    upper_base = image.pixelColor(stem_x, following_top - 2)
+    assert upper_base.red() > 200 and upper_base.green() < 245 and upper_base.blue() < 190
+    lower_tip = image.pixelColor(stem_x, following_top + 2)
+    assert lower_tip.red() > 200 and lower_tip.green() < 230 and lower_tip.blue() < 130
     editor.stop_timers()
     editor.close()
 
@@ -514,12 +644,12 @@ def test_embedded_plain_body_draws_if_flow_line_in_external_gutter(qapp):
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         Statement(text=""),
-        Statement(text="    如果（）"),
-        Statement(text="    如果结束（）"),
+        Statement(text="    如果 ()"),
+        Statement(text="    如果结束"),
         Statement(text=""),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
     editor.resize(520, 300)
@@ -545,8 +675,8 @@ def test_embedded_plain_body_draws_if_flow_line_in_external_gutter(qapp):
     }
     assert expected_head_connector <= outer_head_x
 
-    # “如果结束”是零高度结构行，尾部纵线和向下箭头投影到上一条
-    # 可见正文的下半行，并在该行底部之前收止。
+    # “如果结束”是零高度结构行，尾部纵线投影到上一条可见正文的
+    # 下半行并在底部收止；向下箭头从底部另行绘制。
     tail = body.document().findBlockByNumber(5)
     previous = body.document().findBlockByNumber(4)
     assert not tail.isVisible() and tail.lineCount() == 0
@@ -554,14 +684,17 @@ def test_embedded_plain_body_draws_if_flow_line_in_external_gutter(qapp):
         body.blockBoundingGeometry(previous).translated(body.contentOffset()).top()
     )
     previous_bottom = previous_top + round(body.blockBoundingRect(previous).height())
-    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    stem_x = round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
     assert any(
         image.pixelColor(stem_x, y) == yellow
         for y in range(line_middle(4), previous_bottom)
     )
-    assert all(
-        image.pixelColor(stem_x, y) != yellow
-        for y in range(previous_bottom, min(image.height(), previous_bottom + 3))
+    assert any(
+        image.pixelColor(stem_x, y) == yellow
+        for y in range(
+            previous_bottom,
+            min(image.height(), previous_bottom + FLOW_ARROW_LENGTH + 1),
+        )
     )
 
     body.setTextCursor(QTextCursor(body.document().firstBlock()))
@@ -704,9 +837,9 @@ def test_shared_line_number_area_routes_breakpoints_and_folds(qapp):
     second = Subroutine(
         name="第二个子程序",
         statements=[
-            Statement(text="如果（）"),
+            Statement(text="如果 ()"),
             Statement(text="    信息框（1）"),
-            Statement(text="如果结束（）"),
+            Statement(text="如果结束"),
         ],
     )
     assembly.subroutines.append(second)
@@ -738,7 +871,7 @@ def test_shared_line_number_area_routes_breakpoints_and_folds(qapp):
         Qt.MouseButton.LeftButton,
         pos=QPoint(gutter.width() - 4, body_top + first_top + body.fontMetrics().height() // 2),
     )
-    assert body.visible_block_count() == 1
+    assert body.visible_block_count() == 2
     assert body.height() < 3 * body.fontMetrics().lineSpacing() + 40
     assert body.verticalScrollBar().maximum() == 0
 
@@ -752,9 +885,9 @@ def test_shared_fold_commits_outer_layout_before_next_paint(qapp):
     assembly = document.program.assemblies[0]
     first = assembly.subroutines[0]
     first.statements = [
-        Statement(text="如果（）"),
+        Statement(text="如果 ()"),
         *(Statement(text=f"    内容{index}") for index in range(24)),
-        Statement(text="如果结束（）"),
+        Statement(text="如果结束"),
     ]
     second = Subroutine(name="第二个子程序", statements=[Statement(text="后续代码（）")])
     assembly.subroutines.append(second)

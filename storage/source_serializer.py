@@ -60,8 +60,11 @@ class SourceSerializer:
         return parsed
 
     def serialize(self, program: Program) -> str:
-        if program.metadata.get("source_format") == "cpp":
-            return self.serialize_cpp(program)
+        """按当前易源码格式序列化完整项目。
+
+        ``source_format=cpp`` 是早期 ``// SuLang source v1`` 存储格式留下的
+        兼容标记，只能用于识别旧输入，不能再改变 IDE 的易源码输出。
+        """
         lines = [self.VERSION_LINE, f".项目 {program.name}"]
         if program.description:
             lines.append(f".说明 {program.description}")
@@ -78,8 +81,7 @@ class SourceSerializer:
         return "\n".join(lines) + "\n"
 
     def serialize_code_file(self, program: Program, code_file_id: str) -> str:
-        if program.metadata.get("source_format") == "cpp":
-            return self.serialize_cpp_code_file(program, code_file_id)
+        """按当前易源码格式序列化一个代码文件。"""
         code_file = program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
@@ -87,7 +89,9 @@ class SourceSerializer:
         assemblies = [assembly for assembly in program.assemblies if assembly.id in assembly_ids]
         if not assemblies:
             raise ValueError(f"代码文件没有可序列化的程序集：{code_file.name}")
-        lines = [self.VERSION_LINE, f".项目 {program.name}"]
+        # 项目名称由 .suproj 清单保存；单个 .su 文件只保留版本、程序集和
+        # 源码声明，避免每个代码页重复显示项目级信息。
+        lines = [self.VERSION_LINE]
         for assembly in assemblies:
             lines.extend(self._serialize_assembly_lines(assembly))
         if code_file.cpp_embeds:
@@ -106,31 +110,31 @@ class SourceSerializer:
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
         assembly_ids = set(code_file.assembly_ids)
-        cpp = program.metadata.get("source_format") == "cpp"
-        assembly_lines = self._serialize_cpp_assembly_lines if cpp else self._serialize_assembly_lines
-        routine_lines = self._serialize_cpp_subroutine_lines if cpp else self.serialize_subroutine_lines
+        assembly_lines = self._serialize_assembly_lines
+        routine_lines = self.serialize_subroutine_lines
         ranges: dict[str, tuple[int, int]] = {}
-        next_line = 3  # Both code-file formats start with two project header lines.
+        next_line = 2
         for assembly in program.assemblies:
             if assembly.id not in assembly_ids:
                 continue
             header = copy(assembly)
             header.subroutines = []
-            next_line += len(assembly_lines(header)) - int(cpp)
+            next_line += len(assembly_lines(header))
             for routine in assembly.subroutines:
                 next_line += 1  # Blank separator before each routine.
                 declaration = copy(routine)
                 declaration.statements = []
-                next_line += len(routine_lines(declaration)) - int(cpp)
+                next_line += len(routine_lines(declaration))
+                if routine.statements:
+                    next_line += 1  # 声明区与第一条正文之间的固定空行。
                 for statement in routine.statements:
                     count = self.statement_source(statement).count("\n") + 1
                     ranges[statement.id] = (next_line, next_line + count - 1)
                     next_line += count
-                next_line += int(cpp)  # Closing routine brace.
-            next_line += int(cpp)  # Closing namespace brace.
         return ranges
 
     def serialize_cpp(self, program: Program) -> str:
+        """仅用于导入兼容测试的旧版伪 C++ 存储格式。"""
         lines = [self.CPP_HEADER, f"// project: {program.name}"]
         embeds_by_assembly = {
             assembly_id: code_file.cpp_embeds
@@ -146,6 +150,7 @@ class SourceSerializer:
         return "\n".join(lines) + "\n"
 
     def serialize_cpp_code_file(self, program: Program, code_file_id: str) -> str:
+        """显式生成旧版单文件格式；IDE 页面和项目保存不得调用。"""
         code_file = program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
@@ -260,8 +265,9 @@ class SourceSerializer:
             lines.append(f".参数 {parameter.name}, {', '.join(flags)}" + self._remark(parameter.remark))
         for variable in subroutine.variables:
             lines.append(f".局部变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark))
-        for statement in subroutine.statements:
-            lines.extend(self._statement_lines(statement))
+        if subroutine.statements:
+            lines.append("")
+            lines.extend(self._serialize_body_lines(subroutine.statements))
         return lines
 
     def deserialize(self, source: str) -> Program:
@@ -279,7 +285,8 @@ class SourceSerializer:
         current_cpp_file_scope = False
         subroutine_body_started = False
         subroutine_variable_started = False
-        source_lines = source.splitlines()
+        subroutine_separator_consumed = False
+        source_lines = self._source_lines(source)
 
         for line_index, raw_line in enumerate(source_lines):
             preserved = raw_line.rstrip("\r\n")
@@ -313,8 +320,12 @@ class SourceSerializer:
                 # 序列化只在下一个结构声明前插入一行分隔。仅消费紧邻
                 # 声明的这一行，其前面的连续空行仍属于当前子程序正文。
                 next_line = source_lines[line_index + 1].strip() if line_index + 1 < len(source_lines) else ""
-                if current_subroutine is not None and self._is_structural_separator(next_line):
-                    continue
+                if current_subroutine is not None:
+                    if not subroutine_body_started and not subroutine_separator_consumed:
+                        subroutine_separator_consumed = True
+                        continue
+                    if self._is_structural_separator(next_line):
+                        continue
                 if current_subroutine is not None:
                     current_subroutine.statements.append(Statement(kind="raw", text=preserved,
                                                                    source_position=SourcePosition(line_index + 1, 1)))
@@ -356,6 +367,7 @@ class SourceSerializer:
                 current_type = None
                 subroutine_body_started = False
                 subroutine_variable_started = False
+                subroutine_separator_consumed = False
                 continue
             if line.startswith(".数据类型 "):
                 current_assembly = self._ensure_assembly(program, current_assembly)
@@ -380,6 +392,7 @@ class SourceSerializer:
                 current_type = None
                 subroutine_body_started = False
                 subroutine_variable_started = False
+                subroutine_separator_consumed = False
                 continue
             if line.startswith(".子程序 "):
                 if current_subroutine is not None and line_index > 0 and source_lines[line_index - 1].strip():
@@ -390,6 +403,7 @@ class SourceSerializer:
                 current_type = None
                 subroutine_body_started = False
                 subroutine_variable_started = False
+                subroutine_separator_consumed = False
                 continue
             if line.startswith(".参数 ") and current_subroutine:
                 if subroutine_body_started or subroutine_variable_started:
@@ -848,7 +862,7 @@ class SourceSerializer:
     def deserialize_statements(self, source: str) -> list[Statement]:
         statements: list[Statement] = []
         current_cpp: CppEmbed | None = None
-        for line_number, line in enumerate(source.replace("\r\n", "\n").replace("\r", "\n").split("\n") if source else [], 1):
+        for line_number, line in enumerate(self._source_lines(source, preserve_final_empty=True), 1):
             stripped = line.strip()
             if current_cpp is not None:
                 if stripped in self.CPP_END_MARKERS:
@@ -912,13 +926,21 @@ class SourceSerializer:
         return "raw"
 
     def _statement_line(self, statement: Statement) -> str:
-        return normalize_flow_command_line(statement.text)
+        return self._normalize_statement_line(statement.text)
+
+    @classmethod
+    def _normalize_statement_line(cls, line: str) -> str:
+        """统一一行易源码的流程命令、调用括号和普通缩进。"""
+        if not str(line).strip():
+            return ""
+        normalized = normalize_flow_command_line(line)
+        if normalized != line:
+            return normalized
+        return cls._normalize_regular_command_line(normalized)
 
     def normalize_table_flow_source(self, source: str) -> str:
         """把表格编辑中的流程命令补回易语言前导点。"""
-        return "\n".join(
-            normalize_flow_command_line(line) for line in source.split("\n")
-        )
+        return "\n".join(self._normalize_statement_line(line) for line in source.split("\n"))
 
     def _statement_lines(self, statement: Statement) -> list[str]:
         embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None
@@ -930,6 +952,67 @@ class SourceSerializer:
         if embed.content:
             lines.extend(embed.content.splitlines())
         lines.append(self.CPP_END)
+        return lines
+
+    def _serialize_body_lines(self, statements: list[Statement]) -> list[str]:
+        """按显式流程结构输出稳定的四空格缩进。"""
+        lines: list[str] = []
+        stack: list[str] = []
+        for statement in statements:
+            embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None
+            if isinstance(embed_data, dict):
+                lines.extend(self._statement_lines(statement))
+                continue
+            line = self._statement_line(statement)
+            if not line.strip():
+                lines.append("")
+                continue
+            match = re.match(
+                r"^\s*\.?\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)",
+                line,
+            )
+            command = canonical_flow_command(match.group(1)) if match else ""
+            spec = flow_command_spec(command) if command else None
+            if spec and spec.closes_block:
+                if stack:
+                    stack.pop()
+                depth = len(stack)
+            elif spec and spec.is_branch:
+                depth = max(0, len(stack) - 1)
+            else:
+                depth = len(stack)
+            lines.append("    " * depth + line.lstrip())
+            if spec and spec.starts_block:
+                stack.append(spec.key)
+        return lines
+
+    @staticmethod
+    def _normalize_regular_command_line(line: str) -> str:
+        """统一普通命令最外层调用括号，保留赋值和原始表达式。"""
+        match = re.match(
+            r"^(?P<indent>\s*)(?P<name>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff.]*)"
+            r"\s*[（(](?P<arguments>.*)[）)](?P<comment>\s*(?://|').*)?$",
+            str(line),
+        )
+        if match is None:
+            return str(line)
+        comment = match.group("comment") or ""
+        return (
+            match.group("indent")
+            + match.group("name")
+            + f" ({match.group('arguments')})"
+            + comment
+        )
+
+    @staticmethod
+    def _source_lines(source: str, *, preserve_final_empty: bool = False) -> list[str]:
+        """按物理行读取源码，按调用方选择是否保留末尾空语句。"""
+        normalized = str(source).replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized:
+            return []
+        lines = normalized.split("\n")
+        if normalized.endswith("\n") and not preserve_final_empty:
+            lines.pop()
         return lines
 
     def _is_structural_separator(self, line: str) -> bool:

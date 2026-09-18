@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 from modules.flow_commands import FLOW_COMMAND_REGISTRY
 from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
@@ -26,6 +23,9 @@ class CoreSyntax:
     systems: tuple[str, ...] = ("Windows", "Linux", "Unix")
 
 
+CORE_SYNTAX_CATEGORIES = ("流程控制", "数据类型", "核心函数")
+
+
 _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("如果", "ife", "〈无返回值〉 如果（逻辑型 条件）", "条件为真时顺序执行，否则转移到对应分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... } else { ... }") ,
     CoreSyntax("如果真", "if", "〈无返回值〉 如果真（逻辑型 条件）", "条件为真时执行后续命令，为假时跳过当前分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... }") ,
@@ -45,6 +45,22 @@ _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("跳出循环", "break", "〈无返回值〉 跳出循环（）", "跳出当前循环并执行循环后的下一条命令。", (), "break;"),
     CoreSyntax("返回", "return", "〈无返回值〉 返回（［通用型 返回到调用方的值］）", "结束当前子程序，可选地向调用方返回一个值。", (("返回到调用方的值", "通用型（all）", "可省略"),), "return value;"),
     CoreSyntax("结束", "end", "〈无返回值〉 结束（）", "结束当前程序运行。", (), "return 0;"),
+)
+
+_DATA_TYPE_SYNTAX: tuple[CoreSyntax, ...] = (
+    CoreSyntax("无返回值", "void", "无返回值（void）", "用于不返回结果的子程序。", cpp="void", category="数据类型"),
+    CoreSyntax("逻辑型", "bool", "逻辑型（bool）", "保存真或假两种逻辑状态。", cpp="bool", category="数据类型"),
+    CoreSyntax("字节型", "std::uint8_t", "字节型（std::uint8_t）", "保存 8 位无符号整数。", cpp="std::uint8_t", category="数据类型"),
+    CoreSyntax("短整数型", "std::int16_t", "短整数型（std::int16_t）", "保存 16 位有符号整数。", cpp="std::int16_t", category="数据类型"),
+    CoreSyntax("整数型", "int", "整数型（int）", "保存常用有符号整数。", cpp="int", category="数据类型"),
+    CoreSyntax("长整数型", "long long", "长整数型（long long）", "保存长有符号整数。", cpp="long long", category="数据类型"),
+    CoreSyntax("小数型", "double", "小数型（double）", "保存双精度浮点数。", cpp="double", category="数据类型"),
+    CoreSyntax("双精度小数型", "long double", "双精度小数型（long double）", "保存扩展精度浮点数。", cpp="long double", category="数据类型"),
+    CoreSyntax("文本型", "std::string", "文本型（std::string）", "保存 UTF-8 文本。", cpp="std::string", category="数据类型"),
+    CoreSyntax("日期时间型", "std::chrono::system_clock::time_point", "日期时间型（std::chrono::system_clock::time_point）", "保存系统时钟时间点。", cpp="std::chrono::system_clock::time_point", category="数据类型"),
+    CoreSyntax("字节集", "std::vector<std::uint8_t>", "字节集（std::vector<std::uint8_t>）", "保存可变长度的字节序列。", cpp="std::vector<std::uint8_t>", category="数据类型"),
+    CoreSyntax("子程序指针", "std::function<void()>", "子程序指针（std::function<void()>）", "保存可调用的无参数子程序。", cpp="std::function<void()>", category="数据类型"),
+    CoreSyntax("通用型", "std::any", "通用型（std::any）", "供系统接口保存类型不固定的值。", cpp="std::any", category="数据类型"),
 )
 
 FLOW_COMMAND_NAMES = frozenset(
@@ -75,18 +91,25 @@ _FLOW_SOURCE_HEAD = re.compile(
 
 
 def normalize_flow_command_line(line: str) -> str:
-    """把一行流程命令规范为“缩进 + 点 + 标准中文命令”。"""
+    """把流程命令规范为易语言源码样式。
+
+    流程结构命令使用点前缀，普通控制命令保留无点写法；带参数命令
+    使用“命令 + 空格 + 半角括号”，否则和如果结束不输出空参数括号。
+    """
     match = _FLOW_SOURCE_HEAD.match(str(line))
     if match is None:
         return str(line)
     command = canonical_flow_command(match.group("command"))
     if not command:
         return str(line)
-    return (
-        match.group("indent")
-        + flow_command_source_name(command)
-        + match.group("rest")
-    )
+    spec = FLOW_COMMAND_REGISTRY.spec(command)
+    # 结构流程命令使用点前缀；普通控制命令（返回、循环跳转等）保持
+    # 易语言常用的无点写法。
+    prefix = "." if spec and spec.role.value in {"start", "branch", "tail"} else ""
+    rest = _normalize_command_arguments(match.group("rest"))
+    if spec and spec.key in {"else", "if_end"} and _empty_arguments(rest):
+        rest = ""
+    return match.group("indent") + prefix + command + rest
 
 
 def normalize_table_flow_command_line(line: str) -> str:
@@ -97,85 +120,37 @@ def normalize_table_flow_command_line(line: str) -> str:
     command = canonical_flow_command(match.group("command"))
     if not command:
         return str(line)
-    return match.group("indent") + command + match.group("rest")
+    spec = FLOW_COMMAND_REGISTRY.spec(command)
+    rest = _normalize_command_arguments(match.group("rest"))
+    if spec and spec.key in {"else", "if_end"} and _empty_arguments(rest):
+        rest = ""
+    return match.group("indent") + command + rest
 
 
-_COMMON_FUNCTION_SYNTAX: tuple[CoreSyntax, ...] = (
-    CoreSyntax(
-        "信息框",
-        "message_box",
-        "〈无返回值〉 信息框（文本型 提示信息，［整数型 按钮］，［文本型 窗口标题］，［通用型 父窗口］）",
-        "显示带有提示信息的消息框；其余参数可以省略。",
-        (
-            ("提示信息", "文本型（text）", "显示在消息框中的正文"),
-            ("按钮", "整数型（int）", "按钮类型，可省略"),
-            ("窗口标题", "文本型（text）", "消息框标题，可省略"),
-            ("父窗口", "通用型（all）", "父窗口对象，可省略"),
-        ),
-        "MessageBox(text, title, buttons, parent)",
-        category="常用函数",
-    ),
+_COMMAND_ARGUMENTS = re.compile(
+    r"^\s*[（(](?P<arguments>.*)[）)](?P<comment>\s*(?://|').*)?$"
 )
 
 
-def _load_documented_syntax() -> tuple[CoreSyntax, ...]:
-    """从项目的“系统语法”目录读取算术、比较和位运算说明。"""
-    source_root = Path(__file__).resolve().parent.parent / "系统语法"
-    installed_root = Path(sys.prefix) / "share" / "sulang-ide" / "system-syntax"
-    root = source_root if source_root.is_dir() else installed_root
-    result: list[CoreSyntax] = []
-    known_names = {item.name for item in (*_FLOW_SYNTAX, *_COMMON_FUNCTION_SYNTAX)}
-    aliases = {
-        "等于": "eq", "不等于": "ne", "小于": "lt", "大于": "gt",
-        "小于或等于": "le", "大于或等于": "ge", "近似等于": "like",
-        "并且": "and", "或者": "or", "取反": "not", "相乘": "mul",
-        "相除": "div", "整除": "idiv", "求余数": "mod", "相加": "add",
-        "相减": "sub", "负": "neg", "取符号": "sgn", "取绝对值": "abs",
-        "取整": "int", "绝对取整": "fix", "位取反": "bnot", "位与": "band",
-        "位或": "bor", "位异或": "bxor", "左移": "shl", "右移": "shr",
-        "合并整数": "makelong", "合并短整数": "makeword",
-    }
-    for path in sorted(root.glob("*.txt")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            continue
-        category_match = re.search(r"命令类别：\s*([^\r\n-]+)", text)
-        category = category_match.group(1).strip() if category_match else path.stem
-        blocks = re.split(r"\r?\n\s*\r?\n", text)
-        for block in blocks:
-            call = re.search(r"调用格式：\s*(〈[^〉]*〉\s*.*?（[^\r\n]*?）)", block)
-            if not call:
-                continue
-            signature = call.group(1).strip()
-            name_match = re.search(r"〉\s*(.*?)\s*（", signature)
-            name = name_match.group(1).strip() if name_match else ""
-            if not name or name in known_names:
-                continue
-            english_match = re.search(r"英文名称：\s*([^\r\n]+)", block)
-            english = english_match.group(1).strip() if english_match else aliases.get(name, "")
-            if not english:
-                digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
-                english = f"su_{digest}"
-            description_lines = []
-            for line in block.splitlines():
-                stripped = line.strip()
-                if stripped and not any(stripped.startswith(prefix) for prefix in ("---", "调用格式：", "英文名称：", "参数<", "操作系统需求：", "〈对应命令〉：")):
-                    description_lines.append(stripped)
-            description = " ".join(description_lines)
-            params = tuple((m.group(1), m.group(2), m.group(3).strip() or "参数说明") for m in re.finditer(
-                r"参数<\d+>的名称为“([^”]+)”，类型为“([^”]+)”([^\r\n]*)", block))
-            cpp = {"算术运算": "使用 C++ 的 +、-、*、/、%、std::abs、std::pow 等运算或 <cmath> 函数。",
-                   "逻辑比较": "对应 C++ 的 ==、!=、<、>、<=、>=、&&、|| 和 ! 运算符。",
-                   "位运算": "对应 C++ 的 ~、&、|、^、<< 和 >> 位运算符。"}.get(category, "")
-            systems_match = re.search(r"操作系统需求：\s*([^\r\n]+)", block)
-            systems = tuple(item.strip() for item in re.split(r"[、,，]", systems_match.group(1))) if systems_match else ("Windows", "Linux", "Unix")
-            result.append(CoreSyntax(name, english, signature, description,
-                                     params, cpp, category=category, systems=systems))
-    return tuple(result)
+def _normalize_command_arguments(rest: str) -> str:
+    """统一命令最外层括号，不修改参数内的字符串和嵌套表达式。"""
+    value = str(rest).strip()
+    if not value:
+        return ""
+    match = _COMMAND_ARGUMENTS.match(value)
+    if match is None:
+        return f" {value}"
+    comment = match.group("comment") or ""
+    return f" ({match.group('arguments')}){comment}"
 
 
-CORE_SYNTAX: tuple[CoreSyntax, ...] = _FLOW_SYNTAX + _COMMON_FUNCTION_SYNTAX + _load_documented_syntax()
+def _empty_arguments(rest: str) -> bool:
+    """返回规范化参数是否为空，允许尾随源码注释。"""
+    match = re.match(r"^\s*\(\s*\)(?:\s*(?://|').*)?$", rest)
+    return match is not None
+
+
+CORE_SYNTAX: tuple[CoreSyntax, ...] = _FLOW_SYNTAX + _DATA_TYPE_SYNTAX
 
 
 def syntax_by_name(name: str) -> CoreSyntax | None:

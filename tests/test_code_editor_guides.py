@@ -15,7 +15,7 @@ from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
 from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor
 from ui.editor_geometry import (
-    FLOW_ARROW_LENGTH,
+    FLOW_ARROW_ALTITUDE,
     FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
@@ -278,7 +278,7 @@ def test_nested_block_pixels_have_no_head_stub_or_clipped_lanes(editor, qapp, de
         assert all((x, y) in pixels for y in range(first_y, tail_top))
         assert (x, first_y - 2) not in pixels
         assert (x, tail_middle) not in pixels
-        stem_x = x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+        stem_x = x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
         assert any((stem_x, y) in pixels for y in range(tail_middle, tail_bottom))
     assert not _yellow_pixels(editor.line_number_area.grab().toImage())
     before = pixels
@@ -381,7 +381,7 @@ def test_branch_connectors_are_short_and_folding_clears_the_block(editor, qapp):
     flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
     text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
     lane_x = text_origin - FLOW_LANE_OFFSET
-    expected_tail_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    expected_tail_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
     assert tail_xs == [expected_tail_x]
     assert any(
         y > tail_middle and x in range(tail_xs[0] - 5, tail_xs[0] + 6)
@@ -1369,13 +1369,18 @@ def test_end_if_connector_has_centered_vertical_stem(editor, qapp):
     flow_offset = FLOW_LANE_OFFSET if editor._external_line_number_area else 0
     text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left() + flow_offset
     lane_x = text_origin - FLOW_LANE_OFFSET
-    stem_x = round((lane_x + lane_x + FLOW_CONNECTOR_LENGTH) / 2)
+    stem_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
 
     tail_bottom = tail_top + round(editor.blockBoundingRect(tail).height())
     assert any((stem_x, y) in pixels for y in range(tail_middle, tail_bottom))
+    assert any((stem_x, y) in pixels for y in range(tail_bottom - 2, tail_bottom))
+    assert any(
+        (stem_x, y) in pixels
+        for y in range(tail_bottom, min(tail_bottom + 3, editor.height()))
+    )
     assert all(
         (stem_x, y) not in pixels
-        for y in range(tail_bottom, min(tail_bottom + 4, editor.height()))
+        for y in range(tail_bottom + 3, min(tail_bottom + 5, editor.height()))
     )
     assert (stem_x, tail_middle - 2) not in pixels
     assert (stem_x - 1, tail_middle + 2) not in pixels
@@ -1455,7 +1460,7 @@ def test_scrolled_else_branch_keeps_cached_closing_stem(qapp):
     yellow = QColor("#ffb000")
     text_origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left()
     lane_x = text_origin - FLOW_LANE_OFFSET
-    stem_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_LENGTH) / 2)
+    stem_x = lane_x + round((FLOW_CONNECTOR_LENGTH - FLOW_ARROW_ALTITUDE) / 2)
     colored_stem_rows = sum(
         image.pixelColor(stem_x, y) == yellow
         for y in range(1, image.height() - 1)
@@ -1484,10 +1489,16 @@ def test_end_if_vertical_stem_keeps_configured_dot_style(qapp, monkeypatch):
     observed_styles = []
     original = __import__("ui.code_editor", fromlist=["paint_flow_connector"]).paint_flow_connector
 
-    def capture_style(painter, geometry, color, *, draw_shaft=True):
+    def capture_style(painter, geometry, color, *, draw_shaft=True, draw_stem=True):
         if geometry.stem is not None and geometry.down_arrow:
             observed_styles.append(painter.pen().style())
-        return original(painter, geometry, color, draw_shaft=draw_shaft)
+        return original(
+            painter,
+            geometry,
+            color,
+            draw_shaft=draw_shaft,
+            draw_stem=draw_stem,
+        )
 
     monkeypatch.setattr("ui.code_editor.paint_flow_connector", capture_style)
     editor.viewport().repaint()

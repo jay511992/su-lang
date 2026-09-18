@@ -85,8 +85,7 @@ class DebugMixin:
             except (ValueError, TimeoutError) as error:
                 self.output_message(f"[调试] 断点同步失败：{error}")
         else:
-            number = self._gdb_breakpoint_numbers.pop(key, "")
-            if number:
+            if key in self._gdb_breakpoint_numbers:
                 try:
                     self.debug_service.remove_breakpoint(file_id, line)
                 except (ValueError, TimeoutError) as error:
@@ -154,6 +153,19 @@ class DebugMixin:
     def remove_all_breakpoints(self: MainWindowProtocol) -> None:
         if not self.has_open_project:
             return
+        breakpoints = self.breakpoints.all()
+        if not breakpoints:
+            return
+        if self.debug_session and self.debug_session.state == DebugState.STOPPED:
+            for breakpoint in breakpoints:
+                try:
+                    self.debug_service.remove_breakpoint(
+                        breakpoint.file_id,
+                        breakpoint.line,
+                    )
+                except (ValueError, TimeoutError) as error:
+                    self.output_message(f"[调试] 断点删除失败：{error}")
+        self._gdb_breakpoint_numbers.clear()
         self.breakpoints.clear()
         self.document.set_debug_breakpoints([])
         self._refresh_breakpoint_markers()
@@ -325,14 +337,38 @@ class DebugMixin:
 
     def break_debug(self: MainWindowProtocol) -> None:
         if self.debug_service.session:
-            self.debug_service.pause()
+            try:
+                self.debug_service.pause()
+            except (ValueError, TimeoutError) as error:
+                self.output_message(f"[调试] 中断失败：{error}")
             self._update_debug_actions()
 
-    def debug_step(self: MainWindowProtocol, operation: str) -> None:
-        if not self.debug_service.session:
+    def continue_debug(self: MainWindowProtocol) -> None:
+        """从断点或单步暂停位置继续运行程序。"""
+        if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
             return
-        {"单步跳过": self.debug_service.step_over, "单步执行": self.debug_service.step_into,
-         "跳出函数": self.debug_service.step_out}.get(operation, lambda: None)()
+        try:
+            self.debug_service.continue_execution()
+            self.output_message("[调试] 继续运行")
+        except (ValueError, TimeoutError) as error:
+            self.output_message(f"[调试] 继续失败：{error}")
+        self._update_debug_actions()
+
+    def debug_step(self: MainWindowProtocol, operation: str) -> None:
+        if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
+            return
+        handler = {
+            "单步跳过": self.debug_service.step_over,
+            "单步执行": self.debug_service.step_into,
+            "跳出函数": self.debug_service.step_out,
+        }.get(operation)
+        if handler is None:
+            return
+        try:
+            handler()
+        except (ValueError, TimeoutError) as error:
+            self.output_message(f"[调试] {operation}失败：{error}")
+        self._update_debug_actions()
 
     def evaluate_debug_expression(self: MainWindowProtocol) -> None:
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:

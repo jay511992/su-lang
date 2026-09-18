@@ -105,7 +105,16 @@ class SourceLineMap:
             command = row.command if row is not None else ""
             role = row.role if row is not None else "body"
             structural = role in {"start", "branch", "tail"}
-            flow_only = embedded and is_flow_only_table_command(command)
+            # 表格模式只能隐藏已经由布局成功配对的分支和尾部。孤立的
+            # “否则/如果结束”仍是需要用户修正的源码，必须保留文本、
+            # 行号和编辑入口，不能只因为命令名称匹配就把它藏起来。
+            flow_only = bool(
+                embedded
+                and row is not None
+                and row.role in {"branch", "tail"}
+                and row.lane >= 0
+                and is_flow_only_table_command(command)
+            )
             hidden = physical_row in hidden_rows or flow_only
             display_mode = FlowDisplayMode.FLOW_ONLY if flow_only else FlowDisplayMode.NORMAL
             paired_row = None

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.window_form import component_property_names
-from modules.core_syntax import CORE_SYNTAX
+from modules.core_syntax import CORE_SYNTAX, CORE_SYNTAX_CATEGORIES
 from ui.breakpoint_panel import BreakpointPanel
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
@@ -158,7 +158,6 @@ class ProjectPanel(QWidget):
         self.syntax_tree.itemClicked.connect(lambda item, _column: self._select_syntax(item, None))
         self.syntax_tree.itemDoubleClicked.connect(lambda item, _column: self._select_syntax(item, None))
         self.syntax_tree.itemPressed.connect(lambda item, _column: self._select_syntax(item, None))
-        self._build_library()
         library_page = QWidget()
         library_page.setObjectName("LibraryPanel")
         library_layout = QVBoxLayout(library_page)
@@ -173,7 +172,7 @@ class ProjectPanel(QWidget):
         syntax_layout = QVBoxLayout(syntax_page)
         syntax_layout.setContentsMargins(6, 6, 6, 0)
         syntax_layout.addWidget(self.syntax_tree, 1)
-        syntax_hint = QLabel("系统固定语法 · 中文命令用于 SuLang，英文名称对应 C++ 理解方式")
+        syntax_hint = QLabel("系统固定语法与数据类型 · 中文名称用于 SuLang，英文名称对应 C++")
         syntax_hint.setObjectName("PanelHint")
         syntax_hint.setWordWrap(True)
         syntax_layout.addWidget(syntax_hint)
@@ -207,35 +206,33 @@ class ProjectPanel(QWidget):
         """显示支持库选择页，供启动页和视图入口直接调用。"""
         self.tabs.setCurrentIndex(self.support_library_tab_index)
 
-    def _build_library(self) -> None:
-        for title, commands in (
-            ("流程控制", ("如果", "否则", "循环", "返回")),
-            ("调试命令", ("调试输出",)),
-            ("数据类型", ("整数型", "小数型", "文本型", "逻辑型", "字节集")),
-        ):
-            category = QTreeWidgetItem([title])
-            self.library_tree.addTopLevelItem(category)
-            for command in commands:
-                item = QTreeWidgetItem([command])
-                item.setToolTip(0, "仅供参考，不会自动修改代码。")
-                category.addChild(item)
-            category.setExpanded(True)
-
     def _build_core_syntax(self) -> None:
+        category_icons = {
+            "流程控制": "flow_control",
+            "数据类型": "type_definition",
+            "核心函数": "syntax_command",
+        }
         categories: dict[str, QTreeWidgetItem] = {}
+        for name in CORE_SYNTAX_CATEGORIES:
+            category = QTreeWidgetItem([name])
+            category.setIcon(0, self.icons.icon(category_icons[name]))
+            self.syntax_tree.addTopLevelItem(category)
+            categories[name] = category
         for syntax in CORE_SYNTAX:
             category = categories.get(syntax.category)
             if category is None:
                 category = QTreeWidgetItem([syntax.category])
-                category.setIcon(0, self.icons.icon("flow_control" if syntax.category == "流程控制" else "syntax_command"))
+                category.setIcon(0, self.icons.icon("syntax_command"))
                 self.syntax_tree.addTopLevelItem(category)
                 categories[syntax.category] = category
             # 循环尾、判断尾等是流程命令的内部配对节点，用户只需选择循环首命令。
             if syntax.hidden:
                 continue
             item = QTreeWidgetItem([syntax.name])
-            item.setIcon(0, self.icons.icon("syntax_command"))
-            item.setToolTip(0, f"英文名称：{syntax.english_name}\n{syntax.signature}")
+            icon_name = "type_definition" if syntax.category == "数据类型" else "syntax_command"
+            item.setIcon(0, self.icons.icon(icon_name))
+            english_label = "C++ 类型" if syntax.category == "数据类型" else "英文名称"
+            item.setToolTip(0, f"{english_label}：{syntax.english_name}\n{syntax.signature}")
             item.setData(0, NODE_ROLE, syntax.name)
             category.addChild(item)
         for category in categories.values():
@@ -1029,6 +1026,7 @@ class SupportLibraryPage(QWidget):
         if syntax is None:
             self.show_empty()
             return
+        is_data_type = syntax.category == "数据类型"
         params = "".join(
             f"<tr><td>{escape(name)}</td><td>{escape(type_name)}</td><td>{escape(description)}</td></tr>"
             for name, type_name, description in syntax.parameters
@@ -1036,17 +1034,21 @@ class SupportLibraryPage(QWidget):
         parameter_table = (f"<table class='symbols'><tr><th>参数名称</th><th>参数类型</th><th>说明</th></tr>{params}</table>"
                            if params else "<p class='muted'>无参数。</p>")
         paired = f"<p><b>对应命令：</b>{escape(syntax.paired)}</p>" if syntax.paired else ""
+        name_label = "类型名称" if is_data_type else "调用格式"
+        english_label = "C++ 类型" if is_data_type else "英文名称"
+        status_label = "类型状态" if is_data_type else "命令状态"
+        description_title = "类型说明" if is_data_type else "命令说明"
+        parameters = "" if is_data_type else f"<h2>参数说明</h2>{parameter_table}"
         html = (f"<style>{self._theme_css()}</style><div class='hero'><div><h1>{escape(syntax.name)}</h1>"
                 f"<div class='subtitle'>系统固定语法 · {escape(syntax.category)}</div></div>"
                 f"<span class='badge'>{escape(syntax.english_name)}</span></div>"
-                f"<table class='detail'><tr><th>调用格式</th><td><code>{escape(syntax.signature)}</code></td></tr>"
-                f"<tr><th>英文名称</th><td><code>{escape(syntax.english_name)}</code></td></tr>"
+                f"<table class='detail'><tr><th>{name_label}</th><td><code>{escape(syntax.signature)}</code></td></tr>"
+                f"<tr><th>{english_label}</th><td><code>{escape(syntax.english_name)}</code></td></tr>"
                 f"<tr><th>命令类别</th><td>{escape(syntax.category)}</td></tr>"
                 f"<tr><th>操作系统需求</th><td>{escape('、'.join(syntax.systems))}</td></tr>"
-                f"<tr><th>命令状态</th><td>{'隐藏对应命令' if syntax.hidden else '可直接使用'}</td></tr></table>"
-                f"<h2>命令说明</h2><p>{escape(syntax.description)}</p>{paired}"
-                f"<h2>参数说明</h2>"
-                f"{parameter_table}"
+                f"<tr><th>{status_label}</th><td>{'隐藏对应命令' if syntax.hidden else '可直接使用'}</td></tr></table>"
+                f"<h2>{description_title}</h2><p>{escape(syntax.description)}</p>{paired}"
+                f"{parameters}"
                 f"<h2>C++ 理解方式</h2><pre class='codebox'><code>{escape(syntax.cpp)}</code></pre>")
         self.browser.setHtml(html)
 

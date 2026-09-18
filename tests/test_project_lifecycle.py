@@ -78,6 +78,54 @@ def test_unsaved_project_requires_save_as_before_switch(monkeypatch):
     assert host.saved_as is True
 
 
+def test_reference_sync_preserves_project_identity_and_uses_manifest_fields(tmp_path):
+    """项目打开时同步支持库不能改变引用 ID、名称和启用状态。"""
+    from model.ast import ModuleReference
+    from modules.manifest import ModuleManifest
+    from modules.reference_sync import synchronize_module_references
+
+    include = tmp_path / "include"
+    header = include / "control.h"
+    source = tmp_path / "src" / "control.cpp"
+    include.mkdir()
+    header.write_text("class Control {};", encoding="utf-8")
+    source.parent.mkdir()
+    source.write_text("int value = 1;", encoding="utf-8")
+    manifest = ModuleManifest(
+        id="widgets",
+        name="组件库",
+        version="2.0.0",
+        kind="component",
+        component_mode="source",
+        systems=("windows-x64",),
+        platforms=("windows-x64",),
+        include_dirs=("include",),
+        headers=("include/control.h",),
+        sources=("src/control.cpp",),
+        files=("include/control.h", "src/control.cpp"),
+        root=tmp_path,
+    )
+    reference = ModuleReference(
+        id="ref_keep",
+        name="用户名称",
+        path=str(tmp_path),
+        module_id="widgets",
+        enabled=False,
+    )
+    program = Program(module_references=[reference])
+
+    synchronized, changes = synchronize_module_references(program, {manifest.id: manifest})
+    updated = synchronized.module_references[0]
+
+    assert updated.id == "ref_keep"
+    assert updated.name == "用户名称"
+    assert updated.enabled is False
+    assert updated.include_dirs == [str(include)]
+    assert updated.sources == [str(source)]
+    assert updated.module_component_mode == "source"
+    assert changes == ("widgets 2.0.0",)
+
+
 def test_close_save_failure_blocks_window_exit():
     """验证关闭前保存失败会传递失败状态。"""
     host = _LifecycleHost()

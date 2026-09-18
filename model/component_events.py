@@ -29,6 +29,7 @@ class ComponentEventDefinition:
     display_name: str
     parameters: tuple[EventParameterDefinition, ...] = ()
     description: str = ""
+    group_name: str = ""
 
 
 # 事件注册表只接收支持库头文件。IDE 不保留任何组件事件接口回退，避免支持库

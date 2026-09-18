@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
 
 from model.editor_settings import EditorSettings
 from modules.syntax_registry import SyntaxRegistry
-from ui.completion import configure_line_edit_completion
 from ui.table_models import StructureTableModel
 
 TABLE_CELL_HORIZONTAL_PADDING = 6
@@ -145,16 +144,14 @@ class CellDelegate(QStyledItemDelegate):
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             editor.addItems(index.model().available_types(index.column()))
-            configure_line_edit_completion(self._line_editor(editor), self.syntax_registry)
+            editor.setCompleter(None)
         else:
             editor = QLineEdit(parent)
             editor.setFrame(False)
-            configure_line_edit_completion(editor, self.syntax_registry)
         self.active_editor = editor
         table = self.parent()
         if isinstance(table, QTableView):
-            # 补全弹窗是独立窗口，不能只依赖父控件字体继承；创建编辑框
-            # 时显式同步，确保设置早于本次编辑时也能立即生效。
+            # 创建编辑框时显式同步，确保设置早于本次编辑时也能立即生效。
             self.apply_editor_font(table.font())
         editor.setProperty("commit_ok", True)
         editor.setProperty("original_value", str(index.data(Qt.ItemDataRole.EditRole) or ""))
@@ -175,16 +172,13 @@ class CellDelegate(QStyledItemDelegate):
         return line_editor
 
     def apply_editor_font(self, font: QFont) -> None:
-        """把表格字体即时同步到当前单元格编辑器及其补全列表。"""
+        """把表格字体即时同步到当前单元格编辑器。"""
         editor = self.active_editor
         if editor is None:
             return
         editor.setFont(font)
         line_editor = self._line_editor(editor)
         line_editor.setFont(font)
-        completer = line_editor.property("smart_completer")
-        if completer is not None:
-            completer.popup().setFont(font)
 
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
@@ -284,13 +278,6 @@ class CellDelegate(QStyledItemDelegate):
         if active_editor is not None and watched is active_editor:
             if event.type() == QEvent.Type.KeyPress:
                 key = event.key()
-                line_editor = self._line_editor(active_editor)
-                smart_completer = line_editor.property("smart_completer")
-                # 补全器优先处理确认键，选中候选后再由表格提交编辑。
-                if (smart_completer is not None and smart_completer.popup().isVisible()
-                        and key in {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab}):
-                    smart_completer.accept_current_completion()
-                    return True
                 if key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
                     self.commitData.emit(active_editor)
                     if active_editor.property("commit_ok"):
@@ -393,17 +380,8 @@ class StructureTableView(QTableView):
         self.viewport().update()
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
-        """更新后续单元格编辑器及当前补全弹窗使用的语法注册表。"""
+        """更新后续单元格编辑器持有的语法注册表。"""
         self.cell_delegate.syntax_registry = registry
-        editor = self.cell_delegate.active_editor
-        if editor is None:
-            return
-        line_editor = self.cell_delegate._line_editor(editor)
-        completer = line_editor.property("smart_completer")
-        if completer is not None:
-            completer.set_completion_entries(
-                registry.completion_entries(flow_source_prefix=False)
-            )
 
     def fit_height(self) -> None:
         # 24px 保持默认紧凑布局；大字号则按实际字形高度扩展，确保表头、

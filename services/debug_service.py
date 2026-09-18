@@ -263,6 +263,10 @@ class DebugService:
         if self.session is not None:
             self.session.pause()
 
+    def continue_execution(self) -> None:
+        """继续执行当前暂停的调试会话；无参数，无返回值。"""
+        self._require_session().continue_execution()
+
     def step_over(self) -> None:
         """在当前会话执行单步跳过；无参数，无返回值。"""
         if self.session is not None:

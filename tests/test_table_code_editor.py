@@ -4,6 +4,7 @@ import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PySide6.QtCore import QMimeData, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
@@ -75,19 +76,36 @@ def test_table_code_editor_can_be_used_without_project_document():
     app = _app()
     editor = TableCodeEditor()
     editor.setPlainText(
-        ".如果（）\n"
+        ".如果 ()\n"
         "    真分支（）\n"
-        ".否则（）\n"
+        ".否则\n"
         "    假分支（）\n"
-        ".如果结束（）"
+        ".如果结束"
     )
     app.processEvents()
 
     assert editor.table_mode_enabled
-    assert editor.visible_block_count() == 3
+    assert editor.visible_block_count() == 4
     assert editor.document().findBlockByNumber(0).isVisible()
     assert not editor.document().findBlockByNumber(2).isVisible()
     assert not editor.document().findBlockByNumber(4).isVisible()
+    _close_editor(editor)
+
+
+def test_table_code_editor_shows_unpaired_structural_commands():
+    """失去流程头的分支和尾部直接显示，用户可以看到并删除错误源码。"""
+    editor = TableCodeEditor()
+    editor.setPlainText(
+        ".如果 (条件)\n"
+        "    正文（）\n"
+        ".如果结束\n"
+        ".如果结束"
+    )
+
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert editor.document().findBlockByNumber(3).isVisible()
+    assert editor.source_line_map.editor_to_source(3).edit_policy.value == "editable"
+    assert editor.visible_block_count() == 3
     _close_editor(editor)
 
 
@@ -98,11 +116,11 @@ def test_base_code_editor_does_not_apply_table_structure_policy():
 
     editor = CodeEditor(show_flow_guides=True)
     editor.setPlainText(
-        ".如果（）\n"
+        ".如果 ()\n"
         "    真分支（）\n"
-        ".否则（）\n"
+        ".否则\n"
         "    假分支（）\n"
-        ".如果结束（）"
+        ".如果结束"
     )
     app.processEvents()
 
@@ -120,11 +138,11 @@ def test_table_code_editor_invalid_head_cleanup_is_model_independent():
     app = _app()
     editor = TableCodeEditor()
     editor.setPlainText(
-        ".如果（条件）\n"
+        ".如果 (条件)\n"
         "    真分支（）\n"
-        ".否则（）\n"
+        ".否则\n"
         "    假分支（）\n"
-        ".如果结束（）\n"
+        ".如果结束\n"
         "后续代码（）"
     )
     head = editor.document().firstBlock()
@@ -144,10 +162,75 @@ def test_table_code_editor_invalid_head_cleanup_is_model_independent():
     _close_editor(editor)
 
 
+def test_table_code_editor_deleting_entire_flow_head_removes_hidden_pair():
+    """删空流程头后立即删除隐藏分支和尾部，不留下孤立的如果结束。"""
+    app = _app()
+    editor = TableCodeEditor()
+    editor.setPlainText(
+        ".如果 (条件)\n"
+        "    真分支（）\n"
+        ".否则\n"
+        "    假分支（）\n"
+        ".如果结束\n"
+        "后续代码（）"
+    )
+    editor.show()
+    editor.setFocus()
+    app.processEvents()
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+
+    for _ in range(len(head.text())):
+        QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    app.processEvents()
+
+    assert editor.to_source_text().splitlines() == [
+        "真分支（）",
+        "假分支（）",
+        "后续代码（）",
+    ]
+    assert "如果结束" not in editor.to_source_text()
+    _close_editor(editor)
+
+
+def test_table_code_editor_delete_selected_flow_head_removes_hidden_pair():
+    """整行选中流程头按 Delete 时，配对结构行也要同步删除。"""
+    app = _app()
+    editor = TableCodeEditor()
+    editor.setPlainText(
+        ".如果 (条件)\n"
+        "    真分支（）\n"
+        ".否则\n"
+        "    假分支（）\n"
+        ".如果结束\n"
+        "后续代码（）"
+    )
+    editor.show()
+    editor.setFocus()
+    app.processEvents()
+    head = editor.document().firstBlock()
+    cursor = QTextCursor(head)
+    cursor.setPosition(head.position() + len(head.text()))
+    cursor.setPosition(head.position(), QTextCursor.MoveMode.KeepAnchor)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Delete)
+    app.processEvents()
+
+    assert editor.to_source_text().splitlines() == [
+        "真分支（）",
+        "假分支（）",
+        "后续代码（）",
+    ]
+    _close_editor(editor)
+
+
 def test_table_code_editor_blank_flow_line_backspace_is_model_independent():
     """块内纯缩进空行的退格规则由通用表格代码框直接提供。"""
     editor = TableCodeEditor()
-    editor.setPlainText(".如果（）\n    内容\n    \n.如果结束（）")
+    editor.setPlainText(".如果 ()\n    内容\n    \n.如果结束")
     blank = editor.document().findBlockByNumber(2)
     cursor = QTextCursor(blank)
     cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
@@ -155,8 +238,8 @@ def test_table_code_editor_blank_flow_line_backspace_is_model_independent():
 
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
 
-    assert editor.toPlainText() == "如果（）\n内容\n如果结束（）"
-    assert editor.to_source_text() == ".如果（）\n    内容\n.如果结束（）"
+    assert editor.toPlainText() == "如果 ()\n内容\n如果结束\n"
+    assert editor.to_source_text() == ".如果 ()\n    内容\n.如果结束"
     assert editor.textCursor().blockNumber() == 1
     _close_editor(editor)
 
@@ -165,22 +248,22 @@ def test_table_code_editor_stores_indent_as_line_state():
     """嵌入表格正文不保存缩进字符，导出源码时再按行状态恢复。"""
     editor = TableCodeEditor()
     source = (
-        ".如果（）\n"
+        ".如果 ()\n"
         "    真分支（）\n"
-        "    .如果（）\n"
+        "    .如果 ()\n"
         "        内层代码（）\n"
-        "    .如果结束（）\n"
-        ".如果结束（）"
+        "    .如果结束\n"
+        ".如果结束"
     )
     editor.setPlainText(source)
 
     assert editor.toPlainText().splitlines() == [
-        "如果（）",
+        "如果 ()",
         "真分支（）",
-        "如果（）",
+        "如果 ()",
         "内层代码（）",
-        "如果结束（）",
-        "如果结束（）",
+        "如果结束",
+        "如果结束",
     ]
     assert editor.to_source_text() == source
     assert editor.textCursor().block().text().startswith("如果")
@@ -190,7 +273,7 @@ def test_table_code_editor_stores_indent_as_line_state():
 def test_table_code_editor_load_does_not_leave_indent_only_undo_record():
     """载入基线时写入行状态不能污染用户撤销历史。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n    内容\n.如果结束（）"
+    source = ".如果 ()\n    内容\n.如果结束"
 
     editor.setPlainText(source)
 
@@ -204,12 +287,12 @@ def test_table_code_editor_visual_indent_uses_flow_slots_without_space_text():
     """外层正文与如果命令同列，嵌套层级只占一个流程槽。"""
     editor = TableCodeEditor()
     editor.setPlainText(
-        ".如果（）\n"
+        ".如果 ()\n"
         "    外层正文\n"
-        "    .如果（）\n"
+        "    .如果 ()\n"
         "        内层正文\n"
-        "    .如果结束（）\n"
-        ".如果结束（）"
+        "    .如果结束\n"
+        ".如果结束"
     )
 
     def visual_left(row_number: int) -> int:
@@ -232,15 +315,15 @@ def test_table_code_editor_visual_indent_uses_flow_slots_without_space_text():
 def test_table_code_editor_enter_creates_logically_indented_line_without_spaces():
     """回车生成的块内行在编辑文档中为空，源码投影仍保留四列缩进。"""
     editor = TableCodeEditor()
-    editor.setPlainText(".如果（）")
+    editor.setPlainText(".如果 ()")
     cursor = editor.textCursor()
     cursor.movePosition(QTextCursor.MoveOperation.End)
     editor.setTextCursor(cursor)
 
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
-    assert editor.toPlainText() == "如果（）\n"
-    assert editor.to_source_text() == ".如果（）\n    "
+    assert editor.toPlainText() == "如果 ()\n"
+    assert editor.to_source_text() == ".如果 ()\n    "
     assert editor.textCursor().positionInBlock() == 0
     _close_editor(editor)
 
@@ -249,11 +332,11 @@ def test_table_code_editor_enter_on_flow_head_reuses_existing_body_line():
     """流程头已有正文时，回车只进入正文，不重复生成空行。"""
     editor = TableCodeEditor()
     source = (
-        ".如果（）\n"
+        ".如果 ()\n"
         "    正文（）\n"
-        ".否则（）\n"
+        ".否则\n"
         "    假分支（）\n"
-        ".如果结束（）"
+        ".如果结束"
     )
     editor.setPlainText(source)
     head = editor.document().firstBlock()
@@ -264,7 +347,7 @@ def test_table_code_editor_enter_on_flow_head_reuses_existing_body_line():
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
     assert editor.toPlainText().splitlines() == [
-        "如果（）", "正文（）", "否则（）", "假分支（）", "如果结束（）",
+        "如果 ()", "正文（）", "否则", "假分支（）", "如果结束",
     ]
     assert editor.to_source_text() == source
     assert editor.textCursor().blockNumber() == 1
@@ -276,7 +359,7 @@ def test_table_code_editor_enter_on_flow_head_reuses_existing_body_line():
 def test_table_code_editor_enter_inside_complete_flow_head_confirms_command():
     """完整命令头的参数中按回车也应进入正文，不能拆坏流程结构。"""
     editor = TableCodeEditor()
-    source = ".如果（条件）\n    正文（）\n.如果结束（）"
+    source = ".如果 (条件)\n    正文（）\n.如果结束"
     editor.setPlainText(source)
     head = editor.document().firstBlock()
     cursor = QTextCursor(head)
@@ -296,11 +379,11 @@ def test_table_code_editor_enter_at_flow_head_start_inserts_line_before():
     """完整命令头最左侧回车应在其上方插入空行，不能直接跳入正文。"""
     editor = TableCodeEditor()
     source = (
-        ".如果（条件）\n"
+        ".如果 (条件)\n"
         "    正文（）\n"
-        ".否则（）\n"
+        ".否则\n"
         "    假分支（）\n"
-        ".如果结束（）"
+        ".如果结束"
     )
     editor.setPlainText(source)
     editor.setTextCursor(QTextCursor(editor.document().firstBlock()))
@@ -308,7 +391,7 @@ def test_table_code_editor_enter_at_flow_head_start_inserts_line_before():
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
     assert editor.toPlainText().splitlines() == [
-        "", "如果（条件）", "正文（）", "否则（）", "假分支（）", "如果结束（）",
+        "", "如果 (条件)", "正文（）", "否则", "假分支（）", "如果结束",
     ]
     assert editor.to_source_text() == "\n" + source
     assert editor.textCursor().blockNumber() == 1
@@ -326,12 +409,12 @@ def test_table_code_editor_enter_at_nested_flow_head_start_preserves_indent():
     """嵌套命令头最左侧分行后，空行和原命令头都保留所在流程层级。"""
     editor = TableCodeEditor()
     source = (
-        ".如果（外层）\n"
+        ".如果 (外层)\n"
         "    外层正文（）\n"
-        "    .如果（内层）\n"
+        "    .如果 (内层)\n"
         "        内层正文（）\n"
-        "    .如果结束（）\n"
-        ".如果结束（）"
+        "    .如果结束\n"
+        ".如果结束"
     )
     editor.setPlainText(source)
     nested_head = editor.document().findBlockByNumber(2)
@@ -339,10 +422,10 @@ def test_table_code_editor_enter_at_nested_flow_head_start_preserves_indent():
 
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
-    assert editor.toPlainText().splitlines()[2:4] == ["", "如果（内层）"]
+    assert editor.toPlainText().splitlines()[2:4] == ["", "如果 (内层)"]
     assert editor.to_source_text().splitlines()[2:4] == [
         "    ",
-        "    .如果（内层）",
+        "    .如果 (内层)",
     ]
     assert editor.textCursor().blockNumber() == 3
     assert editor.textCursor().positionInBlock() == 0
@@ -358,7 +441,7 @@ def test_table_code_editor_enter_at_nested_flow_head_start_preserves_indent():
 def test_table_code_editor_enter_on_flow_head_reuses_completion_blank_line():
     """补全骨架已有空正文时，回车定位该行且不增加第二条空行。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n    \n.否则（）\n    \n.如果结束（）"
+    source = ".如果 ()\n    \n.否则\n    \n.如果结束"
     editor.setPlainText(source)
     head = editor.document().firstBlock()
     cursor = QTextCursor(head)
@@ -368,7 +451,7 @@ def test_table_code_editor_enter_on_flow_head_reuses_completion_blank_line():
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
     assert editor.toPlainText().splitlines() == [
-        "如果（）", "", "否则（）", "", "如果结束（）",
+        "如果 ()", "", "否则", "", "如果结束",
     ]
     assert editor.to_source_text() == source
     assert editor.textCursor().blockNumber() == 1
@@ -376,10 +459,182 @@ def test_table_code_editor_enter_on_flow_head_reuses_completion_blank_line():
     _close_editor(editor)
 
 
+def test_table_code_editor_empty_else_branch_can_expand_with_return():
+    """空的否则分支按回车时继续增加分支正文，不能自动退出流程。"""
+    _app()
+    editor = TableCodeEditor()
+    source = ".如果 ()\n    \n.否则\n    \n.如果结束"
+    editor.setPlainText(source)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(3)))
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+
+    assert editor.to_source_text() == (
+        ".如果 ()\n    \n.否则\n    \n    \n.如果结束"
+    )
+    assert editor.textCursor().blockNumber() == 4
+    assert editor._logical_indent(editor.textCursor().block()) == 4
+    assert not editor.document().findBlockByNumber(5).isVisible()
+    _close_editor(editor)
+
+
+def test_table_code_editor_empty_true_branch_keeps_enter_inside_true_body():
+    """空真分支按回车继续增加真分支正文，不能直接穿过否则分支。"""
+    _app()
+    editor = TableCodeEditor()
+    source = ".如果 ()\n    \n.否则\n    \n.如果结束"
+    editor.setPlainText(source)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+
+    assert editor.to_source_text() == (
+        ".如果 ()\n    \n    \n.否则\n    \n.如果结束"
+    )
+    assert editor.textCursor().blockNumber() == 2
+    assert editor._logical_indent(editor.textCursor().block()) == 4
+    assert editor.document().findBlockByNumber(3).text() == "否则"
+    _close_editor(editor)
+
+
+def test_table_code_editor_terminal_flow_keeps_protected_exit_line():
+    """末尾流程后始终保留一条不写入源码且不能删除的外层输入行。"""
+    _app()
+    editor = TableCodeEditor()
+    source = ".如果 ()\n    真分支（）\n.如果结束"
+    editor.setPlainText(source)
+
+    exit_block = editor.document().lastBlock()
+    assert exit_block.blockNumber() == 3
+    assert exit_block.isVisible()
+    assert editor._is_terminal_exit_block(exit_block)
+    assert editor._logical_indent(exit_block) == 0
+    assert editor.to_source_text() == source
+
+    editor.setTextCursor(QTextCursor(exit_block))
+    for key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+        QTest.keyClick(editor, key)
+        assert editor.document().lastBlock() == exit_block
+        assert editor.to_source_text() == source
+
+    editor.insertPlainText("后续代码（）")
+
+    assert editor.to_source_text() == source + "\n后续代码（）"
+    assert editor.textCursor().block().text() == "后续代码（）"
+    next_exit = editor.document().lastBlock()
+    assert next_exit.blockNumber() == 4
+    assert next_exit.text() == ""
+    assert editor._is_terminal_exit_block(next_exit)
+    _close_editor(editor)
+
+
+def test_table_code_editor_terminal_exit_return_keeps_next_protected_line():
+    """末尾占位行按回车后保留真实空行，并继续补一条受保护空行。"""
+    _app()
+    editor = TableCodeEditor()
+    source = ".如果 ()\n    真分支（）\n.如果结束"
+    editor.setPlainText(source)
+    editor.setTextCursor(QTextCursor(editor.document().lastBlock()))
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+
+    assert editor.to_source_text() == source + "\n"
+    assert editor.textCursor().blockNumber() == 4
+    assert editor.document().findBlockByNumber(3).text() == ""
+    assert not editor._is_terminal_exit_block(
+        editor.document().findBlockByNumber(3)
+    )
+    assert editor._is_terminal_exit_block(editor.document().lastBlock())
+    _close_editor(editor)
+
+
+def test_table_code_editor_can_move_from_last_branch_to_terminal_exit_line():
+    """方向键可从最后分支进入末尾外层占位行继续输入。"""
+    _app()
+    editor = TableCodeEditor()
+    source = ".如果 ()\n    \n.否则\n    \n.如果结束"
+    editor.setPlainText(source)
+    editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(3)))
+
+    QTest.keyClick(editor, Qt.Key.Key_Down)
+
+    assert editor.textCursor().block() == editor.document().lastBlock()
+    assert editor._is_terminal_exit_block(editor.textCursor().block())
+    assert editor.display_line_number(5) == editor.display_line_number(3) + 1
+    _close_editor(editor)
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Delete, Qt.Key.Key_Backspace])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_table_code_editor_delete_selected_visible_flow_block_includes_hidden_tail(
+    key, reverse
+):
+    """选中可见流程块删除时同步删除零高度的否则和如果结束。"""
+    app = _app()
+    editor = TableCodeEditor()
+    editor.setPlainText(
+        ".如果 ()\n"
+        "    真分支（）\n"
+        ".否则\n"
+        "    假分支（）\n"
+        ".如果结束\n"
+        "后续代码（）"
+    )
+    head = editor.document().findBlockByNumber(0)
+    last_visible_body = editor.document().findBlockByNumber(3)
+    cursor = QTextCursor(head)
+    body_end = last_visible_body.position() + len(last_visible_body.text())
+    cursor.setPosition(body_end if reverse else head.position())
+    cursor.setPosition(
+        head.position() if reverse else body_end,
+        QTextCursor.MoveMode.KeepAnchor,
+    )
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, key)
+    app.processEvents()
+
+    assert editor.to_source_text() == "后续代码（）"
+    assert "否则" not in editor.to_source_text()
+    assert "如果结束" not in editor.to_source_text()
+    _close_editor(editor)
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Delete, Qt.Key.Key_Backspace])
+def test_table_code_editor_delete_terminal_flow_keeps_only_exit_line(key):
+    """删除位于正文末尾的完整流程后只保留受保护输入行。"""
+    _app()
+    editor = TableCodeEditor()
+    editor.setPlainText(
+        ".如果 ()\n"
+        "    真分支（）\n"
+        ".否则\n"
+        "    假分支（）\n"
+        ".如果结束"
+    )
+    head = editor.document().firstBlock()
+    last_body = editor.document().findBlockByNumber(3)
+    cursor = QTextCursor(head)
+    cursor.setPosition(head.position())
+    cursor.setPosition(
+        last_body.position() + len(last_body.text()),
+        QTextCursor.MoveMode.KeepAnchor,
+    )
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, key)
+
+    assert editor.blockCount() == 1
+    assert editor.toPlainText() == ""
+    assert editor.to_source_text() == ""
+    assert editor._is_terminal_exit_block(editor.document().lastBlock())
+    _close_editor(editor)
+
+
 def test_table_code_editor_enter_on_empty_flow_block_creates_one_body_line():
     """流程头紧接尾部时，回车只补一条使用行状态缩进的正文。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n.如果结束（）"
+    source = ".如果 ()\n.如果结束"
     editor.setPlainText(source)
     head = editor.document().firstBlock()
     cursor = QTextCursor(head)
@@ -388,8 +643,8 @@ def test_table_code_editor_enter_on_empty_flow_block_creates_one_body_line():
 
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
-    assert editor.toPlainText() == "如果（）\n\n如果结束（）"
-    assert editor.to_source_text() == ".如果（）\n    \n.如果结束（）"
+    assert editor.toPlainText() == "如果 ()\n\n如果结束\n"
+    assert editor.to_source_text() == ".如果 ()\n    \n.如果结束"
     assert editor.textCursor().blockNumber() == 1
     editor.undo()
     assert editor.to_source_text() == source
@@ -401,7 +656,7 @@ def test_table_code_editor_enter_does_not_confirm_incomplete_flow_head():
     """缺少完整参数括号的流程头仍走离行校验，不能被回车直接确认。"""
     app = _app()
     editor = TableCodeEditor()
-    editor.setPlainText(".如果\n    正文（）\n.如果结束（）")
+    editor.setPlainText(".如果\n    正文（）\n.如果结束")
     head = editor.document().firstBlock()
     cursor = QTextCursor(head)
     cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
@@ -418,7 +673,7 @@ def test_table_code_editor_enter_does_not_confirm_incomplete_flow_head():
 def test_table_code_editor_enter_on_collapsed_head_expands_and_enters_body():
     """折叠流程头按回车时展开流程，并把光标放到首条正文。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n    正文（）\n.如果结束（）"
+    source = ".如果 ()\n    正文（）\n.如果结束"
     editor.setPlainText(source)
     assert editor.toggle_flow_fold(0)
     head = editor.document().firstBlock()
@@ -438,7 +693,7 @@ def test_table_code_editor_enter_on_collapsed_head_expands_and_enters_body():
 def test_table_code_editor_tab_at_line_start_only_changes_logical_indent():
     """行首 Tab 只增加行状态，编辑文档始终没有前导空格。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n    内容\n.如果结束（）"
+    source = ".如果 ()\n    内容\n.如果结束"
     editor.setPlainText(source)
     block = editor.document().findBlockByNumber(1)
     editor.setTextCursor(QTextCursor(block))
@@ -457,7 +712,7 @@ def test_table_code_editor_tab_at_line_start_only_changes_logical_indent():
 def test_table_code_editor_paste_indent_is_one_undoable_line_state_edit():
     """多行粘贴的正文与逻辑缩进必须由一次撤销完整恢复。"""
     editor = TableCodeEditor()
-    source = ".如果（）\n    原行\n.如果结束（）"
+    source = ".如果 ()\n    原行\n.如果结束"
     editor.setPlainText(source)
     block = editor.document().findBlockByNumber(1)
     cursor = QTextCursor(block)
@@ -469,14 +724,14 @@ def test_table_code_editor_paste_indent_is_one_undoable_line_state_edit():
     editor.insertFromMimeData(mime)
 
     assert editor.toPlainText().splitlines() == [
-        "如果（）", "原行", "第一行", "第二行", "如果结束（）",
+        "如果 ()", "原行", "第一行", "第二行", "如果结束",
     ]
     assert editor.to_source_text().splitlines() == [
-        ".如果（）", "    原行", "    第一行", "        第二行", ".如果结束（）",
+        ".如果 ()", "    原行", "    第一行", "        第二行", ".如果结束",
     ]
     editor.undo()
     assert editor.toPlainText().splitlines() == [
-        "如果（）", "原行", "如果结束（）",
+        "如果 ()", "原行", "如果结束",
     ]
     assert editor.to_source_text() == source
     assert not editor.document().isUndoAvailable()
@@ -512,10 +767,10 @@ def test_table_code_editor_completion_projects_loop_pair_to_dotted_source():
     editor._insert_completion("while")
 
     assert editor.toPlainText().splitlines() == [
-        "判断循环首（）", "", "判断循环尾（）",
+        "判断循环首 ()", "", "判断循环尾 ()",
     ]
     assert editor.to_source_text().splitlines() == [
-        ".判断循环首（）", "    ", ".判断循环尾（）",
+        ".判断循环首 ()", "    ", ".判断循环尾 ()",
     ]
     _close_editor(editor)
 
@@ -529,7 +784,7 @@ def test_table_code_editor_completion_does_not_duplicate_typed_dot():
     editor._insert_completion(".如果")
 
     assert editor.toPlainText().splitlines() == [
-        "如果（）", "", "否则（）", "", "如果结束（）",
+        "如果 ()", "", "否则", "", "如果结束",
     ]
     assert ".." not in editor.to_source_text()
     _close_editor(editor)

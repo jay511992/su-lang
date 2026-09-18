@@ -185,6 +185,7 @@ class CdbDebuggerSession(DebugSession):
 
     def continue_execution(self) -> None:
         self._async("g")
+        self.state = DebugState.RUNNING
 
     def pause(self) -> None:
         if self.process is None or self.state != DebugState.RUNNING:
@@ -209,15 +210,19 @@ class CdbDebuggerSession(DebugSession):
 
     def step_over(self) -> None:
         self._async("p")
+        self.state = DebugState.RUNNING
 
     def step_into(self) -> None:
         self._async("t")
+        self.state = DebugState.RUNNING
 
     def step_out(self) -> None:
         self._async("gu")
+        self.state = DebugState.RUNNING
 
     def restart(self) -> None:
         self._async(".restart; g")
+        self.state = DebugState.RUNNING
 
     def evaluate(self, expression: str) -> str:
         lines = self._command(f"?? {expression}")

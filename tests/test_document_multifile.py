@@ -45,7 +45,7 @@ def test_non_strict_bulk_reload_continues_after_corrupt_source(tmp_path):
     first_path = tmp_path / first_file.relative_path
     second_path = tmp_path / second_file.relative_path
     first_path.write_bytes(b"\xff\xfe\x00")
-    second_source = document.read_code_file_source(second_file.id).replace("打印输出（2）", "打印输出（22）")
+    second_source = document.read_code_file_source(second_file.id).replace("打印输出 (2)", "打印输出 (22)")
     second_path.write_text(second_source, encoding="utf-8")
     first_statement_id = document.program.assemblies[0].subroutines[0].statements[0].id
     second_statement_id = document.program.assemblies[1].subroutines[0].statements[0].id
@@ -54,7 +54,7 @@ def test_non_strict_bulk_reload_continues_after_corrupt_source(tmp_path):
 
     assert document.program.assemblies[0].subroutines[0].statements[0].text == "打印输出（1）"
     assert document.program.assemblies[0].subroutines[0].statements[0].id == first_statement_id
-    assert document.program.assemblies[1].subroutines[0].statements[0].text == "打印输出（22）"
+    assert document.program.assemblies[1].subroutines[0].statements[0].text == "打印输出 (22)"
     assert document.program.assemblies[1].subroutines[0].statements[0].id == second_statement_id
     assert len(document.load_diagnostics) == 1
     assert first_path.name in document.load_diagnostics[0]
@@ -64,7 +64,7 @@ def test_strict_bulk_reload_rolls_back_earlier_valid_file(tmp_path):
     """严格批量载入后续失败时恢复整个项目，不能留下前半批更新。"""
     document = _multifile_document()
     first_file, second_file = document.program.code_files
-    first_source = document.read_code_file_source(first_file.id).replace("打印输出（1）", "打印输出（11）")
+    first_source = document.read_code_file_source(first_file.id).replace("打印输出 (1)", "打印输出 (11)")
     (tmp_path / first_file.relative_path).write_text(first_source, encoding="utf-8")
     (tmp_path / second_file.relative_path).write_text(".程序集\n", encoding="utf-8")
     before = document.snapshot().to_dict()

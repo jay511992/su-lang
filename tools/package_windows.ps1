@@ -40,13 +40,6 @@ if ($OutputPath.Equals($ToolSource.TrimEnd('\', '/'), [StringComparison]::Ordina
     $OutputPath.StartsWith($ToolSourcePrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing portable package output inside IDE tool directory: $OutputPath"
 }
-# 脚本须保留 UTF-8 BOM 供 Windows PowerShell 5.1 识别；码点写法避免资源名受编辑器编码影响。
-$SyntaxDirectory = ([char]0x7CFB).ToString() + ([char]0x7EDF).ToString() + ([char]0x8BED).ToString() + ([char]0x6CD5).ToString()
-$SyntaxSource = Join-Path $ProjectRoot $SyntaxDirectory
-if ([string]::IsNullOrWhiteSpace($SyntaxDirectory) -or
-    -not (Test-Path -LiteralPath $SyntaxSource -PathType Container)) {
-    throw "Runtime syntax directory was not found: $SyntaxSource (name length: $($SyntaxDirectory.Length))."
-}
 $MarkerName = ".sulang-portable-package"
 if (Test-Path -LiteralPath $OutputPath) {
     $MarkerPath = Join-Path $OutputPath $MarkerName
@@ -82,7 +75,6 @@ $Files = "app.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyp
     foreach ($Item in $Directories) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath -Recurse
     }
-    Copy-Item -LiteralPath $SyntaxSource -Destination $StagePath -Recurse
     Set-Content -LiteralPath (Join-Path $StagePath $MarkerName) -Value "SuLang IDE portable package"
 
     if (Test-Path -LiteralPath $OutputPath) {
