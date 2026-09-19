@@ -2,6 +2,7 @@ from pathlib import Path
 
 from compiler.cpp_generator import GeneratedCppFile, GeneratedSourceMapping
 from debug.breakpoints import Breakpoint
+from debug.source_map import SourceMap
 from services.debug_service import DebugService
 
 
@@ -125,6 +126,39 @@ def test_mfc_target_uses_cdb_backend_and_absolute_generated_breakpoints(tmp_path
     assert target.backend == "cdb"
     assert target.debugger == "cdb.exe"
     assert target.breakpoints == [(str((tmp_path / ".sulang/generated/cpp/nested/main.cpp").resolve()).replace("\\", "/"), 1)]
+
+
+def test_prepare_target_reuses_prebuilt_source_map(tmp_path, monkeypatch):
+    """编译完成后的调试目标准备不应再次生成 C++ 工程。"""
+    configuration = _configuration(tmp_path)
+    build_service = FakeBuildService()
+    service = DebugService(build_service, session_factory=FakeSession)
+    monkeypatch.setattr("services.debug_service.resolve_executable", lambda *args: "gdb")
+    monkeypatch.setattr(
+        build_service,
+        "generate",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("不应重复生成")),
+    )
+    source_map = SourceMap.from_generated(
+        [GeneratedCppFile(
+            "nested/main.cpp",
+            "int main() {}\n",
+            source_mappings=[GeneratedSourceMapping(1, "file_a", 3, "node_a")],
+        )],
+        {"node_a": ("file_a", 3)},
+    )
+
+    target = service.prepare_target(
+        object(),
+        tmp_path,
+        configuration,
+        [Breakpoint("file_a", 3)],
+        {},
+        source_map=source_map,
+    )
+
+    assert target.source_map is source_map
+    assert target.breakpoints == [("nested/main.cpp", 1)]
 
 
 def _configuration(tmp_path):

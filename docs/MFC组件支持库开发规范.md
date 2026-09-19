@@ -35,7 +35,7 @@ IDE 自带的标签、按钮、编辑框、复选框、单选框、组合框、�
 ## 系统 MFC SDK
 
 第三方组件统一依赖内置 `sulang-mfc-sdk`。SDK 位于 `lib/mfc_sdk/`，核心头文件是
-`include/sulang/mfc_component_sdk.h`，提供：
+`include/mfc_component_sdk.h`，提供：
 
 - `sulang::mfc::ComponentControl<BaseControl>`：从 `CButton`、`CStatic`、`CWnd` 等 MFC 控件派生的基础模板；
 - `set_property_json()`：源码、静态库和 DLL 共用的属性实现入口，头文件中的每个属性都必须由组件实现；

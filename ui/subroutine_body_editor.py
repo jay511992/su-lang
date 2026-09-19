@@ -52,20 +52,27 @@ class PlainBodyEditor(TableCodeEditor):
 
     @property
     def pending(self) -> bool:
-        return self.to_source_text() != self._baseline
+        return self.pending_source() is not None
+
+    def pending_source(self) -> str | None:
+        """返回未提交正文，正文未修改时返回空值。"""
+        draft = self.to_source_text()
+        if draft == self._baseline:
+            return None
+        return draft
 
     def sync(self) -> bool:
         """把当前草稿提交到子程序正文。"""
         # 编辑时允许先输入行尾空格；提交时再清理未形成代码内容的空格。
         trimmed = self.trim_trailing_whitespace()
-        if not self.pending:
+        draft = self.pending_source()
+        if draft is None:
             if trimmed:
                 self.document().clearUndoRedoStacks()
                 self.document().setModified(False)
             return False
         if self.commands.read_body() != self._baseline:
             raise ValueError("代码正文已被其他操作修改，当前草稿仍保留；请先复制草稿再重新载入")
-        draft = self.to_source_text()
         if self.table_mode_enabled:
             # 表格正文允许省略流程命令前导点；提交回项目时统一规范化。
             draft = self.commands.document.serializer.normalize_table_flow_source(draft)

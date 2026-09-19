@@ -85,6 +85,7 @@ class DebugService:
         breakpoints: Iterable[Any],
         source_positions: dict[str, tuple[str, int]],
         generated_project: Any | None = None,
+        source_map: SourceMap | None = None,
     ) -> DebugTarget:
         """准备调试目标并完成环境、路径、源码映射和断点转换。
 
@@ -116,9 +117,10 @@ class DebugService:
         if not executable:
             raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
         directory = self._prepare_working_directory(configuration, root, "调试")
-        if generated_project is None:
-            generated_project, _generated = self.build_service.generate(program, root, configuration)
-        source_map = SourceMap.from_generated(generated_project.files, source_positions)
+        if source_map is None:
+            if generated_project is None:
+                generated_project, _generated = self.build_service.generate(program, root, configuration)
+            source_map = SourceMap.from_generated(generated_project.files, source_positions)
         output_root = (root / configuration.output_dir).resolve()
         pairs: list[tuple[str, int]] = []
         generated_root = output_root

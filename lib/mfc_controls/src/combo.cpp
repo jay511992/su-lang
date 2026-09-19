@@ -1,4 +1,4 @@
-#include <sulang/controls/combo.h>
+#include <combo.h>
 
 BEGIN_MESSAGE_MAP(CSuComboBox, CComboBox)
     ON_WM_CTLCOLOR_REFLECT()

@@ -17,7 +17,7 @@ FLOW_TEXT_GAP = 5
 # 单层视觉缩进：连接线长度 + 文字留白，当前为 18 + 5 = 23px。
 FLOW_LANE_OFFSET = FLOW_CONNECTOR_LENGTH + FLOW_TEXT_GAP
 # 实心箭头三条边的统一长度；否则和结束箭头共用同一个正三角形。
-FLOW_ARROW_LENGTH = 5
+FLOW_ARROW_LENGTH = 6
 # 正三角形底边半长与行进方向高度。
 FLOW_ARROW_HALF_HEIGHT = FLOW_ARROW_LENGTH / 2
 FLOW_ARROW_ALTITUDE = FLOW_ARROW_LENGTH * sqrt(3) / 2

@@ -9,12 +9,83 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from modules.code_punctuation import empty_call_completion
 from modules.core_syntax import CORE_SYNTAX, CoreSyntax, flow_command_source_name
 from modules.flow_commands import flow_command_spec
 from modules.loader import ModuleRegistry
 from modules.pinyin import search_keys
 
 _HIDDEN_CORE_COMMANDS = frozenset(item.name for item in CORE_SYNTAX if item.hidden)
+
+
+def _parameter_detail(parameter) -> str:
+    """把支持库参数转换成候选提示中的一行中文说明。"""
+    type_name = str(getattr(parameter, "display_type", "") or getattr(parameter, "type", "") or "未指定类型")
+    name = str(getattr(parameter, "display_name", "") or "参数")
+    flags = []
+    if getattr(parameter, "is_by_ref", False):
+        flags.append("引用")
+    if getattr(parameter, "is_array", False):
+        flags.append("数组")
+    suffix = f"（{'、'.join(flags)}）" if flags else ""
+    description = str(getattr(parameter, "description", "") or "").strip()
+    default_value = str(getattr(parameter, "default_value", "") or "").strip()
+    line = f"  {name}: {type_name}{suffix}"
+    if default_value:
+        line += f"，默认值：{default_value}"
+    if description:
+        line += f"；{description}"
+    return line
+
+
+def _library_function_detail(function, library_name: str) -> str:
+    """生成支持库函数的完整悬停信息。"""
+    display_name = str(function.display_name or function.name)
+    return_type = str(function.return_display_type or function.return_type or "无返回值")
+    lines = [
+        display_name,
+        f"所属支持库：{library_name}",
+        f"返回值：{function.return_display_name or '结果'} · {return_type}",
+    ]
+    if function.parameters:
+        lines.append("参数：")
+        lines.extend(_parameter_detail(item) for item in function.parameters)
+    description = str(function.description or function.remark or "").strip()
+    if description:
+        lines.append(f"说明：{description}")
+    return "\n".join(lines)
+
+
+def _library_type_detail(type_definition, library_name: str) -> str:
+    """生成支持库数据类型的完整悬停信息。"""
+    display_name = str(type_definition.display_name or type_definition.name)
+    lines = [
+        display_name,
+        f"所属支持库：{library_name}",
+        f"类型类别：{type_definition.kind or '类型'}",
+    ]
+    if type_definition.members:
+        lines.append("成员：")
+        lines.extend(_parameter_detail(item) for item in type_definition.members)
+    if type_definition.description:
+        lines.append(f"说明：{type_definition.description}")
+    return "\n".join(lines)
+
+
+def _library_constant_detail(constant, library_name: str) -> str:
+    """生成支持库常量的完整悬停信息。"""
+    display_name = str(constant.display_name or constant.name)
+    lines = [
+        display_name,
+        f"所属支持库：{library_name}",
+    ]
+    if constant.type:
+        lines.append(f"类型：{constant.type}")
+    if constant.value:
+        lines.append(f"值：{constant.value}")
+    if constant.description:
+        lines.append(f"说明：{constant.description}")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +95,8 @@ class SyntaxEntry:
     aliases: tuple[str, ...] = ()
     description: str = ""
     source: str = "system"
+    completion_text: str = ""
+    completion_cursor_offset: int = 0
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -33,10 +106,12 @@ class SyntaxEntry:
 @dataclass(slots=True)
 class SyntaxRegistry:
     entries: dict[str, list[SyntaxEntry]] = field(default_factory=dict)
+    _completion_cache: dict[bool, tuple[tuple, ...]] = field(default_factory=dict, init=False, repr=False)
 
     def register(self, entry: SyntaxEntry) -> None:
         if not entry.name.strip():
             return
+        self._completion_cache.clear()
         bucket = self.entries.setdefault(entry.category, [])
         existing = next((item for item in bucket if item.name == entry.name), None)
         if existing is None:
@@ -47,6 +122,8 @@ class SyntaxRegistry:
             bucket[bucket.index(existing)] = SyntaxEntry(
                 existing.name, existing.category, aliases,
                 existing.description or entry.description, existing.source,
+                existing.completion_text or entry.completion_text,
+                existing.completion_cursor_offset or entry.completion_cursor_offset,
             )
 
     def register_many(self, entries: Iterable[SyntaxEntry]) -> None:
@@ -80,9 +157,12 @@ class SyntaxRegistry:
         self,
         *,
         flow_source_prefix: bool = True,
-    ) -> tuple[tuple[str, str, str, str, tuple[str, ...], bool, str, str], ...]:
+    ) -> tuple[tuple[str, str, str, str, tuple[str, ...], bool, str, str, int], ...]:
         """返回补全项，并按编辑模式决定流程命令是否显示前导点。"""
-        result: list[tuple[str, str, str, str, tuple[str, ...], bool, str, str]] = []
+        cached = self._completion_cache.get(flow_source_prefix)
+        if cached is not None:
+            return cached
+        result: list[tuple[str, str, str, str, tuple[str, ...], bool, str, str, int]] = []
         labels = {
             "system_command": "系统语法", "builtin_type": "内置类型",
             "library_function": "支持库函数", "library_type": "支持库类型",
@@ -111,7 +191,8 @@ class SyntaxRegistry:
                     if is_flow_command and flow_source_prefix
                     else primary_name
                 )
-                insert_text = display_name
+                insert_text = entry.completion_text or display_name
+                cursor_offset = entry.completion_cursor_offset
                 if entry.source.startswith("library:"):
                     parent = f"{entry.source.split(':', 1)[1]} · {category_label}"
                 elif entry.source.startswith("system:"):
@@ -119,8 +200,10 @@ class SyntaxRegistry:
                 for name in names:
                     result.append((name, display_name, category_label, entry.description,
                                    search_keys(primary_name, *names), name == entry.name,
-                                   parent, insert_text))
-        return tuple(result)
+                                   parent, insert_text, cursor_offset))
+        completed = tuple(result)
+        self._completion_cache[flow_source_prefix] = completed
+        return completed
 
     def copy(self) -> SyntaxRegistry:
         result = SyntaxRegistry()
@@ -167,28 +250,50 @@ def build_syntax_registry(
         except (OSError, ValueError):
             continue
         source = f"library:{manifest.id}"
+        requires_public_name = (
+            manifest.is_component_library
+            or manifest.supports_capability("development_sdk")
+        )
         for function in symbols.functions:
+            if requires_public_name and not function.display_name:
+                continue
+            parameter_count = len(function.parameters)
+            completion_text, cursor_offset = empty_call_completion(
+                function.display_name or function.name,
+                parameter_count,
+            )
+            detail = _library_function_detail(function, manifest.name or manifest.id)
             registry.register(SyntaxEntry(
                 function.display_name or function.name,
                 "library_function",
                 tuple(item for item in (function.name,) if item != (function.display_name or function.name)),
-                function.description or function.remark,
+                detail,
                 source,
+                completion_text,
+                cursor_offset,
             ))
         for type_definition in symbols.types:
+            if requires_public_name and not type_definition.display_name:
+                continue
             registry.register(SyntaxEntry(
                 type_definition.display_name or type_definition.name,
                 "library_type",
                 tuple(item for item in (type_definition.name,) if item != (type_definition.display_name or type_definition.name)),
-                type_definition.description,
+                _library_type_detail(type_definition, manifest.name or manifest.id),
                 source,
+                "",
+                0,
             ))
         for constant in symbols.constants:
+            if requires_public_name and not constant.display_name:
+                continue
             registry.register(SyntaxEntry(
                 constant.display_name or constant.name,
                 "library_constant",
                 tuple(item for item in (constant.name,) if item != (constant.display_name or constant.name)),
-                constant.description,
+                _library_constant_detail(constant, manifest.name or manifest.id),
                 source,
+                "",
+                0,
             ))
     return registry

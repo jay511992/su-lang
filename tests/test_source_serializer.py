@@ -66,6 +66,53 @@ def test_serialize_deserialize_roundtrip_sulang():
     assert restored.assemblies[0].name == "程序集1"
 
 
+def test_constant_hash_reference_is_preserved_by_source_roundtrip():
+    """井号属于常量引用正文，序列化和解析都必须原样保留。"""
+    serializer = SourceSerializer()
+    routine = Subroutine(
+        name="常量测试",
+        statements=[
+            Statement(text="打印输出（#换行符）"),
+            Statement(text="#换行符"),
+        ],
+    )
+    program = Program(assemblies=[Assembly(name="程序集1", subroutines=[routine])])
+    program.ensure_code_files()
+
+    source = serializer.serialize_code_file(program, program.code_files[0].id)
+    restored = serializer.deserialize_code_file(source, program.code_files[0].relative_path)
+
+    assert "打印输出 (#换行符)" in source
+    assert "#换行符" in source
+    assert [item.text.strip() for item in restored.assemblies[0].subroutines[0].statements] == [
+        "打印输出 (#换行符)",
+        "#换行符",
+    ]
+
+
+def test_statement_source_normalizes_nested_code_punctuation():
+    serializer = SourceSerializer()
+    statement = Statement(text='输出（外层（1，2），“中文，内容”） // 注释（，）')
+
+    assert serializer.statement_source(statement) == (
+        '输出 (外层 (1, 2), "中文，内容") // 注释（，）'
+    )
+
+
+def test_statement_source_normalizes_assignment_operators_and_nested_calls():
+    serializer = SourceSerializer()
+    statement = Statement(text="结果 ＝ 外层（内层（1，2），3）＋4；")
+
+    assert serializer.statement_source(statement) == "结果 = 外层 (内层 (1, 2), 3) + 4;"
+
+
+def test_flow_statement_keeps_chinese_punctuation_in_trailing_comment():
+    serializer = SourceSerializer()
+    statement = Statement(text=".如果（相等（1，2）） // 注释（，）")
+
+    assert serializer.statement_source(statement) == ".如果 (相等 (1, 2)) // 注释（，）"
+
+
 def test_deserialize_rejects_declaration_out_of_order():
     serializer = SourceSerializer()
     with pytest.raises(ValueError):

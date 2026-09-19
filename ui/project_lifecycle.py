@@ -10,7 +10,10 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 from compiler.environment import ide_application_root
 from model.project_templates import create_project, template_by_id
 from modules.compatibility import detect_toolchain
-from modules.reference_sync import synchronize_module_references
+from modules.reference_sync import (
+    initialize_default_support_libraries,
+    synchronize_module_references,
+)
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
 from state.document import ProjectDocument
 from ui.code_page import CodePage
@@ -32,10 +35,20 @@ class ProjectLifecycleMixin:
             project_root=project_root,
             application_root=ide_application_root(),
         )
-        # 标准目录允许尚未创建；实际存在但内容有误时仍由加载器报告。
-        self.module_registry = self.module_loader.discover([
-            path for path in directories if path.is_dir()
-        ])
+        normalized_directories = tuple(path.resolve() for path in directories if path.is_dir())
+        # 文件关联启动时主窗口已经按同一个项目目录完成过一次发现；复用这次
+        # 结果，避免窗口刚创建就同步扫描、解析全部支持库两遍。
+        bootstrap_root = getattr(self, "_module_registry_bootstrap_root", None)
+        if (
+            bootstrap_root is not None
+            and project_root is not None
+            and Path(project_root).resolve() == bootstrap_root
+            and getattr(self, "_module_registry_directories", ()) == normalized_directories
+        ):
+            self._module_registry_bootstrap_root = None
+        else:
+            self.module_registry = self.module_loader.discover(normalized_directories)
+            self._module_registry_directories = normalized_directories
         if hasattr(self, "support_library_page"):
             self.support_library_page.registry = self.module_registry
         if hasattr(self, "project_panel"):
@@ -143,6 +156,11 @@ class ProjectLifecycleMixin:
         self._restore_workspace_panels()
         self._close_all_tabs_without_prompt()
         self._reload_support_library_registry(discover_root)
+        initialized, default_references = initialize_default_support_libraries(
+            self.document.program,
+            self.module_registry,
+        )
+        self.document.replace_program(initialized, "初始化默认支持库")
         synchronized, reference_changes = synchronize_module_references(
             self.document.program,
             self.module_registry.modules,
@@ -164,6 +182,10 @@ class ProjectLifecycleMixin:
         if reference_changes:
             self.output_message(
                 "[支持库] 已同步当前清单：" + "、".join(reference_changes)
+            )
+        if default_references:
+            self.output_message(
+                "[支持库] 已加入项目默认支持库：" + "、".join(default_references)
             )
         self.refresh_project_tree()
         first_file = next(iter(self.document.program.code_files), None)
@@ -190,6 +212,10 @@ class ProjectLifecycleMixin:
             template_id, name = values[:2]
             location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
             program = create_project(template_id, name)
+            program, _default_references = initialize_default_support_libraries(
+                program,
+                self.module_registry,
+            )
             document = self.project_service.create(program)
             project_file = location / name / f"{name}{PROJECT_SUFFIX}" if location is not None else None
             if project_file is not None and project_file.exists():
@@ -244,11 +270,18 @@ class ProjectLifecycleMixin:
             return self._save_to(project_path(file_name))
         return False
 
-    def _save_to(self: MainWindowProtocol, path: Path, *, validate: bool = True) -> bool:
+    def _save_to(
+        self: MainWindowProtocol,
+        path: Path,
+        *,
+        validate: bool = True,
+        sync_pages: bool = True,
+    ) -> bool:
         if not self.has_open_project:
             return False
         try:
-            self.sync_all_pages(validate=validate)
+            if sync_pages:
+                self.sync_all_pages(validate=validate)
             saved = self.document.save(path, validate=validate)
             previous_root = self.current_file.parent if self.current_file is not None else None
             self.current_file = saved

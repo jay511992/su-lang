@@ -63,8 +63,7 @@ def main():
         window = StartupWindow()
     else:
         # 有启动目标时直接进入工作区，适配资源管理器/文件关联双击打开。
-        window = MainWindow()
-        window.show()
+        window = MainWindow(project_root=target.parent)
         from PySide6.QtCore import QTimer
         def open_target_and_run() -> None:
             if not window.open_project_path(str(target)):

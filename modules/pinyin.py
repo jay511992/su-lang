@@ -1,7 +1,7 @@
 """轻量级中文拼音索引。
 
 支持库和 IDE 不强制依赖第三方拼音包。若环境安装了 ``pypinyin``，优先使用
-完整拼音；否则使用项目常用 SuLang 词汇的内置映射，并提供首字母检索。
+完整拼音；否则由内置词典提供准确全拼，并用 GBK 排序区间覆盖常用汉字首拼。
 """
 
 from __future__ import annotations
@@ -32,6 +32,40 @@ for _phrase, _syllables in {
     for _char, _syllable in zip(_phrase, _syllables):
         _PINYIN[_char] = _syllable
 
+# 多音字必须按完整词语确定读音，不能写回单字表影响“执行”等其他词。
+_PHRASE_PINYIN: dict[str, tuple[str, ...]] = {
+    "换行符": ("huan", "hang", "fu"),
+}
+
+
+# GBK 一级汉字按拼音顺序排列。这里保存每个声母区间的起始码，作为
+# 未安装 pypinyin 时的通用首拼回退；项目内置词典仍负责提供准确全拼。
+_GBK_INITIAL_RANGES: tuple[tuple[int, str], ...] = (
+    (-20319, "a"), (-20283, "b"), (-19775, "c"), (-19218, "d"),
+    (-18710, "e"), (-18526, "f"), (-18239, "g"), (-17922, "h"),
+    (-17417, "j"), (-16474, "k"), (-16212, "l"), (-15640, "m"),
+    (-15165, "n"), (-14922, "o"), (-14914, "p"), (-14630, "q"),
+    (-14149, "r"), (-14090, "s"), (-13318, "t"), (-12838, "w"),
+    (-12556, "x"), (-11847, "y"), (-11055, "z"),
+)
+
+
+def _gbk_initial(char: str) -> str:
+    """用 GBK 排序区间返回常用汉字声母，无法识别时保留原字符。"""
+    try:
+        encoded = char.encode("gbk")
+    except UnicodeEncodeError:
+        return char.casefold()
+    if len(encoded) != 2:
+        return char.casefold()
+    code = encoded[0] * 256 + encoded[1] - 65536
+    initial = ""
+    for start, value in _GBK_INITIAL_RANGES:
+        if code < start:
+            break
+        initial = value
+    return initial or char.casefold()
+
 
 def _fallback_pinyin(text: str) -> list[str]:
     return [_PINYIN.get(char, char.lower()) if "\u4e00" <= char <= "\u9fff" else char.lower() for char in text]
@@ -43,6 +77,8 @@ def to_pinyin(text: str) -> str:
         return ""
     if lazy_pinyin is not None:
         return "".join(lazy_pinyin(text, style=Style.NORMAL, errors="default")).casefold()
+    if text in _PHRASE_PINYIN:
+        return "".join(_PHRASE_PINYIN[text])
     return "".join(_fallback_pinyin(text))
 
 
@@ -52,9 +88,13 @@ def pinyin_initials(text: str) -> str:
         return ""
     if lazy_pinyin is not None:
         syllables = lazy_pinyin(text, style=Style.NORMAL, errors="default")
-    else:
-        syllables = _fallback_pinyin(text)
-    return "".join(item[0] for item in syllables if item).casefold()
+        return "".join(item[0] for item in syllables if item).casefold()
+    if text in _PHRASE_PINYIN:
+        return "".join(item[0] for item in _PHRASE_PINYIN[text])
+    return "".join(
+        (_PINYIN[char][0] if char in _PINYIN else _gbk_initial(char))
+        for char in text
+    ).casefold()
 
 
 def search_keys(*values: str) -> tuple[str, ...]:

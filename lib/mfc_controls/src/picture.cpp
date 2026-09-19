@@ -1,4 +1,4 @@
-#include <sulang/controls/picture.h>
+#include <picture.h>
 
 BEGIN_MESSAGE_MAP(CSuPicture, CStatic)
     ON_WM_CTLCOLOR_REFLECT()

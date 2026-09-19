@@ -1,6 +1,6 @@
 #pragma once
 
-#include <sulang/mfc_component_sdk.h>
+#include <mfc_component_sdk.h>
 
 // @component sample_button
 // @name 示例按钮

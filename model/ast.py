@@ -187,6 +187,7 @@ class ModuleReference:
     module_ide_version: str = ""
     module_manifest_version: int = 1
     module_abi: str = ""
+    module_capabilities: list[str] = field(default_factory=list)
     module_systems: list[str] = field(default_factory=list)
     module_toolchains: list[str] = field(default_factory=list)
     module_configurations: list[str] = field(default_factory=list)
@@ -216,6 +217,7 @@ class ModuleReference:
             "module_ide_version": self.module_ide_version,
             "module_manifest_version": self.module_manifest_version,
             "module_abi": self.module_abi,
+            "module_capabilities": list(self.module_capabilities),
             "module_systems": list(self.module_systems),
             "module_toolchains": list(self.module_toolchains),
             "module_configurations": list(self.module_configurations),
@@ -248,6 +250,7 @@ class ModuleReference:
             module_ide_version=str(data.get("module_ide_version", "")),
             module_manifest_version=int(data.get("module_manifest_version", 1)),
             module_abi=str(data.get("module_abi", "")),
+            module_capabilities=_string_list(data, "module_capabilities", "模块能力"),
             module_systems=_string_list(data, "module_systems", "模块支持平台"),
             module_toolchains=_string_list(data, "module_toolchains", "模块工具链"),
             module_configurations=_string_list(data, "module_configurations", "模块构建配置"),

@@ -1,4 +1,4 @@
-#include <sulang/controls/radio.h>
+#include <radio.h>
 
 BEGIN_MESSAGE_MAP(CSuRadioButton, CButton)
     ON_WM_CTLCOLOR_REFLECT()

@@ -158,8 +158,8 @@ class BuildMixin:
                     self.output_message(f"[错误] {issue.message}")
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
-            self.output_message(f"[检查] {self.document.program.name}：声明检查通过。")
-            self.output_message("[说明] 仅检查文档结构；尚未执行或编译代码。")
+            self.output_message(f"[检查] {self.document.program.name}：结构与函数调用检查通过。")
+            self.output_message("[说明] 已检查参数数量和可推断类型；尚未执行或编译代码。")
             self.statusBar().showMessage("文档检查通过", 5000)
             return True
         except (KeyError, ValueError) as error:
@@ -207,19 +207,29 @@ class BuildMixin:
             self.output.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:
                 raise ValueError("请先保存项目，再执行实际构建")
-            if not self._save_before_build():
+            if not self._save_before_build(sync_pages=False, validate=False):
                 return
             self._start_build_worker(self.document.program, root, configuration, operation,
                                      lambda result: self._finish_build(result, operation))
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"C++ 构建失败：{error}", tab="输出")
 
-    def _save_before_build(self: MainWindowProtocol) -> bool:
+    def _save_before_build(
+        self: MainWindowProtocol,
+        *,
+        sync_pages: bool = True,
+        validate: bool = True,
+    ) -> bool:
         """编译前提交打开页面的草稿并持久化项目。"""
-        self.sync_all_pages()
+        if sync_pages:
+            self.sync_all_pages(validate=validate)
         if not self.document.dirty:
             return True
-        if self.current_file is None or not self._save_to(self.current_file):
+        if self.current_file is None or not self._save_to(
+            self.current_file,
+            validate=validate,
+            sync_pages=False,
+        ):
             self._report_execution_error("项目存在未保存代码，保存失败，已取消编译。", tab="输出")
             return False
         return True

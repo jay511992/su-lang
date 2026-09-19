@@ -255,6 +255,64 @@ def test_manifest_rejects_invalid_abi_toolchain_and_configuration(tmp_path):
         _manifest(tmp_path, configurations=("Profile",)).validate()
 
 
+def test_symbol_categories_use_header_filename_as_library_category(tmp_path):
+    """支持库显式声明分类能力时，每个头文件名成为符号分类。"""
+    include = tmp_path / "include"
+    include.mkdir()
+    (include / "文本操作.h").write_text(
+        "// @name 取长度\nint text_length(const char* value);\n",
+        encoding="utf-8",
+    )
+    manifest = _manifest(
+        tmp_path,
+        capabilities=("symbol_categories",),
+        headers=("include/文本操作.h",),
+        include_dirs=("include",),
+        files=("include/文本操作.h",),
+    )
+
+    symbols = manifest.parse_symbols()
+
+    assert symbols.categories == ["文本操作"]
+    assert symbols.functions[0].category == "文本操作"
+
+
+def test_symbol_categories_use_manifest_mapping_for_english_header(tmp_path):
+    """英文头文件名可通过清单映射为稳定的中文分类。"""
+    include = tmp_path / "include"
+    include.mkdir()
+    (include / "text.h").write_text(
+        "// @name 取长度\nint text_length(const char* value);\n",
+        encoding="utf-8",
+    )
+    manifest = _manifest(
+        tmp_path,
+        capabilities=("symbol_categories",),
+        headers=("include/text.h",),
+        header_categories=(("include/text.h", "文本操作"),),
+        include_dirs=("include",),
+        files=("include/text.h",),
+    )
+
+    symbols = manifest.parse_symbols()
+
+    assert symbols.categories == ["文本操作"]
+    assert symbols.functions[0].category == "文本操作"
+    assert manifest.to_dict()["header_categories"] == {"include/text.h": "文本操作"}
+
+
+def test_manifest_rejects_header_category_outside_headers(tmp_path):
+    """分类映射不能偷偷引用清单未声明的头文件。"""
+    manifest = _manifest(
+        tmp_path,
+        headers=("include/text.h",),
+        header_categories=(("include/other.h", "其他"),),
+    )
+
+    with pytest.raises(ValueError, match="header_categories"):
+        manifest.validate()
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -435,6 +493,59 @@ int SuTestAdd(int left, int right);
     assert symbols.functions[0].display_name == "两数相加"
     assert symbols.functions[0].parameters[0].display_name == "左值"
     assert symbols.functions[0].return_display_name == "计算结果"
+
+
+def test_regular_symbol_parser_supports_formatted_references_and_metadata_continuations():
+    """格式化后的引用参数和折行中文说明仍应被完整读取。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 示例
+// @description 第一行
+// 第二行
+// @param_name value 数据
+// @param_type value 文本型
+// @param value
+// 参数续行说明
+std::string sample(const std::string &value);
+"""
+    )
+
+    function = symbols.functions[0]
+    parameter = function.parameters[0]
+    assert function.description == "第一行 第二行"
+    assert parameter.name == "value"
+    assert parameter.type == "const std::string &"
+    assert parameter.is_by_ref is False
+    assert parameter.display_name == "数据"
+    assert parameter.display_type == "文本型"
+    assert parameter.description == "参数续行说明"
+
+
+def test_regular_symbol_parser_distinguishes_writable_and_readonly_references():
+    """只有可写左值引用才要求调用方传入变量。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+void ReadOnly(const std::string &value);
+void Writable(std::string &value);
+void PointerTargetConst(const char *&value);
+void PointerConst(char * const &value);
+void Temporary(std::string &&value);
+"""
+    )
+
+    parameters = {
+        function.name: function.parameters[0]
+        for function in symbols.functions
+    }
+    assert parameters["ReadOnly"].is_by_ref is False
+    assert parameters["Writable"].is_by_ref is True
+    assert parameters["PointerTargetConst"].is_by_ref is True
+    assert parameters["PointerConst"].is_by_ref is False
+    assert parameters["Temporary"].is_by_ref is False
 
 
 def test_regular_symbol_parser_skips_component_interface_macros():
@@ -702,8 +813,44 @@ def test_bundled_mfc_controls_load_from_support_library_manifest():
     assert registry.get("sulang-mfc-controls") is not None
     assert len(registry.component_definitions) == 9
     assert registry.component_definitions["button"].module_id == "sulang-mfc-controls"
+
+
+def test_bundled_core_support_library_exposes_reference_categories():
+    """核心支持库按参考 TXT 文件名展示分类并导出真实实现符号。"""
+    registry = ModuleLoader().discover([Path("lib")])
+    manifest = registry.get("sulang-core-support")
+
+    assert manifest is not None
+    assert all(Path(path).name.isascii() for path in manifest.headers)
+    header_categories = dict(manifest.header_categories)
+    assert len(header_categories) == 17
+    assert header_categories["include/text.h"] == "文本操作"
+    assert set(header_categories) == set(manifest.headers)
+    symbols = manifest.parse_symbols()
+    assert symbols.categories == [
+        "变量操作", "常量", "程序调试", "磁盘操作", "环境读取", "控制台操作",
+        "媒体播放", "拼音处理", "其他", "时间操作", "数值转换", "数组操作",
+        "网络通讯", "文本操作", "文件读写", "系统处理", "字节集操作",
+    ]
+    assert len(symbols.functions) == 162
+    assert len(symbols.constants) == 335
+    assert any(item.display_name == "取文本长度" for item in symbols.functions)
+    assert any(item.display_name == "取磁盘卷标" for item in symbols.functions)
+    assert any(item.display_name == "取文件属性" for item in symbols.functions)
+    assert any(item.display_name == "换行符" for item in symbols.constants)
+    assert all(item.name.startswith("Core") for item in symbols.functions)
+    assert all(item.name.startswith("Core") for item in symbols.constants)
+    assert not any(item.name.startswith("Su") for item in (*symbols.functions, *symbols.constants))
+    assert all(item.display_name and item.description for item in symbols.functions)
+    assert all(
+        parameter.display_name and parameter.display_type and parameter.description
+        for item in symbols.functions
+        for parameter in item.parameters
+    )
+    assert all(item.display_name and item.description for item in symbols.constants)
+    assert symbols.diagnostics == []
     assert registry.component_definitions["button"].mfc.class_name == "CSuButton"
-    assert registry.component_definitions["button"].mfc.header == "sulang/controls/button.h"
+    assert registry.component_definitions["button"].mfc.header == "button.h"
     assert registry.component_definitions["button"].properties == (
         "text",
         "visible",

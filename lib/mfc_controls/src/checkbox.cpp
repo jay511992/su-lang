@@ -1,4 +1,4 @@
-#include <sulang/controls/checkbox.h>
+#include <checkbox.h>
 
 BEGIN_MESSAGE_MAP(CSuCheckBox, CButton)
     ON_WM_CTLCOLOR_REFLECT()

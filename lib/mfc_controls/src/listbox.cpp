@@ -1,4 +1,4 @@
-#include <sulang/controls/listbox.h>
+#include <listbox.h>
 
 BEGIN_MESSAGE_MAP(CSuListBox, CListBox)
     ON_WM_CTLCOLOR_REFLECT()

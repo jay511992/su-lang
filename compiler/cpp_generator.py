@@ -92,10 +92,22 @@ class CppProject:
         written: list[Path] = []
         for generated, target in targets:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(generated.content, encoding="utf-8")
+            # 生成内容没有变化时保留原文件时间戳。这样构建缓存可以准确判断
+            # 输入是否变化，也避免调试前每次重写整套生成源码。
+            try:
+                unchanged = target.is_file() and target.read_text(encoding="utf-8") == generated.content
+            except (OSError, UnicodeError):
+                unchanged = False
+            if not unchanged:
+                target.write_text(generated.content, encoding="utf-8")
             written.append(target)
         if include_cmake:
-            cmake_path.write_text(self.cmake, encoding="utf-8")
+            try:
+                unchanged = cmake_path.is_file() and cmake_path.read_text(encoding="utf-8") == self.cmake
+            except (OSError, UnicodeError):
+                unchanged = False
+            if not unchanged:
+                cmake_path.write_text(self.cmake, encoding="utf-8")
             written.append(cmake_path)
         return written
 
@@ -156,10 +168,12 @@ class CppGenerator:
         self._flow_statement_map: dict[str, Statement] = {}
         self._flow_ast_cache: dict[str, FlowAst] = {}
         self._library_symbol_map: dict[str, str] = {}
+        self._library_constant_map: dict[str, str] = {}
         self._library_header_symbols: dict[str, set[str]] = {}
         self._library_diagnostics: list[str] = []
         self._source_marker_counter = 0
         self._source_marker_data: dict[str, tuple[str, int, str]] = {}
+        self._collect_source_mappings = True
 
     def generate(
         self,
@@ -223,6 +237,8 @@ class CppGenerator:
         code_file_id: str,
         project_root: str | Path | None = None,
         generated_root: str | Path | None = None,
+        *,
+        include_source_mappings: bool = True,
     ) -> GeneratedCppFile:
         """只在内存中生成一个 ``.su`` 文件对应的 C++ 预览。"""
         root, output_root = self._prepare_generation(
@@ -245,6 +261,7 @@ class CppGenerator:
             root,
             output_root,
             include_startup=True,
+            include_source_mappings=include_source_mappings,
         )
 
     def _prepare_generation(
@@ -394,11 +411,17 @@ class CppGenerator:
         output_root: Path | None,
         *,
         include_startup: bool,
+        include_source_mappings: bool = True,
     ) -> GeneratedCppFile:
         self._source_marker_counter = 0
         self._source_marker_data = {}
         self._current_source_file_id = code_file.id
-        self._current_source_lines = SourceSerializer().statement_line_ranges(program, code_file.id)
+        self._current_source_lines = (
+            SourceSerializer().statement_line_ranges(program, code_file.id)
+            if include_source_mappings
+            else {}
+        )
+        self._collect_source_mappings = include_source_mappings
         content = self._render_code_file(program, code_file, assemblies, root, output_root)
         startup = self._find_startup(program)
         if (
@@ -559,6 +582,8 @@ class CppGenerator:
 
     def _source_marker(self, statement: Statement, indent: str) -> str:
         """生成只在内存渲染阶段存在的源码映射占位行。"""
+        if not getattr(self, "_collect_source_mappings", True):
+            return ""
         source_line = (
             statement.source_position.line
             if statement.source_position
@@ -818,7 +843,9 @@ class CppGenerator:
         for node in nodes:
             statement = self._flow_statement_map.get(node.statement_id)
             if statement is not None:
-                result.append(self._source_marker(statement, pad))
+                marker = self._source_marker(statement, pad)
+                if marker:
+                    result.append(marker)
             if isinstance(node, FlowInstruction):
                 # FlowInstruction keeps the original Statement id/text for
                 # source mapping.  Pass the Statement object through so
@@ -1151,10 +1178,17 @@ class CppGenerator:
         stripped = text.strip()
         if not stripped:
             return ""
-        if stripped.startswith("返回"):
+        if self._has_command_boundary(stripped, "返回"):
             value = self._unwrap_parentheses(stripped[len("返回"):].strip())
             return "return;" if not value else f"return {self._expression(value)};"
-        if stripped.startswith(("//", "#")):
+        if stripped.startswith("//"):
+            return stripped
+        if stripped.startswith("#"):
+            # 井号是支持库常量引用语法的一部分。单独一行常量虽然通常
+            # 没有业务效果，也应生成合法 C++，而不能误当成预处理指令。
+            converted_constant = self._expression(stripped)
+            if converted_constant != stripped:
+                return f"{converted_constant};"
             return stripped
         for prefix, function in (
             ("打印输出", "std::cout"),
@@ -1162,10 +1196,10 @@ class CppGenerator:
             ("打印", "std::cout"),
             ("调试输出", "std::cout"),
         ):
-            if stripped.startswith(prefix):
+            if self._has_command_boundary(stripped, prefix):
                 value = self._unwrap_parentheses(stripped[len(prefix):].strip())
                 return f"{function} << {self._expression(value)} << std::endl;"
-        if stripped.startswith("等待输入"):
+        if self._has_command_boundary(stripped, "等待输入"):
             return 'std::cout << "按 Enter 键退出..." << std::endl; std::cin.get();'
         if "＝" in stripped or "=" in stripped:
             value = stripped.replace("＝", "=")
@@ -1173,6 +1207,16 @@ class CppGenerator:
         if self._looks_like_expression_statement(stripped):
             return f"{self._expression(stripped)};"
         return f"// E: {text}"
+
+    @staticmethod
+    def _has_command_boundary(value: str, command: str) -> bool:
+        """只匹配完整系统命令，避免截断同前缀的支持库函数名。"""
+        if not value.startswith(command):
+            return False
+        if len(value) == len(command):
+            return True
+        next_character = value[len(command)]
+        return next_character.isspace() or next_character in "(（"
 
     @staticmethod
     def _looks_like_expression_statement(value: str) -> bool:
@@ -1201,8 +1245,10 @@ class CppGenerator:
         )
         # 参数分隔符只在字符串外规范化，保留字符串中的原始中文标点。
         converted = self._normalize_expression_punctuation(converted)
-        converted = self._translate_system_calls(converted)
+        # 项目与支持库声明优先于旧版内置函数兼容转换，避免用户定义的
+        # “相加”“取整”等同名函数被提前改写为 C++ 运算表达式。
         converted = self._replace_expression_symbols(converted)
+        converted = self._translate_system_calls(converted)
         if condition:
             # 易源码条件使用单个“＝”表示比较；赋值语句仍由调用方单独处理。
             converted = self._normalize_condition_equality(converted)
@@ -1374,6 +1420,7 @@ class CppGenerator:
 
     def _replace_expression_symbols(self, value: str) -> str:
         replacements = {
+            **getattr(self, "_library_constant_map", {}),
             **getattr(self, "_library_symbol_map", {}),
             **self._qualified_subroutine_symbols,
             **self._current_expression_symbols,
@@ -1421,21 +1468,24 @@ class CppGenerator:
     def _build_library_symbol_map(self, program: Program, project_root: Path | None) -> dict[str, str]:
         """将支持库显示名称、限定名称映射到头文件英文代码名称。"""
         result: dict[str, str] = {}
+        self._library_constant_map = {}
         self._library_header_symbols = {}
         from modules.header_parser import HeaderParser
         parser = HeaderParser()
 
-        def register(alias: str, symbol: str) -> None:
+        def register(alias: str, symbol: str, *, constant: bool = False) -> None:
             alias = alias.strip()
             if not alias or alias == symbol:
                 return
-            existing = result.get(alias)
+            target = self._library_constant_map if constant else result
+            source_alias = f"#{alias}" if constant else alias
+            existing = target.get(source_alias)
             if existing is not None and existing != symbol:
                 self._library_diagnostics.append(
-                    f"支持库函数名称冲突：{alias} -> {existing}/{symbol}"
+                    f"支持库符号名称冲突：{source_alias} -> {existing}/{symbol}"
                 )
                 return
-            result[alias] = symbol
+            target[source_alias] = symbol
 
         for reference in program.module_references:
             if not reference.enabled:
@@ -1467,12 +1517,25 @@ class CppGenerator:
                 for item in items:
                     if include_name:
                         self._library_header_symbols.setdefault(include_name, set()).add(item.name)
+                    is_constant = isinstance(item, LibraryConstant)
                     if item.display_name and item.display_name != item.name:
-                        register(item.display_name, item.name)
+                        register(item.display_name, item.name, constant=is_constant)
+                    if is_constant:
+                        # 英文常量名同样必须通过井号引用；注册自身名称用于
+                        # 将“#英文名”规范化为合法的 C++ 常量标识符。
+                        self._library_constant_map.setdefault(f"#{item.name}", item.name)
                     for qualifier in qualifiers:
                         if item.display_name:
-                            register(f"{qualifier}.{item.display_name}", item.name)
-                        register(f"{qualifier}.{item.name}", item.name)
+                            register(
+                                f"{qualifier}.{item.display_name}",
+                                item.name,
+                                constant=is_constant,
+                            )
+                        register(
+                            f"{qualifier}.{item.name}",
+                            item.name,
+                            constant=is_constant,
+                        )
         return result
 
     @staticmethod

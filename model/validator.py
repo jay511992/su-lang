@@ -14,6 +14,7 @@ from model.module_fields import (
     validate_package_name,
 )
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
+from modules.call_validation import validate_function_calls
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
@@ -27,7 +28,14 @@ class ValidationIssue:
 
 
 class ModelValidator:
-    def validate(self, program: Program) -> list[ValidationIssue]:
+    def validate(
+        self,
+        program: Program,
+        project_root: str | Path | None = None,
+        *,
+        validate_calls: bool = True,
+    ) -> list[ValidationIssue]:
+        """校验项目结构，并可在完整检查阶段校验函数调用。"""
         issues: list[ValidationIssue] = []
         ids: set[str] = set()
 
@@ -248,6 +256,16 @@ class ModelValidator:
                         diagnostic.message,
                         diagnostic.statement_id or subroutine.id,
                     ))
+        if validate_calls:
+            issues.extend(
+                ValidationIssue(
+                    "error",
+                    issue.code,
+                    issue.message,
+                    issue.statement_id,
+                )
+                for issue in validate_function_calls(program, project_root)
+            )
         return issues
 
     _WINDOWS_RESERVED_NAMES = frozenset({

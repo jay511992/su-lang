@@ -19,6 +19,7 @@ from model.ast import (
 )
 from model.flow_ast import FlowIf, build_flow_ast
 from model.project_templates import create_project
+from modules.manifest import ModuleManifest
 
 
 def test_system_operator_calls_translate_to_cpp():
@@ -67,6 +68,208 @@ def test_support_library_calls_render_as_cpp_expressions(tmp_path):
     assert "std::cout << SuTestAdd(1, 2) << std::endl;" in source
     assert '#include "sample.h"' in source
     assert project.diagnostics == []
+
+
+def test_support_library_function_starting_with_output_keeps_full_name(tmp_path):
+    """“输出”命令不能截断名称以“输出”开头的支持库函数。"""
+    support = tmp_path / "support"
+    header = support / "include" / "debug.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "#pragma once\n"
+        "#include <string>\n"
+        "// @name 输出调试文本\n"
+        "void CoreDebugOutput(const std::string &value);\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="核心支持库",
+        module_id="core",
+        path="support",
+        headers=["include/debug.h"],
+        include_dirs=["include"],
+    )
+    routine = Subroutine(
+        name="_启动子程序",
+        statements=[Statement(text='输出调试文本 ("123456")')],
+    )
+    program = Program(
+        name="demo",
+        assemblies=[Assembly(subroutines=[routine])],
+        module_references=[reference],
+    )
+    program.ensure_code_files()
+
+    source = CppGenerator().generate_code_file(
+        program,
+        program.code_files[0].id,
+        tmp_path,
+    ).content
+
+    assert '#include "debug.h"' in source
+    assert re.search(r'CoreDebugOutput\s*\("123456"\);', source)
+    assert "std::cout <<" not in source
+    assert "调试文本" not in source
+
+
+@pytest.mark.parametrize(
+    ("display_name", "cpp_name"),
+    (
+        ("返回值详情", "CoreReturnDetails"),
+        ("输出日志", "CoreOutputLog"),
+        ("打印日志", "CorePrintLog"),
+        ("打印输出日志", "CorePrintOutputLog"),
+        ("调试输出日志", "CoreDebugOutputLog"),
+        ("等待输入日志", "CoreWaitInputLog"),
+    ),
+)
+def test_all_system_command_prefixes_do_not_truncate_support_library_functions(
+    tmp_path, display_name, cpp_name
+):
+    """所有系统命令前缀都必须保留同前缀支持库函数的完整名称。"""
+    support = tmp_path / "support"
+    header = support / "include" / "prefixes.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "#pragma once\n"
+        "// @name " + display_name + "\n"
+        "void " + cpp_name + "(const char *value);\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="前缀测试支持库",
+        module_id="prefixes",
+        path="support",
+        headers=["include/prefixes.h"],
+        include_dirs=["include"],
+    )
+    routine = Subroutine(
+        name="_启动子程序",
+        statements=[Statement(text=f'{display_name}("value")')],
+    )
+    program = Program(
+        name="demo",
+        assemblies=[Assembly(subroutines=[routine])],
+        module_references=[reference],
+    )
+    program.ensure_code_files()
+
+    source = CppGenerator().generate_code_file(
+        program,
+        program.code_files[0].id,
+        tmp_path,
+    ).content
+
+    assert '#include "prefixes.h"' in source
+    assert re.search(rf'{cpp_name}\s*\("value"\);', source)
+    assert display_name not in source
+
+
+def test_bundled_core_support_function_mappings_and_headers_are_complete():
+    """核心支持库公开函数必须映射到英文实现，并能追踪到所属头文件。"""
+    root = Path(__file__).resolve().parents[1]
+    manifest = ModuleManifest.load(root / "lib" / "core_support" / "core_support.sulib")
+    symbols = manifest.parse_symbols()
+    program = Program(
+        name="核心支持库映射审计",
+        module_references=[manifest.to_reference()],
+    )
+    generator = CppGenerator()
+    generator._library_diagnostics = []
+
+    mapping = generator._build_library_symbol_map(program, root)
+
+    assert symbols.functions
+    assert all(item.display_name for item in symbols.functions)
+    assert all(mapping.get(item.display_name) == item.name for item in symbols.functions)
+    assert all(
+        any(item.name in names for names in generator._library_header_symbols.values())
+        for item in symbols.functions
+    )
+    assert generator._library_diagnostics == []
+
+
+def test_support_library_function_overrides_legacy_builtin_call_name(tmp_path):
+    """支持库同名函数优先于已移除系统语法的兼容转换。"""
+    support = tmp_path / "support"
+    header = support / "include" / "math.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "#pragma once\n"
+        "// @name 相加\n"
+        "int LibraryAdd(int left, int right);\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="数学支持库",
+        module_id="math",
+        path="support",
+        headers=["include/math.h"],
+        include_dirs=["include"],
+    )
+    routine = Subroutine(
+        name="_启动子程序",
+        statements=[Statement(text="相加 (1, 2)")],
+    )
+    program = Program(
+        name="demo",
+        assemblies=[Assembly(subroutines=[routine])],
+        module_references=[reference],
+    )
+    program.ensure_code_files()
+
+    source = CppGenerator().generate_code_file(
+        program,
+        program.code_files[0].id,
+        tmp_path,
+    ).content
+
+    assert '#include "math.h"' in source
+    assert re.search(r"LibraryAdd\s*\(1, 2\);", source)
+    assert "(1 + 2);" not in source
+
+
+def test_support_library_constant_requires_hash_reference_and_maps_to_cpp(tmp_path):
+    """支持库常量以井号中文名引用，生成时去掉井号并映射为 C++ 名称。"""
+    support = tmp_path / "support"
+    header = support / "include" / "constants.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        '// @name 换行符\n#define CoreConstant004 "\\r\\n"\n',
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="核心支持库",
+        module_id="core",
+        path="support",
+        headers=["include/constants.h"],
+        include_dirs=["include"],
+    )
+    routine = Subroutine(
+        name="_启动子程序",
+        statements=[
+            Statement(text="打印输出（#换行符）"),
+            Statement(text="#CoreConstant004"),
+        ],
+    )
+    program = Program(
+        name="demo",
+        assemblies=[Assembly(subroutines=[routine])],
+        module_references=[reference],
+    )
+    program.ensure_code_files()
+
+    source = CppGenerator().generate_code_file(
+        program,
+        program.code_files[0].id,
+        tmp_path,
+    ).content
+
+    assert "std::cout << CoreConstant004 << std::endl;" in source
+    assert "CoreConstant004;" in source
+    assert "#换行符" not in source
+    assert "#CoreConstant004" not in source
+    assert '#include "constants.h"' in source
 
 
 def test_unknown_calls_are_preserved():

@@ -215,9 +215,15 @@ def test_support_library_page_distinguishes_disabled_project_reference(qtbot, tm
 
     assert page.add_button.text() == "已加入（已禁用）"
     assert page.add_button.isEnabled() is False
+    assert "不会进入代码候选" in page.project_status.text()
 
     page.set_project_state(True, {"sample": True})
     assert page.add_button.text() == "已加入当前项目"
+    assert "会进入代码候选" in page.project_status.text()
+
+    page.set_project_state(True, {})
+    assert page.add_button.text() == "添加到当前项目"
+    assert "尚未加入" in page.project_status.text()
 
 
 @pytest.mark.ui
@@ -255,6 +261,86 @@ def test_project_panel_does_not_add_builtin_commands_to_support_library_tree(qtb
         for i in range(panel.syntax_tree.topLevelItemCount())
     }
     assert categories == {"流程控制", "数据类型", "核心函数"}
+
+
+@pytest.mark.ui
+def test_support_library_tree_groups_by_source_name_and_shows_symbol_icons(qtbot):
+    """支持库按 TXT 来源名称分类，分类下直接显示带类型图标的符号。"""
+    manifest = ModuleManifest.load("lib/core_support/core_support.sulib")
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+
+    panel.set_support_libraries([manifest])
+
+    items = list(walk_tree(panel.library_tree))
+    texts = {item.text(0) for item in items}
+    assert "文本操作 (27)" in texts
+    assert "常量 (335)" in texts
+    assert not any(text.startswith("函数 (") for text in texts)
+    text_category = next(item for item in items if item.text(0) == "文本操作 (27)")
+    constant_category = next(item for item in items if item.text(0) == "常量 (335)")
+    symbol_items = [
+        text_category.child(index)
+        for index in range(text_category.childCount())
+        if text_category.child(index).data(0, NODE_ROLE)[0] == "support_library_symbol"
+    ]
+    assert symbol_items
+    function_item = next(item for item in symbol_items if "取文本长度" in item.text(0))
+    constant_item = next(
+        constant_category.child(index)
+        for index in range(constant_category.childCount())
+        if "换行符" in constant_category.child(index).text(0)
+    )
+    assert function_item.icon(0).isNull() is False
+    assert constant_item.icon(0).isNull() is False
+    assert function_item.text(0) == "取文本长度"
+    assert constant_item.text(0) == "换行符"
+    assert "CoreTextLength" not in function_item.text(0)
+    assert "CoreConstant" not in constant_item.text(0)
+
+    selections: list[tuple[str, str, object]] = []
+    panel.support_library_selected.connect(
+        lambda module_id, kind, name: selections.append((module_id, kind, name))
+    )
+    panel.library_tree.setCurrentItem(function_item)
+    assert selections[-1] == (manifest.id, "library_function", "CoreTextLength")
+
+    panel.library_tree.setCurrentItem(text_category)
+    assert selections[-1] == (manifest.id, "group", "文本操作")
+
+
+@pytest.mark.ui
+def test_support_library_information_page_shows_development_details(qtbot):
+    """树形保持中文显示，信息页公开来源文件、英文符号和函数签名。"""
+    manifest = ModuleManifest.load("lib/core_support/core_support.sulib")
+    page = SupportLibraryPage()
+    qtbot.addWidget(page)
+
+    page.show_symbol(manifest, "group", "文本操作")
+
+    text = page.browser.toPlainText()
+    assert "文本操作" in text
+    assert "取文本长度" in text
+    assert "CoreTextLength" in text
+    assert "include/text.h" in text
+    assert "include/variables.h" not in text
+    assert "文件清单" not in text
+
+    page.show_symbol(manifest, "library_function", "CoreTextLength")
+    function_text = page.browser.toPlainText()
+    assert "取文本长度" in function_text
+    assert "文本数据" in function_text
+    assert "CoreTextLength" in function_text
+    assert "std::" in function_text
+
+    page.show_manifest(manifest)
+    manifest_text = page.browser.toPlainText()
+    assert "取文本长度" in manifest_text
+    assert "CoreTextLength" in manifest_text
+    assert "include/text.h" in manifest_text
+    assert "src/text.cpp" in manifest_text
+    assert "sulang-core-support" in manifest_text
+    assert "原始清单" not in manifest_text
 
 
 @pytest.mark.ui
@@ -330,13 +416,14 @@ public:
     items = list(walk_tree(panel.library_tree))
     texts = {item.text(0) for item in items}
     assert "组件 (1)" in texts
-    assert "示例按钮 〔sample_button〕" in texts
+    assert "示例按钮" in texts
     assert "属性 (1)" in texts
-    assert "强调色 〔accent〕" in texts
+    assert "强调色" in texts
     assert "方法 (1)" in texts
-    assert "设置强调色 〔set_accent〕" in texts
+    assert "设置强调色" in texts
     assert "事件 (1)" in texts
-    assert "被单击 〔click〕" in texts
+    assert "被单击" in texts
+    assert not any("sample_button" in text or "set_accent" in text for text in texts)
     assert not any(text.startswith("函数 (") for text in texts)
     assert not any("internal_helper" in text or "call_common_method" in text for text in texts)
 
@@ -425,7 +512,7 @@ def test_support_library_page_shows_component_and_event_details(qtbot, tmp_path)
     assert "示例按钮" in component_text
     assert "CSampleButton" in component_text
     assert "sample_button.h" in component_text
-    assert "source" in component_text
+    assert "sample_button" in component_text
     assert "强调色" in component_text
     assert "设置强调色" in component_text
     assert "演示组件" in component_text
@@ -446,6 +533,7 @@ def test_support_library_page_shows_component_and_event_details(qtbot, tmp_path)
     )
     method_text = page.browser.toPlainText()
     assert "修改按钮颜色" in method_text
+    assert "set_accent" in method_text
     assert "value" in method_text
     assert "是否成功" in method_text
 
@@ -457,6 +545,7 @@ def test_support_library_page_shows_component_and_event_details(qtbot, tmp_path)
     event_text = page.browser.toPlainText()
     assert "被单击" in event_text
     assert "发送者" in event_text
+    assert "click" in event_text
     assert "sender" in event_text
     assert "用户单击组件时触发" in event_text
     assert "触发事件的组件" in event_text

@@ -75,6 +75,8 @@ def test_built_wheel_contains_runtime_resources(tmp_path):
     assert any(name.endswith("/share/sulang-ide/RELEASE_ENVIRONMENT.json") for name in names)
     assert any(name.endswith("/share/sulang-ide/templates/console.json") for name in names)
     assert any(name.endswith("/share/sulang-ide/lib/testlib/testlib.sulib") for name in names)
+    assert any(name.endswith("/share/sulang-ide/lib/core_support/core_support.sulib") for name in names)
+    assert any(name.endswith("/share/sulang-ide/lib/core_support/include/text.h") for name in names)
 
 
 @pytest.mark.integration

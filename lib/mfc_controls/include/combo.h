@@ -1,25 +1,18 @@
 #pragma once
 
-#include <sulang/controls/component_support.h>
+#include <component_support.h>
 
 // 系统基础组件也通过支持库源码进入宿主构建，IDE 不保存控件实现。
-// @component multiline_edit
-// @name 多行编辑框
-// @description 用于输入和编辑多行文本的编辑框组件。
-// @name_prefix 多行编辑框
+// @component combo
+// @name 组合框
+// @description 用于从下拉选项中选择内容的组合框组件。
+// @name_prefix 组合框
 // @default_text ""
-// @default_size 220 96
+// @default_size 160 28
 // @mfc_create plain
-// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL
-class CSuMultilineEdit final : public sulang::controls::BasicControl<CEdit> {
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL
+class CSuComboBox final : public sulang::controls::BasicControl<CComboBox> {
 public:
-    // @name 内容
-    // @description 组件显示或编辑的文本内容。
-    // @type 文本型
-    // @default ""
-    // @group 基本
-    SULANG_MFC_PROPERTY(text);
-
     // @name 可见
     // @description 控制组件是否可见。
     // @type 逻辑型
@@ -90,19 +83,19 @@ public:
     // @group 字体
     SULANG_MFC_PROPERTY(background_color);
 
-    // @name 对齐方式
-    // @description 设置组件内容的对齐方式。
-    // @type 文本型
-    // @default "left"
-    // @group 字体
-    SULANG_MFC_PROPERTY(alignment);
-
-    // @name 只读
-    // @description 控制编辑内容是否只读。
-    // @type 逻辑型
-    // @default false
+    // @name 选项
+    // @description 设置组件显示的项目集合。
+    // @type 文本型数组
+    // @default []
     // @group 基本
-    SULANG_MFC_PROPERTY(read_only);
+    SULANG_MFC_PROPERTY(items);
+
+    // @name 当前索引
+    // @description 设置当前选中项目的索引。
+    // @type 整数型
+    // @default -1
+    // @group 基本
+    SULANG_MFC_PROPERTY(current_index);
 
     // @name 获取焦点
     // @description 使组件获得输入焦点。
@@ -124,18 +117,16 @@ public:
     // @group 方法
     SULANG_MFC_METHOD(clear);
 
-    // @name 全选
-    // @description 选中编辑框中的全部文本。
-    // @group 方法
-    SULANG_MFC_METHOD(select_all);
-
-    // @name 文本改变
-    // @description 组件文本内容发生变化时触发。
+    // @name 选择改变
+    // @description 组件当前选择发生变化时触发。
+    // @param_name index 索引
+    // @param_type index 整数型
+    // @param index
     // @param_name text 文本
     // @param_type text 文本型
     // @param text
     // @group 事件
-    SULANG_MFC_EVENT(text_changed, text);
+    SULANG_MFC_EVENT(selection_changed, index, text);
 
     // @name 获得焦点
     // @description 组件获得输入焦点时触发。
@@ -153,12 +144,12 @@ public:
     // @group 事件
     SULANG_MFC_EVENT(focus_out, sender);
 
-    using Base = sulang::controls::BasicControl<CEdit>;
+    using Base = sulang::controls::BasicControl<CComboBox>;
     int set_property_json(const char* name, const char* value_json) override;
     int call_method_json(const char* name, const char* arguments_json, char* result, size_t result_size) override;
 
 protected:
-    afx_msg void OnTextChanged();
+    afx_msg void OnSelectionChanged();
     afx_msg void OnFocusIn();
     afx_msg void OnFocusOut();
     DECLARE_MESSAGE_MAP()

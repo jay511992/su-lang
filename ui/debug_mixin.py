@@ -14,7 +14,6 @@ from PySide6.QtWidgets import QInputDialog, QMessageBox, QTableWidgetItem
 
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
-from services.debug_service import DebugTarget
 from ui.code_page import CodePage
 
 if TYPE_CHECKING:
@@ -187,20 +186,18 @@ class DebugMixin:
             if errors:
                 self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="输出")
                 return
-            if self.current_file is not None and self.document.dirty:
-                self._save_to(self.current_file)
-                if self.document.dirty:
-                    self._report_execution_error("项目保存失败，已取消调试构建。", tab="输出")
-                    return
-            elif self.current_file is None:
+            if self.current_file is None:
                 self.output.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
             configuration = self._effective_build_configuration()
             if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
                 return
             root = self._project_root()
-            if self.current_file is not None and not self._save_before_build():
+            if self.current_file is not None and not self._save_before_build(
+                sync_pages=False,
+                validate=False,
+            ):
                 return
-            self.output.appendPlainText("[调试] 正在清理旧缓存并重新编译当前配置…")
+            self.output.appendPlainText("[调试] 正在检查构建输入并编译当前配置…")
             self._launch_after_build = True
             self._start_build_worker(
                 self.document.program, root, configuration, "build",
@@ -221,7 +218,13 @@ class DebugMixin:
             self._update_debug_actions()
             return
         configuration = self._pending_debug_configuration or self._effective_build_configuration()
-        generated_project, _generated = self.build_service.generate(self.document.program, self._project_root(), configuration)
+        generated_project = getattr(result, "generated_project", None)
+        if generated_project is None:
+            generated_project, _generated = self.build_service.generate(
+                self.document.program,
+                self._project_root(),
+                configuration,
+            )
         source_positions = {}
         for code_file in self.document.program.code_files:
             for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
@@ -252,25 +255,17 @@ class DebugMixin:
                 self._clear_pending_debug()
                 return
             self._terminate_debug_residue("")
+            source_map = self._pending_debug_source_map
             source_positions = {}
-            for code_file in self.document.program.code_files:
-                for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
-                    source_positions[statement_id] = (code_file.id, line)
+            if source_map is None:
+                for code_file in self.document.program.code_files:
+                    for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
+                        source_positions[statement_id] = (code_file.id, line)
             target = self.debug_service.prepare_target(
                 self.document.program, self._project_root(), configuration, self.breakpoints.all(), source_positions,
                 generated_project=None,
+                source_map=source_map,
             )
-            if self._pending_debug_source_map is not None:
-                target = DebugTarget(
-                    target.executable,
-                    target.debugger,
-                    target.arguments,
-                    target.working_directory,
-                    target.environment,
-                    self._pending_debug_source_map,
-                    target.breakpoints,
-                    target.backend,
-                )
             self.debug_session = self.debug_service.start(target)
             self.debug_source_map = self.debug_service.source_map
             loaded = self.debug_service.loaded_breakpoint_count

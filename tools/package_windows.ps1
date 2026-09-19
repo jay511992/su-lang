@@ -73,7 +73,18 @@ $Files = "app.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyp
     }
     $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "docs", "templates", "lib", "tools"
     foreach ($Item in $Directories) {
-        Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath -Recurse
+        # 不把开发缓存带进发布包；robocopy 的目录排除也能避开工具目录中的受保护缓存。
+        $SourcePath = Join-Path $ProjectRoot $Item
+        $DestinationPath = Join-Path $StagePath $Item
+        $CopyArguments = @(
+            $SourcePath, $DestinationPath, "/E",
+            "/XD", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+            "/XF", "*.pyc", "*.pyo"
+        )
+        & robocopy @CopyArguments | Out-Null
+        if ($LASTEXITCODE -gt 7) {
+            throw "复制发布目录失败：$Item（robocopy $LASTEXITCODE）"
+        }
     }
     Set-Content -LiteralPath (Join-Path $StagePath $MarkerName) -Value "SuLang IDE portable package"
 

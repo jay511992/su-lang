@@ -1,4 +1,4 @@
-#include <sulang/controls/label.h>
+#include <label.h>
 
 BEGIN_MESSAGE_MAP(CSuLabel, CStatic)
     ON_WM_CTLCOLOR_REFLECT()

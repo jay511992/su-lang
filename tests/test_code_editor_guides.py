@@ -4,16 +4,33 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QMimeData, QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QTextCursor
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QInputMethodEvent,
+    QKeyEvent,
+    QPalette,
+    QTextCursor,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import ui.code_editor as code_editor_module
 from model.editor_settings import EditorSettings
+from modules.loader import ModuleLoader
+from modules.pinyin import search_keys
+from modules.syntax_registry import SyntaxEntry, SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
-from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor
+from ui.code_editor import _EDITOR_CURSOR_COLOR, CodeEditor, SmartCompleter
+from ui.completion import (
+    COMPLETION_DETAIL_DELAY_MS,
+    COMPLETION_DETAIL_ROLE,
+    COMPLETION_TOOLTIP_STYLE,
+    format_completion_detail,
+)
 from ui.editor_geometry import (
     FLOW_ARROW_ALTITUDE,
     FLOW_CONNECTOR_LENGTH,
@@ -21,6 +38,7 @@ from ui.editor_geometry import (
     FLOW_TEXT_GAP,
 )
 from ui.subroutine_body_editor import PlainBodyEditor
+from ui.table_code_editor import TableCodeEditor
 
 
 @pytest.fixture(scope="module")
@@ -353,6 +371,589 @@ def test_nested_flow_text_uses_fixed_parent_aligned_columns(editor, qapp):
     assert (inner_lane_x, _middle(editor, 2)) in pixels
 
 
+def test_support_library_completion_enter_inserts_empty_arguments(qapp):
+    """确认支持库函数候选时自动生成空参数，并把光标停在首个参数位置。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("testlib",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    QTest.keyClicks(editor, "SuTestAdd")
+    qapp.processEvents()
+    assert editor._completer.popup().isVisible()
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    assert editor.toPlainText() == "两数相加 (, )"
+    assert editor.textCursor().position() == len("两数相加 (")
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_completion_popup_does_not_open_after_enter_at_line_start(qapp, editor_type):
+    """行首回车只换行，不能把右侧原有单词误判成新查询。"""
+    registry = SyntaxRegistry()
+    registry.register(
+        SyntaxEntry("测试函数", "library_function", ("TestFunction",))
+    )
+    editor = editor_type(registry)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+    editor.setPlainText("    测试函数")
+    cursor = editor.textCursor()
+    cursor.setPosition(0)
+    editor.setTextCursor(cursor)
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    assert not editor._completer.popup().isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_completion_popup_hides_when_query_is_deleted_to_word_start(qapp, editor_type):
+    """删除到标识符起点后，右侧残留文本不能继续触发候选。"""
+    registry = SyntaxRegistry()
+    registry.register(
+        SyntaxEntry("测试函数", "library_function", ("TestFunction",))
+    )
+    editor = editor_type(registry)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+    QTest.keyClicks(editor, "Te")
+    qapp.processEvents()
+    assert editor._completer.popup().isVisible()
+
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    qapp.processEvents()
+
+    assert editor.toPlainText() == ""
+    assert not editor._completer.popup().isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_popup_hides_when_cursor_moves_without_editing(qapp):
+    """光标移动后旧候选应立即失效，不能沿用原替换范围。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+    QTest.keyClicks(editor, "ru")
+    qapp.processEvents()
+    assert editor._completer.popup().isVisible()
+
+    QTest.keyClick(editor, Qt.Key.Key_Left)
+    qapp.processEvents()
+
+    assert not editor._completer.popup().isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_completion_popup_is_available_after_ime_commit(qapp, editor_type):
+    """中文输入法正式提交文字后，源码和表格正文都应立即显示候选。"""
+    registry = SyntaxRegistry()
+    registry.register(
+        SyntaxEntry(
+            "测试函数",
+            "library_function",
+            ("TestFunction",),
+            description="用于验证输入法候选",
+        )
+    )
+    editor = editor_type(registry)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+    qapp.processEvents()
+
+    input_event = QInputMethodEvent()
+    input_event.setCommitString("测试")
+    QApplication.sendEvent(editor, input_event)
+    qapp.processEvents()
+
+    assert editor.toPlainText() == "测试"
+    assert editor._completer.proxy_model.rowCount() == 1
+    assert editor._completer.popup().isVisible()
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_ime_commit_normalizes_code_punctuation(qapp, editor_type):
+    editor = editor_type()
+    input_event = QInputMethodEvent()
+    input_event.setCommitString('函数（“中文，内容”，参数）')
+
+    QApplication.sendEvent(editor, input_event)
+
+    assert editor.toPlainText() == '函数("中文，内容",参数)'
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_key_input_normalizes_full_width_code_symbol(qapp, editor_type):
+    editor = editor_type()
+    event = QKeyEvent(
+        QKeyEvent.Type.KeyPress,
+        Qt.Key.Key_ParenLeft,
+        Qt.KeyboardModifier.NoModifier,
+        "（",
+    )
+
+    QApplication.sendEvent(editor, event)
+
+    assert editor.toPlainText() == "("
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_paste_normalizes_structure_but_preserves_string_punctuation(qapp, editor_type):
+    editor = editor_type()
+    mime = QMimeData()
+    mime.setText('函数（“中文，内容”，参数）')
+
+    editor.insertFromMimeData(mime)
+
+    assert editor.toPlainText() == '函数("中文，内容",参数)'
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_core_support_completion_popup_works_without_optional_pinyin(qapp, monkeypatch):
+    """核心支持库未命中内置词典的中文函数也应按首拼显示候选。"""
+    monkeypatch.setattr("modules.pinyin.lazy_pinyin", None)
+    monkeypatch.setattr("modules.pinyin.Style", None)
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    QTest.keyClicks(editor, "bzsc")
+    qapp.processEvents()
+
+    assert editor._completer.popup().isVisible()
+    assert editor._completer.proxy_model.rowCount() > 0
+    assert editor._completer.proxy_model.index(0, 0).data() == "标准输出"
+
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert editor.toPlainText() == "标准输出 (, )"
+    assert editor.textCursor().position() == len("标准输出 (")
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("editor_type", [CodeEditor, TableCodeEditor])
+def test_hash_opens_only_support_library_constant_completion(qapp, editor_type):
+    """源码和表格正文输入井号时只能显示已启用支持库的常量。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = editor_type(registry)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    QTest.keyClicks(editor, "#")
+    qapp.processEvents()
+
+    assert editor._completer.popup().isVisible()
+    assert editor._completer.proxy_model.rowCount() > 0
+    categories = {
+        editor._completer.proxy_model.index(row, 0).data(Qt.ItemDataRole.UserRole + 1)
+        for row in range(editor._completer.proxy_model.rowCount())
+    }
+    assert categories == {"支持库常量"}
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("query", ["hhf", "CoreConstant004"])
+def test_hash_constant_completion_supports_initials_and_english_name(qapp, query):
+    """井号常量模式支持中文首拼和头文件英文名称。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    QTest.keyClicks(editor, f"#{query}")
+    qapp.processEvents()
+
+    assert editor._completer.popup().isVisible()
+    assert editor._completer.proxy_model.index(0, 0).data() == "换行符"
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("query", ["换行符", "hhf", "CoreConstant004"])
+def test_plain_completion_never_includes_support_library_constants(qapp, query):
+    """没有井号的中文名、首拼和英文名查询都不能筛出支持库常量。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    if query.isascii():
+        QTest.keyClicks(editor, query)
+    else:
+        # Qt 在 Windows 离屏平台不能可靠地用 keyClicks 合成中文键盘事件；
+        # 直接写入文档后按真实输入路径刷新候选。
+        editor.setPlainText(query)
+        editor._completion_input = True
+        try:
+            editor._update_completion()
+        finally:
+            editor._completion_input = False
+    qapp.processEvents()
+
+    categories = {
+        editor._completer.proxy_model.index(row, 0).data(Qt.ItemDataRole.UserRole + 1)
+        for row in range(editor._completer.proxy_model.rowCount())
+    }
+    assert "支持库常量" not in categories
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_hash_constant_completion_supports_initials_and_keeps_hash(qapp):
+    """井号后的首拼应命中中文常量，确认后保留井号并替换查询文本。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+    editor.setPlainText("输出()")
+    cursor = editor.textCursor()
+    cursor.setPosition(len("输出("))
+    editor.setTextCursor(cursor)
+
+    QTest.keyClicks(editor, "#hhf")
+    qapp.processEvents()
+
+    # 中间位置输入时右括号会让 Qt 的弹窗焦点在离屏平台短暂收起；
+    # 直接刷新同一真实输入上下文，验证过滤和插入结果。
+    editor._completion_input = True
+    try:
+        editor._update_completion()
+    finally:
+        editor._completion_input = False
+    assert editor._completer.proxy_model.index(0, 0).data() == "换行符"
+
+    editor._completer.accept_current_completion()
+    qapp.processEvents()
+    assert editor.toPlainText() == "输出(#换行符)"
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_ctrl_space_without_hash_excludes_support_library_constants(qapp):
+    """普通强制补全也必须排除只能由井号触发的支持库常量。"""
+    modules = ModuleLoader().discover([Path("lib")])
+    registry = build_syntax_registry(modules, ("sulang-core-support",))
+    editor = CodeEditor(registry, show_flow_guides=True)
+    editor.resize(800, 400)
+    editor.show()
+    editor.setFocus()
+
+    QTest.keyClick(editor, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+    qapp.processEvents()
+
+    assert editor._completer.popup().isVisible()
+    categories = {
+        editor._completer.proxy_model.index(row, 0).data(Qt.ItemDataRole.UserRole + 1)
+        for row in range(editor._completer.proxy_model.rowCount())
+    }
+    assert "支持库常量" not in categories
+    assert "支持库函数" in categories
+
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_prioritizes_chinese_initials_over_english_matches(qapp):
+    """输入英文首拼时，中文候选应排在英文名称前。"""
+    completer = SmartCompleter()
+    completer.set_completion_entries([
+        ("如果", "如果", "系统语法", "条件分支", search_keys("如果", "if"), True, "流程控制", "如果", 0),
+        ("return", "return", "支持库函数", "英文候选", search_keys("return"), True, "支持库", "return", 0),
+    ])
+    completer.setCompletionPrefix("r")
+
+    assert completer.proxy_model.rowCount() == 2
+    assert completer.proxy_model.index(0, 0).data() == "如果"
+
+    completer.deleteLater()
+    qapp.processEvents()
+
+
+def test_source_flow_completion_ignores_dot_when_ranking_initials(qapp):
+    """源码流程命令的前导点不能破坏中文首拼排序。"""
+    completer = SmartCompleter()
+    completer.set_completion_entries(build_syntax_registry().completion_entries())
+    completer.setCompletionPrefix("rg")
+
+    assert completer.proxy_model.rowCount() > 0
+    assert completer.proxy_model.index(0, 0).data() == ".如果"
+
+    completer.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_keeps_multiline_hover_detail(qapp):
+    """候选项应保存独立的多行悬停详情，并兼容原有九字段格式。"""
+    completer = SmartCompleter()
+    detail = "两数相加（Add）\n参数：\n  左值: 整数型\n返回值：整数型"
+    completer.set_completion_entries([
+        (
+            "两数相加", "两数相加", "支持库函数", "将两个整数相加",
+            search_keys("两数相加", "Add"), True, "核心支持库", "两数相加（，）", -2,
+            detail,
+        ),
+        ("整数型", "整数型", "数据类型", "32 位整数", search_keys("整数型"), True, "数据类型", "整数型", 0),
+    ])
+
+    function = completer.source_model.item(0)
+    data_type = completer.source_model.item(1)
+    assert function.data(COMPLETION_DETAIL_ROLE) == detail
+    assert function.data(Qt.ItemDataRole.ToolTipRole) == "将两个整数相加"
+    assert data_type.data(COMPLETION_DETAIL_ROLE) == "32 位整数"
+    assert completer.detail_for_name("两数相加") == detail
+    assert completer.detail_for_name("Add") == detail
+    rich_detail = completer.detail_html_for_name("两数相加")
+    assert "background-color:" not in rich_detail
+    assert "border:1px" not in rich_detail
+    assert "border-bottom:1px solid #5a6570" in rich_detail
+    assert "color:#7fc98d" in rich_detail
+    assert "color:#4ec9b0" in rich_detail
+    assert "参数" in rich_detail
+    assert "Add" not in rich_detail
+
+    completer.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_model_is_shared_for_identical_entries(qapp):
+    """同一批候选在多个编辑器中复用预处理模型和详情索引。"""
+    entries = [
+        (
+            "两数相加", "两数相加", "支持库函数", "将两个整数相加",
+            search_keys("两数相加", "Add"), True, "核心支持库", "两数相加 (, )", -2,
+            "两数相加\n返回值：整数型",
+        ),
+        ("整数型", "整数型", "数据类型", "32 位整数", search_keys("整数型"), True, "数据类型", "整数型", 0),
+    ]
+    first = SmartCompleter()
+    second = SmartCompleter()
+
+    first.set_completion_entries(entries)
+    second.set_completion_entries(entries)
+
+    assert second.source_model is first.source_model
+    assert second.detail_for_name("Add") == first.detail_for_name("Add")
+    first.setCompletionPrefix("lsxj")
+    second.setCompletionPrefix("lsxj")
+    assert first.proxy_model.index(0, 0).data() == "两数相加"
+    assert second.proxy_model.index(0, 0).data() == "两数相加"
+
+    first.deleteLater()
+    second.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_detail_card_escapes_text_and_colors_fields():
+    """详情卡片应着色标题与字段，并转义支持库提供的文本。"""
+    detail = format_completion_detail(
+        "显示消息（ShowMessage）\n所属支持库：核心<库>\n参数：\n  内容: 文本型；用户输入",
+        title="显示消息",
+        category="支持库函数",
+        parent="核心支持库 · 支持库函数",
+    )
+
+    assert "background-color:" not in detail
+    assert "border:1px" not in detail
+    assert "border-bottom:1px solid #5a6570" in detail
+    assert "color:#7fc98d" in detail
+    assert "color:#9cb2c8" in detail
+    assert "核心&lt;库&gt;" in detail
+    assert "核心<库>" not in detail
+    assert "ShowMessage" not in detail
+
+
+def test_completion_detail_hides_internal_english_fields():
+    """详情展示过滤英文和内部稳定名称字段。"""
+    detail = format_completion_detail(
+        "组件方法\n稳定名称：set_text\n英文名称：SetText\n说明：设置文本",
+        title="设置文本",
+        category="组件方法",
+    )
+
+    assert "设置文本" in detail
+    assert "set_text" not in detail
+    assert "SetText" not in detail
+    assert "设置文本" in detail
+
+
+def test_completion_detail_colors_parameter_and_return_types():
+    """参数、返回值和类型字段使用统一的数据类型颜色。"""
+    detail = format_completion_detail(
+        "处理\n参数：\n  内容: 文本型；用户输入\n返回值：结果 · 逻辑型\n类型：字节集数组",
+        title="处理",
+        category="函数",
+    )
+
+    assert detail.count("color:#4ec9b0") >= 3
+    assert "文本型" in detail
+    assert "逻辑型" in detail
+    assert "字节集数组" in detail
+
+
+def test_completion_detail_waits_and_only_restarts_after_crossing_rows(qapp):
+    """候选详情等待半秒，同一候选行内移动不能重复启动计时。"""
+    completer = SmartCompleter()
+    completer.set_completion_entries([
+        ("函数一", "函数一", "函数", "说明一"),
+        ("函数二", "函数二", "函数", "说明二"),
+    ])
+    popup = completer.popup()
+    popup.show()
+    qapp.processEvents()
+    first = completer.proxy_model.index(0, 0)
+    second = completer.proxy_model.index(1, 0)
+    completer._schedule_detail(first, QPoint(10, 10))
+    assert COMPLETION_DETAIL_DELAY_MS == 500
+    assert completer._detail_timer.interval() == COMPLETION_DETAIL_DELAY_MS
+    assert completer._detail_timer.isActive()
+    assert completer._pending_detail_index.row() == first.row()
+
+    completer._schedule_detail(second, QPoint(10, 40))
+    assert completer._detail_timer.isActive()
+    assert completer._pending_detail_index.row() == second.row()
+
+    completer._hide_detail()
+    assert not completer._pending_detail_index.isValid()
+    completer.deleteLater()
+    qapp.processEvents()
+
+
+def test_editor_symbol_hover_reuses_same_target_without_restarting_timer(qapp):
+    """正文同一行移动更新提示位置，但不重新启动计时。"""
+    editor = CodeEditor()
+    editor.set_completion_entries([
+        ("变量一", "变量一", "局部变量", "变量说明", ("变量一",), True, "当前函数", "变量一", 0),
+    ])
+    editor.setPlainText("变量一")
+    editor.resize(360, 120)
+    editor.show()
+    qapp.processEvents()
+    class HoverEvent:
+        def __init__(self, position):
+            self._position = position
+
+        def position(self):
+            return self._position
+
+        def globalPosition(self):
+            return QPointF(editor.viewport().mapToGlobal(self._position.toPoint()))
+
+    first = editor.cursorRect(QTextCursor(editor.document().firstBlock())).center()
+    event = HoverEvent(QPointF(first))
+    editor._show_completion_detail_at(event)
+    first_timer_id = editor._completion_hover_timer.timerId()
+    first_position = QPoint(editor._completion_hover_position)
+    moved_event = HoverEvent(QPointF(first + QPoint(35, 2)))
+    editor._show_completion_detail_at(moved_event)
+
+    assert editor._completion_hover_timer.interval() == COMPLETION_DETAIL_DELAY_MS
+    assert editor._completion_hover_timer.isActive()
+    assert editor._completion_hover_timer.timerId() == first_timer_id
+    assert editor._completion_hover_position != first_position
+    assert editor._completion_hover_position == (
+        moved_event.globalPosition().toPoint() + QPoint(6, 10)
+    )
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_completion_popup_suppresses_native_instant_tooltip(qapp):
+    """候选列表不能再由 Qt 原生 ToolTipRole 立即显示旧式提示。"""
+    completer = SmartCompleter()
+    popup = completer.popup()
+    event = QEvent(QEvent.Type.ToolTip)
+
+    assert popup.viewportEvent(event) is True
+    assert event.isAccepted()
+
+    completer.deleteLater()
+    qapp.processEvents()
+
+
+def test_completion_tooltip_uses_thin_dark_border(qapp):
+    """候选和正文提示统一使用较暗的一像素外沿。"""
+    editor = CodeEditor()
+    completer = SmartCompleter()
+    completer.setWidget(editor)
+    completer._configure_popup()
+
+    assert "border: 1px solid #34383d" in COMPLETION_TOOLTIP_STYLE
+    assert "border: 1px solid #34373b" in completer.popup().styleSheet()
+    assert COMPLETION_TOOLTIP_STYLE in completer.popup().styleSheet()
+
+    completer.deleteLater()
+    editor.stop_deferred_updates()
+    editor.close()
+    editor.deleteLater()
+    qapp.processEvents()
+
+
 def test_branch_connectors_are_short_and_folding_clears_the_block(editor, qapp):
     editor._flow_line_style = "solid"
     editor.setPlainText(".如果（）\n    内容\n否则如果（）\n    内容\n否则（）\n    内容\n如果结束（）\n后续代码")
@@ -405,7 +1006,7 @@ def test_enter_uses_current_flow_block_indent(editor, qapp):
 
     editor.insertPlainText(".如果（）")
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    assert editor.toPlainText().endswith(".如果（）\n        ")
+    assert editor.toPlainText().endswith(".如果()\n        ")
 
     editor.insertPlainText("内容")
     QTest.keyClick(editor, Qt.Key.Key_Return)
@@ -413,7 +1014,7 @@ def test_enter_uses_current_flow_block_indent(editor, qapp):
 
     editor.insertPlainText(".如果结束（）")
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    assert editor.toPlainText().endswith(".如果结束（）\n    ")
+    assert editor.toPlainText().endswith(".如果结束()\n    ")
 
 
 def test_click_and_focus_normalize_current_line_indent(editor, qapp):
@@ -861,7 +1462,7 @@ def test_embedded_body_blank_line_backspace_skips_hidden_branch_row(qapp):
         "如果（）", "真分支（）", "否则（）", "假分支（）", "如果结束（）",
     ]
     assert editor.to_source_text().splitlines() == [
-        ".如果（）", "    真分支（）", ".否则（）", "    假分支（）", ".如果结束（）",
+        ".如果 ()", "    真分支（）", ".否则", "    假分支（）", ".如果结束",
     ]
     # “否则”仍是物理行 2，但实际隐藏；光标应回到上一条可见真分支正文。
     assert editor.textCursor().blockNumber() == 1
@@ -896,13 +1497,15 @@ def test_embedded_body_flow_head_can_edit_and_keep_valid_structure(qapp, key):
 
     QTest.keyClick(editor, key)
 
-    assert head.text() == "如果（）"
+    assert head.text() == "如果 ()"
     assert not editor.document().findBlockByNumber(2).isVisible()
     assert not editor.document().findBlockByNumber(4).isVisible()
     editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(1)))
     qapp.processEvents()
 
-    assert editor.to_source_text() == source.replace("真）\n", "）\n", 1)
+    assert editor.to_source_text().splitlines() == [
+        ".如果 ()", "    真分支（）", ".否则", "    假分支（）", ".如果结束",
+    ]
     assert not editor.document().findBlockByNumber(2).isVisible()
     assert not editor.document().findBlockByNumber(4).isVisible()
     editor.stop_deferred_updates()
@@ -933,7 +1536,7 @@ def test_invalid_embedded_flow_head_removes_structure_after_cursor_leaves(qapp):
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
 
     # 当前行仍有光标时只编辑文本，不提前删除流程或显示隐藏结构行。
-    assert head.text() == "如果（条件"
+    assert head.text() == "如果 (条件"
     assert editor.blockCount() == 6
     assert not editor.document().findBlockByNumber(2).isVisible()
     assert not editor.document().findBlockByNumber(4).isVisible()
@@ -990,11 +1593,11 @@ def test_invalid_outer_flow_head_keeps_nested_flow_and_body_code(qapp):
     ]
     assert editor.to_source_text().splitlines() == [
         "外层正文（）",
-        ".如果（内层）",
+        ".如果 (内层)",
         "    内层正文（）",
-        ".否则（）",
+        ".否则",
         "    内层假分支（）",
-        ".如果结束（）",
+        ".如果结束",
         "外层假分支（）",
     ]
     nested_start = editor.document().findBlockByNumber(1)
@@ -1041,11 +1644,11 @@ def test_invalid_inner_flow_head_reformats_only_inner_body(qapp):
         "如果结束（）",
     ]
     assert editor.to_source_text().splitlines() == [
-        ".如果（外层）",
+        ".如果 (外层)",
         "    内层正文（）",
         "    内层假分支（）",
         "    外层后续（）",
-        ".如果结束（）",
+        ".如果结束",
     ]
     assert not editor.document().findBlockByNumber(4).isVisible()
     editor.stop_deferred_updates()
@@ -1162,11 +1765,11 @@ def test_embedded_body_multiline_selection_can_delete_hidden_structure(qapp, key
         "后续代码（）",
     ]
     assert editor.to_source_text().splitlines() == [
-        ".如果（）",
+        ".如果 ()",
         "    真分支（）",
-        ".否则（）",
+        ".否则",
         "    假分支（）",
-        ".如果结束（）",
+        ".如果结束",
         "后续代码（）",
     ]
     editor.stop_deferred_updates()

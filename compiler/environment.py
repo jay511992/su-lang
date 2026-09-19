@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import locale
 import os
 import shutil
@@ -45,6 +46,9 @@ class MsvcEnvironment(TypedDict):
     environment: dict[str, str]
     vcvarsall: str
     error: str
+
+
+_MSVC_ENVIRONMENT_CACHE: dict[tuple[str, str, str], MsvcEnvironment] = {}
 
 
 def ide_tools_root() -> Path:
@@ -205,6 +209,41 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
 
 
 def detect_msvc_environment(
+    project_root: str | Path,
+    configuration: BuildConfiguration,
+) -> MsvcEnvironment:
+    """返回可复用的 MSVC 环境，避免一次调试重复执行 vcvarsall。"""
+    root = Path(project_root).resolve()
+    cache_key = (
+        str(root),
+        json.dumps(configuration.to_dict(), ensure_ascii=False, sort_keys=True),
+        str(ide_tools_root().resolve()),
+    )
+    cached = _MSVC_ENVIRONMENT_CACHE.get(cache_key)
+    if cached is not None and _cached_msvc_environment_available(cached):
+        return {**cached, "environment": dict(cached["environment"])}
+    _MSVC_ENVIRONMENT_CACHE.pop(cache_key, None)
+    status = _detect_msvc_environment_uncached(root, configuration)
+    if not status["error"] and _cached_msvc_environment_available(status):
+        if len(_MSVC_ENVIRONMENT_CACHE) >= 16:
+            _MSVC_ENVIRONMENT_CACHE.pop(next(iter(_MSVC_ENVIRONMENT_CACHE)))
+        _MSVC_ENVIRONMENT_CACHE[cache_key] = {
+            **status,
+            "environment": dict(status["environment"]),
+        }
+    return status
+
+
+def _cached_msvc_environment_available(status: MsvcEnvironment) -> bool:
+    """确认缓存指向的编译器和调试器仍然存在。"""
+    compiler = status.get("compiler", "")
+    debugger = status.get("debugger", "")
+    return bool(compiler and Path(compiler).is_file()) and _has_mfc_headers(status["environment"]) and (
+        not debugger or Path(debugger).is_file()
+    )
+
+
+def _detect_msvc_environment_uncached(
     project_root: str | Path,
     configuration: BuildConfiguration,
 ) -> MsvcEnvironment:

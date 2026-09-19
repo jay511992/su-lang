@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from modules.code_punctuation import normalize_code_punctuation
 from modules.flow_commands import FLOW_COMMAND_REGISTRY
 from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
 from modules.flow_commands import flow_command_source_name as _registry_flow_command_source_name
@@ -128,13 +129,15 @@ def normalize_table_flow_command_line(line: str) -> str:
 
 
 _COMMAND_ARGUMENTS = re.compile(
-    r"^\s*[（(](?P<arguments>.*)[）)](?P<comment>\s*(?://|').*)?$"
+    r"^\s*[（(](?P<arguments>.*?)[）)](?P<comment>\s*(?://|').*)?$"
 )
 
 
 def _normalize_command_arguments(rest: str) -> str:
-    """统一命令最外层括号，不修改参数内的字符串和嵌套表达式。"""
-    value = str(rest).strip()
+    """统一命令括号及参数中的代码标点。"""
+    # 编辑器逐键规范流程命令时不能插入新空格，否则光标列会在删除键
+    # 生效前发生位移。完整空格格式由格式化器和源码序列化入口负责。
+    value = normalize_code_punctuation(str(rest)).strip()
     if not value:
         return ""
     match = _COMMAND_ARGUMENTS.match(value)

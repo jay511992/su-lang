@@ -190,7 +190,7 @@ def test_mfc_generator_emits_application_controls_events_and_cmake():
     assert "set_event_sink(&SuFrame_" in application
     assert 'std::strcmp(eventKey, "click")' in application
     # 基础按钮实现来自 mfc_controls 源码支持库，生成器只使用清单声明的类和头文件。
-    assert '#include "sulang/controls/button.h"' in application
+    assert '#include "button.h"' in application
     assert "CSuButton" in application
     assert "int WINAPI WinMain" not in source
     assert "set(CMAKE_MFC_FLAG 2)" in project.cmake
@@ -551,6 +551,11 @@ def test_portable_msvc_environment_is_preferred_over_visual_studio_probe(monkeyp
     assert status["compiler"] == str((bundle_root / "compiler/bin/HostX64/x64/cl.exe").resolve())
     assert status["debugger"].endswith("debuggers\\x64\\cdb.exe")
     assert status["vcvarsall"].endswith("manifest.json")
+
+    repeated = detect_msvc_environment(tmp_path, BuildConfiguration(platform="x64"))
+
+    assert repeated == status
+    assert repeated["environment"] is not status["environment"]
 
 
 def test_portable_msvc_environment_reports_missing_platform_files(tmp_path):

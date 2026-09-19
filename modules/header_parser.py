@@ -44,27 +44,114 @@ def _strip_comment(line: str) -> str:
     return line.rstrip()
 
 
+def _split_cpp_parameters(param_text: str) -> list[str]:
+    """按顶层逗号拆分 C++ 参数，保留模板和默认表达式内部的逗号。"""
+    result: list[str] = []
+    start = 0
+    stack: list[str] = []
+    quote = ""
+    escaped = False
+    pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
+    for index, character in enumerate(param_text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = ""
+            continue
+        if character in {'"', "'"}:
+            quote = character
+        elif character in "([{<":
+            stack.append(character)
+        elif character in ")]}>" and stack and stack[-1] == pairs[character]:
+            stack.pop()
+        elif character == "," and not stack:
+            result.append(param_text[start:index].strip())
+            start = index + 1
+    result.append(param_text[start:].strip())
+    return result
+
+
+def _split_cpp_default(parameter: str) -> tuple[str, str]:
+    """拆出参数声明的顶层默认值。"""
+    stack: list[str] = []
+    quote = ""
+    escaped = False
+    pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
+    for index, character in enumerate(parameter):
+        if quote:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = ""
+            continue
+        if character in {'"', "'"}:
+            quote = character
+        elif character in "([{<":
+            stack.append(character)
+        elif character in ")]}>" and stack and stack[-1] == pairs[character]:
+            stack.pop()
+        elif character == "=" and not stack:
+            return parameter[:index].strip(), parameter[index + 1:].strip()
+    return parameter.strip(), ""
+
+
 def _parse_parameters(param_text: str) -> tuple[LibraryParameter, ...]:
     """将参数列表文本解析为 LibraryParameter 元组。"""
     params: list[LibraryParameter] = []
     if not param_text.strip() or param_text.strip() == "void":
         return ()
-    for raw in param_text.split(","):
-        cleaned = raw.strip()
+    for raw in _split_cpp_parameters(param_text):
+        cleaned, default_value = _split_cpp_default(raw)
         if not cleaned:
             continue
-        # 分离类型和参数名
-        match = re.match(r"(.+?)\s+(\w+)\s*$", cleaned)
+        # 分离类型、指针/引用限定符、参数名和可选数组后缀。
+        # clang-format 可能将限定符贴近参数名，不能只依赖中间空格。
+        match = re.match(
+            r"(.+?)([*&]+)?\s*([A-Za-z_]\w*)\s*(\[[^]]*\])?\s*$",
+            cleaned,
+        )
         if match:
             type_part = match.group(1).strip()
-            name = match.group(2).strip()
+            declarator = match.group(2) or ""
+            if declarator:
+                type_part = f"{type_part} {declarator}"
+            name = match.group(3)
         else:
             type_part = ""
             name = cleaned
-        is_by_ref = "&" in type_part
-        is_array = "[" in cleaned
-        params.append(LibraryParameter(name=name, type=type_part, is_by_ref=is_by_ref, is_array=is_array))
+        is_by_ref = _requires_writable_reference(type_part)
+        is_array = match is not None and match.group(4) is not None
+        params.append(LibraryParameter(
+            name=name,
+            type=type_part,
+            is_by_ref=is_by_ref,
+            is_array=is_array,
+            default_value=default_value,
+        ))
     return tuple(params)
+
+
+def _requires_writable_reference(type_part: str) -> bool:
+    """判断 C++ 参数是否是必须传入可写左值的引用。
+
+    ``const T&`` 和右值引用能够接收临时值，不能按可写引用校验；
+    ``T&`` 以及 ``const T*&`` 仍要求调用方传入变量。
+    """
+    value = str(type_part).strip()
+    if "&" not in value or "&&" in value:
+        return False
+    referenced_type = value.split("&", 1)[0].strip()
+    if "*" in referenced_type:
+        top_level_qualifiers = referenced_type.rsplit("*", 1)[1]
+        is_const = re.search(r"\bconst\b", top_level_qualifiers) is not None
+    else:
+        is_const = re.search(r"\bconst\b", referenced_type) is not None
+    return not is_const
 
 
 class HeaderParser:
@@ -81,6 +168,7 @@ class HeaderParser:
         pending_meta: dict[str, str] = {}
         pending_params: dict[str, str] = {}
         pending_param_names: dict[str, str] = {}
+        pending_continuation: tuple[str, str] | None = None
         buffer = ""
         type_buffer = ""
 
@@ -98,6 +186,7 @@ class HeaderParser:
                     pending_meta = {}
                     pending_params = {}
                     pending_param_names = {}
+                    pending_continuation = None
                 continue
 
             if re.match(r"^(?:typedef\s+)?(?:struct|enum)\s+\w+\s*\{", stripped):
@@ -110,6 +199,7 @@ class HeaderParser:
                     pending_meta = {}
                     pending_params = {}
                     pending_param_names = {}
+                    pending_continuation = None
                 continue
 
             # 预处理宏常量和 const 全局常量不进入普通声明缓冲区。
@@ -120,6 +210,7 @@ class HeaderParser:
                     description=pending_meta.get("description", ""), display_name=pending_meta.get("name", "")))
                 pending_meta = {}
                 pending_params = {}
+                pending_continuation = None
                 continue
             constant = _CONST_RE.match(line)
             if constant:
@@ -129,11 +220,27 @@ class HeaderParser:
                     description=pending_meta.get("description", ""), display_name=pending_meta.get("name", "")))
                 pending_meta = {}
                 pending_params = {}
+                pending_continuation = None
                 continue
 
             # 收集元数据注释
             if stripped.startswith("// @"):
-                self._parse_metadata_line(stripped, pending_meta, pending_params, pending_param_names)
+                pending_continuation = self._parse_metadata_line(
+                    stripped,
+                    pending_meta,
+                    pending_params,
+                    pending_param_names,
+                )
+                continue
+
+            # clang-format 会将较长的元数据说明折为普通 // 注释；
+            # 紧随元数据的普通注释仍属于上一条说明。
+            if stripped.startswith("//") and pending_continuation is not None:
+                continuation = stripped[2:].strip()
+                if continuation:
+                    target, key = pending_continuation
+                    values = pending_params if target == "param" else pending_meta
+                    values[key] = " ".join(part for part in (values.get(key, ""), continuation) if part)
                 continue
 
             # 空行重置待处理元数据（元数据必须紧贴声明）
@@ -141,6 +248,7 @@ class HeaderParser:
                 pending_meta = {}
                 pending_params = {}
                 pending_param_names = {}
+                pending_continuation = None
                 buffer = ""
                 continue
 
@@ -148,11 +256,14 @@ class HeaderParser:
             if stripped.startswith(("#", "//", "/*", "*")):
                 continue
 
+            pending_continuation = None
+
             # 组件属性、方法和事件由组件接口解析器负责，不能重复识别为普通函数。
             if _COMPONENT_INTERFACE_RE.match(stripped):
                 pending_meta = {}
                 pending_params = {}
                 pending_param_names = {}
+                pending_continuation = None
                 buffer = ""
                 continue
 
@@ -168,6 +279,7 @@ class HeaderParser:
                 pending_meta = {}
                 pending_params = {}
                 pending_param_names = {}
+                pending_continuation = None
                 buffer = ""
                 continue
 
@@ -177,6 +289,7 @@ class HeaderParser:
                 symbols.types.append(typ)
                 pending_meta = {}
                 pending_params = {}
+                pending_continuation = None
                 buffer = ""
                 continue
 
@@ -380,18 +493,25 @@ class HeaderParser:
             raise ValueError(f"组件 {component_key} 缺少完整的 class 声明")
         return tuple(result)
 
-    def _parse_metadata_line(self, line: str, meta: dict[str, str], params: dict[str, str], param_names: dict[str, str]) -> None:
+    def _parse_metadata_line(
+        self,
+        line: str,
+        meta: dict[str, str],
+        params: dict[str, str],
+        param_names: dict[str, str],
+    ) -> tuple[str, str] | None:
         """解析一行元数据注释，如 // @name xxx 或 // @param name desc。"""
         body = line[3:].strip()  # 去掉 "// "
         match = re.match(r"@(\w+)\s*(.*)", body)
         if not match:
-            return
+            return None
         key = match.group(1).lower()
         value = match.group(2).strip()
         if key == "param":
             parts = value.split(None, 1)
             if parts:
                 params[parts[0]] = parts[1] if len(parts) > 1 else ""
+                return "param", parts[0]
         elif key in {"param_name", "parameter_name"}:
             parts = value.split(None, 1)
             if len(parts) == 2:
@@ -400,13 +520,24 @@ class HeaderParser:
             parts = value.split(None, 1)
             if len(parts) == 2:
                 meta[f"param_type_{parts[0]}"] = parts[1]
-        elif key in {"param_by_ref", "parameter_by_ref", "param_array", "parameter_array"}:
+        elif key in {
+            "param_by_ref", "parameter_by_ref", "param_array", "parameter_array",
+            "param_nullable", "parameter_nullable",
+        }:
             parts = value.split(None, 1)
             if len(parts) == 2:
-                prefix = "param_by_ref" if "by_ref" in key else "param_array"
+                if "by_ref" in key:
+                    prefix = "param_by_ref"
+                elif "nullable" in key:
+                    prefix = "param_nullable"
+                else:
+                    prefix = "param_array"
                 meta[f"{prefix}_{parts[0]}"] = parts[1]
         else:
             meta[key] = value
+            if key in {"description", "remark"}:
+                return "meta", key
+        return None
 
     def _try_parse_function(self, text: str, meta: dict[str, str], params: dict[str, str], param_names: dict[str, str] | None = None) -> LibraryFunction | None:
         """尝试将文本解析为函数声明。"""
@@ -428,11 +559,16 @@ class HeaderParser:
         param_names = param_names or {}
         for param in parameters:
             desc = params.get(param.name, "")
+            metadata_by_ref = meta.get(f"param_by_ref_{param.name}", "").casefold()
             enriched.append(LibraryParameter(
                 name=param.name, type=param.type, description=desc,
                 display_name=param_names.get(param.name, ""),
                 display_type=meta.get(f"param_type_{param.name}", ""),
-                is_by_ref=param.is_by_ref, is_array=param.is_array,
+                is_by_ref=param.is_by_ref or metadata_by_ref in {"1", "true", "yes"},
+                is_array=param.is_array,
+                is_nullable=meta.get(f"param_nullable_{param.name}", "").casefold()
+                in {"1", "true", "yes"},
+                default_value=param.default_value,
             ))
         return LibraryFunction(
             name=name,

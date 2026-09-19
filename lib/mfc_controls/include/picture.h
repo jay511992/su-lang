@@ -1,22 +1,22 @@
 #pragma once
 
-#include <sulang/controls/component_support.h>
+#include <component_support.h>
 
 // 系统基础组件也通过支持库源码进入宿主构建，IDE 不保存控件实现。
-// @component button
-// @name 按钮
-// @description 用于触发操作的标准按钮组件。
-// @name_prefix 按钮
-// @default_text "按钮"
-// @default_size 96 32
+// @component picture
+// @name 图片框
+// @description 用于显示图片或占位文本的图片框组件。
+// @name_prefix 图片框
+// @default_text "图片"
+// @default_size 180 120
 // @mfc_create text
-// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY
-class CSuButton final : public sulang::controls::BasicControl<CButton> {
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTER | SS_NOTIFY
+class CSuPicture final : public sulang::controls::BasicControl<CStatic> {
 public:
-    // @name 标题
+    // @name 提示文本
     // @description 组件显示或编辑的文本内容。
     // @type 文本型
-    // @default "按钮"
+    // @default "图片"
     // @group 基本
     SULANG_MFC_PROPERTY(text);
 
@@ -33,13 +33,6 @@ public:
     // @default true
     // @group 基本
     SULANG_MFC_PROPERTY(enabled);
-
-    // @name Tab 停留
-    // @description 控制按 Tab 键时是否停留到此组件。
-    // @type 逻辑型
-    // @default true
-    // @group 基本
-    SULANG_MFC_PROPERTY(tab_stop);
 
     // @name 字体
     // @description 设置组件文字使用的字体名称。
@@ -79,14 +72,14 @@ public:
     // @name 文字颜色
     // @description 设置组件文字颜色。
     // @type 颜色型
-    // @default "#202124"
+    // @default "#6b6b6b"
     // @group 字体
     SULANG_MFC_PROPERTY(text_color);
 
     // @name 背景颜色
     // @description 设置组件背景颜色。
     // @type 颜色型
-    // @default "#f5f5f5"
+    // @default "#ffffff"
     // @group 字体
     SULANG_MFC_PROPERTY(background_color);
 
@@ -96,6 +89,13 @@ public:
     // @default "center"
     // @group 字体
     SULANG_MFC_PROPERTY(alignment);
+
+    // @name 图片路径
+    // @description 设置组件显示的图片文件路径。
+    // @type 文本型
+    // @default ""
+    // @group 基本
+    SULANG_MFC_PROPERTY(image);
 
     // @name 获取焦点
     // @description 使组件获得输入焦点。
@@ -112,10 +112,10 @@ public:
     // @group 方法
     SULANG_MFC_METHOD(hide);
 
-    // @name 单击
-    // @description 以编程方式触发按钮单击。
+    // @name 清除图片
+    // @description 清除当前显示的图片。
     // @group 方法
-    SULANG_MFC_METHOD(click);
+    SULANG_MFC_METHOD(clear_image);
 
     // @name 被单击
     // @description 用户单击组件时触发。
@@ -133,30 +133,20 @@ public:
     // @group 事件
     SULANG_MFC_EVENT(double_click, sender);
 
-    // @name 获得焦点
-    // @description 组件获得输入焦点时触发。
-    // @param_name sender 发送者
-    // @param_type sender 文本型
-    // @param sender 获得焦点的组件名称
-    // @group 事件
-    SULANG_MFC_EVENT(focus_in, sender);
-
-    // @name 失去焦点
-    // @description 组件失去输入焦点时触发。
-    // @param_name sender 发送者
-    // @param_type sender 文本型
-    // @param sender 失去焦点的组件名称
-    // @group 事件
-    SULANG_MFC_EVENT(focus_out, sender);
-
-    using Base = sulang::controls::BasicControl<CButton>;
+    using Base = sulang::controls::BasicControl<CStatic>;
+    ~CSuPicture() override {
+        if (image_ != nullptr) {
+            ::DeleteObject(image_);
+        }
+    }
     int set_property_json(const char* name, const char* value_json) override;
     int call_method_json(const char* name, const char* arguments_json, char* result, size_t result_size) override;
 
 protected:
     afx_msg void OnClicked();
     afx_msg void OnDoubleClicked();
-    afx_msg void OnFocusIn();
-    afx_msg void OnFocusOut();
     DECLARE_MESSAGE_MAP()
+
+private:
+    HBITMAP image_ = nullptr;
 };

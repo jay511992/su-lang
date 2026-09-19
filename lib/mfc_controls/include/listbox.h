@@ -1,17 +1,17 @@
 #pragma once
 
-#include <sulang/controls/component_support.h>
+#include <component_support.h>
 
 // 系统基础组件也通过支持库源码进入宿主构建，IDE 不保存控件实现。
-// @component combo
-// @name 组合框
-// @description 用于从下拉选项中选择内容的组合框组件。
-// @name_prefix 组合框
+// @component listbox
+// @name 列表框
+// @description 用于显示和选择列表项目的列表框组件。
+// @name_prefix 列表框
 // @default_text ""
-// @default_size 160 28
+// @default_size 180 104
 // @mfc_create plain
-// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL
-class CSuComboBox final : public sulang::controls::BasicControl<CComboBox> {
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOTIFY | WS_VSCROLL
+class CSuListBox final : public sulang::controls::BasicControl<CListBox> {
 public:
     // @name 可见
     // @description 控制组件是否可见。
@@ -83,7 +83,7 @@ public:
     // @group 字体
     SULANG_MFC_PROPERTY(background_color);
 
-    // @name 选项
+    // @name 项目
     // @description 设置组件显示的项目集合。
     // @type 文本型数组
     // @default []
@@ -144,7 +144,7 @@ public:
     // @group 事件
     SULANG_MFC_EVENT(focus_out, sender);
 
-    using Base = sulang::controls::BasicControl<CComboBox>;
+    using Base = sulang::controls::BasicControl<CListBox>;
     int set_property_json(const char* name, const char* value_json) override;
     int call_method_json(const char* name, const char* arguments_json, char* result, size_t result_size) override;
 

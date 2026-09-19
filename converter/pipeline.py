@@ -67,7 +67,7 @@ class SourceConverter:
                 program = self.serializer.deserialize(source)
         except (ValueError, TypeError, UnicodeError) as error:
             return ConversionResult(False, diagnostics=[ConversionDiagnostic("error", "parse_failed", str(error))])
-        issues = ModelValidator().validate(program)
+        issues = ModelValidator().validate(program, project_root)
         diagnostics = [ConversionDiagnostic(item.level, item.code, item.message, item.node_id) for item in issues]
         if any(item.level == "error" for item in diagnostics):
             return ConversionResult(False, program, diagnostics=diagnostics)
@@ -97,7 +97,7 @@ class SourceConverter:
         if not isinstance(program, Program):
             return ConversionResult(False, diagnostics=[ConversionDiagnostic(
                 "error", "invalid_program", "转换输入必须是 Program 模型")])
-        issues = ModelValidator().validate(program)
+        issues = ModelValidator().validate(program, project_root)
         diagnostics = [ConversionDiagnostic(item.level, item.code, item.message, item.node_id) for item in issues]
         if any(item.level == "error" for item in diagnostics):
             return ConversionResult(False, program, diagnostics=diagnostics)

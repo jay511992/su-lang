@@ -1,4 +1,4 @@
-#include <sulang/controls/edit.h>
+#include <edit.h>
 
 BEGIN_MESSAGE_MAP(CSuEdit, CEdit)
     ON_WM_CTLCOLOR_REFLECT()

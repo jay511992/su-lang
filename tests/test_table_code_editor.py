@@ -10,6 +10,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
+from modules.syntax_registry import SyntaxEntry, SyntaxRegistry
 from ui.completion import configure_line_edit_completion
 from ui.editor_geometry import FLOW_LANE_OFFSET
 from ui.table_code_editor import TableCodeEditor
@@ -46,6 +47,35 @@ def test_line_edit_flow_completion_removes_existing_source_dot():
 
         assert editor.text() == "如果"
         editor.close()
+
+
+def test_line_edit_hash_completion_only_filters_constants():
+    """共享行内补全也必须用井号触发常量，并在确认时保留井号。"""
+    app = _app()
+    registry = SyntaxRegistry()
+    registry.register(SyntaxEntry("换行符", "library_constant", ("CoreConstant004",)))
+    registry.register(SyntaxEntry("换行输出", "library_function", ("PrintLine",)))
+    editor = QLineEdit()
+    editor.show()
+    editor.setFocus()
+    completer = configure_line_edit_completion(editor, registry)
+
+    QTest.keyClicks(editor, "#CoreConstant004")
+    app.processEvents()
+    assert completer.proxy_model.rowCount() == 1
+    index = completer.proxy_model.index(0, 0)
+    assert index.data(Qt.ItemDataRole.DisplayRole) == "换行符"
+    assert index.data(Qt.ItemDataRole.UserRole + 1) == "支持库常量"
+
+    completer._accept_index(index)
+    app.processEvents()
+    assert editor.text() == "#换行符"
+
+    editor.clear()
+    QTest.keyClicks(editor, "CoreConstant004")
+    app.processEvents()
+    assert completer.proxy_model.rowCount() == 0
+    editor.close()
 
 
 def test_table_code_editor_import_does_not_load_main_window():
@@ -519,8 +549,8 @@ def test_table_code_editor_terminal_flow_keeps_protected_exit_line():
 
     editor.insertPlainText("后续代码（）")
 
-    assert editor.to_source_text() == source + "\n后续代码（）"
-    assert editor.textCursor().block().text() == "后续代码（）"
+    assert editor.to_source_text() == source + "\n后续代码()"
+    assert editor.textCursor().block().text() == "后续代码()"
     next_exit = editor.document().lastBlock()
     assert next_exit.blockNumber() == 4
     assert next_exit.text() == ""

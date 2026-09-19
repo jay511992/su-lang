@@ -17,6 +17,7 @@ from model.ast import (
     Variable,
 )
 from model.data_types import type_label
+from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import (
     canonical_flow_command,
     normalize_flow_command_line,
@@ -933,10 +934,11 @@ class SourceSerializer:
         """统一一行易源码的流程命令、调用括号和普通缩进。"""
         if not str(line).strip():
             return ""
-        normalized = normalize_flow_command_line(line)
-        if normalized != line:
+        punctuated = normalize_code_spacing(str(line))
+        normalized = normalize_flow_command_line(punctuated)
+        if normalized != punctuated:
             return normalized
-        return cls._normalize_regular_command_line(normalized)
+        return cls._normalize_regular_command_line(punctuated)
 
     def normalize_table_flow_source(self, source: str) -> str:
         """把表格编辑中的流程命令补回易语言前导点。"""
@@ -989,13 +991,14 @@ class SourceSerializer:
     @staticmethod
     def _normalize_regular_command_line(line: str) -> str:
         """统一普通命令最外层调用括号，保留赋值和原始表达式。"""
+        line = normalize_code_spacing(str(line))
         match = re.match(
             r"^(?P<indent>\s*)(?P<name>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff.]*)"
-            r"\s*[（(](?P<arguments>.*)[）)](?P<comment>\s*(?://|').*)?$",
-            str(line),
+            r"\s*\((?P<arguments>.*?)\)(?P<comment>\s*(?://|').*)?$",
+            line,
         )
         if match is None:
-            return str(line)
+            return line
         comment = match.group("comment") or ""
         return (
             match.group("indent")

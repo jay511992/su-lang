@@ -20,7 +20,7 @@ from ui.editor_geometry import (
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
 )
-from ui.inline_parameters import parse_parameter_invocation
+from ui.inline_parameters import format_parameter_invocation, parse_parameter_invocation
 from ui.structured_editor import (
     ROUTINE_COLLAPSED_BOTTOM_SPACING,
     StructuredCodeEditor,
@@ -50,16 +50,25 @@ def test_if_completion_inserts_matching_end_marker(qapp):
     editor.moveCursor(QTextCursor.MoveOperation.End)
     editor._insert_completion("如果")
 
-    assert editor.toPlainText() == ".如果（）\n    \n.否则（）\n    \n.如果结束（）"
+    assert editor.toPlainText() == ".如果 ()\n    \n.否则 ()\n    \n.如果结束 ()"
 
 
 def test_parameter_invocation_parses_nested_arguments():
-    invocation = parse_parameter_invocation("信息框（相加（1，2），1）")
+    invocation = parse_parameter_invocation("计次循环首(相加(1,2),1)")
 
     assert invocation is not None
-    assert invocation.command == "信息框"
-    assert invocation.arguments == ("相加（1，2）", "1")
-    assert len(invocation.fields) == 4
+    assert invocation.command == "计次循环首"
+    assert invocation.arguments == ("相加(1,2)", "1")
+    assert len(invocation.fields) == 2
+
+
+def test_parameter_invocation_formats_argument_spacing():
+    invocation = parse_parameter_invocation("计次循环首(,)")
+
+    assert invocation is not None
+    assert format_parameter_invocation(invocation, ["相加(1,2)", "次数=3"]) == (
+        "计次循环首 (相加 (1, 2), 次数 = 3)"
+    )
 
 
 def test_source_editor_line_number_does_not_overlap_breakpoint_area(qapp):
@@ -354,8 +363,8 @@ def test_next_routine_line_numbers_follow_visible_flow_rows(qapp):
     editor.close()
 
 
-def test_tail_flow_completion_keeps_only_numbered_editable_rows(qapp):
-    """末尾补全流程后不应留下无行号出口区，并可继续增加分支正文。"""
+def test_tail_flow_completion_keeps_numbered_exit_and_adds_true_branch_rows(qapp):
+    """末尾补全流程后出口行有行号，真分支回车持续增加正文。"""
     document = ProjectDocument(Program.create_default())
     routine = next(document.program.all_subroutines())
     routine.statements = [Statement(text="第一行"), Statement(text="第二行")]
@@ -384,8 +393,8 @@ def test_tail_flow_completion_keeps_only_numbered_editable_rows(qapp):
     QTest.keyClick(body, Qt.Key.Key_Return)
     qapp.processEvents()
 
-    assert body.line_number_span() == before_span
-    assert body.textCursor().blockNumber() == 5
+    assert body.line_number_span() == before_span + 1
+    assert body.textCursor().blockNumber() == 4
 
     QTest.keyClick(body, Qt.Key.Key_Return)
     qapp.processEvents()
@@ -395,7 +404,7 @@ def test_tail_flow_completion_keeps_only_numbered_editable_rows(qapp):
     assert current_ref is not None
     assert current_ref.visual_row is not None
     assert body.document().findBlockByNumber(current_row).isVisible()
-    assert body.line_number_span() == before_span + 1
+    assert body.line_number_span() == before_span + 2
     assert body.display_line_number(current_row) == (
         body.display_line_number(current_row - 1) + 1
     )
@@ -632,7 +641,7 @@ def test_hidden_if_end_dash_stem_keeps_gap_before_solid_arrow(qapp):
     assert image.pixelColor(stem_x, following_top - 4) != yellow
     assert image.pixelColor(stem_x, following_top - 3) != yellow
     upper_base = image.pixelColor(stem_x, following_top - 2)
-    assert upper_base.red() > 200 and upper_base.green() < 245 and upper_base.blue() < 190
+    assert upper_base.red() > upper_base.green() > upper_base.blue()
     lower_tip = image.pixelColor(stem_x, following_top + 2)
     assert lower_tip.red() > 200 and lower_tip.green() < 230 and lower_tip.blue() < 130
     editor.stop_timers()

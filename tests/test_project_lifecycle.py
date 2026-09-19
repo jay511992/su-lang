@@ -39,7 +39,14 @@ class _LifecycleHost(ProjectLifecycleMixin):
     def has_open_project(self) -> bool:
         return True
 
-    def _save_to(self, _path: Path, *, validate: bool = True) -> bool:
+    def _save_to(
+        self,
+        _path: Path,
+        *,
+        validate: bool = True,
+        sync_pages: bool = True,
+    ) -> bool:
+        del validate, sync_pages
         self.saved = True
         return False
 
@@ -126,6 +133,24 @@ def test_reference_sync_preserves_project_identity_and_uses_manifest_fields(tmp_
     assert changes == ("widgets 2.0.0",)
 
 
+def test_default_support_library_initializes_once_and_respects_removal():
+    """旧项目补齐核心支持库后，用户主动移除时不能再次自动加入。"""
+    from modules.loader import ModuleLoader
+    from modules.reference_sync import initialize_default_support_libraries
+
+    registry = ModuleLoader().discover([Path("lib")])
+    initialized, added = initialize_default_support_libraries(Program(), registry)
+
+    assert added == ("sulang-core-support",)
+    assert [item.module_id for item in initialized.module_references] == ["sulang-core-support"]
+    initialized.module_references.clear()
+
+    reopened, reopened_added = initialize_default_support_libraries(initialized, registry)
+
+    assert reopened_added == ()
+    assert reopened.module_references == []
+
+
 def test_close_save_failure_blocks_window_exit():
     """验证关闭前保存失败会传递失败状态。"""
     host = _LifecycleHost()
@@ -145,13 +170,16 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
     window._activate_project_document(document)
     document.dirty = True
     messages: list[str] = []
+    sync_calls: list[dict] = []
+    monkeypatch.setattr(window, "sync_all_pages", lambda **kwargs: sync_calls.append(kwargs))
     monkeypatch.setattr(document, "save", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("磁盘失败")))
     monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, message: messages.append(str(message)))
 
-    assert window._save_to(tmp_path / "失败.suproj") is False
+    assert window._save_to(tmp_path / "失败.suproj", sync_pages=False) is False
     assert document.dirty is True
     assert window.current_file is None
     assert messages == ["磁盘失败"]
+    assert sync_calls == []
 
     document.dirty = False
 
@@ -201,7 +229,10 @@ def test_support_library_page_adds_to_project_and_refreshes_candidates(qtbot):
 
     window.support_library_page.add_button.click()
 
-    reference = document.program.module_references[0]
+    reference = next(
+        item for item in document.program.module_references
+        if item.module_id == "testlib"
+    )
     assert reference.module_id == "testlib"
     assert window.support_library_page.add_button.isEnabled() is False
     assert window.support_library_page.add_button.text() == "已加入当前项目"

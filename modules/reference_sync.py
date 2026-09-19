@@ -5,9 +5,59 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from model.ast import ModuleReference, Program
 from modules.manifest import ModuleManifest
+
+if TYPE_CHECKING:
+    from modules.loader import ModuleRegistry
+
+
+DEFAULT_SUPPORT_LIBRARY_IDS = ("sulang-core-support",)
+_DEFAULT_SUPPORT_LIBRARY_MARKER = "default_support_libraries_initialized"
+
+
+def initialize_default_support_libraries(
+    program: Program,
+    registry: ModuleRegistry,
+    module_ids: tuple[str, ...] = DEFAULT_SUPPORT_LIBRARY_IDS,
+) -> tuple[Program, tuple[str, ...]]:
+    """首次打开项目时加入默认支持库，用户后续移除后不再自动恢复。"""
+    refreshed = deepcopy(program)
+    raw_initialized = refreshed.metadata.get(_DEFAULT_SUPPORT_LIBRARY_MARKER, [])
+    initialized = (
+        {
+            str(item).strip()
+            for item in raw_initialized
+            if isinstance(item, str) and str(item).strip()
+        }
+        if isinstance(raw_initialized, list)
+        else set()
+    )
+    existing_ids = {
+        reference.module_id
+        for reference in refreshed.module_references
+        if reference.module_id
+    }
+    added: list[str] = []
+    for module_id in module_ids:
+        if module_id in initialized:
+            continue
+        manifest = registry.get(module_id)
+        if manifest is None:
+            # 当前安装未包含默认库时保留待初始化状态，后续发现后仍可补齐。
+            continue
+        for dependency in registry.resolve_dependencies(module_id):
+            if dependency.id in existing_ids:
+                continue
+            refreshed.module_references.append(dependency.to_reference())
+            existing_ids.add(dependency.id)
+            added.append(dependency.id)
+        initialized.add(module_id)
+    if initialized:
+        refreshed.metadata[_DEFAULT_SUPPORT_LIBRARY_MARKER] = sorted(initialized)
+    return refreshed, tuple(added)
 
 
 def synchronize_module_references(
@@ -116,7 +166,9 @@ def _manifest_candidates(reference_path: Path) -> tuple[Path, ...]:
 
 
 __all__ = [
+    "DEFAULT_SUPPORT_LIBRARY_IDS",
     "discover_reference_manifests",
+    "initialize_default_support_libraries",
     "refresh_references_from_paths",
     "synchronize_module_references",
 ]

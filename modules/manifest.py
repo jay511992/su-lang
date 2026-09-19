@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import platform as platform_module
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -61,6 +61,8 @@ class ModuleManifest:
     toolchains: tuple[str, ...] = ()
     configurations: tuple[str, ...] = ()
     headers: tuple[str, ...] = ()
+    # 头文件使用稳定的英文文件名，分类显示名仍由支持库清单维护。
+    header_categories: tuple[tuple[str, str], ...] = ()
     symbol_index: str = ""
     sources: tuple[str, ...] = ()
     documentation: str = ""
@@ -88,6 +90,18 @@ class ModuleManifest:
             if any(not isinstance(item, str) for item in raw):
                 raise TypeError(f"SuLang 支持库字段 {key} 只能包含字符串：{manifest_path}")
             return tuple(item.strip() for item in raw if item.strip())
+
+        raw_header_categories = data.get("header_categories", {})
+        if not isinstance(raw_header_categories, dict):
+            raise TypeError(f"SuLang 支持库字段 header_categories 必须是对象：{manifest_path}")
+        header_categories: list[tuple[str, str]] = []
+        for raw_path, raw_category in raw_header_categories.items():
+            if not isinstance(raw_path, str) or not isinstance(raw_category, str):
+                raise TypeError(f"SuLang 支持库字段 header_categories 的键和值必须是字符串：{manifest_path}")
+            path_text = raw_path.strip().replace("\\", "/")
+            category_text = raw_category.strip()
+            if path_text and category_text:
+                header_categories.append((path_text, category_text))
 
         raw_dependencies = data.get("dependencies", [])
         if not isinstance(raw_dependencies, list):
@@ -133,6 +147,7 @@ class ModuleManifest:
             toolchains=values("toolchains"),
             configurations=values("configurations"),
             headers=values("headers"),
+            header_categories=tuple(header_categories),
             symbol_index=str(data.get("symbol_index", "")),
             sources=values("sources"),
             documentation=str(data.get("documentation", data.get("description", ""))),
@@ -164,7 +179,8 @@ class ModuleManifest:
                 "library_dirs": list(self.library_dirs), "libraries": list(self.libraries),
                 "runtime_files": list(self.runtime_files), "dependencies": dependencies,
                 "toolchains": list(self.toolchains), "configurations": list(self.configurations),
-                "headers": list(self.headers), "symbol_index": self.symbol_index,
+                "headers": list(self.headers), "header_categories": dict(self.header_categories),
+                "symbol_index": self.symbol_index,
                 "sources": list(self.sources),
                 "compile_definitions": list(self.compile_definitions),
                 "documentation": self.documentation}
@@ -322,6 +338,11 @@ class ModuleManifest:
             normalized = Path(value).as_posix()
             if normalized not in declared_files:
                 issues.append(f"files 未包含已声明文件：{normalized}")
+        header_paths = {Path(value).as_posix() for value in self.headers}
+        mapped_paths = [Path(path).as_posix() for path, _category in self.header_categories]
+        for path in mapped_paths:
+            if path not in header_paths:
+                issues.append(f"header_categories 包含未声明头文件：{path}")
         if available_module_ids is not None:
             for dependency in self.dependencies:
                 if dependency not in available_module_ids:
@@ -336,6 +357,7 @@ class ModuleManifest:
             "runtime_files": self.runtime_files,
             "dependencies": self.dependencies,
             "compile_definitions": self.compile_definitions,
+            "header_categories": tuple(path for path, _category in self.header_categories),
         }
         for field_name, values in repeated_fields.items():
             duplicates = sorted(
@@ -349,7 +371,14 @@ class ModuleManifest:
     def validate(self) -> None:
         if self.kind not in {"static", "dynamic", "module", "component", "mfc_component"}:
             raise ValueError(f"SuLang 支持库类型必须是 static、dynamic、module 或 component：{self.id}")
-        valid_capabilities = {"mfc_components", "mfc_component", "components", "component_extension"}
+        valid_capabilities = {
+            "mfc_components",
+            "mfc_component",
+            "components",
+            "component_extension",
+            "symbol_categories",
+            "development_sdk",
+        }
         if any(value.casefold() not in valid_capabilities for value in self.capabilities):
             raise ValueError(f"SuLang 支持库 capabilities 包含未知能力：{self.id}")
         if self.is_component_library and not self.headers:
@@ -393,6 +422,14 @@ class ModuleManifest:
         valid_configurations = {"debug", "release", "relwithdebinfo", "minsizerel"}
         if any(value.casefold() not in valid_configurations for value in self.configurations):
             raise ValueError(f"SuLang 支持库 configurations 包含未知构建配置：{self.id}")
+        category_paths = [Path(path).as_posix() for path, _category in self.header_categories]
+        if len(category_paths) != len(set(category_paths)):
+            raise ValueError(f"SuLang 支持库 header_categories 存在重复头文件：{self.id}")
+        header_paths = {Path(path).as_posix() for path in self.headers}
+        if any(path not in header_paths for path in category_paths):
+            raise ValueError(f"SuLang 支持库 header_categories 包含未声明头文件：{self.id}")
+        if any(not path.strip() or not category.strip() for path, category in self.header_categories):
+            raise ValueError(f"SuLang 支持库 header_categories 路径和分类名不能为空：{self.id}")
         for value in (
             *self.headers,
             self.symbol_index,
@@ -449,6 +486,7 @@ class ModuleManifest:
             module_ide_version=self.ide_version,
             module_manifest_version=self.manifest_version,
             module_abi=self.abi,
+            module_capabilities=list(self.capabilities),
             module_systems=list(self.systems),
             module_toolchains=list(self.toolchains),
             module_configurations=list(self.configurations),
@@ -474,8 +512,18 @@ class ModuleManifest:
         symbols.diagnostics.extend(self.diagnostics())
         if not self.headers:
             return symbols
+        categorized = "symbol_categories" in self.capabilities
+        category_by_header = {
+            Path(path).as_posix(): category
+            for path, category in self.header_categories
+        }
         for header in self.headers:
             header_path = self.resolve(header)
+            category = category_by_header.get(Path(header).as_posix(), "")
+            if categorized and not category:
+                category = Path(header).stem
+            if category and category not in symbols.categories:
+                symbols.categories.append(category)
             if not header_path.is_file():
                 symbols.diagnostics.append(f"头文件不存在：{header_path}")
                 continue
@@ -491,6 +539,10 @@ class ModuleManifest:
                     functions = tuple(item for item in functions if item.display_name.strip())
                     types = tuple(item for item in types if item.display_name.strip())
                     constants = tuple(item for item in constants if item.display_name.strip())
+                if category:
+                    functions = tuple(replace(item, category=category) for item in functions)
+                    types = tuple(replace(item, category=category) for item in types)
+                    constants = tuple(replace(item, category=category) for item in constants)
                 symbols.functions.extend(functions)
                 symbols.types.extend(types)
                 symbols.constants.extend(constants)

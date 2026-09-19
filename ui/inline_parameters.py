@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import CoreSyntax, syntax_by_name
 
 
@@ -82,9 +83,9 @@ def collect_parameter_invocations(lines: list[str]) -> dict[int, ParameterInvoca
 
 
 def format_parameter_invocation(invocation: ParameterInvocation, arguments: list[str] | tuple[str, ...]) -> str:
-    """使用原调用风格生成一行代码。"""
-    values = [str(value).strip() for value in arguments]
-    return f"{invocation.prefix}{invocation.opener}{'，'.join(values)}{invocation.closer}"
+    """使用英文括号和逗号生成一行代码。"""
+    values = [normalize_code_spacing(str(value).strip()) for value in arguments]
+    return normalize_code_spacing(f"{invocation.prefix}({','.join(values)})")
 
 
 def _matching_close(text: str, opening_position: int, opener: str, closer: str) -> int:

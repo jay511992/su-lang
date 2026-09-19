@@ -178,6 +178,8 @@ class TableCodeEditor(CodeEditor):
         """返回表格正文实际占用的连续显示编号数量。"""
         if not self.embedded:
             return super().line_number_span()
+        # 末尾受保护输入行虽然不写入源码，但在界面中可见且可输入，
+        # 必须占用连续行号，避免代码框底部再次出现无行号空行。
         return max(1, self.source_line_map.display_count())
 
     def source_line_span(self) -> int:
@@ -282,7 +284,13 @@ class TableCodeEditor(CodeEditor):
             leading_length = len(line) - len(line.lstrip())
             indent = line[:leading_length]
             visible = line[leading_length:] if line.strip() else ""
-            visible_lines.append(normalize_table_flow_command_line(visible))
+            # 载入阶段只移除表格不显示的流程命令前导点；参数括号及空格
+            # 原样保留，用户输入、补全和保存路径再统一使用英文代码符号。
+            match = re.match(r"^\.?(?P<name>[^\s（(]+)", visible)
+            command = canonical_flow_command(match.group("name")) if match else ""
+            if command and visible.startswith("."):
+                visible = visible[1:]
+            visible_lines.append(visible)
             logical_indents.append(indent)
         return "\n".join(visible_lines), logical_indents
 
@@ -886,6 +894,8 @@ class TableCodeEditor(CodeEditor):
         if trimmed == text and not leading:
             return
         old_column = cursor.positionInBlock()
+        body_column = max(0, old_column - leading_length)
+        normalized_prefix = normalize_table_flow_command_line(body[:body_column])
         edit = QTextCursor(block)
         edit.beginEditBlock()
         if leading:
@@ -899,8 +909,9 @@ class TableCodeEditor(CodeEditor):
         edit.setPosition(block.position() + len(text), QTextCursor.MoveMode.KeepAnchor)
         edit.insertText(trimmed)
         edit.endEditBlock()
-        body_column = max(0, old_column - leading_length)
-        edit.setPosition(block.position() + min(body_column, len(trimmed)))
+        # 流程命令规范化可能把中文括号换成英文括号并在括号前插入空格。
+        # 按光标左侧文本单独规范化后映射位置，避免退格或 Delete 删除错字符。
+        edit.setPosition(block.position() + min(len(normalized_prefix), len(trimmed)))
         self.setTextCursor(edit)
 
     def _normalize_line_range(self, first_row: int, last_row: int) -> None:
@@ -984,12 +995,16 @@ class TableCodeEditor(CodeEditor):
         self.ensureCursorVisible()
         event.accept()
 
-    def _insert_flow_pair(self, text: str) -> None:
+    def _insert_flow_pair(self, text: str, *, cursor_offset: int = 0) -> None:
         """表格模式生成无空格骨架，并用行状态记录各层逻辑缩进。"""
         if not self.embedded:
-            super()._insert_flow_pair(text)
+            super()._insert_flow_pair(text, cursor_offset=cursor_offset)
             return
-        text = canonical_flow_command(text) or text
+        completion_text = str(text)
+        command_match = re.match(r"^\.?(?P<name>[^\s（(]+)", completion_text)
+        text = canonical_flow_command(
+            command_match.group("name") if command_match else completion_text
+        ) or completion_text
         tail = flow_pair_tail(text)
         if tail is None:
             return
@@ -997,7 +1012,8 @@ class TableCodeEditor(CodeEditor):
         block = cursor.block()
         line = block.text()
         position = cursor.positionInBlock()
-        if line[position:].strip():
+        check_position = position - cursor_offset if cursor_offset < 0 else position
+        if line[check_position:].strip():
             return
         match = re.match(r"^\.?([^\s（(]+)", line)
         if match is None or match.group(1) != text:
@@ -1007,7 +1023,7 @@ class TableCodeEditor(CodeEditor):
             return
 
         parent_indent = self._logical_indent(block)
-        head_suffix = " ()"
+        head_suffix = "" if "(" in line or "（" in line else " ()"
         tail_name = flow_command_table_name(tail)
         tail_suffix = tail_name if flow_command_key(tail) == "if_end" else tail_name + " ()"
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)

@@ -684,6 +684,13 @@ class StructuredCodeEditor(QScrollArea):
 
     def set_statement_breakpoints(self, offsets: dict[str, set[int]]) -> None:
         self._statement_breakpoint_offsets = offsets
+        if not offsets:
+            # 空断点无需读取并重新序列化每条语句；直接清除各正文编辑器
+            # 的可视标记即可，切换源码模式时该路径会被频繁调用。
+            for block in self.blocks.values():
+                block.body.set_breakpoint_lines(set())
+            self.shared_line_number_area.update()
+            return
         self._refresh_breakpoint_markers()
 
     def _refresh_breakpoint_markers(self) -> None:
@@ -755,11 +762,19 @@ class StructuredCodeEditor(QScrollArea):
         return True
 
     def submit(self) -> None:
+        self.submit_table_drafts()
+        for block in self.blocks.values():
+            block.body.sync()
+
+    def submit_table_drafts(self) -> None:
+        """只提交声明表格中的活动单元格，不触碰可能很大的正文草稿。"""
         for table in self.tables.values():
             if not table.submit():
                 raise ValueError(table.model().last_error or "请修正未完成的单元格编辑")
         for block in self.blocks.values():
-            block.submit()
+            for table in block.tables.values():
+                if not table.submit():
+                    raise ValueError(table.model().last_error or "请修正未完成的单元格编辑")
 
     def refresh(self) -> None:
         assembly = self.commands.snapshot()

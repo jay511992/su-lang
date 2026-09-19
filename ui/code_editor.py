@@ -4,6 +4,7 @@ import re
 
 from PySide6.QtCore import (
     QModelIndex,
+    QPoint,
     QPointF,
     QRect,
     QRegularExpression,
@@ -17,6 +18,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetricsF,
     QGuiApplication,
+    QInputMethodEvent,
     QKeySequence,
     QPainter,
     QPalette,
@@ -29,6 +31,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QPlainTextEdit,
     QTextEdit,
+    QToolTip,
     QWidget,
 )
 
@@ -40,10 +43,18 @@ from modules.code_formatter import (
     normalize_line_indent,
     trim_nonblank_line_ends,
 )
-from modules.core_syntax import canonical_flow_command, flow_command_source_name
+from modules.code_punctuation import empty_call_completion, normalize_code_input
+from modules.core_syntax import canonical_flow_command, flow_command_source_name, syntax_by_name
 from modules.flow_commands import FlowPaintType, flow_command_key, flow_pair_tail
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
-from ui.completion import SmartCompleter, configure_line_edit_completion
+from ui.completion import (
+    COMPLETION_DETAIL_DELAY_MS,
+    COMPLETION_TOOLTIP_STYLE,
+    SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+    SmartCompleter,
+    configure_line_edit_completion,
+    constant_completion_context,
+)
 from ui.editor_geometry import (
     FLOW_ARROW_ALTITUDE,
     FLOW_ARROW_LENGTH,
@@ -86,6 +97,25 @@ KEYWORDS = [
     "全局变量",
 ]
 
+# C++ 预览只需要语言自身的固定词法规则。这里不能复用 SuLang 支持库
+# 注册表，否则每一行生成代码都会重复匹配数百个中文函数和常量名称。
+CPP_KEYWORDS = (
+    "alignas", "alignof", "asm", "auto", "break", "case", "catch", "class",
+    "concept", "const", "consteval", "constexpr", "constinit", "const_cast",
+    "continue", "co_await", "co_return", "co_yield", "decltype", "default",
+    "delete", "do", "dynamic_cast", "else", "enum", "explicit", "export",
+    "extern", "false", "for", "friend", "goto", "if", "inline", "mutable",
+    "namespace", "new", "noexcept", "nullptr", "operator", "override", "private",
+    "protected", "public", "register", "reinterpret_cast", "requires", "return",
+    "sizeof", "static", "static_assert", "static_cast", "struct", "switch",
+    "template", "this", "thread_local", "throw", "true", "try", "typedef",
+    "typeid", "typename", "union", "using", "virtual", "volatile", "while",
+)
+CPP_BUILTIN_TYPES = (
+    "bool", "char", "char8_t", "char16_t", "char32_t", "double", "float", "int",
+    "long", "short", "signed", "unsigned", "void", "wchar_t", "size_t", "ptrdiff_t",
+)
+
 FLOW_GUIDE_GUTTER_WIDTH = 36
 _EDITOR_CURSOR_COLOR = "#00e5ff"
 
@@ -93,13 +123,26 @@ __all__ = ["CodeEditor", "CodeHighlighter", "SmartCompleter", "configure_line_ed
 
 
 class CodeHighlighter(QSyntaxHighlighter):
-    """SuLang/C++ 源码高亮器，符号来自 IDE 统一注册表。"""
+    """按语言模式高亮源码；SuLang 符号来自 IDE 统一注册表。"""
 
-    def __init__(self, document, syntax_registry: SyntaxRegistry | None = None):
+    def __init__(
+        self,
+        document,
+        syntax_registry: SyntaxRegistry | None = None,
+        *,
+        language: str = "sulang",
+    ):
         super().__init__(document)
+        if language not in {"sulang", "cpp"}:
+            raise ValueError(f"不支持的高亮语言：{language}")
+        self.language = language
         # 即使编辑器由独立面板直接创建，也必须具备系统语法高亮；主窗口
         # 传入的注册表会额外包含支持库符号。
-        self.syntax_registry = syntax_registry or build_syntax_registry()
+        self.syntax_registry = (
+            syntax_registry
+            if syntax_registry is not None
+            else (SyntaxRegistry() if language == "cpp" else build_syntax_registry())
+        )
         self.project_symbols = EditorSymbolSet()
         self.keyword_format = QTextCharFormat()
         self.flow_command_format = QTextCharFormat()
@@ -157,35 +200,39 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     def _rebuild_patterns(self) -> None:
         """缓存每类语法的合并正则，避免每个代码行重复编译正则。"""
-        categories = (
-            (KEYWORDS, self.keyword_format),
-            (self.project_symbols.assemblies, self.assembly_format),
-            (self.project_symbols.global_variables, self.global_variable_format),
-            (self.project_symbols.member_variables, self.member_variable_format),
-            (self.project_symbols.local_variables, self.local_variable_format),
-            (self.project_symbols.parameters, self.parameter_format),
-            (self.project_symbols.user_types, self.user_type_format),
-            (self.project_symbols.user_functions, self.user_function_format),
-            (self.project_symbols.library_functions, self.library_function_format),
-            (self.project_symbols.library_types, self.library_type_format),
-            (self.project_symbols.constants, self.constant_format),
-            (
-                self.syntax_registry.names(
-                    "system_command", source_prefix="system:流程控制"
+        if self.language == "cpp":
+            categories = (
+                (CPP_KEYWORDS, self.keyword_format),
+                (CPP_BUILTIN_TYPES, self.builtin_type_format),
+            )
+        else:
+            categories = (
+                (KEYWORDS, self.keyword_format),
+                (self.project_symbols.assemblies, self.assembly_format),
+                (self.project_symbols.global_variables, self.global_variable_format),
+                (self.project_symbols.member_variables, self.member_variable_format),
+                (self.project_symbols.local_variables, self.local_variable_format),
+                (self.project_symbols.parameters, self.parameter_format),
+                (self.project_symbols.user_types, self.user_type_format),
+                (self.project_symbols.user_functions, self.user_function_format),
+                (self.project_symbols.library_functions, self.library_function_format),
+                (self.project_symbols.library_types, self.library_type_format),
+                (
+                    self.syntax_registry.names(
+                        "system_command", source_prefix="system:流程控制"
+                    ),
+                    self.flow_command_format,
                 ),
-                self.flow_command_format,
-            ),
-            (
-                self.syntax_registry.names(
-                    "system_command", exclude_source_prefix="system:流程控制"
+                (
+                    self.syntax_registry.names(
+                        "system_command", exclude_source_prefix="system:流程控制"
+                    ),
+                    self.system_function_format,
                 ),
-                self.system_function_format,
-            ),
-            (self.syntax_registry.names("builtin_type"), self.builtin_type_format),
-            (self.syntax_registry.names("library_function"), self.library_function_format),
-            (self.syntax_registry.names("library_type"), self.library_type_format),
-            (self.syntax_registry.names("library_constant"), self.constant_format),
-        )
+                (self.syntax_registry.names("builtin_type"), self.builtin_type_format),
+                (self.syntax_registry.names("library_function"), self.library_function_format),
+                (self.syntax_registry.names("library_type"), self.library_type_format),
+            )
         self._patterns.clear()
         for names, text_format in categories:
             unique_names = sorted({str(name) for name in names if name}, key=len, reverse=True)
@@ -197,9 +244,35 @@ class CodeHighlighter(QSyntaxHighlighter):
                 rf"(?![\p{{L}}\p{{N}}_])"
             )
             self._patterns.append((expression, {name: text_format for name in unique_names}))
+        constant_names = sorted(
+            {
+                str(name)
+                for name in (
+                    *self.project_symbols.constants,
+                    *self.syntax_registry.names("library_constant"),
+                )
+                if name
+            },
+            key=len,
+            reverse=True,
+        ) if self.language == "sulang" else []
+        if constant_names:
+            # 井号属于常量引用语法本身。只有完整的“#常量名称”使用常量
+            # 配色，裸名称仍按普通标识符显示，避免误导用户可以省略井号。
+            expression = QRegularExpression(
+                rf"(?<![\p{{L}}\p{{N}}_#])"
+                rf"(#{'|#'.join(re.escape(name) for name in constant_names)})"
+                rf"(?![\p{{L}}\p{{N}}_])"
+            )
+            self._patterns.append((
+                expression,
+                {f"#{name}": self.constant_format for name in constant_names},
+            ))
 
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
-        registry = registry or build_syntax_registry()
+        registry = registry or (
+            SyntaxRegistry() if self.language == "cpp" else build_syntax_registry()
+        )
         if registry is self.syntax_registry:
             return
         self.syntax_registry = registry
@@ -271,8 +344,9 @@ class CodeEditor(QPlainTextEdit):
     flow_layout_changed = Signal()
 
     def __init__(self, syntax_registry: SyntaxRegistry | None = None, *, show_flow_guides: bool = False,
-                 parent=None, create_line_number_area: bool = True):
+                 parent=None, create_line_number_area: bool = True, language: str = "sulang"):
         super().__init__(parent)
+        self._language = language
         self._supports_flow_guides = bool(show_flow_guides)
         self._show_flow_guides = bool(show_flow_guides)
         self._editor_settings = EditorSettings.defaults()
@@ -319,12 +393,23 @@ class CodeEditor(QPlainTextEdit):
         flash_time = QGuiApplication.styleHints().cursorFlashTime()
         self._cursor_blink_timer.setInterval(max(250, flash_time // 2 if flash_time else 500))
         self._cursor_blink_timer.timeout.connect(self._toggle_cursor_visibility)
+        self._completion_hover_timer = QTimer(self)
+        self._completion_hover_timer.setSingleShot(True)
+        self._completion_hover_timer.setInterval(COMPLETION_DETAIL_DELAY_MS)
+        self._completion_hover_timer.timeout.connect(
+            self._show_pending_completion_detail
+        )
+        self._completion_hover_key: tuple[int, int, int, str] | None = None
+        self._completion_hover_detail = ""
+        self._completion_hover_position = QPoint()
         self._external_line_number_area = False
         self._external_line_number_width = 0
         # 嵌入结构化编辑页的正文由页面级共享栏绘制行号；这种模式不创建
         # 隐藏的独立 QWidget，避免一个编辑页存在多套行号组件。
         self.line_number_area = LineNumberArea(self) if create_line_number_area else None
         self.setObjectName("CodeEditor")
+        # 只收窄并压暗提示外沿，不覆盖系统提示背景和正文控件样式。
+        self.setStyleSheet(COMPLETION_TOOLTIP_STYLE)
         self.setFont(QFont("Consolas", 10))
         self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
@@ -336,13 +421,20 @@ class CodeEditor(QPlainTextEdit):
         self.document().setDocumentMargin(FLOW_LANE_OFFSET + 2 if show_flow_guides else 8)
         self.setTabStopDistance(4 * QFontMetricsF(self.font()).horizontalAdvance(" "))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.setPlaceholderText("在此输入 SuLang / C++ 风格源码…")
-        self.highlighter = CodeHighlighter(self.document(), syntax_registry)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setPlaceholderText("C++ 源码预览" if language == "cpp" else "在此输入 SuLang 源码…")
+        self.highlighter = CodeHighlighter(
+            self.document(),
+            syntax_registry,
+            language=language,
+        )
         self.blockCountChanged.connect(self.update_line_number_width)
         if self.line_number_area is not None:
             self.updateRequest.connect(self.update_line_number_area)
         self.cursorPositionChanged.connect(self.highlight_current_line)
         self.cursorPositionChanged.connect(self._reset_cursor_blink)
+        self.cursorPositionChanged.connect(self._hide_completion_on_cursor_move)
         self.update_line_number_width(0)
         self.highlight_current_line()
         self._completer = SmartCompleter(self)
@@ -355,6 +447,7 @@ class CodeEditor(QPlainTextEdit):
         self._completion_input = False
         self.textChanged.connect(self._refresh_flow_guides)
         self.textChanged.connect(self._update_completion)
+        self.textChanged.connect(self._clear_completion_hover)
 
     @property
     def editor_settings(self) -> EditorSettings:
@@ -442,9 +535,19 @@ class CodeEditor(QPlainTextEdit):
         self._structural_hidden_flow_rows.clear()
         self._hidden_flow_rows.clear()
         super().setPlainText(trim_nonblank_line_ends(text))
+        if self._readonly_preview_without_flow_guides():
+            self._flow_text = self.toPlainText()
+            self._pending_flow_text = None
+            self._pending_flow_rows = None
+            self._flow_layout = FlowGuideLayout()
+            return
         # 即使关闭流程线，自动缩进和删除边界仍依赖同一份布局；批量载入
         # 后立即同步一次，后续按键只读取缓存，不在热路径重复解析全文。
         self._refresh_flow_guides(immediate=True)
+
+    def _readonly_preview_without_flow_guides(self) -> bool:
+        """判断是否为无需流程布局的只读源码预览。"""
+        return self.isReadOnly() and not self._supports_flow_guides
 
     def format_code(self) -> bool:
         """格式化当前编辑器文本并保留一次可撤销操作。"""
@@ -789,6 +892,11 @@ class CodeEditor(QPlainTextEdit):
         self._prepare_cursor_for_edit(
             keep_trailing_whitespace=preserve_whitespace or append_after_space
         )
+        cursor = self.textCursor()
+        text = normalize_code_input(
+            text,
+            self.toPlainText()[:cursor.selectionStart()],
+        )
         before_start, before_end = self._cursor_row_span()
         self._syncing_edit = True
         try:
@@ -843,6 +951,71 @@ class CodeEditor(QPlainTextEdit):
         super().mouseMoveEvent(event)
         if event.buttons() & Qt.MouseButton.LeftButton:
             self._remap_aligned_mouse_cursor(event, preserve_anchor=True)
+        self._show_completion_detail_at(event)
+
+    def leaveEvent(self, event):
+        self._clear_completion_hover()
+        super().leaveEvent(event)
+
+    def _show_completion_detail_at(self, event) -> None:
+        """停留在同一符号半秒后显示详情，移动时不重复绘制。"""
+        if self._completer.popup().isVisible():
+            self._clear_completion_hover()
+            return
+        cursor = self.cursorForPosition(event.position().toPoint())
+        block = cursor.block()
+        if not block.isValid():
+            self._clear_completion_hover()
+            return
+        if (
+            self._completion_hover_key is not None
+            and self._completion_hover_key[0] == block.blockNumber()
+        ):
+            # 同一物理行内移动不重新查找符号，也不重复创建提示；仅更新
+            # 延迟显示坐标，避免仍使用刚进入该行时保存的旧鼠标位置。
+            self._completion_hover_position = (
+                event.globalPosition().toPoint() + QPoint(6, 10)
+            )
+            return
+        match = identifier_at(block.text(), cursor.positionInBlock())
+        if match is None:
+            self._clear_completion_hover()
+            return
+        word = block.text()[match.start:match.start + match.length]
+        detail = self._completer.detail_html_for_name(word)
+        if not detail.strip():
+            self._clear_completion_hover()
+            return
+        key = (block.blockNumber(), match.start, match.length, word.casefold())
+        self._completion_hover_timer.stop()
+        QToolTip.hideText()
+        self._completion_hover_key = key
+        self._completion_hover_detail = detail
+        self._completion_hover_position = event.globalPosition().toPoint() + QPoint(6, 10)
+        self._completion_hover_timer.start()
+
+    def _show_pending_completion_detail(self) -> None:
+        """显示当前仍有效的正文符号详情。"""
+        if not self._completion_hover_key or not self._completion_hover_detail:
+            return
+        QToolTip.showText(
+            self._completion_hover_position,
+            self._completion_hover_detail,
+            self.viewport(),
+        )
+
+    def _clear_completion_hover(self) -> None:
+        """取消正文悬停计时并清除当前目标。"""
+        self._completion_hover_timer.stop()
+        self._completion_hover_key = None
+        self._completion_hover_detail = ""
+        QToolTip.hideText()
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        """滚动后取消旧悬停，等待鼠标在新行重新停留。"""
+        if (dx or dy) and hasattr(self, "_completion_hover_timer"):
+            self._clear_completion_hover()
+        super().scrollContentsBy(dx, dy)
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
@@ -1207,6 +1380,11 @@ class CodeEditor(QPlainTextEdit):
 
     def _refresh_flow_guides(self, immediate: bool = False) -> None:
         text = self.toPlainText()
+        if self._readonly_preview_without_flow_guides():
+            self._flow_text = text
+            self._pending_flow_text = None
+            self._pending_flow_rows = None
+            return
         if text != self._flow_text and self._collapsed_flow_starts:
             # 文本行发生变化后，旧行号已经不能可靠对应原折叠块；
             # 自动展开，避免折叠状态错套到另一段代码。
@@ -1381,6 +1559,7 @@ class CodeEditor(QPlainTextEdit):
         """停止编辑器销毁前的延迟布局任务。"""
         self._flow_timer.stop()
         self._cursor_blink_timer.stop()
+        self._clear_completion_hover()
         self._pending_flow_text = None
         self._pending_flow_rows = None
         self._force_full_flow_refresh = False
@@ -2025,6 +2204,40 @@ class CodeEditor(QPlainTextEdit):
         start = cursor.block().position() + match.start
         return word, start
 
+    def _completion_context(self) -> tuple[str, int, int, bool]:
+        """返回补全查询、替换范围及是否为 ``#常量`` 查询。"""
+        cursor = self.textCursor()
+        block = cursor.block()
+        context = constant_completion_context(block.text(), cursor.positionInBlock())
+        if context is not None:
+            word, start, end = context
+            return word, block.position() + start, block.position() + end, True
+        word, start = self._word_under_cursor()
+        return word, start, start + len(word), False
+
+    def _hide_completion_on_cursor_move(self) -> None:
+        """光标脱离原输入位置时收起旧候选，避免候选范围过期。"""
+        if not self._completion_input and hasattr(self, "_completer"):
+            self._completer.popup().hide()
+
+    def _clear_automatic_completion_query(self) -> None:
+        """清空自动查询并保留非特殊类别，避免模型残留全部候选。"""
+        self._completer.set_completion_query(
+            "",
+            excluded_categories=(
+                SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+                "组件方法",
+                "组件属性",
+            ),
+        )
+        self._completer.popup().hide()
+
+    def _completion_query_before_cursor(self, word: str, start: int, end: int) -> str:
+        """返回光标左侧已经输入的查询文本，不把右侧旧文本当作新输入。"""
+        position = self.textCursor().position()
+        length = max(0, min(end, position) - start)
+        return word[:length]
+
     def _update_completion(self, force: bool = False) -> None:
         """根据当前光标位置的单词更新补全弹出。"""
         # ``textChanged`` also fires while a document is loaded or refreshed.
@@ -2034,16 +2247,42 @@ class CodeEditor(QPlainTextEdit):
         if not force and (not self._auto_completion or not self._completion_input):
             self._completer.popup().hide()
             return
-        word, _ = self._word_under_cursor()
-        if not force and len(word) < self._completion_min_chars:
-            self._completer.popup().hide()
+        word, start, end, constant_mode = self._completion_context()
+        query = self._completion_query_before_cursor(word, start, end)
+        member_context = self._member_completion_context()
+        member_mode = member_context is not None
+        if (
+            not constant_mode
+            and not member_mode
+            and not force
+            and len(query) < self._completion_min_chars
+        ):
+            self._clear_automatic_completion_query()
             return
-        if not word and not force:
-            self._completer.popup().hide()
+        if not query and not member_mode and not force and not constant_mode:
+            self._clear_automatic_completion_query()
             return
-        self._completer.setCompletionPrefix(word)
+        if constant_mode:
+            self._completer.set_completion_query(
+                query,
+                only_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
+            )
+        elif member_mode:
+            self._completer.set_completion_query(
+                f"{member_context[0]}.{member_context[1]}",
+                only_categories=("组件方法", "组件属性"),
+            )
+        else:
+            self._completer.set_completion_query(
+                query,
+                excluded_categories=(
+                    SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+                    "组件方法",
+                    "组件属性",
+                ),
+            )
         visible_count = self._completer.proxy_model.rowCount()
-        if visible_count == 0 and not force:
+        if visible_count == 0:
             self._completer.popup().hide()
             return
         popup = self._completer.popup()
@@ -2053,17 +2292,61 @@ class CodeEditor(QPlainTextEdit):
         rect.setWidth(popup.sizeHintForColumn(0) + popup.verticalScrollBar().sizeHint().width())
         self._completer.complete(rect)
 
-    def _insert_completion(self, text: str) -> None:
+    def _member_completion_context(self) -> tuple[str, str] | None:
+        """返回光标处组件实例名称和成员查询文本。"""
+        cursor = self.textCursor()
+        block_text = cursor.block().text()
+        position = cursor.positionInBlock()
+        prefix = block_text[:position]
+        match = re.search(
+            r"(?P<owner>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\.(?P<member>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)?$",
+            prefix,
+        )
+        return (match.group("owner"), match.group("member") or "") if match else None
+
+    def _insert_completion(
+        self,
+        text: str,
+        cursor_offset: int = 0,
+        category: str = "",
+    ) -> None:
         """将选中的补全文本插入到光标位置，替换原有单词。"""
         if not text:
             return
         flow_command = canonical_flow_command(text)
         insertion = self._flow_completion_text(flow_command) if flow_command else text
+        if flow_command and flow_pair_tail(flow_command):
+            syntax = syntax_by_name(flow_command)
+            parameter_count = len(syntax.parameters) if syntax is not None else 0
+            # 流程头候选直接插入英文参数槽，骨架生成逻辑只负责正文与尾部。
+            insertion, cursor_offset = empty_call_completion(insertion, parameter_count)
         self._prepare_cursor_for_edit()
         cursor = self.textCursor()
-        word, start = self._word_under_cursor()
+        word, start, end, constant_mode = self._completion_context()
+        if category in {"局部变量", "全局变量", "成员变量"} and " = " in insertion:
+            block = cursor.block()
+            prefix = block.text()[: max(0, start - block.position())]
+            if prefix.strip():
+                # 函数参数和表达式中只插入变量名；行首选择变量时才展开赋值模板。
+                insertion = insertion.split(" = ", 1)[0]
+                cursor_offset = 0
+        if category == SUPPORT_LIBRARY_CONSTANT_CATEGORY and constant_mode:
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.beginEditBlock()
+            cursor.removeSelectedText()
+            cursor.insertText(insertion)
+            cursor.endEditBlock()
+            if cursor_offset:
+                target = max(
+                    0,
+                    min(cursor.document().characterCount() - 1, cursor.position() + cursor_offset),
+                )
+                cursor.setPosition(target)
+            self.setTextCursor(cursor)
+            self._post_edit_cursor_sync()
+            return
         if word:
-            end = start + len(word)
             if flow_command:
                 block = cursor.block()
                 column = start - block.position()
@@ -2090,31 +2373,43 @@ class CodeEditor(QPlainTextEdit):
                 ):
                     cursor.deletePreviousChar()
             cursor.insertText(insertion)
+        if cursor_offset:
+            target = max(0, min(cursor.document().characterCount() - 1, cursor.position() + cursor_offset))
+            cursor.setPosition(target)
         self.setTextCursor(cursor)
-        self._insert_flow_pair(flow_command or text)
-        self._post_edit_cursor_sync()
+        if flow_command:
+            self._insert_flow_pair(flow_command, cursor_offset=cursor_offset)
+        self._post_edit_cursor_sync(
+            preserve_whitespace=insertion.endswith((" ", "\t")),
+        )
 
     def _flow_completion_text(self, command: str) -> str:
         """返回流程候选的实际插入文本，源码编辑器使用点命令。"""
         return flow_command_source_name(command)
 
-    def _insert_flow_pair(self, text: str) -> None:
+    def _insert_flow_pair(self, text: str, *, cursor_offset: int = 0) -> None:
         """为独立流程头插入匹配尾部，并把光标留在可编辑正文中。
 
         只有补全结果位于当前行末尾的独立流程头才会触发，避免用户在
         已带参数的调用或已有流程块中编辑时被意外改写。
         """
-        tail = flow_pair_tail(text)
+        completion_text = str(text)
+        command_match = re.match(r"^\.?(?P<name>[^\s（(]+)", completion_text)
+        command = canonical_flow_command(
+            command_match.group("name") if command_match else completion_text
+        )
+        tail = flow_pair_tail(command)
         if tail is None:
             return
         cursor = self.textCursor()
         block = cursor.block()
         line = block.text()
         position = cursor.positionInBlock()
-        if line[position:].strip():
+        check_position = position - cursor_offset if cursor_offset < 0 else position
+        if line[check_position:].strip():
             return
         match = re.match(r"^(\s*)\.?([^\s（(]+)", line)
-        if match is None or match.group(2) != text:
+        if match is None or canonical_flow_command(match.group(2)) != command:
             return
         next_block = block.next()
         if next_block.isValid() and next_block.text().strip().lstrip(".").startswith(tail):
@@ -2123,9 +2418,9 @@ class CodeEditor(QPlainTextEdit):
         body_indent = indent + "    "
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.beginEditBlock()
-        head_suffix = "（）"
-        tail_suffix = flow_command_source_name(tail) + "（）"
-        if flow_command_key(text) in {"if_start", "if_true"}:
+        head_suffix = "" if "(" in line or "（" in line else " ()"
+        tail_suffix = flow_command_source_name(tail) + " ()"
+        if flow_command_key(command) in {"if_start", "if_true"}:
             # 条件命令一次生成完整的双分支骨架，光标停在真分支正文，
             # 用户可以直接输入代码；否则分支和结束标记均保持可编辑。
             cursor.insertText(
@@ -2135,7 +2430,7 @@ class CodeEditor(QPlainTextEdit):
                 + "\n"
                 + indent
                 + flow_command_source_name("否则")
-                + "（）\n"
+                + " ()\n"
                 + body_indent
                 + "\n"
                 + indent
@@ -2152,10 +2447,14 @@ class CodeEditor(QPlainTextEdit):
             return
         # activated 传入的是代理模型索引；UserRole 中保存真正插入的命令名。
         value = index.data(Qt.ItemDataRole.UserRole) or index.data(Qt.ItemDataRole.DisplayRole)
+        category = index.data(Qt.ItemDataRole.UserRole + 1) or ""
+        cursor_offset = index.data(Qt.ItemDataRole.UserRole + 7) or 0
         if not value:
             source_index = self._completer.proxy_model.mapToSource(index)
             value = source_index.data(Qt.ItemDataRole.UserRole) or source_index.data(Qt.ItemDataRole.DisplayRole)
-        self._insert_completion(str(value))
+            category = source_index.data(Qt.ItemDataRole.UserRole + 1) or ""
+            cursor_offset = source_index.data(Qt.ItemDataRole.UserRole + 7) or 0
+        self._insert_completion(str(value), int(cursor_offset), str(category))
         self._completer.popup().hide()
 
     def word_at_cursor(self) -> str:
@@ -2363,6 +2662,16 @@ class CodeEditor(QPlainTextEdit):
             if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
                 event.ignore()
                 return
+            if event.key() in (
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Right,
+                Qt.Key.Key_Home,
+                Qt.Key.Key_End,
+            ):
+                # 导航键不会触发 textChanged；先关闭旧候选，避免候选仍按
+                # 原光标位置替换文本。按键随后继续交给编辑器移动光标。
+                popup.hide()
+                QTimer.singleShot(0, popup.hide)
         if event.matches(QKeySequence.StandardKey.Undo) and self.delegate_history:
             self.history_requested.emit(False)
             return
@@ -2511,7 +2820,16 @@ class CodeEditor(QPlainTextEdit):
         )
         self._completion_input = True
         try:
-            super().keyPressEvent(event)
+            input_text = event.text()
+            prefix = self.toPlainText()[:self.textCursor().selectionStart()]
+            normalized_input = normalize_code_input(input_text, prefix)
+            if input_text and normalized_input != input_text:
+                cursor = self.textCursor()
+                cursor.insertText(normalized_input)
+                self.setTextCursor(cursor)
+                event.accept()
+            else:
+                super().keyPressEvent(event)
             after_start, after_end = self._cursor_row_span()
             self._post_edit_cursor_sync(
                 event, first_row=min(before_start, after_start),
@@ -2533,7 +2851,13 @@ class CodeEditor(QPlainTextEdit):
         before_start, before_end = self._cursor_row_span()
         cursor = self.textCursor()
         start_block = self.document().findBlock(cursor.selectionStart())
-        paste_text = self._normalize_paste_text(source.text(), start_block, cursor.selectionStart())
+        paste_text = self._normalize_paste_text(
+            source.text(), start_block, cursor.selectionStart()
+        )
+        paste_text = normalize_code_input(
+            paste_text,
+            self.toPlainText()[:cursor.selectionStart()],
+        )
         if not paste_text:
             return
         self._completion_input = True
@@ -2545,6 +2869,51 @@ class CodeEditor(QPlainTextEdit):
             self._post_edit_cursor_sync(first_row=min(before_start, after_start),
                                         last_row=max(before_end, after_end),
                                         normalize_range=True)
+        finally:
+            self._completion_input = False
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:
+        """输入法提交中文后按真实用户输入刷新智能候选。"""
+        if self.isReadOnly():
+            super().inputMethodEvent(event)
+            return
+        commit_text = event.commitString()
+        if not commit_text:
+            # 预编辑文字仍交由 Qt 绘制，候选只在文字正式提交后更新，
+            # 避免拼音组合过程中用尚未落盘的字母反复筛选。
+            super().inputMethodEvent(event)
+            return
+        if self._cursor_on_protected_flow_command() and not self._begin_structural_flow_head_edit():
+            event.accept()
+            return
+        cursor = self.textCursor()
+        normalized_commit = normalize_code_input(
+            commit_text,
+            self.toPlainText()[:cursor.selectionStart()],
+        )
+        self._prepare_cursor_for_edit(
+            keep_trailing_whitespace=not normalized_commit.strip()
+        )
+        before_start, before_end = self._cursor_row_span()
+        self._completion_input = True
+        try:
+            normalized_event = QInputMethodEvent(event.preeditString(), event.attributes())
+            normalized_event.setCommitString(
+                normalized_commit,
+                event.replacementStart(),
+                event.replacementLength(),
+            )
+            super().inputMethodEvent(normalized_event)
+            after_start, after_end = self._cursor_row_span()
+            self._post_edit_cursor_sync(
+                first_row=min(before_start, after_start),
+                last_row=max(before_end, after_end),
+                preserve_whitespace=not normalized_commit.strip(),
+                normalize_range="\n" in normalized_commit,
+            )
+            # 输入法提交时 Qt 可能在 textChanged 之后才完成光标更新；
+            # 在最终光标位置再刷新一次，保证中文名称也能立即弹出候选。
+            self._update_completion()
         finally:
             self._completion_input = False
 

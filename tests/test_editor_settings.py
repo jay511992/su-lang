@@ -391,6 +391,22 @@ def test_code_highlighter_uses_independent_project_symbol_colors(
     editor.close()
 
 
+def test_constant_highlight_requires_hash_prefix(qapp):
+    """常量颜色只应用到完整的井号引用，裸常量名不应伪装成合法引用。"""
+    editor = CodeEditor()
+    editor.set_project_symbols(EditorSymbolSet(constants=("换行符",)))
+    editor.apply_editor_settings(EditorSettings(constant_color="#123456"))
+    editor.setPlainText("#换行符 换行符")
+    editor.highlighter.rehighlight()
+    qapp.processEvents()
+
+    assert _format_color(editor, editor.toPlainText(), 0) == "#123456"
+    assert _format_color(editor, editor.toPlainText(), 1) == "#123456"
+    assert _format_color(editor, editor.toPlainText(), len("#换行符 ")) != "#123456"
+    editor.stop_deferred_updates()
+    editor.close()
+
+
 def test_string_and_comment_colors_override_symbols(qapp):
     editor = CodeEditor()
     editor.set_project_symbols(EditorSymbolSet(user_functions=("我的函数",)))

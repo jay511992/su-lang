@@ -1,4 +1,4 @@
-#include <sulang/controls/button.h>
+#include <button.h>
 
 BEGIN_MESSAGE_MAP(CSuButton, CButton)
     ON_WM_CTLCOLOR_REFLECT()

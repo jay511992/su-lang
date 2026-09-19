@@ -1,22 +1,22 @@
 #pragma once
 
-#include <sulang/controls/component_support.h>
+#include <component_support.h>
 
 // 系统基础组件也通过支持库源码进入宿主构建，IDE 不保存控件实现。
-// @component edit
-// @name 单行编辑框
-// @description 用于输入单行文本的编辑框组件。
-// @name_prefix 编辑框
-// @default_text ""
-// @default_size 160 28
-// @mfc_create plain
-// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL
-class CSuEdit final : public sulang::controls::BasicControl<CEdit> {
+// @component checkbox
+// @name 复选框
+// @description 用于切换独立逻辑状态的复选框组件。
+// @name_prefix 复选框
+// @default_text "复选框"
+// @default_size 112 26
+// @mfc_create text
+// @mfc_style WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_NOTIFY
+class CSuCheckBox final : public sulang::controls::BasicControl<CButton> {
 public:
-    // @name 内容
+    // @name 标题
     // @description 组件显示或编辑的文本内容。
     // @type 文本型
-    // @default ""
+    // @default "复选框"
     // @group 基本
     SULANG_MFC_PROPERTY(text);
 
@@ -86,30 +86,16 @@ public:
     // @name 背景颜色
     // @description 设置组件背景颜色。
     // @type 颜色型
-    // @default "#ffffff"
+    // @default "#f0f0f0"
     // @group 字体
     SULANG_MFC_PROPERTY(background_color);
 
-    // @name 对齐方式
-    // @description 设置组件内容的对齐方式。
-    // @type 文本型
-    // @default "left"
-    // @group 字体
-    SULANG_MFC_PROPERTY(alignment);
-
-    // @name 只读
-    // @description 控制编辑内容是否只读。
+    // @name 选中
+    // @description 设置组件是否处于选中状态。
     // @type 逻辑型
     // @default false
     // @group 基本
-    SULANG_MFC_PROPERTY(read_only);
-
-    // @name 密码输入
-    // @description 控制是否使用密码输入显示方式。
-    // @type 逻辑型
-    // @default false
-    // @group 基本
-    SULANG_MFC_PROPERTY(password);
+    SULANG_MFC_PROPERTY(checked);
 
     // @name 获取焦点
     // @description 使组件获得输入焦点。
@@ -126,23 +112,18 @@ public:
     // @group 方法
     SULANG_MFC_METHOD(hide);
 
-    // @name 清空
-    // @description 清空组件当前内容。
+    // @name 切换选中
+    // @description 切换组件的选中状态。
     // @group 方法
-    SULANG_MFC_METHOD(clear);
+    SULANG_MFC_METHOD(toggle);
 
-    // @name 全选
-    // @description 选中编辑框中的全部文本。
-    // @group 方法
-    SULANG_MFC_METHOD(select_all);
-
-    // @name 文本改变
-    // @description 组件文本内容发生变化时触发。
-    // @param_name text 文本
-    // @param_type text 文本型
-    // @param text
+    // @name 被单击
+    // @description 用户单击组件时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
     // @group 事件
-    SULANG_MFC_EVENT(text_changed, text);
+    SULANG_MFC_EVENT(click, sender);
 
     // @name 获得焦点
     // @description 组件获得输入焦点时触发。
@@ -160,12 +141,12 @@ public:
     // @group 事件
     SULANG_MFC_EVENT(focus_out, sender);
 
-    using Base = sulang::controls::BasicControl<CEdit>;
+    using Base = sulang::controls::BasicControl<CButton>;
     int set_property_json(const char* name, const char* value_json) override;
     int call_method_json(const char* name, const char* arguments_json, char* result, size_t result_size) override;
 
 protected:
-    afx_msg void OnTextChanged();
+    afx_msg void OnClicked();
     afx_msg void OnFocusIn();
     afx_msg void OnFocusOut();
     DECLARE_MESSAGE_MAP()

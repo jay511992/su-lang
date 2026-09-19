@@ -296,6 +296,39 @@ def test_missing_compiler_cleans_prepared_workspace(tmp_path, monkeypatch):
     assert not (build_dir / ".compile").exists()
 
 
+def test_unchanged_build_reuses_existing_artifact(tmp_path, monkeypatch):
+    """相同输入的第二次构建只复用产物，不再次启动编译器。"""
+    manager = BuildManager()
+    program = Program(name="增量项目")
+    program.ensure_code_files()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="g++")
+    generated = tmp_path / ".sulang" / "generated" / "cpp" / "main.cpp"
+    generated.parent.mkdir(parents=True)
+    generated.write_text("int main() { return 0; }\n", encoding="utf-8")
+    project = CppProject("增量项目", [], "", [])
+    monkeypatch.setattr(manager, "generate", lambda *_args: (project, [generated]))
+    monkeypatch.setattr(build_manager_module, "resolve_executable", lambda *_args: "g++")
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        output_name = command[command.index("-o") + 1]
+        output = Path(_kwargs["cwd"]) / output_name
+        output.write_bytes(b"binary")
+        return subprocess.CompletedProcess(command, 0, "完成", "")
+
+    monkeypatch.setattr(build_manager_module.subprocess, "run", run)
+    first = manager.build(program, tmp_path, configuration)
+    second = manager.build(program, tmp_path, configuration)
+
+    assert first.success is True
+    assert second.success is True
+    assert "复用现有产物" in second.output
+    assert len(calls) == 1
+    assert first.generated_project is project
+    assert second.generated_project is project
+
+
 def test_run_compile_rejects_success_without_expected_artifact(tmp_path, monkeypatch):
     """验证编译器返回零但没有产物时不能报告构建成功。"""
     manager = BuildManager()
@@ -545,6 +578,73 @@ def test_mfc_component_sdk_and_source_library_feed_direct_msvc_build_flags(tmp_p
     assert f"-I{sdk.resolved_include_dirs()[0]}" in include_flags
     assert f"-I{template / 'include'}" in include_flags
     assert "-DSULANG_MFC_COMPONENT_SDK=1" in definitions
+
+
+def test_mfc_debug_uses_compact_runtime_and_keeps_external_symbols(tmp_path):
+    """MFC Debug 保留 PDB 调试能力，同时避免链接大体积调试运行库。"""
+    manager = BuildManager()
+    program = Program(metadata={"ui_framework": "mfc", "target_kind": "executable"})
+    config = BuildConfiguration(name="Debug", platform="x64", auto_toolchain=False)
+    compile_root = tmp_path / "compile"
+    compile_root.mkdir()
+    source = compile_root / "main.cpp"
+    source.write_text("int main() { return 0; }", encoding="utf-8")
+
+    commands = manager._build_msvc_mfc_commands(
+        program,
+        tmp_path,
+        config,
+        "cl.exe",
+        compile_root,
+        [source],
+        compile_root / "sample.exe",
+        [],
+    )
+    command = commands[-1]
+
+    assert "/MT" in command
+    assert "/MTd" not in command
+    assert "uafxcw.lib" in command
+    assert "uafxcwd.lib" not in command
+    assert "libcmt.lib" in command
+    assert "libcmtd.lib" not in command
+    assert all(option in command for option in ("/Zi", "/Od", "/DEBUG", "/Gy", "/Gw"))
+    assert all(option in command for option in ("/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO"))
+    assert "/PDB:sample.pdb" in command
+
+
+def test_build_fingerprint_includes_direct_build_recipe_version(tmp_path, monkeypatch):
+    """编译参数更新后必须使旧产物失效，不能继续复用历史 Debug EXE。"""
+    program = Program()
+    config = BuildConfiguration(auto_toolchain=False)
+    source = tmp_path / "main.cpp"
+    source.write_text("int main() { return 0; }", encoding="utf-8")
+
+    original = BuildManager._build_fingerprint(
+        program,
+        config,
+        "missing-compiler",
+        [source],
+        [source],
+        [],
+        tmp_path,
+    )
+    monkeypatch.setattr(
+        BuildManager,
+        "DIRECT_BUILD_RECIPE_VERSION",
+        BuildManager.DIRECT_BUILD_RECIPE_VERSION + 1,
+    )
+    updated = BuildManager._build_fingerprint(
+        program,
+        config,
+        "missing-compiler",
+        [source],
+        [source],
+        [],
+        tmp_path,
+    )
+
+    assert updated != original
 
 
 def test_build_refreshes_stale_component_reference_from_manifest(tmp_path, monkeypatch):

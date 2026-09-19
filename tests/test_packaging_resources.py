@@ -15,13 +15,35 @@ def test_runtime_resource_directories_are_present():
     assert (ROOT / "lib").is_dir()
     assert list((ROOT / "lib").glob("*/*.sulib"))
     assert not (ROOT / "lib" / "mfc_controls" / "components.json").exists()
-    assert (ROOT / "lib" / "mfc_controls" / "include" / "sulang" / "controls" / "button.h").is_file()
+    assert (ROOT / "lib" / "mfc_controls" / "include" / "button.h").is_file()
     assert (ROOT / "lib" / "mfc_controls" / "src" / "button.cpp").is_file()
-    assert (ROOT / "lib" / "mfc_sdk" / "include" / "sulang" / "mfc_component_sdk.h").is_file()
+    assert (ROOT / "lib" / "mfc_sdk" / "include" / "mfc_component_sdk.h").is_file()
+    assert (ROOT / "lib" / "core_support" / "core_support.sulib").is_file()
+    assert (ROOT / "lib" / "core_support" / "include" / "text.h").is_file()
+    assert (ROOT / "lib" / "core_support" / "src" / "text.cpp").is_file()
     assert (ROOT / "templates" / "mfc_component_library" / "my_component" / "my_component.sulib").is_file()
     assert not (
         ROOT / "templates" / "mfc_component_library" / "my_component" / "components.json"
     ).exists()
+
+
+def test_builtin_support_library_headers_are_flat():
+    """内置支持库的头文件和清单路径都直接位于 include 根目录。"""
+    libraries = (
+        ROOT / "lib" / "core_support",
+        ROOT / "lib" / "mfc_controls",
+        ROOT / "lib" / "mfc_sdk",
+        ROOT / "lib" / "testlib",
+        ROOT / "templates" / "mfc_component_library" / "my_component",
+    )
+    for library in libraries:
+        include_dir = library / "include"
+        assert include_dir.is_dir()
+        assert all(path.parent == include_dir for path in include_dir.rglob("*.h"))
+        manifest_path = next(library.glob("*.sulib"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for relative in (*manifest.get("headers", []),):
+            assert Path(relative).parent == Path("include")
 
 
 def test_portable_packaging_script_copies_runtime_resources():

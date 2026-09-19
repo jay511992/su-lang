@@ -70,17 +70,24 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     _last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None
     debug_session: DebugSession | None
 
-    def __init__(self):
+    def __init__(self, project_root: Path | None = None):
         super().__init__()
         self.project_service = ProjectService()
         self.build_service = BuildService()
         self._startup_document = self.project_service.create(Program(name=""))
         self.document = self._startup_document
         self.module_loader = ModuleLoader()
+        self._module_registry_bootstrap_root = project_root.resolve() if project_root is not None else None
+        self._module_registry_directories: tuple[Path, ...] = ()
+        bootstrap_directories = self.module_loader.default_directories(
+            project_root=project_root,
+            application_root=ide_application_root(),
+        )
+        self._module_registry_directories = tuple(
+            path.resolve() for path in bootstrap_directories if path.is_dir()
+        )
         self.module_registry = self.module_loader.discover(
-            self.module_loader.default_directories(
-                application_root=ide_application_root()
-            )
+            self._module_registry_directories
         )
         self.syntax_registry = build_syntax_registry(self.module_registry, ())
         self.build_configuration = BuildConfiguration.from_dict(
@@ -679,8 +686,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if manifest is None:
             self.support_library_page.show_empty()
             return
-        if symbol_kind in {"library", "group"}:
+        if symbol_kind == "library":
             self.support_library_page.show_manifest(manifest)
+        elif symbol_kind == "group":
+            if str(symbol_name) == "components":
+                self.support_library_page.show_manifest(manifest)
+            else:
+                self.support_library_page.show_group(manifest, str(symbol_name))
         else:
             self.support_library_page.show_symbol(manifest, symbol_kind, symbol_name)
         self._ensure_support_library_tab()

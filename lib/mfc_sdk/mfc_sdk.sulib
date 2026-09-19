@@ -9,6 +9,9 @@
   "author": "SuLang IDE",
   "description": "为第三方 MFC 组件支持库提供面向对象基类和稳定 C ABI。",
   "kind": "static",
+  "capabilities": [
+    "development_sdk"
+  ],
   "systems": [
     "windows-x64",
     "windows-x86"
@@ -23,10 +26,10 @@
     "MinSizeRel"
   ],
   "files": [
-    "include/sulang/mfc_component_sdk.h"
+    "include/mfc_component_sdk.h"
   ],
   "headers": [
-    "include/sulang/mfc_component_sdk.h"
+    "include/mfc_component_sdk.h"
   ],
   "sources": [],
   "include_dirs": [

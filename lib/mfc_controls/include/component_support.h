@@ -1,6 +1,6 @@
 #pragma once
 
-#include <sulang/mfc_component_sdk.h>
+#include <mfc_component_sdk.h>
 
 #include <atlconv.h>
 #include <cstdlib>

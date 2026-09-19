@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -23,12 +23,73 @@ from compiler.cpp_generator import CppGenerator
 from model.ast import Assembly
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
+from model.window_form import component_definitions
 from modules.code_formatter import trim_nonblank_line_ends
+from modules.code_punctuation import empty_call_completion
+from modules.pinyin import search_keys
+from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
+from storage.source_serializer import SourceSerializer
 from ui.code_editor import CodeEditor
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_view import StructureTableView
+
+
+class _CppPreviewWorker(QThread):
+    """在后台生成大型代码页的 C++ 预览，避免阻塞界面线程。"""
+
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        program,
+        code_file_id: str,
+        project_root: Path,
+        generated_root: Path,
+        body_drafts: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        super().__init__()
+        self.program = program
+        self.code_file_id = str(code_file_id)
+        self.project_root = project_root
+        self.generated_root = generated_root
+        self.body_drafts = body_drafts
+
+    def run(self) -> None:
+        """在线程中生成 C++ 文本，只通过信号向界面线程返回结果。"""
+        try:
+            if self.body_drafts:
+                serializer = SourceSerializer()
+                for subroutine_id, source in self.body_drafts:
+                    found = self.program.find_subroutine(subroutine_id)
+                    if found is not None:
+                        normalized = serializer.normalize_table_flow_source(source)
+                        found[1].statements = serializer.deserialize_statements(normalized)
+            generator = CppGenerator()
+            try:
+                generated = generator.generate_code_file(
+                    self.program,
+                    self.code_file_id,
+                    self.project_root,
+                    self.generated_root,
+                    include_source_mappings=False,
+                )
+            except TypeError as error:
+                # 兼容外部扩展替换的旧版四参数生成器。
+                if "include_source_mappings" not in str(error):
+                    raise
+                generated = generator.generate_code_file(
+                    self.program,
+                    self.code_file_id,
+                    self.project_root,
+                    self.generated_root,
+                )
+        except Exception as error:  # noqa: BLE001 - 线程边界统一转换为界面信号
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(generated.content)
 
 
 class CodePage(QWidget):
@@ -40,6 +101,74 @@ class CodePage(QWidget):
     validation_failed = Signal(str)
     history_requested = Signal(bool)
     breakpoint_requested = Signal(str, int)
+
+    # 生成器会按语句解析流程、表达式和支持库映射。小文件保留同步路径，
+    # 大文件放入后台线程，避免普通项目测试和小页面出现异步时序变化。
+    _CPP_PREVIEW_ASYNC_STATEMENT_THRESHOLD = 120
+
+    @staticmethod
+    def _parameter_completion_text(parameter) -> str:
+        """生成候选悬停信息中的参数行。"""
+        name = str(getattr(parameter, "display_name", "") or "参数")
+        type_name = str(getattr(parameter, "display_type", "") or getattr(parameter, "type", "") or getattr(parameter, "type_name", "") or "未指定类型")
+        description = str(getattr(parameter, "description", "") or getattr(parameter, "remark", "") or "").strip()
+        flags = []
+        if getattr(parameter, "is_by_ref", False):
+            flags.append("引用")
+        if getattr(parameter, "is_array", False):
+            flags.append("数组")
+        suffix = f"（{'、'.join(flags)}）" if flags else ""
+        line = f"  {name}: {type_name}{suffix}"
+        if description:
+            line += f"；{description}"
+        return line
+
+    @classmethod
+    def _function_completion_description(cls, function, library_name: str = "支持库") -> str:
+        """生成支持库函数候选的多行悬停说明。"""
+        display_name = str(function.display_name or function.name)
+        return_type = str(function.return_display_type or function.return_type or "无返回值")
+        lines = [
+            display_name,
+            f"所属支持库：{library_name}",
+            f"返回值：{function.return_display_name or '结果'} · {return_type}",
+        ]
+        if function.parameters:
+            lines.append("参数：")
+            lines.extend(cls._parameter_completion_text(item) for item in function.parameters)
+        description = str(function.description or function.remark or "").strip()
+        if description:
+            lines.append(f"说明：{description}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _type_completion_description(cls, type_definition, library_name: str = "支持库") -> str:
+        """生成支持库类型候选的多行悬停说明。"""
+        display_name = str(type_definition.display_name or type_definition.name)
+        lines = [
+            display_name,
+            f"所属支持库：{library_name}",
+            f"类型类别：{type_definition.kind or '类型'}",
+        ]
+        if type_definition.members:
+            lines.append("成员：")
+            lines.extend(cls._parameter_completion_text(item) for item in type_definition.members)
+        if type_definition.description:
+            lines.append(f"说明：{type_definition.description}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _constant_completion_description(constant, library_name: str = "支持库") -> str:
+        """生成支持库常量候选的多行悬停说明。"""
+        display_name = str(constant.display_name or constant.name)
+        lines = [display_name, f"所属支持库：{library_name}"]
+        if constant.type:
+            lines.append(f"类型：{constant.type}")
+        if constant.value:
+            lines.append(f"值：{constant.value}")
+        if constant.description:
+            lines.append(f"说明：{constant.description}")
+        return "\n".join(lines)
 
     def __init__(self, document: ProjectDocument, node_id: str,
                  syntax_registry: SyntaxRegistry | None = None,
@@ -72,12 +201,21 @@ class CodePage(QWidget):
         self.source_editor.delegate_history = True
         self.source_editor.history_requested.connect(self.history_requested)
         self.source_editor.setAccessibleName("当前代码文件源码")
-        self.cpp_source_editor = CodeEditor(self.syntax_registry)
+        # C++ 预览是只读文本，不需要 SuLang 支持库符号、流程线、折叠和
+        # 结构布局。使用独立轻量注册表，避免每行生成代码匹配数百个中文符号。
+        self.cpp_source_editor = CodeEditor(
+            SyntaxRegistry(),
+            show_flow_guides=False,
+            language="cpp",
+        )
         self.cpp_source_editor.set_source_mapping_context(self.code_file_id)
         self.cpp_source_editor.apply_editor_settings(self.editor_settings)
         self.cpp_source_editor.setReadOnly(True)
         self.cpp_source_editor.setAccessibleName("当前代码文件 C++ 源码")
         self._cpp_source_ready = False
+        self._cpp_source_generation = 0
+        self._cpp_preview_workers: set[_CppPreviewWorker] = set()
+        self._cpp_preview_running_generation: int | None = None
         self.source_baseline = self._serialize_for_mode("e_source")
         self._loading_source = False
         self._completion_source_key: tuple | None = None
@@ -174,7 +312,7 @@ class CodePage(QWidget):
         self.object_combo.activated.connect(self._navigate_assembly)
         self.member_combo.activated.connect(self._navigate_subroutine)
         self.structured.document_changed.connect(self._on_structure_changed)
-        self.structured.draft_changed.connect(self.draft_changed)
+        self.structured.draft_changed.connect(self._structured_draft_changed)
         self.structured.validation_failed.connect(self.show_error)
         self.structured.node_selected.connect(self.selection_changed)
         self.structured.cursor_changed.connect(self.cursor_changed)
@@ -205,7 +343,6 @@ class CodePage(QWidget):
             return
         self.syntax_registry = registry
         self.source_editor.set_syntax_registry(registry)
-        self.cpp_source_editor.set_syntax_registry(registry)
         self.structured.set_syntax_registry(registry)
         self._completion_source_key = None
         self._refresh_completion_words()
@@ -232,7 +369,8 @@ class CodePage(QWidget):
             for assembly in self.document.program.assemblies
         )
         completion_key = (id(self.syntax_registry), symbol_key,
-                          tuple((item.id, item.enabled, item.path, tuple(item.headers))
+                          tuple((item.id, item.enabled, item.path, tuple(item.headers),
+                                 tuple(item.module_capabilities))
                                 for item in self.document.program.module_references))
         if completion_key == self._completion_source_key:
             return
@@ -263,12 +401,19 @@ class CodePage(QWidget):
             for routine in assembly.subroutines
         }
         # 支持库符号：从模块引用的头文件解析
-        header_functions: set[str] = set()
-        header_types: set[str] = set()
-        header_constants: set[str] = set()
+        header_functions: dict[str, LibraryFunction] = {}
+        header_types: dict[str, LibraryType] = {}
+        header_constants: dict[str, LibraryConstant] = {}
         for reference in self.document.program.module_references:
             if not reference.enabled or not reference.headers:
                 continue
+            requires_public_name = bool(
+                reference.module_component_mode
+                or "development_sdk" in {
+                    capability.casefold()
+                    for capability in reference.module_capabilities
+                }
+            )
             from modules.header_parser import HeaderParser
             parser = HeaderParser()
             for header in reference.headers:
@@ -279,24 +424,24 @@ class CodePage(QWidget):
                 if header_path.is_file():
                     try:
                         symbols = parser.parse_file(header_path)
-                        header_functions.update(
-                            name
-                            for symbol in symbols.functions
-                            for name in (symbol.name, symbol.display_name)
-                            if name
-                        )
-                        header_types.update(
-                            name
-                            for symbol in symbols.types
-                            for name in (symbol.name, symbol.display_name)
-                            if name
-                        )
-                        header_constants.update(
-                            name
-                            for symbol in symbols.constants
-                            for name in (symbol.name, symbol.display_name)
-                            if name
-                        )
+                        for symbol in symbols.functions:
+                            if requires_public_name and not symbol.display_name:
+                                continue
+                            for name in (symbol.name, symbol.display_name):
+                                if name:
+                                    header_functions.setdefault(name, symbol)
+                        for symbol in symbols.types:
+                            if requires_public_name and not symbol.display_name:
+                                continue
+                            for name in (symbol.name, symbol.display_name):
+                                if name:
+                                    header_types.setdefault(name, symbol)
+                        for symbol in symbols.constants:
+                            if requires_public_name and not symbol.display_name:
+                                continue
+                            for name in (symbol.name, symbol.display_name):
+                                if name:
+                                    header_constants.setdefault(name, symbol)
                     except (OSError, ValueError):
                         pass
         external_symbols = {
@@ -313,24 +458,225 @@ class CodePage(QWidget):
         table_entries = list(
             self.syntax_registry.completion_entries(flow_source_prefix=False)
         )
-        source_project_entries = self._symbol_completion_entries(source_symbols)
+        source_project_entries = self._symbol_completion_entries(
+            source_symbols,
+            program=self.document.program,
+        )
+        header_entries = self._header_completion_entries(
+            header_functions,
+            header_types,
+            header_constants,
+            registry=self.syntax_registry,
+        )
+        component_entries = self._component_completion_entries()
         structured_entries = {
             routine_id: (
                 *table_entries,
-                *self._symbol_completion_entries(symbols),
+                *header_entries,
+                *component_entries,
+                *self._symbol_completion_entries(
+                    symbols,
+                    program=self.document.program,
+                    routine_id=routine_id,
+                ),
             )
             for routine_id, symbols in structured_symbols.items()
         }
+        # 当前子程序正文按需创建；若正文编辑块尚未激活，候选也要预先
+        # 同步到结构化编辑器缓存，避免第一次点击代码区时仍只有系统语法。
+        for routine_id, entries in structured_entries.items():
+            block = self.structured.blocks.get(routine_id)
+            if block is not None:
+                block.body.set_completion_entries(entries)
         self.source_editor.set_completion_entries(
-            [*source_entries, *source_project_entries]
+            [*source_entries, *header_entries, *component_entries, *source_project_entries]
         )
         self.structured.set_completion_entries(
             table_entries,
             structured_entries,
         )
 
-    @staticmethod
-    def _symbol_completion_entries(symbols) -> list[tuple]:
+    @classmethod
+    def _header_completion_entries(
+        cls,
+        functions: dict[str, LibraryFunction],
+        types: dict[str, LibraryType] | None = None,
+        constants: dict[str, LibraryConstant] | None = None,
+        *,
+        registry: SyntaxRegistry | None = None,
+    ) -> list[tuple]:
+        """把项目引用头文件解析出的函数、类型和常量转换为候选。"""
+        entries: list[tuple] = []
+        registered = {
+            "支持库函数": set(registry.names("library_function")) if registry else set(),
+            "支持库类型": set(registry.names("library_type")) if registry else set(),
+            "支持库常量": set(registry.names("library_constant")) if registry else set(),
+        }
+        seen: set[tuple[str, str, str]] = set()
+        for function in functions.values():
+            display_name = function.display_name or function.name
+            key = "支持库函数", display_name, function.name
+            if key in seen:
+                continue
+            seen.add(key)
+            if registered["支持库函数"].intersection((display_name, function.name)):
+                continue
+            count = len(function.parameters)
+            insert_text, cursor_offset = empty_call_completion(display_name, count)
+            entries.append((
+                display_name,
+                display_name,
+                "支持库函数",
+                function.description or function.remark,
+                search_keys(display_name, function.name),
+                True,
+                "支持库函数",
+                insert_text,
+                cursor_offset,
+                cls._function_completion_description(function, "已引用支持库"),
+            ))
+        symbol_groups = (
+            (types or {}, "支持库类型", "library_type"),
+            (constants or {}, "支持库常量", "library_constant"),
+        )
+        for symbols, category, _registry_category in symbol_groups:
+            for symbol in symbols.values():
+                display_name = symbol.display_name or symbol.name
+                key = category, display_name, symbol.name
+                if key in seen:
+                    continue
+                seen.add(key)
+                if registered[category].intersection((display_name, symbol.name)):
+                    continue
+                entries.append((
+                    display_name,
+                    display_name,
+                    category,
+                    symbol.description,
+                    search_keys(display_name, symbol.name),
+                    True,
+                    category,
+                    display_name,
+                    0,
+                    (
+                        cls._type_completion_description(symbol, "已引用支持库")
+                        if category == "支持库类型"
+                        else cls._constant_completion_description(symbol, "已引用支持库")
+                    ),
+                ))
+        return entries
+
+    def _component_completion_entries(self) -> list[tuple]:
+        """把当前窗体组件及其支持库接口加入成员候选。"""
+        enabled_ids = {
+            reference.module_id
+            for reference in self.document.program.module_references
+            if reference.enabled and reference.module_id
+        }
+        definitions = {
+            definition.key: definition
+            for definition in component_definitions()
+            if not definition.module_id or definition.module_id in enabled_ids
+        }
+        entries: list[tuple] = []
+        for form in self.document.program.forms:
+            for component in form.components:
+                definition = definitions.get(component.kind)
+                if definition is None:
+                    continue
+                entries.append((
+                    component.name,
+                    component.name,
+                    "组件实例",
+                    definition.description,
+                    search_keys(component.name, definition.display_name),
+                    True,
+                    f"{form.name} · {definition.display_name}",
+                    component.name,
+                    0,
+                    f"组件实例：{component.name}\n所属窗体：{form.name}\n组件类型：{definition.display_name}\n说明：{definition.description or '未填写'}",
+                ))
+                for interface in definition.method_interfaces:
+                    count = len(interface.parameters)
+                    display_name = interface.display_name or interface.key
+                    insert_text, cursor_offset = empty_call_completion(display_name, count)
+                    entries.append((
+                        display_name,
+                        display_name,
+                        "组件方法",
+                        interface.description,
+                        search_keys(
+                            display_name,
+                            interface.key,
+                            f"{component.name}.{display_name}",
+                            f"{component.name}.{interface.key}",
+                        ),
+                        True,
+                        f"{component.name} · 方法",
+                        insert_text,
+                        cursor_offset,
+                        self._component_interface_completion_description(
+                            component.name, definition, interface, "方法"
+                        ),
+                    ))
+                for interface in definition.property_interfaces:
+                    display_name = interface.display_name or interface.key
+                    entries.append((
+                        display_name,
+                        display_name,
+                        "组件属性",
+                        interface.description,
+                        search_keys(
+                            display_name,
+                            interface.key,
+                            f"{component.name}.{display_name}",
+                            f"{component.name}.{interface.key}",
+                        ),
+                        True,
+                        f"{component.name} · 属性",
+                        display_name,
+                        0,
+                        self._component_interface_completion_description(
+                            component.name, definition, interface, "属性"
+                        ),
+                    ))
+        return entries
+
+    @classmethod
+    def _component_interface_completion_description(
+        cls,
+        component_name: str,
+        definition,
+        interface,
+        interface_kind: str,
+    ) -> str:
+        """生成组件方法或属性候选的悬停说明。"""
+        display_name = str(interface.display_name or interface.key)
+        lines = [
+            f"{component_name}.{display_name}",
+            f"组件类型：{definition.display_name}",
+            f"接口类型：{interface_kind}",
+        ]
+        if interface_kind == "方法":
+            return_type = str(interface.return_display_type or "无返回值")
+            lines.append(f"返回值：{interface.return_display_name or '结果'} · {return_type}")
+            if interface.parameters:
+                lines.append("参数：")
+                lines.extend(cls._parameter_completion_text(item) for item in interface.parameters)
+        if interface.group_name:
+            lines.append(f"分组：{interface.group_name}")
+        if interface.description:
+            lines.append(f"说明：{interface.description}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _symbol_completion_entries(
+        cls,
+        symbols,
+        *,
+        program=None,
+        routine_id: str = "",
+    ) -> list[tuple]:
         """把已声明符号转换为带作用域分类的正文候选。"""
         categories = (
             (symbols.assemblies, "程序集", "项目"),
@@ -343,6 +689,8 @@ class CodePage(QWidget):
         )
         entries: list[tuple] = []
         seen: set[tuple[str, str]] = set()
+        details = cls._project_symbol_completion_details(program, routine_id)
+        variable_types = cls._project_variable_completion_types(program, routine_id)
         for names, category, parent in categories:
             for name in names:
                 value = str(name).strip()
@@ -350,19 +698,141 @@ class CodePage(QWidget):
                 if not value or key in seen:
                     continue
                 seen.add(key)
+                insert_text = value
+                cursor_offset = 0
+                if category == "函数" and program is not None:
+                    routine = next(
+                        (
+                            candidate
+                            for candidate in program.all_subroutines()
+                            if candidate.name == value
+                        ),
+                        None,
+                    )
+                    if routine is not None:
+                        count = len(routine.parameters)
+                        insert_text, cursor_offset = empty_call_completion(value, count)
+                elif category in {"局部变量", "全局变量", "成员变量"}:
+                    type_name = variable_types.get((category, value), "")
+                    if type_name == "文本型":
+                        insert_text = f'{value} = ""'
+                        cursor_offset = -1
+                    else:
+                        insert_text = f"{value} = "
                 entries.append(
                     (
                         value,
                         value,
                         category,
                         f"已声明的{category}",
-                        (value.casefold(),),
+                        search_keys(value),
                         True,
                         parent,
-                        value,
+                        insert_text,
+                        cursor_offset,
+                        details.get((category, value), f"已声明的{category}：{value}"),
                     )
                 )
         return entries
+
+    @staticmethod
+    def _project_variable_completion_types(
+        program,
+        routine_id: str,
+    ) -> dict[tuple[str, str], str]:
+        """收集变量候选的声明类型；同名异型时按未知类型处理。"""
+        if program is None:
+            return {}
+        candidates: dict[tuple[str, str], set[str]] = {}
+
+        def register(category: str, variable) -> None:
+            key = category, str(variable.name)
+            type_name = str(variable.type.qualified_name or variable.type.name)
+            candidates.setdefault(key, set()).add(type_name)
+
+        for assembly in program.assemblies:
+            for variable in assembly.global_variables:
+                register("全局变量", variable)
+            for definition in assembly.type_definitions:
+                for member in definition.members:
+                    register("成员变量", member)
+        if routine_id:
+            selected = program.find_subroutine(routine_id)
+            routines = (selected[1],) if selected is not None else ()
+        else:
+            routines = tuple(program.all_subroutines())
+        for routine in routines:
+            for variable in routine.variables:
+                register("局部变量", variable)
+        return {
+            key: next(iter(type_names)) if len(type_names) == 1 else ""
+            for key, type_names in candidates.items()
+        }
+
+    @staticmethod
+    def _project_symbol_completion_details(program, routine_id: str) -> dict[tuple[str, str], str]:
+        """生成项目函数和变量的类型、参数及备注说明。"""
+        if program is None:
+            return {}
+        details: dict[tuple[str, str], str] = {}
+        selected_routine = program.find_subroutine(routine_id) if routine_id else None
+        for assembly in program.assemblies:
+            details[("程序集", assembly.name)] = (
+                f"程序集：{assembly.name}\n说明：{assembly.remark or '未填写'}"
+            )
+            for routine in assembly.subroutines:
+                parameters = "，".join(
+                    f"{item.name}: {item.type.qualified_name or item.type.name}"
+                    for item in routine.parameters
+                ) or "无"
+                details[("函数", routine.name)] = (
+                    f"函数：{routine.name}\n所属程序集：{assembly.name}"
+                    f"\n输入参数：{parameters}"
+                    f"\n返回值：{routine.return_type.qualified_name or routine.return_type.name}"
+                    f"\n说明：{routine.remark or '未填写'}"
+                )
+            for variable in assembly.global_variables:
+                type_name = variable.type.qualified_name or variable.type.name
+                details[("全局变量", variable.name)] = (
+                    f"全局变量：{variable.name}\n类型：{type_name}"
+                    f"{'数组' if variable.is_array else ''}"
+                    f"\n所属程序集：{assembly.name}\n说明：{variable.remark or '未填写'}"
+                )
+            for definition in assembly.type_definitions:
+                details[("类型", definition.name)] = (
+                    f"数据类型：{definition.name}\n类型类别：{definition.kind}"
+                    f"\n所属程序集：{assembly.name}\n说明：{definition.remark or '未填写'}"
+                )
+                for member in definition.members:
+                    details[("成员变量", member.name)] = (
+                        f"成员变量：{member.name}\n类型：{member.type.qualified_name or member.type.name}"
+                        f"{'数组' if member.is_array else ''}"
+                        f"\n所属类型：{definition.name}\n说明：{member.remark or '未填写'}"
+                    )
+        if selected_routine is not None:
+            _assembly, routine = selected_routine
+            for parameter in routine.parameters:
+                type_name = parameter.type.qualified_name or parameter.type.name
+                modifiers = []
+                if parameter.is_by_ref:
+                    modifiers.append("参考")
+                if parameter.is_nullable:
+                    modifiers.append("可空")
+                if parameter.is_array:
+                    modifiers.append("数组")
+                suffix = f"（{'、'.join(modifiers)}）" if modifiers else ""
+                details[("参数", parameter.name)] = (
+                    f"输入参数：{parameter.name}\n类型：{type_name}{suffix}"
+                    f"\n所属函数：{routine.name}\n说明：{parameter.remark or '未填写'}"
+                )
+            for variable in routine.variables:
+                type_name = variable.type.qualified_name or variable.type.name
+                details[("局部变量", variable.name)] = (
+                    f"局部变量：{variable.name}\n类型：{type_name}"
+                    f"{'数组' if variable.is_array else ''}"
+                    f"\n所属函数：{routine.name}\n说明：{variable.remark or '未填写'}"
+                )
+        return details
 
     def _breakpoint_requested(self, line: int) -> None:
         if line > 0:
@@ -371,6 +841,11 @@ class CodePage(QWidget):
     def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
         self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
         self.source_editor.set_breakpoint_lines(self._breakpoint_lines)
+        if not self._breakpoint_lines:
+            # 没有断点时无需计算每条语句的源码行范围；这一步会重新
+            # 序列化整个代码文件，切换 C++ 预览时属于无效热路径工作。
+            self.structured.set_statement_breakpoints({})
+            return
         ranges = self.document.get_statement_line_ranges(self.code_file_id)
         offsets = {
             statement_id: {line - start for line in self._breakpoint_lines if start <= line <= end}
@@ -455,6 +930,11 @@ class CodePage(QWidget):
             self._refresh_source_breakpoint_markers()
             self.draft_changed.emit()
             self.cursor_changed.emit()
+
+    def _structured_draft_changed(self) -> None:
+        """正文或声明出现草稿时立即废弃已有的 C++ 预览缓存。"""
+        self._invalidate_cpp_source()
+        self.draft_changed.emit()
 
     @property
     def has_source_drafts(self) -> bool:
@@ -564,7 +1044,13 @@ class CodePage(QWidget):
         try:
             # 模式按钮允许重复点击。即使当前已经处于易源码或 C++ 源码页，
             # 也要重新提交表格草稿并生成只读视图，避免继续显示切换前缓存。
-            self.sync()
+            # C++ 预览切换是高频只读操作；没有待提交草稿时无需同步整个
+            # 结构编辑器。易源码页仍保留原有同步行为，以便外部模型修改
+            # 后重复点击按钮可以刷新当前视图。
+            if mode == "cpp_source":
+                self._submit_cpp_preview_table_drafts()
+            else:
+                self.sync()
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
             self.table_button.setChecked(self.mode == "table")
@@ -572,7 +1058,10 @@ class CodePage(QWidget):
             self.cpp_source_button.setChecked(self.mode == "cpp_source")
             return False
         self._show_mode(mode)
-        self.set_breakpoint_lines(self._breakpoint_lines)
+        # C++ 预览不显示断点，也没有在切换前改写项目模型。跳过正文断点
+        # 重映射可避免大型文件逐条重新序列化语句。
+        if mode != "cpp_source":
+            self.set_breakpoint_lines(self._breakpoint_lines)
         self.clear_error()
         return True
 
@@ -589,9 +1078,9 @@ class CodePage(QWidget):
             self.source_stack.setCurrentWidget(self.source_editor)
             self.source_editor.setFocus()
         elif mode == "cpp_source":
+            self.source_stack.setCurrentWidget(self.cpp_source_editor)
             if not self._cpp_source_ready:
                 self._refresh_cpp_source()
-            self.source_stack.setCurrentWidget(self.cpp_source_editor)
             self.cpp_source_editor.setFocus()
         else:
             self.structured.focus_subroutine(self.subroutine_id)
@@ -611,22 +1100,144 @@ class CodePage(QWidget):
         root = self.document.path.parent.resolve() if self.document.path else Path.cwd().resolve()
         configuration = self.document.get_build_configuration()
         output_root, _build_root = configuration.resolve_directories(root)
-        generated = CppGenerator().generate_code_file(
-            program,
-            self.code_file_id,
-            root,
-            output_root,
-        )
+        generator = CppGenerator()
+        try:
+            generated = generator.generate_code_file(
+                program,
+                self.code_file_id,
+                root,
+                output_root,
+                include_source_mappings=False,
+            )
+        except TypeError as error:
+            # 兼容外部扩展或旧版测试替换的四参数生成器；内置生成器始终
+            # 使用无映射预览路径，避免重复序列化全部源码行。
+            if "include_source_mappings" not in str(error):
+                raise
+            generated = generator.generate_code_file(
+                program,
+                self.code_file_id,
+                root,
+                output_root,
+            )
         return generated.content
 
+    def _submit_cpp_preview_table_drafts(self) -> None:
+        """提交活动声明单元格，同时保留正文给后台预览解析。"""
+        before_program = self.document.program
+        # 表格单元格体积很小，可以立即提交；屏蔽结构页的常规刷新信号，
+        # 避免顺带序列化易源码、刷新候选和重建整页布局。
+        with QSignalBlocker(self.structured):
+            self.structured.submit_table_drafts()
+        if self.document.program is not before_program:
+            self._invalidate_cpp_source()
+            self.document_changed.emit()
+
     def _refresh_cpp_source(self) -> None:
+        body_drafts = self._cpp_body_drafts()
+        if self._should_generate_cpp_preview_async(body_drafts):
+            self._refresh_cpp_source_async(body_drafts)
+            return
         text = self._generate_cpp_source()
         self.cpp_source_editor.setPlainText(text)
         self.cpp_source_editor.document().setModified(False)
         self._cpp_source_ready = True
 
+    def _cpp_statement_count(self) -> int:
+        """返回当前项目语句数，用于选择同步或后台预览路径。"""
+        return sum(
+            len(subroutine.statements)
+            for assembly in self.document.program.assemblies
+            for subroutine in assembly.subroutines
+        )
+
+    def _cpp_body_drafts(self) -> tuple[tuple[str, str], ...]:
+        """收集已创建正文编辑器中的草稿，供后台生成时覆盖临时快照。"""
+        drafts = []
+        for subroutine_id, block in self.structured.blocks.items():
+            source = block.body.pending_source()
+            if source is not None:
+                drafts.append((subroutine_id, source))
+        return tuple(drafts)
+
+    def _should_generate_cpp_preview_async(
+        self,
+        body_drafts: tuple[tuple[str, str], ...] = (),
+    ) -> bool:
+        """判断 C++ 预览是否足够大，需要移出界面线程。"""
+        return bool(body_drafts) or (
+            self._cpp_statement_count() > self._CPP_PREVIEW_ASYNC_STATEMENT_THRESHOLD
+        )
+
+    def _refresh_cpp_source_async(
+        self,
+        body_drafts: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        """启动后台预览，并立即让用户看到 C++ 页面。"""
+        generation = self._cpp_source_generation
+        if self._cpp_preview_running_generation == generation:
+            return
+        self.cpp_source_editor.setPlainText("正在生成 C++ 源码，请稍候…")
+        self.cpp_source_editor.document().setModified(False)
+        self._cpp_source_ready = False
+        self._cpp_preview_running_generation = generation
+        program = self.document.snapshot()
+        root = self.document.path.parent.resolve() if self.document.path else Path.cwd().resolve()
+        configuration = self.document.get_build_configuration()
+        output_root, _build_root = configuration.resolve_directories(root)
+        worker = _CppPreviewWorker(
+            program,
+            self.code_file_id,
+            root,
+            output_root,
+            body_drafts,
+        )
+        self._cpp_preview_workers.add(worker)
+        worker.completed.connect(
+            lambda text, worker=worker, generation=generation:
+            self._cpp_preview_completed(generation, text, worker)
+        )
+        worker.failed.connect(
+            lambda message, worker=worker, generation=generation:
+            self._cpp_preview_failed(generation, message, worker)
+        )
+        worker.finished.connect(
+            lambda worker=worker: self._cpp_preview_workers.discard(worker)
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _cpp_preview_completed(
+        self,
+        generation: int,
+        text: str,
+        worker: _CppPreviewWorker,
+    ) -> None:
+        """仅将当前项目版本的后台结果写入编辑器。"""
+        if generation != self._cpp_source_generation or worker not in self._cpp_preview_workers:
+            return
+        self._cpp_preview_running_generation = None
+        self.cpp_source_editor.setPlainText(text)
+        self.cpp_source_editor.document().setModified(False)
+        self._cpp_source_ready = True
+
+    def _cpp_preview_failed(
+        self,
+        generation: int,
+        message: str,
+        worker: _CppPreviewWorker,
+    ) -> None:
+        """显示当前版本的后台生成错误，忽略已过期任务。"""
+        if generation != self._cpp_source_generation or worker not in self._cpp_preview_workers:
+            return
+        self._cpp_preview_running_generation = None
+        self._cpp_source_ready = False
+        self.show_error(f"C++ 源码生成失败：{message}")
+
     def _invalidate_cpp_source(self) -> None:
         """标记 C++ 预览过期，切换到预览页时再生成。"""
+        self._cpp_source_generation += 1
+        self._cpp_preview_running_generation = None
         self._cpp_source_ready = False
 
     def write_source(self, source: str, *, validate: bool = True) -> None:
@@ -786,6 +1397,10 @@ class CodePage(QWidget):
 
     def shutdown(self) -> None:
         self.blockSignals(True)
+        self._cpp_source_generation += 1
+        self._cpp_preview_running_generation = None
+        for worker in tuple(self._cpp_preview_workers):
+            worker.requestInterruption()
         self.source_editor.stop_deferred_updates()
         self.structured.stop_timers()
         tables = list(self.structured.tables.values()) + [table for block in self.structured.blocks.values() for table in block.tables.values()]

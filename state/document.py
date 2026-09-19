@@ -180,7 +180,15 @@ class ProjectDocument:
         def validated(program: Program) -> None:
             operation(program)
             program.ensure_code_files()
-            errors = [issue.message for issue in self.validator.validate(program) if issue.level == "error"]
+            errors = [
+                issue.message
+                for issue in self.validator.validate(
+                    program,
+                    self.path.parent if self.path is not None else None,
+                    validate_calls=False,
+                )
+                if issue.level == "error"
+            ]
             if errors:
                 raise ValueError("\n".join(errors))
 
@@ -373,7 +381,7 @@ class ProjectDocument:
             self._apply_source_format(target, self.program)
             self._normalize_debug_breakpoints(self.program, source_program=self.program)
             if validate:
-                errors = [issue for issue in self.validate() if issue.level == "error"]
+                errors = [issue for issue in self.validate(target.parent) if issue.level == "error"]
                 if errors:
                     details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
                     raise ValueError(f"项目校验失败：\n{details}")
@@ -567,7 +575,15 @@ class ProjectDocument:
         self._apply_parsed_code_file(candidate, code_file_id, parsed)
         self._resolve_program_types(candidate)
         if validate:
-            errors = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
+            errors = [
+                issue.message
+                for issue in self.validator.validate(
+                    candidate,
+                    self.path.parent if self.path is not None else None,
+                    validate_calls=False,
+                )
+                if issue.level == "error"
+            ]
             if errors:
                 raise ValueError("\n".join(errors))
         return candidate
@@ -700,7 +716,15 @@ class ProjectDocument:
             self.load_diagnostics.append(f"{source_path.name}：{message}")
             return False
         if not strict:
-            diagnostics = [issue.message for issue in self.validator.validate(candidate) if issue.level == "error"]
+            diagnostics = [
+                issue.message
+                for issue in self.validator.validate(
+                    candidate,
+                    self.path.parent if self.path is not None else None,
+                    validate_calls=False,
+                )
+                if issue.level == "error"
+            ]
             self.load_diagnostics.extend(f"{source_path.name}：{message}" for message in diagnostics)
         changed = candidate.to_dict() != self.program.to_dict()
         if changed:
@@ -1154,8 +1178,11 @@ class ProjectDocument:
             if temporary.exists():
                 temporary.unlink()
 
-    def validate(self) -> list[ValidationIssue]:
-        return self.validator.validate(self.program)
+    def validate(self, project_root: str | Path | None = None) -> list[ValidationIssue]:
+        root = project_root
+        if root is None and self.path is not None:
+            root = self.path.parent
+        return self.validator.validate(self.program, root)
 
     def get_subroutine(self, subroutine_id: str) -> Subroutine:
         found = self.program.find_subroutine(subroutine_id)

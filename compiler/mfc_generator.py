@@ -149,7 +149,7 @@ END
             "#include <functional>",
             "#include <string>",
             "#include <vector>",
-            *( ["#include <sulang/mfc_component_sdk.h>"] if components else [] ),
+            *( ["#include <mfc_component_sdk.h>"] if components else [] ),
             *[f'#include "{header}"' for header in component_headers],
             *shared_header,
             "",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from modules.call_validation import validate_function_calls
 from modules.compatibility import compatibility_issues, detect_toolchain
 from modules.reference_sync import refresh_references_from_paths
 
@@ -47,9 +49,13 @@ class BuildResult:
     commands: list[list[str]] = field(default_factory=list)
     output_path: Path | None = None
     source_files: list[Path] = field(default_factory=list)
+    generated_project: CppProject | None = None
 
 
 class BuildManager:
+    # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
+    DIRECT_BUILD_RECIPE_VERSION = 2
+
     def __init__(self, generator: CppGenerator | None = None):
         self.generator = generator or CppGenerator()
 
@@ -167,7 +173,7 @@ class BuildManager:
                                output_path=plan.build_dir, source_files=[])
         if operation == "clean":
             return self._clean(root, config)
-        return self._compile(program, root, config)
+        return self._compile(program, root, config, force_rebuild=operation == "rebuild")
 
     def _clean(self, root: Path, config: BuildConfiguration) -> BuildResult:
         """清理构建产物目录和缓存目录。"""
@@ -181,11 +187,31 @@ class BuildManager:
                 shutil.rmtree(cache_dir)
         return BuildResult(True, False, [], "", [], [], output_path=build_dir, source_files=[])
 
-    def _compile(self, program: Program, root: Path, config: BuildConfiguration) -> BuildResult:
+    def _compile(
+        self,
+        program: Program,
+        root: Path,
+        config: BuildConfiguration,
+        *,
+        force_rebuild: bool = False,
+    ) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
         # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
         # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
         program, reference_messages = refresh_references_from_paths(program, root)
+        call_issues = validate_function_calls(program, root)
+        if call_issues:
+            diagnostics = "\n".join(item.message for item in call_issues)
+            return BuildResult(
+                False,
+                False,
+                [],
+                f"函数调用检查失败：\n{diagnostics}",
+                [],
+                [],
+                output_path=self.executable_path(program, root, config),
+                source_files=[],
+            )
         compatibility_error = self._module_compatibility_error(program, config)
         if compatibility_error:
             return BuildResult(
@@ -237,9 +263,35 @@ class BuildManager:
         output_path = self._output_path(target_kind, target_name, build_dir)
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
         sources.extend(module_sources)
+        definitions = self._module_build_flags(program, root)[3]
+        fingerprint = self._build_fingerprint(
+            program,
+            config,
+            compiler,
+            generated,
+            sources,
+            runtime_files,
+            root,
+        )
+        if not force_rebuild and self._can_reuse_build(
+            build_dir,
+            output_path,
+            runtime_files,
+            fingerprint,
+        ):
+            return BuildResult(
+                True,
+                False,
+                [],
+                "[增量] 构建输入未变化，复用现有产物。",
+                generated,
+                [],
+                output_path=output_path,
+                source_files=sources,
+                generated_project=project,
+            )
         compile_root, compile_sources = self._prepare_compile_workspace(config, root, build_dir, generated, sources)
         compile_output = compile_root / output_path.name
-        definitions = self._module_build_flags(program, root)[3]
         commands = self._build_commands(
             program, root, config, source_dir, compiler, target_kind, compile_root,
             compile_sources, compile_output, definitions, environment,
@@ -262,7 +314,106 @@ class BuildManager:
         )
         if reference_messages:
             result.output = "\n".join((*reference_messages, result.output)).strip()
+        if result.success:
+            self._write_build_state(build_dir, fingerprint)
+        result.generated_project = project
         return result
+
+    @staticmethod
+    def _file_signature(path: Path) -> tuple[str, int, int] | None:
+        """返回文件的轻量状态，用于增量构建判断。"""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+
+    @classmethod
+    def _build_fingerprint(
+        cls,
+        program: Program,
+        config: BuildConfiguration,
+        compiler: str,
+        generated: list[Path],
+        sources: list[Path],
+        runtime_files: list[tuple[Path, str]],
+        root: Path,
+    ) -> str:
+        """收集直接编译输入，避免调试每次都重新编译未变化源码。"""
+        generated_inputs = []
+        for path in generated:
+            try:
+                content = path.read_bytes()
+            except OSError:
+                content = b""
+            generated_inputs.append((str(path.resolve()), hashlib.sha256(content).hexdigest()))
+        file_inputs = [cls._file_signature(path) for path in sources]
+        runtime_inputs = [
+            (cls._file_signature(path), target_name)
+            for path, target_name in runtime_files
+        ]
+        header_inputs: list[tuple[str, int, int] | None] = []
+        for reference in program.module_references:
+            if not reference.enabled:
+                continue
+            base = Path(reference.path) if reference.path else root
+            if not base.is_absolute():
+                base = root / base
+            if base.is_file() or (not base.exists() and base.suffix):
+                base = base.parent
+            for value in reference.headers:
+                header = Path(value) if Path(value).is_absolute() else base / value
+                header_inputs.append(cls._file_signature(header.resolve()))
+        payload = {
+            "build_recipe_version": cls.DIRECT_BUILD_RECIPE_VERSION,
+            "program": program.id,
+            "metadata": program.metadata,
+            "module_references": [reference.to_dict() for reference in program.module_references],
+            "configuration": config.to_dict(),
+            "compiler": cls._file_signature(Path(compiler)) if Path(compiler).is_file() else compiler,
+            "generated": generated_inputs,
+            "sources": file_inputs,
+            "headers": header_inputs,
+            "runtime": runtime_inputs,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _build_state_path(build_dir: Path) -> Path:
+        return build_dir / ".sulang-build-state.json"
+
+    @classmethod
+    def _can_reuse_build(
+        cls,
+        build_dir: Path,
+        output_path: Path,
+        runtime_files: list[tuple[Path, str]],
+        fingerprint: str,
+    ) -> bool:
+        if not output_path.is_file():
+            return False
+        state_path = cls._build_state_path(build_dir)
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        if state.get("fingerprint") != fingerprint:
+            return False
+        return all((output_path.parent / target_name).is_file() for _source, target_name in runtime_files)
+
+    @classmethod
+    def _write_build_state(cls, build_dir: Path, fingerprint: str) -> None:
+        """写入小型构建状态文件，失败不影响已经成功的产物。"""
+        try:
+            build_dir.mkdir(parents=True, exist_ok=True)
+            cls._build_state_path(build_dir).write_text(
+                json.dumps({"fingerprint": fingerprint}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            return
 
     @staticmethod
     def _module_compatibility_error(program: Program, config: BuildConfiguration) -> str:
@@ -448,8 +599,11 @@ class BuildManager:
                 f"/fo{resource_object.name}",
                 resource_source.name,
             ])
-        static_mfc_library = "uafxcwd.lib" if config.name == "Debug" else "uafxcw.lib"
-        static_crt_library = "libcmtd.lib" if config.name == "Debug" else "libcmt.lib"
+        # 调试信息由 /Zi、/Od 和外置 PDB 提供，不依赖调试版 MFC/CRT。
+        # 统一链接发布版静态运行库可避免 uafxcwd/libcmtd 将大量诊断实现
+        # 写入 EXE；全部源码仍在同一条命令中使用 /MT 编译，ABI 保持一致。
+        static_mfc_library = "uafxcw.lib"
+        static_crt_library = "libcmt.lib"
         mfc_entry_symbol = "_wWinMain@16" if config.platform == "Win32" else "wWinMain"
         command = [
             compiler,
@@ -459,7 +613,7 @@ class BuildManager:
             "/utf-8",
             # MFC 与 CRT 使用静态库，生成程序不依赖目标机器预装
             # mfc140u.dll、vcruntime140.dll 或调试版运行库。
-            "/MTd" if config.name == "Debug" else "/MT",
+            "/MT",
             "/DUNICODE",
             "/D_UNICODE",
             *translated_definitions,
@@ -485,10 +639,20 @@ class BuildManager:
             command[1:1] = [
                 "/Zi",
                 "/Od",
+                # 允许链接器移除没有被引用的支持库函数和只读数据。
+                # 禁止 ICF 合并不同函数，保持源码断点和函数地址一一对应。
+                "/Gy",
+                "/Gw",
                 "/experimental:deterministic",
                 f"/pathmap:{compile_root.resolve()}={project_root.joinpath(config.output_dir).resolve()}",
             ]
-            command.extend(["/DEBUG", f"/PDB:{output_path.stem}.pdb"])
+            command.extend([
+                "/DEBUG",
+                f"/PDB:{output_path.stem}.pdb",
+                "/OPT:REF",
+                "/OPT:NOICF",
+                "/INCREMENTAL:NO",
+            ])
         else:
             command[1:1] = ["/O2"]
         commands.append(command)

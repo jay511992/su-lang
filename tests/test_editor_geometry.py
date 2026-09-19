@@ -69,8 +69,8 @@ def test_connector_geometry_includes_fixed_length_solid_right_arrow():
     # 参考界面需要明显的括号横臂，不能退回几乎不可见的短线。
     assert FLOW_CONNECTOR_LENGTH == 18
     assert FLOW_TEXT_GAP == 5
-    assert FLOW_ARROW_LENGTH == 5
-    assert FLOW_ARROW_ALTITUDE == pytest.approx(4.3301270189)
+    assert FLOW_ARROW_LENGTH == 6
+    assert FLOW_ARROW_ALTITUDE == pytest.approx(5.1961524227)
     assert all(
         dist(geometry.arrow[index], geometry.arrow[(index + 1) % 3])
         == pytest.approx(FLOW_ARROW_LENGTH)

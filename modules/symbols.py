@@ -12,6 +12,7 @@ class LibraryParameter:
     description: str = ""
     is_by_ref: bool = False
     is_array: bool = False
+    is_nullable: bool = False
     default_value: str = ""
     display_name: str = ""
     display_type: str = ""
@@ -19,6 +20,7 @@ class LibraryParameter:
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "display_name": self.display_name, "type": self.type, "display_type": self.display_type, "description": self.description,
                 "is_by_ref": self.is_by_ref, "is_array": self.is_array,
+                "is_nullable": self.is_nullable,
                 "default_value": self.default_value}
 
     @classmethod
@@ -31,6 +33,7 @@ class LibraryParameter:
             description=str(data.get("description", "")),
             is_by_ref=bool(data.get("is_by_ref", False)),
             is_array=bool(data.get("is_array", False)),
+            is_nullable=bool(data.get("is_nullable", False)),
             default_value=str(data.get("default_value", "")),
             display_name=str(data.get("display_name", "")),
             display_type=str(data.get("display_type", "")),
@@ -48,12 +51,14 @@ class LibraryFunction:
     display_name: str = ""
     return_display_name: str = ""
     return_display_type: str = ""
+    category: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "display_name": self.display_name, "return_type": self.return_type,
                 "return_display_name": self.return_display_name, "return_display_type": self.return_display_type,
                 "description": self.description, "remark": self.remark,
-                "parameters": [parameter.to_dict() for parameter in self.parameters]}
+                "parameters": [parameter.to_dict() for parameter in self.parameters],
+                "category": self.category}
 
     @classmethod
     def from_dict(cls, data: object) -> LibraryFunction:
@@ -71,6 +76,7 @@ class LibraryFunction:
             display_name=str(data.get("display_name", "")),
             return_display_name=str(data.get("return_display_name", "")),
             return_display_type=str(data.get("return_display_type", "")),
+            category=str(data.get("category", "")),
         )
 
     @property
@@ -92,10 +98,12 @@ class LibraryType:
     description: str = ""
     members: tuple[LibraryParameter, ...] = ()
     display_name: str = ""
+    category: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "display_name": self.display_name, "kind": self.kind, "description": self.description,
-                "members": [member.to_dict() for member in self.members]}
+                "members": [member.to_dict() for member in self.members],
+                "category": self.category}
 
     @classmethod
     def from_dict(cls, data: object) -> LibraryType:
@@ -110,6 +118,7 @@ class LibraryType:
             description=str(data.get("description", "")),
             members=tuple(LibraryParameter.from_dict(item) for item in members),
             display_name=str(data.get("display_name", "")),
+            category=str(data.get("category", "")),
         )
 
 
@@ -121,10 +130,11 @@ class LibraryConstant:
     type: str = ""
     description: str = ""
     display_name: str = ""
+    category: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "display_name": self.display_name, "value": self.value, "type": self.type,
-                "description": self.description}
+                "description": self.description, "category": self.category}
 
     @classmethod
     def from_dict(cls, data: object) -> LibraryConstant:
@@ -136,6 +146,7 @@ class LibraryConstant:
             type=str(data.get("type", "")),
             description=str(data.get("description", "")),
             display_name=str(data.get("display_name", "")),
+            category=str(data.get("category", "")),
         )
 
 
@@ -205,6 +216,7 @@ class LibrarySymbolSet:
     types: list[LibraryType] = field(default_factory=list)
     constants: list[LibraryConstant] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
 
     def all_names(self) -> list[str]:
         """返回所有函数和类型名称，用于代码补全。"""
@@ -216,7 +228,8 @@ class LibrarySymbolSet:
         return {"functions": [func.to_dict() for func in self.functions],
                 "types": [typ.to_dict() for typ in self.types],
                 "constants": [item.to_dict() for item in self.constants],
-                "diagnostics": list(self.diagnostics)}
+                "diagnostics": list(self.diagnostics),
+                "categories": list(self.categories)}
 
     @classmethod
     def from_dict(cls, data: object) -> LibrarySymbolSet:
@@ -233,9 +246,13 @@ class LibrarySymbolSet:
         diagnostics = array("diagnostics")
         if any(not isinstance(item, str) for item in diagnostics):
             raise ValueError("支持库符号索引 diagnostics 只能包含字符串")
+        categories = array("categories")
+        if any(not isinstance(item, str) for item in categories):
+            raise ValueError("支持库符号索引 categories 只能包含字符串")
         return cls(
             functions=[LibraryFunction.from_dict(item) for item in array("functions")],
             types=[LibraryType.from_dict(item) for item in array("types")],
             constants=[LibraryConstant.from_dict(item) for item in array("constants")],
             diagnostics=[str(item) for item in diagnostics],
+            categories=[str(item) for item in categories],
         )

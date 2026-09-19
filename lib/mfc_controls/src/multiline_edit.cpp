@@ -1,4 +1,4 @@
-#include <sulang/controls/multiline_edit.h>
+#include <multiline_edit.h>
 
 BEGIN_MESSAGE_MAP(CSuMultilineEdit, CEdit)
     ON_WM_CTLCOLOR_REFLECT()

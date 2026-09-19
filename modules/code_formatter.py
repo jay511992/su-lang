@@ -11,6 +11,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import CORE_SYNTAX
 
 _COMMAND_HEAD = re.compile(r"^(?P<indent>\s*)(?P<dot>\.?\s*)(?P<name>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)(?=\s|[（(]|$)")
@@ -47,7 +48,8 @@ def format_code(source: str, options: FormatOptions | None = None) -> str:
     if not isinstance(source, str):
         raise TypeError("代码必须是字符串")
     options = options or FormatOptions()
-    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    normalized_source = source.replace("\r\n", "\n").replace("\r", "\n")
+    lines = _normalize_spacing_outside_embeds(normalized_source).split("\n")
     result: list[str] = []
     in_embed = False
     for raw_line in lines:
@@ -133,3 +135,30 @@ def _is_command_line(line: str, match: re.Match[str]) -> bool:
         return True
     tail = line[match.end():].lstrip()
     return tail.startswith(("（", "("))
+
+
+def _normalize_spacing_outside_embeds(source: str) -> str:
+    """只格式化 SuLang 段，完整保留嵌入的 C++ 源码。"""
+    result: list[str] = []
+    pending: list[str] = []
+    in_embed = False
+
+    def flush_pending() -> None:
+        if pending:
+            result.extend(normalize_code_spacing("\n".join(pending)).split("\n"))
+            pending.clear()
+
+    for line in source.split("\n"):
+        stripped = line.strip()
+        if not in_embed and stripped in {"#嵌入C开始", ".嵌入C++ 开始"}:
+            flush_pending()
+            result.append(line)
+            in_embed = True
+        elif in_embed:
+            result.append(line)
+            if stripped in {"#嵌入C结束", ".嵌入C++ 结束"}:
+                in_embed = False
+        else:
+            pending.append(line)
+    flush_pending()
+    return "\n".join(result)
