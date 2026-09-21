@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from difflib import SequenceMatcher
 
@@ -7,6 +8,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QTextCursor
 from PySide6.QtWidgets import QApplication, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
 
+from model.ast import Assembly, Subroutine
 from model.editor_settings import EditorSettings
 from model.editor_symbols import EditorSymbolSet
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
@@ -120,7 +122,9 @@ class StructuredLineNumberArea(QWidget):
             else (0, max(1, width))
         )
         painter.setPen(QColor("#858585"))
-        for row in range(table.model().rowCount()):
+        first_row = max(0, (clip.top() - origin.y()) // row_height)
+        last_row = min(table.model().rowCount(), (clip.bottom() - origin.y()) // row_height + 1)
+        for row in range(first_row, last_row):
             top = origin.y() + row * row_height
             if top + row_height < clip.top() or top > clip.bottom():
                 continue
@@ -494,7 +498,7 @@ class StructuredCodeEditor(QScrollArea):
     @staticmethod
     def _table_for_any_widget(widget: QWidget) -> StructureTableView | None:
         """按父级链查找右键所在的具体表格。"""
-        current = widget
+        current: QWidget | None = widget
         while current is not None:
             if isinstance(current, StructureTableView):
                 return current
@@ -510,7 +514,7 @@ class StructuredCodeEditor(QScrollArea):
 
     def _routine_block_for_any_widget(self, widget: QWidget) -> RoutineBlock | None:
         """按父级链查找右键所在的函数块。"""
-        current = widget
+        current: QWidget | None = widget
         while current is not None and current is not self:
             if isinstance(current, RoutineBlock):
                 return current
@@ -949,7 +953,7 @@ class StructuredCodeEditor(QScrollArea):
         self,
         start: tuple[StructureTableView | PlainBodyEditor, int],
         source: str,
-    ) -> list[tuple[RoutineBlock, object, bool]]:
+    ) -> list[tuple[RoutineBlock, Subroutine, bool]]:
         """把混合易源码按子程序拆分，首段归属选择起点所在函数。"""
         start_block = self._routine_block_for_widget(start[0])
         lines = [
@@ -980,7 +984,7 @@ class StructuredCodeEditor(QScrollArea):
         )
         if assembly is None:
             raise KeyError("找不到当前程序集")
-        parsed_fragments: list[tuple[RoutineBlock, object, bool]] = []
+        parsed_fragments: list[tuple[RoutineBlock, Subroutine, bool]] = []
         for chunk_index, (chunk_lines, has_header) in enumerate(chunks):
             while chunk_lines and not chunk_lines[0].strip():
                 chunk_lines.pop(0)
@@ -1231,7 +1235,7 @@ class StructuredCodeEditor(QScrollArea):
     def set_completion_entries(
         self,
         entries,
-        entries_by_routine: dict[str, tuple | list] | None = None,
+        entries_by_routine: Mapping[str, Sequence] | None = None,
     ) -> None:
         """同步公共候选，并为每个子程序追加其已声明符号。"""
         self._completion_entries = tuple(entries)
@@ -1363,7 +1367,7 @@ class StructuredCodeEditor(QScrollArea):
         assembly = self.commands.snapshot()
         self._show_all_routines = True
         for routine in assembly.subroutines:
-            self._ensure_routine_block(routine.id)
+            self._ensure_routine_block(routine.id, assembly=assembly, place=False)
         self._place_cached_blocks(assembly)
         for block in self.blocks.values():
             block.show()
@@ -1386,12 +1390,14 @@ class StructuredCodeEditor(QScrollArea):
             if isinstance(widget, RoutineBlock) and not widget.isHidden()
         ]
 
-    def _ensure_routine_block(self, subroutine_id: str) -> RoutineBlock | None:
+    def _ensure_routine_block(
+        self, subroutine_id: str, *, assembly: Assembly | None = None, place: bool = True,
+    ) -> RoutineBlock | None:
         """按需创建子程序编辑块，避免打开项目时构造全部编辑器。"""
         block = self.blocks.get(subroutine_id)
         if block is not None:
             return block
-        assembly = self.commands.snapshot()
+        assembly = assembly if assembly is not None else self.commands.snapshot()
         routine = next(
             (node for node in assembly.subroutines if node.id == subroutine_id),
             None,
@@ -1412,7 +1418,8 @@ class StructuredCodeEditor(QScrollArea):
         )
         block.hide()
         self.blocks[routine.id] = block
-        self._place_cached_blocks(assembly)
+        if place:
+            self._place_cached_blocks(assembly)
         return block
 
     def _place_cached_blocks(self, assembly=None) -> None:
@@ -1564,6 +1571,12 @@ class StructuredCodeEditor(QScrollArea):
         self._refresh_breakpoint_markers()
 
     def _refresh_breakpoint_markers(self) -> None:
+        if not self._statement_breakpoint_offsets:
+            # 普通输入没有断点时无需逐个复制函数并序列化全部正文。
+            for block in self.blocks.values():
+                block.body.set_breakpoint_lines(set())
+            self.shared_line_number_area.update()
+            return
         for block in self.blocks.values():
             lines: set[int] = set()
             local_line = 1
@@ -1651,19 +1664,22 @@ class StructuredCodeEditor(QScrollArea):
         existing_ids = {node.id for node in assembly.subroutines}
         for node_id in list(self.blocks):
             if node_id not in existing_ids:
-                block = self.blocks.pop(node_id)
-                if self.last_table in block.tables.values():
+                removed_block = self.blocks.pop(node_id)
+                if self.last_table in removed_block.tables.values():
                     self.last_table = None
-                block.body.stop_deferred_updates()
-                self.content_layout.removeWidget(block)
-                block.hide()
-                block.deleteLater()
+                removed_block.body.stop_deferred_updates()
+                self.content_layout.removeWidget(removed_block)
+                removed_block.hide()
+                removed_block.deleteLater()
         if self.active_id not in existing_ids:
             self.active_id = assembly.subroutines[0].id if assembly.subroutines else ""
-        active_block = self._ensure_routine_block(self.active_id) if self.active_id else None
+        active_block = (
+            self._ensure_routine_block(self.active_id, assembly=assembly, place=False)
+            if self.active_id else None
+        )
         if not self._lazy_routines or self._show_all_routines:
             for routine in assembly.subroutines:
-                self._ensure_routine_block(routine.id)
+                self._ensure_routine_block(routine.id, assembly=assembly, place=False)
         for routine in assembly.subroutines:
             block = self.blocks.get(routine.id)
             if block is None:

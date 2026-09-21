@@ -13,9 +13,8 @@ from typing import TypedDict
 from compiler.msvc_bundle import inspect_msvc_bundle, portable_msvc_environment
 from model.build_configuration import BuildConfiguration
 
-# The IDE ships one shared tool directory for all projects.  Keep the
-# canonical relative locations in one place so detection, diagnostics and the
-# installer cannot silently drift apart.
+# 所有项目共用 IDE 随附工具目录；检测、诊断与安装器依赖这些相对路径，
+# 调整布局时须同步安装器、发布脚本和 tools/README.md，不能写入开发机绝对路径。
 _BUNDLED_TOOL_RELATIVE_PATHS = {
     "cmake_path": ("cmake", "bin", "cmake.exe"),
     "compiler": ("mingw64", "bin", "g++.exe"),

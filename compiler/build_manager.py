@@ -413,7 +413,7 @@ class BuildManager:
             for resource in named_declarations(program.resources)
         ]
         _includes, library_flags, libraries, _definitions = cls._module_build_flags(program, root)
-        library_inputs = []
+        library_inputs: list[tuple[str, int, int] | None] = []
         search_dirs = [Path(value[2:]) for value in library_flags if value.startswith("-L")]
         for value in (*library_flags, *libraries):
             if value.startswith("-l"):

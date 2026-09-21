@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -33,7 +33,7 @@ from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
-from model.ast import Program
+from model.ast import Parameter, Program, TypeDefinition, Variable
 from model.editor_settings import EditorSettings
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
 from modules.core_syntax import syntax_by_name
@@ -72,6 +72,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     _build_worker: _BuildWorker | None
     _last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None
     debug_session: DebugSession | None
+    _module_registry_bootstrap_root: Path | None
 
     def __init__(self, project_root: Path | None = None):
         super().__init__()
@@ -1165,7 +1166,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if resource is not None:
                 return resource.name
         for assembly in self.document.program.assemblies:
-            groups = (
+            groups: tuple[Sequence[Parameter | Variable | TypeDefinition], ...] = (
                 assembly.global_variables,
                 assembly.type_definitions,
                 *(definition.members for definition in assembly.type_definitions),
@@ -1173,9 +1174,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 *(routine.variables for routine in assembly.subroutines),
             )
             for group in groups:
-                found = next((item for item in group if item.id == node_id), None)
-                if found is not None:
-                    return found.name
+                found_node = next((item for item in group if item.id == node_id), None)
+                if found_node is not None:
+                    return found_node.name
         raise KeyError(f"找不到项目项：{node_id}")
 
     def new_subroutine_for_node(self, kind: str, node_id: str) -> None:
@@ -1442,7 +1443,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 found_parameter = any(node.id == node_id for node in routine.parameters)
                 found_variable = any(node.id == node_id for node in routine.variables)
                 if found_parameter or found_variable:
-                    code_file = self.document.code_file_for_subroutine(routine.id)
+                    code_file = self.document.code_file_for_node(routine.id)
                     if code_file is not None:
                         self.open_code_file(code_file.id)
                         page = self.current_page()

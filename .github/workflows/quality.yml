@@ -9,6 +9,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     env:
+      # CI 无窗口运行 Qt，统一 UTF-8，避免中文源码和测试输出受系统代码页影响。
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: "1"
 
@@ -19,6 +20,7 @@ jobs:
       - name: 配置 Python
         uses: actions/setup-python@v5
         with:
+          # 验证发行兼容下限；本地开发使用 Python 3.14 的项目虚拟环境。
           python-version: "3.10"
           cache: pip
 
@@ -32,12 +34,14 @@ jobs:
         run: python -m mypy
 
       - name: 运行测试并检查覆盖率
+        # 全量检查属于 CI；日常小改动按 docs/开发指南.md 选择受影响测试。
         run: python -m coverage run -m pytest -q
 
       - name: 输出覆盖率报告
         run: python -m coverage report --fail-under=70
 
       - name: 采集轻量性能趋势
+        # 只记录同类构建机趋势，不设置跨机器毫秒阈值，不调用随附 C++ 工具链。
         run: >-
           python tools/benchmark_performance.py
           --samples 1

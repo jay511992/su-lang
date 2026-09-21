@@ -1,121 +1,126 @@
+"""模板文件加载与项目创建；配置和数据结构位于 project_template_catalog。"""
+
 from __future__ import annotations
 
 import json
 import re
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 from model.ast import Assembly, CppEmbed, DataType, Program, Statement, Subroutine
+from model.project_template_catalog import (
+    DEFAULT_TEMPLATES,
+    PROJECT_METADATA_KEYS,
+    TEMPLATE_ORDER,
+    ProjectTemplate,
+)
 from model.window_form import WindowForm
+
+# 对外入口保持稳定，调用方不需要了解模板配置的内部拆分。
+__all__ = [
+    "PROJECT_METADATA_KEYS",
+    "PROJECT_TEMPLATES",
+    "TEMPLATE_DIRECTORY",
+    "ProjectTemplate",
+    "create_project",
+    "ensure_template_directory",
+    "load_templates",
+    "template_by_id",
+    "validate_project_name",
+]
 
 _SOURCE_TEMPLATE_DIRECTORY = Path(__file__).resolve().parents[1] / "templates"
 _INSTALLED_TEMPLATE_DIRECTORY = Path(sys.prefix) / "share" / "sulang-ide" / "templates"
-TEMPLATE_DIRECTORY = (_SOURCE_TEMPLATE_DIRECTORY if _SOURCE_TEMPLATE_DIRECTORY.is_dir()
-                      else _INSTALLED_TEMPLATE_DIRECTORY)
-
-@dataclass(frozen=True, slots=True)
-class ProjectTemplate:
-    id: str
-    name: str
-    description: str
-    target_kind: str
-    subsystem: str = "console"
-    has_startup: bool = True
-    startup_statements: tuple[str, ...] = ()
-    sample_statements: tuple[str, ...] = ("返回（0）",)
-    file_embeds: tuple[dict[str, str], ...] = ()
-    startup_embeds: tuple[dict[str, str], ...] = ()
-    ui_framework: str = ""
-    initial_content: str = ""
-    assembly_name: str = "程序集1"
-    code_file_name: str = "程序启动"
-    routine_name: str = ""
-
-_DEFAULT_TEMPLATES = (
-    ProjectTemplate(
-        "blank", "空白项目", "不预建程序集、源码文件或入口，适合从零组织工程结构。",
-        "executable", "console", False, initial_content="blank", code_file_name="",
-    ),
-    ProjectTemplate(
-        "console", "控制台程序", "生成可直接运行的命令行程序，并包含输出与等待输入示例。",
-        "executable", "console", True,
-        ("打印输出（“欢迎使用 **SuLang（速语言）**”）", "等待输入（）"),
-        initial_content="startup", assembly_name="主程序集", code_file_name="程序启动",
-        routine_name="_启动子程序",
-    ),
-    ProjectTemplate(
-        "window", "窗口程序", "使用 MFC 的 Windows 桌面应用，包含可拖拽的窗体设计器。",
-        "executable", "windows", True, (), ui_framework="mfc", initial_content="startup",
-        assembly_name="主程序集", code_file_name="程序启动", routine_name="_启动子程序",
-    ),
-    ProjectTemplate(
-        "static_library", "静态库", "生成静态链接库目标和一个示例公开函数。",
-        "static", "library", False, initial_content="library", assembly_name="库程序集",
-        code_file_name="库接口", routine_name="示例函数",
-    ),
-    ProjectTemplate(
-        "dynamic_library", "动态库", "生成共享库目标和一个可导出的示例公开函数。",
-        "shared", "library", False, initial_content="library", assembly_name="库程序集",
-        code_file_name="库接口", routine_name="示例函数",
-    ),
-    ProjectTemplate(
-        "module", "模块库", "生成可由宿主加载的 MODULE 动态库和 C ABI 示例入口。",
-        "module", "library", False, initial_content="library", assembly_name="模块程序集",
-        code_file_name="模块入口", routine_name="模块入口",
-    ),
+TEMPLATE_DIRECTORY = (
+    _SOURCE_TEMPLATE_DIRECTORY if _SOURCE_TEMPLATE_DIRECTORY.is_dir() else _INSTALLED_TEMPLATE_DIRECTORY
 )
-PROJECT_METADATA_KEYS = ("project_template", "target_kind", "subsystem", "ui_framework")
-_TEMPLATE_ORDER = ("blank", "console", "window", "static_library", "dynamic_library", "module")
 
-def _to_dict(t: ProjectTemplate):
-    return {"id": t.id, "name": t.name, "description": t.description, "target_kind": t.target_kind, "subsystem": t.subsystem, "has_startup": t.has_startup, "startup_statements": list(t.startup_statements), "sample_statements": list(t.sample_statements), "file_embeds": list(t.file_embeds), "startup_embeds": list(t.startup_embeds), "ui_framework": t.ui_framework, "initial_content": t.initial_content, "assembly_name": t.assembly_name, "code_file_name": t.code_file_name, "routine_name": t.routine_name}
 
-def _from_dict(data: dict, path: Path) -> ProjectTemplate:
+def _to_dict(template: ProjectTemplate) -> dict[str, object]:
+    return {
+        "id": template.id,
+        "name": template.name,
+        "description": template.description,
+        "target_kind": template.target_kind,
+        "subsystem": template.subsystem,
+        "has_startup": template.has_startup,
+        "startup_statements": list(template.startup_statements),
+        "sample_statements": list(template.sample_statements),
+        "file_embeds": list(template.file_embeds),
+        "startup_embeds": list(template.startup_embeds),
+        "ui_framework": template.ui_framework,
+        "initial_content": template.initial_content,
+        "assembly_name": template.assembly_name,
+        "code_file_name": template.code_file_name,
+        "routine_name": template.routine_name,
+    }
+
+
+def _from_dict(data: object, path: Path) -> ProjectTemplate:
+    if not isinstance(data, dict):
+        raise ValueError(f"模板内容必须是配置对象：{path.name}")  # noqa: TRY004
     template_id = str(data.get("id", "")).strip()
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", template_id):
         raise ValueError(f"模板 ID 无效：{path.name}")
-    def strings(key, default=()):
+
+    def strings(key: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
         value = data.get(key, list(default))
-        if isinstance(value, str): return (value,)
-        if not isinstance(value, list) or any(not isinstance(x, str) for x in value): raise ValueError(f"模板字段无效：{path.name}")
+        if isinstance(value, str):
+            return (value,)
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ValueError(f"模板字段无效：{path.name}")
         return tuple(value)
-    def embeds(key):
+
+    def embeds(key: str) -> tuple[dict[str, str], ...]:
         value = data.get(key, [])
-        if not isinstance(value, list): raise ValueError(f"模板嵌入代码无效：{path.name}")  # noqa: TRY004
-        return tuple({"name": str(x.get("name", "NativeCode")), "content": str(x["content"])} for x in value if isinstance(x, dict) and x.get("content"))
+        if not isinstance(value, list):
+            raise ValueError(f"模板嵌入代码无效：{path.name}")  # noqa: TRY004
+        return tuple(
+            {"name": str(item.get("name", "NativeCode")), "content": str(item["content"])}
+            for item in value
+            if isinstance(item, dict) and item.get("content")
+        )
+
     has_startup = bool(data.get("has_startup", True))
     initial_content = str(data.get("initial_content", "startup" if has_startup else "library")).strip()
     if initial_content not in {"blank", "startup", "library"}:
         raise ValueError(f"模板初始内容无效：{path.name}")
     target_kind = str(data.get("target_kind", "executable"))
-    default_assembly = "" if initial_content == "blank" else "模块程序集" if target_kind == "module" else "库程序集" if initial_content == "library" else "主程序集"
-    default_code_file = "" if initial_content == "blank" else "模块入口" if target_kind == "module" else "库接口" if initial_content == "library" else "程序启动"
-    default_routine = "" if initial_content == "blank" else "模块入口" if target_kind == "module" else "示例函数" if initial_content == "library" else "_启动子程序"
+    if initial_content == "blank":
+        default_assembly, default_code_file, default_routine = "", "", ""
+    elif target_kind == "module":
+        default_assembly, default_code_file, default_routine = "模块程序集", "模块入口", "模块入口"
+    elif initial_content == "library":
+        default_assembly, default_code_file, default_routine = "库程序集", "库接口", "示例函数"
+    else:
+        default_assembly, default_code_file, default_routine = "主程序集", "程序启动", "_启动子程序"
     return ProjectTemplate(
-        template_id,
-        str(data.get("name", template_id)),
-        str(data.get("description", "")),
-        target_kind,
-        str(data.get("subsystem", "console")),
-        has_startup,
-        strings("startup_statements"),
-        strings("sample_statements", ("返回（0）",)),
-        embeds("file_embeds"),
-        embeds("startup_embeds"),
-        str(data.get("ui_framework", "")),
-        initial_content,
-        str(data.get("assembly_name", default_assembly)),
-        str(data.get("code_file_name", default_code_file)),
-        str(data.get("routine_name", default_routine)),
+        id=template_id,
+        name=str(data.get("name", template_id)),
+        description=str(data.get("description", "")),
+        target_kind=target_kind,
+        subsystem=str(data.get("subsystem", "console")),
+        has_startup=has_startup,
+        startup_statements=strings("startup_statements"),
+        sample_statements=strings("sample_statements", ("返回（0）",)),
+        file_embeds=embeds("file_embeds"),
+        startup_embeds=embeds("startup_embeds"),
+        ui_framework=str(data.get("ui_framework", "")),
+        initial_content=initial_content,
+        assembly_name=str(data.get("assembly_name", default_assembly)),
+        code_file_name=str(data.get("code_file_name", default_code_file)),
+        routine_name=str(data.get("routine_name", default_routine)),
     )
+
 
 def ensure_template_directory() -> Path:
     TEMPLATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    for template in _DEFAULT_TEMPLATES:
+    for template in DEFAULT_TEMPLATES:
         path = TEMPLATE_DIRECTORY / f"{template.id}.json"
-        if not path.exists(): path.write_text(json.dumps(_to_dict(template), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if not path.exists():
+            path.write_text(json.dumps(_to_dict(template), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return TEMPLATE_DIRECTORY
+
 
 def load_templates() -> tuple[ProjectTemplate, ...]:
     ensure_template_directory()
@@ -127,32 +132,42 @@ def load_templates() -> tuple[ProjectTemplate, ...]:
             continue
         templates_by_id[template.id] = template
     # 单个内置模板损坏时只回退该类型，避免新建项目列表缺项。
-    for template in _DEFAULT_TEMPLATES:
+    for template in DEFAULT_TEMPLATES:
         templates_by_id.setdefault(template.id, template)
     result = list(templates_by_id.values())
-    order = {template_id: index for index, template_id in enumerate(_TEMPLATE_ORDER)}
+    order = {template_id: index for index, template_id in enumerate(TEMPLATE_ORDER)}
     result.sort(key=lambda item: (order.get(item.id, len(order)), item.name.casefold(), item.id.casefold()))
     return tuple(result)
 
+
+# 兼容旧调用的启动时快照；需要读到模板文件修改时应调用 load_templates()。
 PROJECT_TEMPLATES = load_templates()
+
 
 def template_by_id(template_id: str) -> ProjectTemplate:
     for item in load_templates():
-        if item.id == template_id: return item
+        if item.id == template_id:
+            return item
     raise ValueError(f"未知项目模板：{template_id}")
+
 
 def validate_project_name(name: str) -> str:
     value = name.strip()
-    if not value: raise ValueError("项目名称不能为空")
-    if len(value) > 128: raise ValueError("项目名称不能超过 128 个字符")
-    if value in {".", ".."} or re.search(r'[<>:"/\\|?*\x00-\x1f]', value): raise ValueError("项目名称包含 Windows 不允许的字符")
-    if not re.fullmatch(r"[^\W\d]\w*", value, re.UNICODE): raise ValueError("项目名称须以中文、字母或下划线开头，只能包含文字、数字和下划线")
+    if not value:
+        raise ValueError("项目名称不能为空")
+    if len(value) > 128:
+        raise ValueError("项目名称不能超过 128 个字符")
+    if value in {".", ".."} or re.search(r'[<>:"/\\|?*\x00-\x1f]', value):
+        raise ValueError("项目名称包含 Windows 不允许的字符")
+    if not re.fullmatch(r"[^\W\d]\w*", value, re.UNICODE):
+        raise ValueError("项目名称须以中文、字母或下划线开头，只能包含文字、数字和下划线")
     if value.casefold() in {"con", "prn", "aux", "nul", *(f"com{n}" for n in range(1, 10)),
                            *(f"lpt{n}" for n in range(1, 10))}:
         raise ValueError("项目名称不能使用 Windows 保留名称")
     return value
 
-def create_project(template_id="console", name="未命名项目") -> Program:
+
+def create_project(template_id: str = "console", name: str = "未命名项目") -> Program:
     template = template_by_id(template_id)
     name = validate_project_name(name)
     content_kind = template.initial_content or ("startup" if template.has_startup else "library")

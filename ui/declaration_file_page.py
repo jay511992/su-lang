@@ -198,7 +198,7 @@ class DeclarationFilePage(TableCodePage):
         self._table_layout_key = layout_key
         if editing is not None and self._active_table is not None:
             table = self._active_table
-            if table.edit_from_end(table.currentIndex()):
+            if table.edit_from_end(table.currentIndex()) and table.cell_delegate.active_editor is not None:
                 line = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
                 text, cursor, selection_start, selection_length = editing
                 line.setText(text)

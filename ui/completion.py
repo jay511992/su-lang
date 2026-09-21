@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 from collections.abc import Collection
-from html import escape
 from typing import TypedDict
 
 from PySide6.QtCore import (
@@ -13,6 +12,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QPoint,
     QRect,
+    QSize,
     QSortFilterProxyModel,
     Qt,
     QTimer,
@@ -29,44 +29,36 @@ from PySide6.QtWidgets import (
 
 from modules.pinyin import pinyin_initials, to_pinyin
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
+from ui.completion_details import COMPLETION_CATEGORY_COLORS, format_completion_detail
 from ui.icons import SolutionIcons
+
+# 显式保留详情格式化的旧导入入口，调用方无需随内部拆分一起修改。
+__all__ = [
+    "COMPLETION_CATEGORY_COLORS",
+    "COMPLETION_DETAIL_DELAY_MS",
+    "COMPLETION_DETAIL_ROLE",
+    "COMPLETION_TOOLTIP_STYLE",
+    "SUPPORT_LIBRARY_CONSTANT_CATEGORY",
+    "SmartCompleter",
+    "avoid_duplicate_call_parentheses",
+    "configure_line_edit_completion",
+    "constant_completion_context",
+    "format_completion_detail",
+]
 
 SUPPORT_LIBRARY_CONSTANT_CATEGORY = "支持库常量"
 COMPLETION_DETAIL_ROLE = Qt.ItemDataRole.UserRole + 8
+# 单位毫秒；仅影响悬停详情，避免鼠标经过候选时连续弹出提示。
 COMPLETION_DETAIL_DELAY_MS = 500
 COMPLETION_TOOLTIP_STYLE = (
     "QToolTip { border: 1px solid #34383d; padding: 3px; }"
 )
 _COMPLETION_IDENTIFIER_PATTERN = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
-_HIDDEN_DETAIL_FIELDS = frozenset({"英文名", "英文名称", "稳定名称", "内部名称", "C++ 名称"})
-_DETAIL_TYPE_PATTERN = re.compile(
-    r"(?:无返回值|通用型|字节型|短整数型|整数型|长整数型|小数型|双精度小数型|"
-    r"逻辑型|日期时间型|文本型|字节集|子程序指针)(?:数组)?"
-)
-_DETAIL_TYPE_COLOR = "#4ec9b0"
-_COMPLETION_CATEGORY_COLORS = {
-    "系统语法": "#dcdcaa",
-    "内置类型": "#4ec9b0",
-    "数据类型": "#4ec9b0",
-    "支持库函数": "#7fc98d",
-    "支持库类型": "#4ec9b0",
-    "支持库常量": "#d7ba7d",
-    "项目符号": "#75bfff",
-    "程序集": "#e4b179",
-    "函数": "#c3a0e8",
-    "类型": "#4ec9b0",
-    "参数": "#9cdcfe",
-    "局部变量": "#79b9e8",
-    "全局变量": "#7ec6df",
-    "成员变量": "#8cc7ea",
-    "组件实例": "#e4b179",
-    "组件方法": "#7fc98d",
-    "组件属性": "#8cc7ea",
-}
 _COMPLETION_MODEL_CACHE: OrderedDict[
     tuple,
     tuple[QStandardItemModel, dict[str, str], dict[str, str]],
 ] = OrderedDict()
+# 最多保留 32 组候选模型；增加容量会降低重建次数，但占用更多 Qt 对象内存。
 _COMPLETION_MODEL_CACHE_LIMIT = 32
 
 
@@ -82,108 +74,6 @@ def avoid_duplicate_call_parentheses(
     if match is None:
         return insertion, cursor_offset
     return match.group("name").rstrip(), 0
-
-
-def format_completion_detail(
-    detail: str,
-    *,
-    title: str = "",
-    category: str = "",
-    parent: str = "",
-) -> str:
-    """把候选详情转换成仅使用文字着色和分割线的富文本。"""
-    lines = [line.rstrip() for line in str(detail).splitlines() if line.strip()]
-    if not lines:
-        return ""
-
-    heading = str(title).strip()
-    first_line = lines[0].strip()
-    uses_detail_heading = not heading or (
-        len(lines) > 1
-        and (
-            first_line == heading
-            or first_line.startswith((f"{heading}（", f"{heading}("))
-        )
-    )
-    if uses_detail_heading:
-        heading = first_line
-        lines = lines[1:]
-    # 详情标题始终使用候选显示名，避免把括号内的英文接口名带到界面。
-    heading = str(title).strip() or re.sub(r"[（(][A-Za-z_][\w:<>*&\s]*[）)]$", "", heading).strip()
-
-    accent = _COMPLETION_CATEGORY_COLORS.get(str(category), "#75bfff")
-    badge = (
-        f'<span style="color:#aebdca;">&nbsp;&nbsp;{escape(str(category))}</span>'
-        if category
-        else ""
-    )
-    parent_line = (
-        f'<div style="color:#8494a6; margin-top:3px;">{escape(str(parent))}</div>'
-        if parent and str(parent).strip() not in {heading, category}
-        else ""
-    )
-
-    rows: list[str] = []
-
-    def colorize_type_value(label: str, raw_value: str) -> str:
-        """给字段值中的中文数据类型增加类型色。"""
-        escaped_value = escape(raw_value.strip()) or "&nbsp;"
-        if label in {"类型", "数据类型"}:
-            return f'<span style="color:{_DETAIL_TYPE_COLOR};">{escaped_value}</span>'
-        matches = list(_DETAIL_TYPE_PATTERN.finditer(escaped_value))
-        if not matches:
-            return escaped_value
-        parts: list[str] = []
-        end = 0
-        for match in matches:
-            parts.append(escaped_value[end:match.start()])
-            parts.append(
-                f'<span style="color:{_DETAIL_TYPE_COLOR};">{match.group(0)}</span>'
-            )
-            end = match.end()
-        parts.append(escaped_value[end:])
-        return "".join(parts)
-
-    for raw_line in lines:
-        stripped = raw_line.strip()
-        if stripped.endswith(("：", ":")) and stripped.count("：") + stripped.count(":") == 1:
-            section = stripped[:-1].strip()
-            rows.append(
-                '<tr><td colspan="2" style="padding:7px 9px 3px 9px; '
-                'border-top:1px solid #3f4b57; color:#d7ba7d;">'
-                f'<b>{escape(section)}</b></td></tr>'
-            )
-            continue
-        field = re.match(r"^(?P<label>[^：:]+)[：:]\s*(?P<value>.*)$", stripped)
-        if field is not None:
-            raw_label = field.group("label").strip()
-            if raw_label in _HIDDEN_DETAIL_FIELDS:
-                continue
-            label = escape(raw_label)
-            value = colorize_type_value(raw_label, field.group("value"))
-            rows.append(
-                '<tr><td valign="top" style="padding:3px 9px; color:#9cb2c8; '
-                'white-space:nowrap;">'
-                f'{label}</td><td style="padding:3px 10px 3px 2px; color:#d7e2ee;">'
-                f'{value}</td></tr>'
-            )
-            continue
-        rows.append(
-            '<tr><td colspan="2" style="padding:3px 9px; color:#d7e2ee;">'
-            f'{escape(stripped)}</td></tr>'
-        )
-
-    body = "".join(rows) or (
-        '<tr><td style="padding:4px 9px; color:#8494a6;">暂无详细说明</td></tr>'
-    )
-    return (
-        '<table cellspacing="0" cellpadding="0" width="420">'
-        '<tr><td style="padding:6px 8px; border-bottom:1px solid #5a6570;">'
-        f'<span style="color:{accent}; font-size:13px;"><b>{escape(heading)}</b></span>'
-        f'{badge}{parent_line}</td></tr>'
-        f'<tr><td><table cellspacing="0" cellpadding="0" width="100%">{body}</table></td></tr>'
-        '</table>'
-    )
 
 
 def constant_completion_context(
@@ -233,6 +123,10 @@ class _CompletionPopup(QListView):
         self._hovered_row = -1
         self.completer._hide_detail()
 
+    def sizeHintForColumn(self, column: int) -> int:
+        """候选采用固定双列布局，测宽不再遍历全部检索结果。"""
+        return max(420, self.fontMetrics().horizontalAdvance("M") * 60)
+
     def mouseMoveEvent(self, event):
         """跨候选行后重新计时，同一行内移动不重复刷新详情。"""
         index = self.indexAt(event.position().toPoint())
@@ -270,9 +164,7 @@ class _CompletionPopup(QListView):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space:
             self.completer.popup().hide()
-            widget = self.completer.widget()
-            if widget is not None:
-                widget.insertPlainText(event.text() or " ")
+            self.completer.insert_separator(event.text() or " ")
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
@@ -349,7 +241,7 @@ class SmartCompleter(QCompleter):
         self.setPopup(_CompletionPopup(self, parent))
         # 安装在 QCompleter 自带过滤器之后，优先处理鼠标按下事件。
         self.popup().installEventFilter(self)
-        self.popup().setUniformItemSizes(False)
+        self.popup().setUniformItemSizes(True)
         self.popup().setItemDelegate(_CompletionDelegate(self.popup()))
 
     def popup(self) -> QListView:
@@ -372,7 +264,7 @@ class SmartCompleter(QCompleter):
             return
         popup = self.popup()
         popup.setMouseTracking(True)
-        popup.setUniformItemSizes(False)
+        popup.setUniformItemSizes(True)
         popup.setItemDelegate(_CompletionDelegate(popup))
         popup.setMinimumWidth(420)
         popup.setStyleSheet(
@@ -391,9 +283,7 @@ class SmartCompleter(QCompleter):
             and event.key() == Qt.Key.Key_Space
         ):
             self.popup().hide()
-            widget = self.widget()
-            if widget is not None:
-                widget.insertPlainText(event.text() or " ")
+            self.insert_separator(event.text() or " ")
             return True
         if (
             event.type() == QEvent.Type.KeyPress
@@ -419,6 +309,14 @@ class SmartCompleter(QCompleter):
             self.popup().hide()
             return True
         return super().eventFilter(watched, event)
+
+    def insert_separator(self, text: str) -> None:
+        """正文与声明单元格使用各自的插入接口，保留局部撤销历史。"""
+        widget = self.widget()
+        if isinstance(widget, QLineEdit):
+            widget.insert(text)
+        elif widget is not None:
+            widget.insertPlainText(text)
 
     def _schedule_detail(self, index: QModelIndex, global_position: QPoint) -> None:
         """延迟显示候选详情；只有切换候选行时才调用。"""
@@ -479,7 +377,7 @@ class SmartCompleter(QCompleter):
         """提交当前候选，兼容 popup 获取焦点后的回车事件。"""
         index = self.popup().currentIndex()
         if not index.isValid() and self.proxy_model.rowCount():
-            index = self.proxy_model.index(0, 0)
+            index = self.completionModel().index(0, 0)
         self._accept_index(index)
 
     def complete(self, rect=None):
@@ -515,8 +413,9 @@ class SmartCompleter(QCompleter):
         self.source_model = QStandardItemModel()
         self.proxy_model.setSourceModel(self.source_model)
         self.source_model.blockSignals(True)
-        self._detail_by_name.clear()
-        self._detail_html_by_name.clear()
+        # 已缓存的索引被其他编辑器共享；更新候选必须创建独立字典。
+        self._detail_by_name = {}
+        self._detail_html_by_name = {}
         grouped: dict[tuple[str, str, str], _CompletionGroup] = {}
         for entry in entries:
             if len(entry) >= 9:
@@ -712,17 +611,32 @@ class SmartCompleter(QCompleter):
         super().setCompletionPrefix("")
         if self.proxy_model.rowCount():
             self.setCurrentRow(0)
-            self.popup().setCurrentIndex(self.proxy_model.index(0, 0))
+            self.popup().setCurrentIndex(self.completionModel().index(0, 0))
 
 
 class _CompletionProxyModel(QSortFilterProxyModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.query = ""
+        self.only_categories: frozenset[str] | None = None
+        self.excluded_categories: frozenset[str] = frozenset()
+        self._sort_keys: dict[int, tuple[int, int, str]] = {}
+
+    def invalidate(self) -> None:
+        self._sort_keys.clear()
+        super().invalidate()
+
+    def setSourceModel(self, model) -> None:
+        self._sort_keys.clear()
+        super().setSourceModel(model)
+
     def filterAcceptsRow(self, source_row, source_parent):
         item = self.sourceModel().item(source_row)
         if item is None:
             return False
         category = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
-        only_categories = getattr(self, "only_categories", None)
-        excluded_categories = getattr(self, "excluded_categories", frozenset())
+        only_categories = self.only_categories
+        excluded_categories = self.excluded_categories
         if only_categories is not None and category not in only_categories:
             return False
         if category in excluded_categories:
@@ -768,10 +682,15 @@ class _CompletionProxyModel(QSortFilterProxyModel):
             return 7
 
         def sort_key(index):
+            cached = self._sort_keys.get(index.row())
+            if cached is not None:
+                return cached
             item = self.sourceModel().itemFromIndex(index)
             display = str(item.data(Qt.ItemDataRole.DisplayRole) or "") if item else ""
             chinese_display = bool(display and any("\u4e00" <= char <= "\u9fff" for char in display))
-            return score(index), 0 if chinese_display else 1, display.casefold()
+            key = score(index), 0 if chinese_display else 1, display.casefold()
+            self._sort_keys[index.row()] = key
+            return key
 
         return sort_key(left) < sort_key(right)
 
@@ -800,7 +719,7 @@ class _CompletionDelegate(QStyledItemDelegate):
         name = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(1, name_rect.width()))
         parent = metrics.elidedText(parent, Qt.TextElideMode.ElideLeft, max(1, parent_rect.width()))
         category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
-        name_color = _COMPLETION_CATEGORY_COLORS.get(category, "#d7e2ee")
+        name_color = COMPLETION_CATEGORY_COLORS.get(category, "#d7e2ee")
         painter.setPen(QColor(name_color))
         painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
         painter.setPen(QColor("#8494a6"))
@@ -808,10 +727,9 @@ class _CompletionDelegate(QStyledItemDelegate):
         painter.restore()
 
     def sizeHint(self, option, index):
-        size = super().sizeHint(option, index)
-        size.setHeight(max(28, size.height() + 8))
-        size.setWidth(max(360, size.width()))
-        return size
+        # 名称与来源均在绘制时省略，超长名称不会撑宽或撑高整张列表。
+        return QSize(max(420, option.fontMetrics.horizontalAdvance("M") * 60),
+                     max(28, option.fontMetrics.height() + 8))
 
 
 def configure_line_edit_completion(editor: QLineEdit, registry: SyntaxRegistry | None = None) -> SmartCompleter:
@@ -825,18 +743,39 @@ def configure_line_edit_completion(editor: QLineEdit, registry: SyntaxRegistry |
 
     def accept(index: QModelIndex) -> None:
         _replace_line_edit_completion(editor, index)
+        # insert 会再次发出 textEdited；提交后取消该通知安排的下一次弹窗。
+        update_timer.stop()
         completer.popup().hide()
 
     completer.activated[QModelIndex].connect(accept)
     editor.setProperty("smart_completer", completer)
-    editor.textEdited.connect(lambda text: _update_line_edit_completion(editor, completer, text))
+    # QLineEdit 在 textEdited 后才发送光标变化信号。合并到事件循环末尾，
+    # 避免刚显示的候选被同次输入的光标通知立即关闭。
+    update_timer = QTimer(editor)
+    update_timer.setSingleShot(True)
+    update_timer.setInterval(0)
+
+    def update() -> None:
+        if editor.hasFocus() and not editor.isReadOnly():
+            _update_line_edit_completion(editor, completer, editor.text())
+
+    update_timer.timeout.connect(update)
+
+    def text_edited(text: str) -> None:
+        # 查询状态同步更新，弹窗显示延后；失焦期间也不会残留旧分类筛选。
+        _update_line_edit_completion(editor, completer, text, show_popup=False)
+        update_timer.start()
+
+    editor.textEdited.connect(text_edited)
     editor.cursorPositionChanged.connect(
         lambda _old, _new: completer.popup().hide()
     )
     return completer
 
 
-def _update_line_edit_completion(editor: QLineEdit, completer: SmartCompleter, text: str) -> None:
+def _update_line_edit_completion(
+    editor: QLineEdit, completer: SmartCompleter, text: str, *, show_popup: bool = True,
+) -> None:
     """在表格单元格的行内编辑框中主动显示补全。"""
     constant_context = constant_completion_context(text, editor.cursorPosition())
     if constant_context is not None:
@@ -845,31 +784,20 @@ def _update_line_edit_completion(editor: QLineEdit, completer: SmartCompleter, t
             word,
             only_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
         )
-        if not completer.proxy_model.rowCount():
+    else:
+        match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
+        word = match.group(0) if match else ""
+        if not word:
             completer.popup().hide()
             return
-        completer.setCurrentRow(0)
-        rect = editor.cursorRect()
-        rect.setWidth(
-            max(
-                420,
-                completer.popup().sizeHintForColumn(0)
-                + completer.popup().verticalScrollBar().sizeHint().width(),
-            )
+        completer.set_completion_query(
+            word,
+            excluded_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
         )
-        completer.complete(rect)
-        return
-    match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
-    word = match.group(0) if match else ""
-    if not word:
-        completer.popup().hide()
-        return
-    completer.set_completion_query(
-        word,
-        excluded_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
-    )
     if not completer.proxy_model.rowCount():
         completer.popup().hide()
+        return
+    if not show_popup:
         return
     completer.setCurrentRow(0)
     rect = editor.cursorRect()
@@ -892,33 +820,19 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     constant_context = constant_completion_context(text, editor.cursorPosition())
     if category == SUPPORT_LIBRARY_CONSTANT_CATEGORY and constant_context is not None:
         _word, start, end = constant_context
-        editor.setText(text[:start] + str(value) + text[end:])
+        editor.setSelection(start, end - start)
+        editor.insert(str(value))
         editor.setCursorPosition(start + len(str(value)))
         return
     match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
-    if match:
-        start = match.start()
-        if (
-            start > 0
-            and text[start - 1] == "."
-            and not text[: start - 1].strip()
-        ):
-            start -= 1
-        insertion, _cursor_offset = avoid_duplicate_call_parentheses(
-            str(value), text[position:], 0,
-        )
-        editor.setText(text[:start] + insertion + text[position:])
-        editor.setCursorPosition(start + len(insertion))
-    else:
-        insertion, _cursor_offset = avoid_duplicate_call_parentheses(
-            str(value), text[position:], 0,
-        )
-        if (
-            position > 0
-            and text[position - 1] == "."
-            and not text[: position - 1].strip()
-        ):
-            editor.setText(text[: position - 1] + insertion + text[position:])
-            editor.setCursorPosition(position - 1 + len(insertion))
-        else:
-            editor.insert(insertion)
+    start = match.start() if match else position
+    suffix = re.match(r"[\w\u4e00-\u9fff]*", text[position:]) if match else None
+    end = position + (len(suffix.group(0)) if suffix else 0)
+    if start > 0 and text[start - 1] == "." and not text[:start - 1].strip():
+        start -= 1
+    insertion, cursor_offset = avoid_duplicate_call_parentheses(
+        str(value), text[end:], int(index.data(Qt.ItemDataRole.UserRole + 7) or 0),
+    )
+    editor.setSelection(start, end - start)
+    editor.insert(insertion)
+    editor.setCursorPosition(max(start, min(start + len(insertion), start + len(insertion) + cursor_offset)))

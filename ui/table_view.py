@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from model.editor_settings import EditorSettings
 from modules.syntax_registry import SyntaxRegistry
+from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
 
 TABLE_CELL_HORIZONTAL_PADDING = 6
@@ -1144,10 +1145,10 @@ class StructureTableView(QTableView):
                     if self.currentIndex().isValid()
                     else self.model().rowCount()
                 )
-            new_action = menu.addAction(f"N.{add_label}\tCtrl+N")
+            new_action = add_menu_action(menu, f"N.{add_label}\tCtrl+N")
             new_action.triggered.connect(add_callback)
         else:
-            new_action = menu.addAction("N.新子程序\tCtrl+N")
+            new_action = add_menu_action(menu, "N.新子程序\tCtrl+N")
             add_subroutine = getattr(controller, "add_subroutine", None)
             if callable(add_subroutine):
                 new_action.triggered.connect(add_subroutine)
@@ -1178,13 +1179,13 @@ class StructureTableView(QTableView):
         menu.addSeparator()
 
         block_menu = menu.addMenu("L.加到当前块首尾")
-        block_menu.addAction("加到当前块首部").setEnabled(False)
-        block_menu.addAction("加到当前块尾部").setEnabled(False)
+        add_menu_action(block_menu, "加到当前块首部", enabled=False)
+        add_menu_action(block_menu, "加到当前块尾部", enabled=False)
 
         convert_menu = menu.addMenu("H.转换为 ->")
-        convert_menu.addAction("转换为流程命令").setEnabled(False)
-        convert_menu.addAction("转换为普通代码").setEnabled(False)
-        menu.addAction("W.插入判断分支").setEnabled(False)
+        add_menu_action(convert_menu, "转换为流程命令", enabled=False)
+        add_menu_action(convert_menu, "转换为普通代码", enabled=False)
+        add_menu_action(menu, "W.插入判断分支", enabled=False)
 
         move_menu = menu.addMenu("R.相对双击移动")
         move_up = move_menu.addAction("向上移动\tAlt+↑", lambda: self.move_selected(-1))
@@ -1192,9 +1193,9 @@ class StructureTableView(QTableView):
         move_up.setEnabled(can_insert and bool(self.selected_rows()))
         move_down.setEnabled(can_insert and bool(self.selected_rows()))
 
-        menu.addAction("S.跳转到定义\tCtrl+B / Ctrl+单击").setEnabled(False)
-        menu.addAction("Z.跳回先前位置\tCtrl+J").setEnabled(False)
-        menu.addAction("J.到对应窗口\tCtrl+U").setEnabled(False)
+        add_menu_action(menu, "S.跳转到定义\tCtrl+B / Ctrl+单击", enabled=False)
+        add_menu_action(menu, "Z.跳回先前位置\tCtrl+J", enabled=False)
+        add_menu_action(menu, "J.到对应窗口\tCtrl+U", enabled=False)
         menu.addSeparator()
 
         collapse_action = menu.addAction("A.收缩", self._collapse_current_subroutine)
@@ -1203,9 +1204,9 @@ class StructureTableView(QTableView):
         expand_action.setEnabled(has_routine_actions)
         expand_all_action = menu.addAction("D.展开所有子程序", self._expand_all_subroutines)
         expand_all_action.setEnabled(callable(getattr(controller, "show_all_subroutines", None)))
-        menu.addAction("G.屏蔽\tCtrl+K").setEnabled(False)
-        menu.addAction("B.解除屏蔽\tCtrl+M").setEnabled(False)
-        menu.addAction("Y.高亮标记待搜单词\tCtrl+Q / Alt+双击").setEnabled(False)
+        add_menu_action(menu, "G.屏蔽\tCtrl+K", enabled=False)
+        add_menu_action(menu, "B.解除屏蔽\tCtrl+M", enabled=False)
+        add_menu_action(menu, "Y.高亮标记待搜单词\tCtrl+Q / Alt+双击", enabled=False)
         return menu
 
     def _context_menu(self, position) -> None:

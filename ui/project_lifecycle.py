@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 class ProjectLifecycleMixin:
     """项目生命周期相关界面用例，保持主窗口只负责控件编排。"""
 
+    _module_registry_bootstrap_root: Path | None
+
     def _reload_support_library_registry(
         self: MainWindowProtocol,
         project_root: Path | None,
@@ -403,7 +405,7 @@ class ProjectLifecycleMixin:
             tabs.append(item)
             if page is current:
                 active = dict(item)
-        session = {"tabs": tabs, "active": active}
+        session: dict[str, object] = {"tabs": tabs, "active": active}
         self.document.set_workspace_session(session)
 
     def _restore_workspace_session(self: MainWindowProtocol) -> bool:

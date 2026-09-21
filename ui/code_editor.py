@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
+from difflib import SequenceMatcher
 
 from PySide6.QtCore import (
     QModelIndex,
@@ -23,6 +25,7 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QSyntaxHighlighter,
+    QTextBlock,
     QTextCharFormat,
     QTextCursor,
     QTextLine,
@@ -38,6 +41,7 @@ from PySide6.QtWidgets import (
 from model.editor_settings import EditorSettings
 from model.editor_symbols import EditorSymbolSet
 from modules.code_formatter import (
+    FormatOptions,
     format_code,
     newline_indent,
     normalize_line_indent,
@@ -75,6 +79,7 @@ from ui.flow_guides import (
     flow_lane_visual_level,
     refresh_flow_guide_rows,
 )
+from ui.line_formatting import ChangedLineFormatter
 from ui.source_line_map import (
     SourceLineMap,
 )
@@ -201,6 +206,7 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     def _rebuild_patterns(self) -> None:
         """缓存每类语法的合并正则，避免每个代码行重复编译正则。"""
+        categories: tuple[tuple[Sequence[str], QTextCharFormat], ...]
         if self.language == "cpp":
             categories = (
                 (CPP_KEYWORDS, self.keyword_format),
@@ -449,6 +455,7 @@ class CodeEditor(QPlainTextEdit):
         self.textChanged.connect(self._refresh_flow_guides)
         self.textChanged.connect(self._update_completion)
         self.textChanged.connect(self._clear_completion_hover)
+        self._line_formatter = ChangedLineFormatter(self, self._format_changed_line)
 
     @property
     def editor_settings(self) -> EditorSettings:
@@ -535,7 +542,8 @@ class CodeEditor(QPlainTextEdit):
         self._fold_hidden_flow_rows.clear()
         self._structural_hidden_flow_rows.clear()
         self._hidden_flow_rows.clear()
-        super().setPlainText(trim_nonblank_line_ends(text))
+        with self._line_formatter.suspended():
+            super().setPlainText(trim_nonblank_line_ends(text))
         if self._readonly_preview_without_flow_guides():
             self._flow_text = self.toPlainText()
             self._pending_flow_text = None
@@ -556,15 +564,63 @@ class CodeEditor(QPlainTextEdit):
         formatted = format_code(source)
         if formatted == source:
             return False
-        cursor_position = self.textCursor().position()
-        cursor = self.textCursor()
-        cursor.beginEditBlock()
-        cursor.select(QTextCursor.SelectionType.Document)
-        cursor.insertText(formatted)
-        cursor.endEditBlock()
-        cursor.setPosition(min(cursor_position, self.document().characterCount() - 1))
-        self.setTextCursor(cursor)
+        with self._line_formatter.suspended():
+            cursor_position = self.textCursor().position()
+            cursor = self.textCursor()
+            cursor.beginEditBlock()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(formatted)
+            cursor.endEditBlock()
+            cursor.setPosition(min(cursor_position, self.document().characterCount() - 1))
+            self.setTextCursor(cursor)
         return True
+
+    def _format_changed_line(self, block: QTextBlock) -> None:
+        """只替换离行后的空格与标点差异，保留选区、行身份和表格逻辑缩进。"""
+        if self.isReadOnly() or self._language != "sulang" or not block.isValid():
+            return
+        self._flush_pending_flow_layout()
+        if self._is_embedded_or_comment(block):
+            return
+        row_number = block.blockNumber()
+        if (row_number < len(self._flow_layout.rows)
+                and self._flow_layout.rows[row_number].in_block_comment):
+            return
+        source = block.text()
+        if not source.strip():
+            return
+        formatted = format_code(source, FormatOptions(strip_command_leading_whitespace=False))
+        if formatted == source:
+            return
+        # Qt 文档位置按 UTF-16 计数，不能把含表情等字符的 Python 下标直接传入。
+        offsets = [0]
+        for character in source:
+            offsets.append(offsets[-1] + (2 if ord(character) > 0xFFFF else 1))
+        changes = SequenceMatcher(None, source, formatted).get_opcodes()
+        current = self.textCursor()
+        edit = QTextCursor(block)
+        edit.beginEditBlock()
+        try:
+            for kind, start, end, new_start, new_end in reversed(changes):
+                if kind == "equal":
+                    continue
+                edit.setPosition(block.position() + offsets[start])
+                edit.setPosition(block.position() + offsets[end], QTextCursor.MoveMode.KeepAnchor)
+                edit.insertText(formatted[new_start:new_end])
+        finally:
+            edit.endEditBlock()
+        self.setTextCursor(current)
+        self._flush_pending_flow_layout(first_row=row_number, last_row=row_number)
+
+    def undo(self) -> None:
+        """撤销后重置离行基线，避免自动格式化立即覆盖撤销结果。"""
+        with self._line_formatter.suspended():
+            super().undo()
+
+    def redo(self) -> None:
+        """重做沿用原事务内容，不额外生成格式化撤销记录。"""
+        with self._line_formatter.suspended():
+            super().redo()
 
     def _normalize_line_at_cursor(self, *, keep_trailing_whitespace: bool = False,
                                   complete_flow_dot: bool = False) -> None:
@@ -1467,7 +1523,7 @@ class CodeEditor(QPlainTextEdit):
 
     def _apply_visible_flow_text_layout_positions(self, rect: QRect) -> None:
         """在 Qt 原生绘制前设置可见正文位移，避免扫描整篇文档。"""
-        block = self.firstVisibleBlock()
+        block = self._first_painted_block(rect.top())
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         while block.isValid() and top <= rect.bottom():
             number = block.blockNumber()
@@ -1558,6 +1614,7 @@ class CodeEditor(QPlainTextEdit):
 
     def stop_deferred_updates(self) -> None:
         """停止编辑器销毁前的延迟布局任务。"""
+        self._line_formatter.stop()
         self._flow_timer.stop()
         self._cursor_blink_timer.stop()
         self._clear_completion_hover()
@@ -1672,6 +1729,26 @@ class CodeEditor(QPlainTextEdit):
         self.paint_line_numbers_at(painter, event.rect(), self.line_number_area.width())
         painter.end()
 
+    def _first_painted_block(self, clip_top: int):
+        """从裁剪区附近开始绘制，兼容外层滚动的完整高度正文。
+
+        预留前一可见行及其隐藏结构，保证分支、结束箭头跨行投影完整。
+        Qt 的命中测试使用内部布局索引，避免 Python 每帧从正文首行遍历。
+        """
+        first = self.firstVisibleBlock()
+        if clip_top <= 0:
+            return first
+        block = self.cursorForPosition(QPoint(0, clip_top)).block()
+        if block.blockNumber() <= first.blockNumber():
+            return first
+        previous = block.previous()
+        while previous.isValid() and previous.blockNumber() >= first.blockNumber():
+            block = previous
+            if block.isVisible():
+                break
+            previous = previous.previous()
+        return block
+
     def paint_line_numbers_at(self, painter: QPainter, clip_rect: QRect,
                               area_width: int, y_offset: int = 0) -> None:
         """在指定画布中绘制当前编辑器的可见行号区域。
@@ -1716,7 +1793,7 @@ class CodeEditor(QPlainTextEdit):
                     QRect(0, content_top, area_width, content_bottom - content_top),
                     self.viewport().palette().base(),
                 )
-        block = self.firstVisibleBlock()
+        block = self._first_painted_block(clip_rect.top() - y_offset)
         block_number = block.blockNumber()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top()) + y_offset
         bottom = top + round(self.blockBoundingRect(block).height())
@@ -1758,7 +1835,7 @@ class CodeEditor(QPlainTextEdit):
         if not self._show_flow_guides or not self._flow_layout.depth:
             return
         painter.save()
-        block = self.firstVisibleBlock()
+        block = self._first_painted_block(rect.top())
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         pen = painter.pen()
         dark = self.viewport().palette().base().color().lightness() < 128
@@ -2138,7 +2215,7 @@ class CodeEditor(QPlainTextEdit):
 
     def block_number_at_y(self, y: float) -> int:
         """返回流程区域纵坐标对应的可见文本块编号。"""
-        block = self.firstVisibleBlock()
+        block = self._first_painted_block(round(y))
         top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
         while block.isValid():
             height = self.blockBoundingRect(block).height()
@@ -2155,7 +2232,10 @@ class CodeEditor(QPlainTextEdit):
         return self.display_line_number(max(0, self.blockCount() - 1))
 
     def set_breakpoint_lines(self, lines: set[int] | list[int]) -> None:
-        self._breakpoint_lines = {int(line) for line in lines if int(line) > 0}
+        normalized = {int(line) for line in lines if int(line) > 0}
+        if normalized == self._breakpoint_lines:
+            return
+        self._breakpoint_lines = normalized
         if self.line_number_area is not None:
             self.line_number_area.update()
         self._refresh_extra_selections()
@@ -2268,7 +2348,7 @@ class CodeEditor(QPlainTextEdit):
                 query,
                 only_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
             )
-        elif member_mode:
+        elif member_context is not None:
             self._completer.set_completion_query(
                 f"{member_context[0]}.{member_context[1]}",
                 only_categories=("组件方法", "组件属性"),
@@ -2663,6 +2743,12 @@ class CodeEditor(QPlainTextEdit):
         if event.matches(QKeySequence.StandardKey.Redo) and self.delegate_history:
             self.history_requested.emit(True)
             return
+        if event.matches(QKeySequence.StandardKey.Undo) and not self.isReadOnly():
+            self.undo()
+            return
+        if event.matches(QKeySequence.StandardKey.Redo) and not self.isReadOnly():
+            self.redo()
+            return
         if self.isReadOnly():
             # 预览仅保留复制和导航，不能进入自定义缩进、补全或流程插入逻辑。
             self._completer.popup().hide()
@@ -2941,14 +3027,16 @@ class CodeEditor(QPlainTextEdit):
         )
 
     def focusOutEvent(self, event):
-        # A popup must never survive a page switch or project load.  Hiding it
-        # here also prevents a stale completion from accepting into a new tab.
+        # 页面切换后隐藏候选，防止旧候选写入新页面。
         self._completion_input = False
         self._completer.popup().hide()
         if not self.isReadOnly():
             row = self.textCursor().blockNumber()
             self._trim_line_ends(row, row)
         super().focusOutEvent(event)
+        # 先让 Qt 完成输入法提交；候选和右键弹窗造成的临时失焦仍视为编辑中。
+        if event.reason() != Qt.FocusReason.PopupFocusReason:
+            self._line_formatter.flush(include_current=True)
         self._cursor_blink_timer.stop()
         self._cursor_visible = False
         # 失去焦点后立即移除本编辑框的当前行背景；断点行仍由同一方法

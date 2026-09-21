@@ -45,26 +45,32 @@ class EditorSettings:
 
     FLOW_LINE_STYLES: ClassVar[tuple[str, ...]] = ("solid", "dash", "dot", "dash_dot")
 
+    # 字号单位为点（8～36）；缩进宽度为字符数（2～8），表格正文保留逻辑缩进。
     font_family: str = "Consolas"
     font_size: int = 10
     tab_width: int = 4
+    # 显示开关只影响编辑器投影，不修改 AST、源码行或断点身份。
     word_wrap: bool = False
     show_line_numbers: bool = True
     show_breakpoint_gutter: bool = True
     highlight_current_line: bool = True
     show_whitespace: bool = False
+    # 编辑行为：自动缩进与保存时清理行尾空白，可能调整源码文本。
     auto_indent: bool = True
     trim_trailing_whitespace_on_save: bool = True
+    # 自动候选的触发长度限制在 1～8；显式 Ctrl+Space 仍可请求候选。
     auto_completion: bool = True
     completion_min_chars: int = 1
     show_flow_guides: bool = True
     show_fold_markers: bool = True
     # 参考流程图使用细点线，仍可在系统设置中切换为实线或虚线。
     flow_line_style: str = "dot"
+    # 流程线宽 1～3 逻辑像素，颜色使用 #RRGGBB；无效设置由 from_mapping 回退。
     flow_line_width: int = 1
     flow_line_color: str = "#ffb000"
     flow_show_arrows: bool = True
     cursor_color: str = "#00e5ff"
+    # 光标宽 1～4 逻辑像素；下方语义色与主题底色独立，可在设置界面覆盖。
     cursor_width: int = 2
     text_color: str = "#d4d4d4"
     keyword_color: str = "#c586c0"

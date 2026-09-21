@@ -26,9 +26,10 @@ def test_builtin_project_templates_have_stable_display_order():
     assert all(item.description for item in templates)
 
 
-def test_broken_builtin_template_uses_internal_fallback(tmp_path: Path, monkeypatch):
-    """单个内置模板损坏时仍应保留完整的新建项目类型。"""
-    (tmp_path / "console.json").write_text("{损坏", encoding="utf-8")
+@pytest.mark.parametrize("content", ["{损坏", "[]", "null", '"文本"', "42", "true"])
+def test_broken_builtin_template_uses_internal_fallback(tmp_path: Path, monkeypatch, content):
+    """语法损坏或根节点类型错误时，只回退对应的内置模板。"""
+    (tmp_path / "console.json").write_text(content, encoding="utf-8")
     monkeypatch.setattr(project_templates, "TEMPLATE_DIRECTORY", tmp_path)
 
     templates = project_templates.load_templates()
@@ -42,7 +43,7 @@ def test_broken_builtin_template_uses_internal_fallback(tmp_path: Path, monkeypa
     ("template_id", "target_kind", "assembly_name", "file_name", "routine_name"),
     (
         ("console", "executable", "主程序集", "程序启动.su", "_启动子程序"),
-        ("window", "executable", "主程序集", "程序启动.su", "_启动子程序"),
+        ("window", "executable", "主程序集", "程序集_启动窗口.su", "_启动窗口_创建完毕"),
         ("static_library", "static", "库程序集", "库接口.su", "示例函数"),
         ("dynamic_library", "shared", "库程序集", "库接口.su", "示例函数"),
         ("module", "module", "模块程序集", "模块入口.su", "模块入口"),

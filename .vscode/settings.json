@@ -1,3 +1,25 @@
 {
-    "cmake.sourceDirectory": "E:/MyProject/epython/e_ide/generated/cpp"
+    // Python 3.14 通过 py -3.14 -m venv .venv 创建；避免误用系统解释器。
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+    "python.testing.pytestEnabled": true,
+    "python.testing.unittestEnabled": false,
+    "python.testing.pytestArgs": ["tests"],
+
+    // 此目录仅用于导出的 C++ 工程；IDE 本身从 app.py 启动，打开仓库不自动运行 CMake。
+    "cmake.sourceDirectory": "${workspaceFolder}/.sulang/generated/cpp",
+    "cmake.configureOnOpen": false,
+
+    // 搜索时过滤本机产物和随附工具链，保留 tools 目录中的维护脚本。
+    "search.exclude": {
+        "**/.venv": true,
+        "**/__pycache__": true,
+        "**/.sulang": true,
+        "**/build": true,
+        "**/dist": true,
+        "**/*.egg-info": true,
+        "tools/msvc": true,
+        "tools/mingw64": true,
+        "tools/cmake": true,
+        "tools/ninja": true
+    }
 }

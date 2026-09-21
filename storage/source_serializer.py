@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from copy import copy
-from typing import ClassVar
+from typing import ClassVar, Literal, overload
 
 from model.ast import (
     Assembly,
@@ -36,6 +37,8 @@ from modules.flow_commands import (
     flow_command_key,
     flow_command_spec,
 )
+
+TableRow = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement
 
 
 class SourceSerializer:
@@ -348,7 +351,7 @@ class SourceSerializer:
             lines.extend(self._serialize_body_lines(subroutine.statements))
         return lines
 
-    def serialize_table_rows(self, section: str, rows: list[object] | tuple[object, ...]) -> str:
+    def serialize_table_rows(self, section: str, rows: Sequence[object]) -> str:
         """把表格选中行序列化为可再次粘贴的易源码。"""
         lines: list[str] = []
         for row in rows:
@@ -388,7 +391,13 @@ class SourceSerializer:
                 raise ValueError(f"表格区域 {section} 包含不兼容的行")
         return "\n".join(lines)
 
-    def deserialize_table_rows(self, section: str, source: str) -> list[object]:
+    @overload
+    def deserialize_table_rows(self, section: Literal["type_definitions"], source: str) -> list[TypeDefinition]: ...
+
+    @overload
+    def deserialize_table_rows(self, section: str, source: str) -> Sequence[TableRow]: ...
+
+    def deserialize_table_rows(self, section: str, source: str) -> Sequence[TableRow]:
         """按目标表格解析易源码，禁止把其他声明误写入当前区域。"""
         lines = self._source_lines(source)
         if section == "statements":
@@ -420,7 +429,7 @@ class SourceSerializer:
         if expected is None:
             raise ValueError(f"不支持的表格区域：{section}")
 
-        parsed: list[object] = []
+        parsed: list[TableRow] = []
         current_type: TypeDefinition | None = None
         for line_number, stripped in meaningful:
             value, remark = self._split_remark(stripped)
@@ -440,7 +449,7 @@ class SourceSerializer:
             if section == "assembly":
                 if not content:
                     raise ValueError(f"第 {line_number} 行：程序集名称不能为空")
-                node: object = Assembly(name=content, remark=remark)
+                node: TableRow = Assembly(name=content, remark=remark)
             elif section == "declaration":
                 node = self._parse_subroutine_declaration(content, remark, line_number)
             elif section == "parameters":
@@ -1059,6 +1068,26 @@ class SourceSerializer:
         return self._parse_optional_typed_declaration(
             ".局部变量", value, remark, line_number
         )
+
+    @overload
+    def _parse_optional_typed_declaration(
+        self, directive: Literal[".参数"], value: str, remark: str, line_number: int,
+    ) -> Parameter: ...
+
+    @overload
+    def _parse_optional_typed_declaration(
+        self, directive: Literal[".局部变量", ".成员"], value: str, remark: str, line_number: int,
+    ) -> Variable: ...
+
+    @overload
+    def _parse_optional_typed_declaration(
+        self, directive: Literal[".子程序"], value: str, remark: str, line_number: int,
+    ) -> Subroutine: ...
+
+    @overload
+    def _parse_optional_typed_declaration(
+        self, directive: str, value: str, remark: str, line_number: int,
+    ) -> Parameter | Variable | Subroutine: ...
 
     def _parse_optional_typed_declaration(
         self,

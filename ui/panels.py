@@ -218,6 +218,7 @@ class ProjectPanel(QWidget):
             "核心函数": "syntax_command",
         }
         categories: dict[str, QTreeWidgetItem] = {}
+        category: QTreeWidgetItem | None
         for name in CORE_SYNTAX_CATEGORIES:
             category = QTreeWidgetItem([name])
             category.setIcon(0, self.icons.icon(category_icons[name]))

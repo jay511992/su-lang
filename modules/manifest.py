@@ -340,9 +340,9 @@ class ModuleManifest:
                 issues.append(f"files 未包含已声明文件：{normalized}")
         header_paths = {Path(value).as_posix() for value in self.headers}
         mapped_paths = [Path(path).as_posix() for path, _category in self.header_categories]
-        for path in mapped_paths:
-            if path not in header_paths:
-                issues.append(f"header_categories 包含未声明头文件：{path}")
+        for mapped_path in mapped_paths:
+            if mapped_path not in header_paths:
+                issues.append(f"header_categories 包含未声明头文件：{mapped_path}")
         if available_module_ids is not None:
             for dependency in self.dependencies:
                 if dependency not in available_module_ids:

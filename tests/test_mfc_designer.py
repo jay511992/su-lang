@@ -1048,7 +1048,7 @@ def test_property_event_row_is_read_only_and_requests_handler_on_double_click(qt
 
     component.events["click"] = next(document.program.all_subroutines()).id
     editor.show_node(document.program, "form_component", component.id)
-    assert editor._event_controls[0].text().endswith("._启动子程序")
+    assert editor._event_controls[0].text().endswith("." + next(document.program.all_subroutines()).name)
     assert editor._event_controls[0].property("eventTarget") == component.events["click"]
     editor._event_controls[0].double_clicked.emit()
     assert requests.count() == 2

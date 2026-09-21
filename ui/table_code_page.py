@@ -218,8 +218,9 @@ class TableCodePage(QWidget):
         self.stack.setCurrentWidget(self.table_content if mode == "table" else self.source_stack)
         if mode != "table":
             editor = self.current_editor()
-            self.source_stack.setCurrentWidget(editor)
-            editor.setFocus()
+            if editor is not None:
+                self.source_stack.setCurrentWidget(editor)
+                editor.setFocus()
         self._update_mode_buttons()
         self.clear_error()
         self._after_mode_changed()
@@ -413,7 +414,8 @@ class TableCodePage(QWidget):
             if self.mode == "table":
                 menu = self.build_context_menu(position, watched)
             else:
-                menu = self.current_editor().createStandardContextMenu()
+                editor = self.current_editor()
+                menu = editor.createStandardContextMenu() if editor is not None else None
             if menu is not None:
                 menu.exec(position)
                 menu.deleteLater()

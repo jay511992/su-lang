@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from model.resources import RESOURCE_KINDS, ProjectResource
 from state.document import ProjectDocument
 from storage.source_identity import visible_value
+from ui.menu_actions import add_menu_action
 
 
 class ResourceEditorPage(QWidget):
@@ -197,8 +198,8 @@ class ResourceEditorPage(QWidget):
         menu.addAction("N.新建资源\tCtrl+N", self.add_resource)
         menu.addAction("U.撤销\tCtrl+Z", self._undo)
         menu.addAction("C.复制\tCtrl+C", self.copy_selection)
-        menu.addAction("T.剪切\tCtrl+X").setEnabled(False)
-        menu.addAction("P.粘贴\tCtrl+V").setEnabled(False)
+        add_menu_action(menu, "T.剪切\tCtrl+X", enabled=False)
+        add_menu_action(menu, "P.粘贴\tCtrl+V", enabled=False)
         menu.addAction("F.全选\tCtrl+A", self.table.selectAll)
         menu.addSeparator()
         delete_action = menu.addAction("E.删除行\tF10", self.remove_selected)

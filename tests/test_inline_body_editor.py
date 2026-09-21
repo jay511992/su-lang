@@ -1451,7 +1451,7 @@ def test_structured_editor_invalid_composite_replace_paste_rolls_back(qapp):
         (block.tables["parameters"], 0),
         (block.body, 0),
     )
-    QApplication.clipboard().setText(".参数")
+    QApplication.clipboard().setText(".参数 新参数, 无返回值")
 
     editor.paste_composite_selection(block.tables["parameters"])
 

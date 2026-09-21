@@ -235,9 +235,11 @@ class CppGenerator:
             files.append(generated)
         if self._target_kind == "executable" and not has_embedded_main:
             if len(startup_candidates) > 1:
-                diagnostics.append("项目存在多个“_启动子程序”，可执行项目只能有一个默认入口")
+                entry_label = self._startup_label(program)
+                diagnostics.append(f"项目存在多个{entry_label}，可执行项目只能有一个默认入口")
             elif startup is None:
-                diagnostics.append("项目没有名为“_启动子程序”的默认入口，也没有嵌入 C++ main() 入口")
+                entry_label = self._startup_label(program)
+                diagnostics.append(f"项目没有名为{entry_label}的默认入口，也没有嵌入 C++ main() 入口")
         cmake = self._render_cmake(program, files, root, output_root)
         return CppProject(program.name, files, cmake, diagnostics)
 
@@ -1724,13 +1726,24 @@ class CppGenerator:
         return result
 
     @classmethod
+    def _startup_names(cls, program: Program) -> tuple[str, ...]:
+        """MFC 同时兼容旧项目入口和窗口模板的创建完毕事件。"""
+        if program.metadata.get("ui_framework") == "mfc":
+            return cls.STARTUP_SUBROUTINE_NAME, "_启动窗口_创建完毕"
+        return (cls.STARTUP_SUBROUTINE_NAME,)
+
+    @classmethod
+    def _startup_label(cls, program: Program) -> str:
+        return "或".join(f"“{name}”" for name in cls._startup_names(program))
+
+    @classmethod
     def _find_startups(cls, program: Program) -> list[tuple[Assembly, Subroutine]]:
         """查找系统约定的默认入口，普通“启动”函数不参与入口推导。"""
         return [
             (assembly, subroutine)
             for assembly in program.assemblies
             for subroutine in named_declarations(assembly.subroutines)
-            if subroutine.name == cls.STARTUP_SUBROUTINE_NAME
+            if subroutine.name in cls._startup_names(program)
         ]
 
     @classmethod

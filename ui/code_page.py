@@ -303,18 +303,18 @@ class CodePage(TableCodePage):
                             for name in (symbol.name, symbol.display_name):
                                 if name:
                                     header_functions.setdefault(name, symbol)
-                        for symbol in symbols.types:
-                            if requires_public_name and not symbol.display_name:
+                        for type_symbol in symbols.types:
+                            if requires_public_name and not type_symbol.display_name:
                                 continue
-                            for name in (symbol.name, symbol.display_name):
+                            for name in (type_symbol.name, type_symbol.display_name):
                                 if name:
-                                    header_types.setdefault(name, symbol)
-                        for symbol in symbols.constants:
-                            if requires_public_name and not symbol.display_name:
+                                    header_types.setdefault(name, type_symbol)
+                        for constant_symbol in symbols.constants:
+                            if requires_public_name and not constant_symbol.display_name:
                                 continue
-                            for name in (symbol.name, symbol.display_name):
+                            for name in (constant_symbol.name, constant_symbol.display_name):
                                 if name:
-                                    header_constants.setdefault(name, symbol)
+                                    header_constants.setdefault(name, constant_symbol)
                     except (OSError, ValueError):
                         pass
         external_symbols = {

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QDialog,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from model.project_templates import load_templates, validate_project_name
+from storage.user_settings import create_user_settings
 from ui.icons import SolutionIcons
 
 TARGET_KIND_NAMES = {
@@ -50,7 +51,7 @@ class ProjectTemplateDialog(QDialog):
         self.name_edit = QLineEdit()
         self.name_edit.textEdited.connect(self._name_edited)
         self.name_edit.setPlaceholderText("项目名称")
-        self.settings = QSettings("SuLang", "SuLangIDE")
+        self.settings = create_user_settings()
         remembered = str(self.settings.value("new_project/location", "") or "")
         default_location = Path(remembered).expanduser() if remembered else Path.cwd()
         self.location_edit = QLineEdit(str(default_location))

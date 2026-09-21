@@ -2,6 +2,8 @@
 
 这是一个以 AST 为核心、面向后续代码转换和模块扩展的速语言结构化 IDE 原型，编辑体验保持易语言的表格式编程风格。
 
+维护入口：[文档导航](docs/README.md) · [项目结构与维护](docs/项目结构与维护.md) · [配置说明](docs/配置说明.md) · [任务清单](docs/任务清单.md)。
+
 ## 环境
 
 项目只使用本地虚拟环境，不向系统 Python 安装依赖：
@@ -22,32 +24,29 @@ py -3.14 -m venv .venv
 也可以通过启动参数直接进入 IDE 并打开项目：
 
 ```powershell
-python app.py path\to\项目.suproj
-python app.py --open path\to\程序启动.su
-python app.py --build path\to\项目.suproj
-python app.py --debug path\to\项目.suproj
-python app.py --run path\to\项目.suproj
+.\.venv\Scripts\python.exe app.py path\to\项目.suproj
+.\.venv\Scripts\python.exe app.py --open path\to\程序启动.su
+.\.venv\Scripts\python.exe app.py --build path\to\项目.suproj
+.\.venv\Scripts\python.exe app.py --debug path\to\项目.suproj
+.\.venv\Scripts\python.exe app.py --run path\to\项目.suproj
 ```
 
 位置参数或 `--open` 支持 `.suproj`、`.eproj`、`.su`、`.e` 文件；传入只包含一个项目文件的目录时会自动打开该项目。没有路径时仍显示启动页。
 
 ## 测试
 
+日常按受影响模块选择测试，非复杂任务不运行全量。以模板模块为例：
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check .
-.\.venv\Scripts\python.exe -m mypy
-.\.venv\Scripts\python.exe -m coverage run -m pytest -q
-.\.venv\Scripts\python.exe -m coverage report --fail-under=70
-```
-
-如需无窗口测试：
-
-```powershell
+$env:PYTHONDONTWRITEBYTECODE = "1"
 $env:QT_QPA_PLATFORM = "offscreen"
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_project_templates.py
+.\.venv\Scripts\python.exe -m ruff check --no-cache model/project_templates.py model/project_template_catalog.py
+.\.venv\Scripts\python.exe -m mypy
 ```
+
+CI、发布及复杂改动使用完整门禁，命令见[开发指南](docs/开发指南.md)。测试后需要打开可见 IDE 时，请使用未设置 `QT_QPA_PLATFORM` 的终端。
 
 性能趋势与发布环境清单使用独立工具维护：
 

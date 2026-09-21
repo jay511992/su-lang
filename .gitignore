@@ -1,6 +1,16 @@
+# 本地 Python 环境、缓存与打包产物。
 .venv/
 __pycache__/
 *.pyc
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+*.egg-info/
+
+# 本地创建的速语言项目和生成目录；Python 的 debug 包仍需跟踪源码。
 *.eproj
 *.e
 *.suproj
@@ -12,7 +22,10 @@ __pycache__/
 !/debug/*.py
 .sulang/
 build/
-.trae/
+/generated/
+test_output.txt
+
+# tools 中只跟踪维护脚本与说明，大型工具链由安装器和发布环境清单管理。
 /tools/*
 !/tools/README.md
 !/tools/package_windows.ps1
@@ -20,14 +33,6 @@ build/
 !/tools/collect_msvc_environment.py
 !/tools/generate_release_manifest.py
 !/tools/validate_support_library.py
-/generated/
-test_output.txt
+# 开发工具的个人状态；共享 .vscode/settings.json 保留在版本控制中。
 .idea/
 .docs/
-.ruff_cache/
-.pytest_cache/
-.mypy_cache/
-.coverage
-htmlcov/
-dist/
-*.egg-info/

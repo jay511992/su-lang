@@ -1690,7 +1690,10 @@ class FormDesignerPage(QWidget):
             checkable: bool = False,
             checked: bool = False,
         ) -> QAction:
-            item = menu.addAction(icons.icon(icon), text) if icon else menu.addAction(text)
+            item = QAction(text, menu)
+            if icon:
+                item.setIcon(icons.icon(icon))
+            menu.addAction(item)
             item.setEnabled(enabled)
             item.setCheckable(checkable)
             item.setChecked(checked)

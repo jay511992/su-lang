@@ -7,46 +7,54 @@ from typing import Any, ClassVar
 
 @dataclass(slots=True)
 class BuildConfiguration:
-    """Project-owned build and launch settings, independent of Qt and the compiler."""
+    """项目级构建与运行设置，保存于 Program.metadata["build_configuration"]。
+
+    字段名属于 .suproj 兼容契约；修改默认值时同步环境对话框、迁移及配置说明。
+    跨项目字体与配色由 EditorSettings 管理，不在此处持久化。
+    """
 
     CONFIGURATIONS: ClassVar[tuple[str, ...]] = ("Debug", "Release", "RelWithDebInfo", "MinSizeRel")
     PLATFORMS: ClassVar[tuple[str, ...]] = ("x64", "Win32", "ARM64", "native")
     CMAKE_GENERATORS: ClassVar[tuple[str, ...]] = ("Visual Studio 17 2022", "Ninja", "Ninja Multi-Config")
-    # All files produced by the IDE live below one project-local directory.
-    # Keeping these paths together makes a project portable and means users do
-    # not have to choose build/generated locations before the first build.
+    # IDE 缓存、生成源码与默认运行目录位于项目内，随项目移动而重新解析。
     IDE_DIRECTORY: ClassVar[str] = ".sulang"
-    # Build products are intentionally kept at the project root and separated
-    # by target bitness.  IDE metadata/generated sources remain in .sulang.
+    # 发布产物按位数进入 build；Debug 构建使用 .sulang/build/<位数>/Debug。
     DEFAULT_BUILD_DIR: ClassVar[str] = "build"
     DEFAULT_OUTPUT_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/generated/cpp"
     DEFAULT_DEBUG_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/debug"
 
     name: str = "Debug"
+    # 以下生成器字段保留旧项目兼容和 CMake 导出；普通 IDE 构建直接调用 C++ 编译器。
     generator: str = "cmake"
+    # 空值交给工具链检测；指定路径只影响当前项目，不修改系统 PATH。
     compiler: str = ""
     platform: str = "x64"
     build_dir: str = DEFAULT_BUILD_DIR
     output_dir: str = DEFAULT_OUTPUT_DIR
-    # Default working directory for launched programs, kept separate from
-    # generated source files and CMake's build cache.
+    # 默认运行目录须与构建、生成目录互不包含，避免运行清理影响生成文件。
     debug_dir: str = DEFAULT_DEBUG_DIR
+    # 只覆盖编译/运行子进程环境，键按 Windows 规则不区分大小写。
     environment: dict[str, str] = field(default_factory=dict)
     cmake_path: str = "cmake"
     cmake_generator: str = "Visual Studio 17 2022"
+    # 开启时由检测及安装流程选择工具；关闭后优先保留项目明确指定的工具。
     auto_toolchain: bool = True
     # 编译与调试默认使用稳定 ID 哈希符号；关闭后生成可读源码名称。
     hash_build_symbols: bool = True
+    # 空调试器/程序路径由工具链及本次构建结果推导；参数逐项传递，不作 shell 拼接。
     debugger: str = ""
     executable: str = ""
     arguments: list[str] = field(default_factory=list)
+    # 空值使用 debug_dir；显式指定时允许项目外目录，不改变生成产物位置。
     working_directory: str = ""
+    # 单位秒，允许 5～86400；用于受控构建/工具进程，并非用户程序的最大运行时长。
     process_timeout: int = 300
+    # 单位秒，允许 10～3600；控制自动恢复副本，不等于保存正式项目文件。
     autosave_interval: int = 60
 
     @classmethod
     def ide_root(cls, project_root: str | Path) -> Path:
-        """Return the project-local directory reserved for IDE artifacts."""
+        """返回当前项目的 IDE 缓存根目录。"""
         return Path(project_root).resolve() / cls.IDE_DIRECTORY
 
     @classmethod
@@ -60,13 +68,12 @@ class BuildConfiguration:
 
     def resolve_debug_directory(self, project_root: str | Path) -> Path:
         root = Path(project_root).resolve()
-        # Include resolved overlap checks: a junction or symlink inside the
-        # project can otherwise make the run directory point at generated files.
+        # 解析符号链接和目录联接后重新检查重叠，避免运行目录实际指向生成文件。
         self.resolve_directories(root)
         return (root / self.debug_dir).resolve()
 
     def resolve_working_directory(self, project_root: str | Path) -> Path:
-        """Use the IDE run directory unless the project chose a working directory."""
+        """优先使用项目指定工作目录，否则使用 IDE 默认运行目录。"""
         self.validate()
         if not self.working_directory:
             return self.resolve_debug_directory(project_root)
@@ -87,16 +94,14 @@ class BuildConfiguration:
         values: dict[str, Any] = {
             item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)
         }
-        # Migrate persisted profiles from the pre-SuLang layout in memory.
-        # The next save writes only the new project-local paths.
+        # 旧版 .eide 布局在内存中迁移，下次保存才写入新版相对路径。
         for key, replacement in (("build_dir", "build"), ("output_dir", ".sulang/generated/cpp"),
                                  ("debug_dir", ".sulang/debug")):
             value = str(values.get(key, ""))
             if value.casefold().startswith(".eide/") or value.casefold().startswith(".eide\\"):
                 values[key] = replacement
         if "auto_toolchain" not in data and any(name in data for name in ("cmake_generator", "compiler", "cmake_path")):
-            # Legacy profiles did not record whether tools were selected
-            # automatically. Preserve their saved selections until opted in.
+            # 旧配置未记录自动选择状态，保留用户已经指定的工具。
             values["auto_toolchain"] = False
         configuration = cls(**values)
         configuration.validate()
@@ -116,8 +121,7 @@ class BuildConfiguration:
             raise ValueError(f"不支持的构建配置：{self.name}")
         if self.platform not in self.PLATFORMS:
             raise ValueError(f"不支持的目标平台：{self.platform}")
-        # CMake fields are retained only for loading old project profiles.
-        # Normal builds use the configured native C++ compiler directly.
+        # CMake 字段用于兼容及导出；普通构建直接调用原生 C++ 编译器。
         if not isinstance(self.process_timeout, int) or isinstance(self.process_timeout, bool) or not 5 <= self.process_timeout <= 86400:
             raise ValueError("进程超时必须是 5 到 86400 秒之间的整数")
         if not isinstance(self.autosave_interval, int) or isinstance(self.autosave_interval, bool) or not 10 <= self.autosave_interval <= 3600:
@@ -149,8 +153,7 @@ class BuildConfiguration:
                 raise ValueError(f"{label}必须使用 {self.IDE_DIRECTORY} 下的独立子目录")
             reserved = {"con", "prn", "aux", "nul", *(f"com{number}" for number in range(1, 10)),
                         *(f"lpt{number}" for number in range(1, 10))}
-            # Only the first component may name the reserved IDE root.  Hidden
-            # source-control/virtual-environment directories remain protected.
+            # 只有首级可使用 .sulang；版本控制和虚拟环境等隐藏目录仍受保护。
             if any((part.startswith(".") and not (index == 0 and part.casefold() == self.IDE_DIRECTORY))
                    or part.endswith((".", " "))
                    or part.split(".")[0].casefold() in reserved
@@ -171,8 +174,7 @@ class BuildConfiguration:
         root = Path(project_root).resolve()
         output = (root / self.output_dir).resolve()
         bitness = "32" if self.platform.casefold() == "win32" else "64"
-        # Debug is an IDE cache under .sulang. Release-like configurations
-        # publish their target beneath the project-level build/bitness root.
+        # Debug 放在 IDE 缓存中，发布配置写入项目 build/<位数>。
         if self.name == "Debug":
             build = (root / self.IDE_DIRECTORY / "build" / bitness / self.name).resolve()
         else:

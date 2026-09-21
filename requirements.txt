@@ -1,1 +1,2 @@
+# 运行依赖镜像，版本以 pyproject.toml 为准；仅在项目 Python 3.14 虚拟环境安装。
 PySide6>=6.6

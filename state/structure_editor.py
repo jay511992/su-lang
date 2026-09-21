@@ -129,14 +129,17 @@ class StructureEditor(ABC):
             )
         if section not in {"parameters", "variables", "global_variables", "members"}:
             raise ValueError("不能插入子程序声明行")
+        name_nodes: Sequence[Parameter | Variable]
         if section == "members":
             if not isinstance(routine, TypeDefinition):
                 raise ValueError("成员表必须属于数据类型")
             name_nodes = routine.members
         elif isinstance(routine, Assembly):
-            name_nodes: Sequence[Parameter | Variable] = routine.global_variables
-        else:
+            name_nodes = routine.global_variables
+        elif isinstance(routine, Subroutine):
             name_nodes = (*routine.parameters, *routine.variables)
+        else:
+            raise ValueError("参数和变量表必须属于子程序")
         used = {node.name for node in name_nodes}
         prefix = {
             "parameters": "参数",
@@ -257,6 +260,7 @@ class StructureEditor(ABC):
     def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
         """解析并原子插入易源码行；任一行无效时整体回滚。"""
         pasted_type_name = ""
+        parsed: Sequence[Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement]
         if section == "members" and any(
             line.strip().startswith(".数据类型")
             for line in str(source).replace("\r\n", "\n").replace("\r", "\n").split("\n")
