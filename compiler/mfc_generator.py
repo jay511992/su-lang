@@ -8,6 +8,7 @@ from compiler.cpp_generator import CppGenerator, CppProject, GeneratedCppFile
 from model.ast import Program, Subroutine
 from model.component_events import event_parameters
 from model.data_types import effective_value_type
+from model.declarations import is_blank_name, named_declarations
 from model.window_form import WindowComponent, component_definition
 
 EventCall = tuple[WindowComponent, int, str, str, list[str]]
@@ -64,7 +65,7 @@ class MfcProjectGenerator:
             "#define IDR_MAINFRAME 128",
         ]
         next_resource_id = 2000
-        for resource in program.resources:
+        for resource in named_declarations(program.resources):
             if resource.resource_id and not resource.resource_id.isdecimal():
                 lines.append(f"#define {resource.resource_id} {next_resource_id}")
                 next_resource_id += 1
@@ -78,7 +79,7 @@ class MfcProjectGenerator:
     @staticmethod
     def _render_resource_script(program: Program) -> str:
         lines = ["// 由 SuLang IDE 生成的 MFC 资源入口。", '#include "resource.h"', "#include <windows.h>", ""]
-        for resource in program.resources:
+        for resource in named_declarations(program.resources):
             resource_path = resource.path.replace("\\", "/")
             identifier = resource.resource_id
             kind = resource.kind
@@ -333,6 +334,8 @@ class MfcProjectGenerator:
                 if found is None:
                     continue
                 assembly, subroutine = found
+                if is_blank_name(subroutine.name):
+                    continue
                 declaration = self._subroutine_declaration(assembly, subroutine)
                 if declaration not in declared:
                     declarations.append(declaration)
@@ -358,13 +361,16 @@ class MfcProjectGenerator:
     def _subroutine_declaration(self, assembly, subroutine: Subroutine) -> str:
         namespace = self.cpp_generator._assembly_symbol(assembly)
         name = self.cpp_generator._symbol(subroutine)
-        parameters = ", ".join(self.cpp_generator._parameter_type(item) for item in subroutine.parameters)
+        parameters = ", ".join(self.cpp_generator._parameter_type(item) for item in named_declarations(subroutine.parameters))
         return f"namespace {namespace} {{ {self.cpp_generator._return_type(subroutine.return_type)} {name}({parameters}); }}"
 
     def _subroutine_call(self, assembly, subroutine: Subroutine, arguments: list[str] | None = None) -> str:
         namespace = self.cpp_generator._assembly_symbol(assembly)
         name = self.cpp_generator._symbol(subroutine)
-        values = arguments or [self.cpp_generator._default_value(item.type) for item in subroutine.parameters]
+        values = arguments if arguments is not None else [
+            self.cpp_generator._default_value(item.type)
+            for item in named_declarations(subroutine.parameters)
+        ]
         return f"{namespace}::{name}({', '.join(values)})"
 
     def _subroutine_invocation(
@@ -377,7 +383,7 @@ class MfcProjectGenerator:
     ) -> list[str]:
         declarations: list[str] = []
         arguments: list[str] = []
-        for index, parameter in enumerate(subroutine.parameters):
+        for index, parameter in enumerate(named_declarations(subroutine.parameters)):
             explicit_value = (
                 argument_values[index]
                 if argument_values is not None and index < len(argument_values)
@@ -415,13 +421,13 @@ class MfcProjectGenerator:
         """按支持库声明的参数顺序读取 JSON，不解释具体组件事件。"""
         del component, dynamic
         expected = event_parameters(event_name)
-        argument_values: list[str | None] = [None] * len(subroutine.parameters)
+        argument_values: list[str | None] = [None] * len(named_declarations(subroutine.parameters))
         prefix = f"su_{self._token(variable_prefix)}"
         declarations = [
             f"{indent}const sulang::mfc::EventArguments {prefix}_arguments(argumentsJson);"
         ]
 
-        for index, parameter in enumerate(subroutine.parameters):
+        for index, parameter in enumerate(named_declarations(subroutine.parameters)):
             if index >= len(expected):
                 break
             definition = expected[index]

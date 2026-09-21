@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from model.ast import Assembly, DataType, Program, Subroutine
+from model.declarations import named_declarations
 from modules.flow_commands import canonical_flow_command, flow_command_key
 from modules.header_parser import HeaderParser
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter
@@ -141,19 +142,19 @@ def validate_function_calls(
     library_resolver, constant_types = _library_symbols(program, project_root)
     qualified_project = _FunctionResolver()
     for assembly in program.assemblies:
-        for routine in assembly.subroutines:
+        for routine in named_declarations(assembly.subroutines):
             spec = _project_function_spec(routine)
             qualified_project.register((f"{assembly.name}.{routine.name}",), spec)
 
     issues: list[CallValidationIssue] = []
     for assembly in program.assemblies:
         resolver = _FunctionResolver()
-        for routine in assembly.subroutines:
+        for routine in named_declarations(assembly.subroutines):
             spec = _project_function_spec(routine)
             resolver.register((routine.name, f"{assembly.name}.{routine.name}"), spec)
         resolver.extend(qualified_project)
         resolver.extend(library_resolver)
-        for routine in assembly.subroutines:
+        for routine in named_declarations(assembly.subroutines):
             symbols = _routine_symbols(program, assembly, routine)
             for statement in routine.statements:
                 if statement.kind == "cpp_embed":
@@ -445,7 +446,7 @@ def _project_function_spec(routine: Subroutine) -> FunctionSpec:
             is_by_ref=item.is_by_ref,
             is_nullable=item.is_nullable,
         )
-        for item in routine.parameters
+        for item in named_declarations(routine.parameters)
     )
     return FunctionSpec(
         routine.name,
@@ -504,18 +505,18 @@ def _routine_symbols(
         )
 
     for owner in program.assemblies:
-        for variable in owner.global_variables:
+        for variable in named_declarations(owner.global_variables):
             register(f"{owner.name}.{variable.name}", variable.type, variable.is_array)
             if owner.id == assembly.id:
                 register(variable.name, variable.type, variable.is_array)
-    for parameter in routine.parameters:
+    for parameter in named_declarations(routine.parameters):
         register(
             parameter.name,
             parameter.type,
             parameter.is_array,
             parameter.is_nullable,
         )
-    for variable in routine.variables:
+    for variable in named_declarations(routine.variables):
         register(variable.name, variable.type, variable.is_array)
     return result
 

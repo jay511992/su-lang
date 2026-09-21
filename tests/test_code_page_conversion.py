@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 
 from compiler.cpp_generator import GeneratedCppFile
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, Variable
+from model.editor_symbols import collect_editor_symbols
 from model.project_templates import create_project
 from modules.loader import ModuleLoader
 from modules.syntax_registry import build_syntax_registry
@@ -17,6 +18,21 @@ from state.document import ProjectDocument
 from ui.code_page import CodePage
 from ui.completion import COMPLETION_DETAIL_ROLE
 from ui.table_models import TABLE_COLUMNS
+
+
+def test_project_function_completion_ignores_unnamed_parameters():
+    routine = Subroutine(name="接收", parameters=[
+        Parameter(name="", type=DataType("")),
+        Parameter(name="内容", type=DataType("文本型")),
+        Parameter(name=" ", type=DataType("整数型")),
+    ])
+    program = Program(assemblies=[Assembly(subroutines=[routine])])
+    entries = CodePage._symbol_completion_entries(collect_editor_symbols(program), program=program)
+    entry = next(item for item in entries if item[0] == "接收")
+
+    assert entry[7] == "接收 ()"
+    assert "输入参数：内容: 文本型\n" in entry[9]
+    assert "整数型" not in entry[9]
 
 
 def test_source_modes_are_read_only_views_of_table_content():
@@ -63,30 +79,25 @@ def test_source_modes_are_read_only_views_of_table_content():
         app.processEvents()
 
 
-def test_code_page_compacts_navigation_when_editor_is_narrow():
-    """窄编辑区隐藏说明标签，并保留两个导航框和模式切换入口。"""
+def test_code_page_keeps_only_bottom_view_switches():
+    """移除顶部导航和快捷按钮后，三种视图仍可直接切换。"""
     app = QApplication.instance() or QApplication([])
     document = ProjectDocument.create_default()
-    routine = next(document.program.all_subroutines())
-    page = CodePage(document, routine.id)
+    page = CodePage(document, next(document.program.all_subroutines()).id)
     try:
         page.resize(600, 480)
         page.show()
         app.processEvents()
-
-        assert page.object_label.isHidden()
-        assert page.member_label.isHidden()
-        assert page.hint.isHidden()
-        assert page.object_combo.isVisible()
-        assert page.member_combo.isVisible()
+        assert page.layout().itemAt(0).widget() is page.stack
+        assert page.layout().itemAt(1).widget().objectName() == "CodeModes"
         assert page.table_button.isVisible()
-
-        page.resize(900, 600)
-        app.processEvents()
-        assert page.object_label.isVisible()
-        assert page.member_label.isVisible()
-        assert page.hint.isVisible()
+        assert not hasattr(page, "more_button")
+        page.source_button.click()
+        assert page.mode == "e_source"
+        page.table_button.click()
+        assert page.mode == "table"
     finally:
+        page.shutdown()
         page.close()
         app.processEvents()
 
@@ -493,7 +504,7 @@ def test_e_source_button_ignores_legacy_cpp_format_marker():
 
 
 def test_code_page_groups_duplicate_validation_messages():
-    """顶部错误栏合并同一次校验中的重复文本并标明数量。"""
+    """错误信号合并重复文本并标明数量，编辑页不显示错误条。"""
     app = QApplication.instance() or QApplication([])
     document = ProjectDocument.create_default()
     routine = next(document.program.all_subroutines())
@@ -504,7 +515,8 @@ def test_code_page_groups_duplicate_validation_messages():
         page.show_error("没有对应首部的流程尾：如果结束\n没有对应首部的流程尾：如果结束")
 
         expected = "没有对应首部的流程尾：如果结束（2 处）"
-        assert page.error_label.text() == expected
+        assert page.last_error == expected
+        assert not hasattr(page, "error_label")
         assert emitted == [expected]
     finally:
         page.close()
@@ -568,9 +580,6 @@ def test_code_page_does_not_repeat_independent_global_variable_declarations():
             table.model().section != "global_variables"
             for table in page.structured._all_tables()
         )
-        assert "添加全局变量" not in {
-            action.text() for action in page.more_button.menu().actions()
-        }
         # 声明虽然不在函数页重复显示，正文仍可使用工程级全局变量候选。
         model = page.structured.blocks[routine.id].body._completer.source_model
         names = {

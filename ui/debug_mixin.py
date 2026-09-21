@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QInputDialog, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import QInputDialog, QTableWidgetItem
 
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
@@ -215,6 +215,8 @@ class DebugMixin:
         if not result.success:
             self._launch_after_build = False
             self._start_debug_after_build = False
+            if result.output:
+                self.output_panel.errors.appendPlainText(str(result.output))
             self._report_execution_error("调试前自动编译失败。")
             self._update_debug_actions()
             return
@@ -378,7 +380,7 @@ class DebugMixin:
             self.output_panel.set_variable_rows([(expression.strip(), value, "当前暂停帧")])
             self.show_output_tab("变量表")
         except (ValueError, TimeoutError) as error:
-            QMessageBox.warning(self, "求值失败", str(error))
+            self._report_execution_error(f"求值失败：{error}")
 
     def set_debug_value(self: MainWindowProtocol) -> None:
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
@@ -394,7 +396,7 @@ class DebugMixin:
             self.debug_service.set_value(expression.strip(), value)
             self.output_message(f"[调试] 已写入 {expression.strip()} = {value}")
         except (ValueError, TimeoutError) as error:
-            QMessageBox.warning(self, "修改失败", str(error))
+            self._report_execution_error(f"修改失败：{error}")
 
     def _poll_debug_events(self: MainWindowProtocol) -> None:
         if not self.debug_service.session:

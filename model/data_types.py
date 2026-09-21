@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from model.ast import DataType, Program
+from model.declarations import named_declarations
 
 BUILTIN_TYPE_NAMES = (
     "字节型", "短整数型", "整数型", "长整数型", "小数型", "双精度小数型",
@@ -29,7 +30,7 @@ def effective_return_type(data_type: DataType) -> DataType:
 def type_choices(program: Program, allow_void: bool = False) -> list[str]:
     names = (["无返回值"] if allow_void else []) + list(BUILTIN_TYPE_NAMES)
     for assembly in program.assemblies:
-        for definition in assembly.type_definitions:
+        for definition in named_declarations(assembly.type_definitions):
             names.append(f"{assembly.name}.{definition.name}")
     return list(dict.fromkeys(names))
 
@@ -53,7 +54,7 @@ def resolve_type(program: Program, value: str, current: DataType, allow_void: bo
     matches = [
         (assembly, definition)
         for assembly in program.assemblies
-        for definition in assembly.type_definitions
+        for definition in named_declarations(assembly.type_definitions)
         if name in {definition.name, f"{assembly.name}.{definition.name}"}
     ]
     if len(matches) > 1:

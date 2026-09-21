@@ -52,6 +52,20 @@ def _editable_table(page):
     return next(table for table in page.findChildren(StructureTableView) if table.model().section == section)
 
 
+def test_unnamed_rows_do_not_report_errors_when_switching_views(page):
+    table = _editable_table(page)
+    model = table.model()
+    errors = []
+    page.validation_failed.connect(errors.append)
+    assert model.setData(model.index(0, 0), "", Qt.ItemDataRole.EditRole)
+    assert page.set_mode("e_source")
+    assert page.set_mode("cpp_source")
+    assert page.set_mode("table")
+    assert errors == []
+    assert page.last_error == ""
+    assert page.document.validate() == []
+
+
 def test_factory_selects_layout_and_keeps_source_contents_separate(page):
     """工厂创建同一页面契约，各文件只渲染自己的结构和源码。"""
     assert isinstance(page, TableCodePage)
@@ -153,10 +167,42 @@ def test_failed_preview_keeps_current_view_and_can_retry(page, monkeypatch):
     assert page.mode == "table"
     assert page.stack.currentWidget() is page.table_content
     assert page.table_button.isChecked()
-    assert "模拟生成失败" in page.error_label.text()
+    assert "模拟生成失败" in page.last_error
+    assert not hasattr(page, "error_label")
     monkeypatch.setattr(page, "_generate_cpp_source", generate)
     assert page.set_mode("cpp_source")
-    assert page.error_label.isHidden()
+    assert not page.last_error
+
+
+def test_table_pages_have_no_top_navigation_or_quick_actions(page):
+    """三类表格页从内容开始，只在底部保留视图切换。"""
+    assert page.layout().itemAt(0).widget() is page.stack
+    assert page.layout().itemAt(1).widget().objectName() == "CodeModes"
+    assert not hasattr(page, "error_label")
+
+
+def test_page_and_build_errors_open_bottom_error_list(qtbot, document):
+    """页面校验和调试构建失败均展开错误列表，保留具体编译诊断。"""
+    from compiler.build_manager import BuildResult
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window._activate_project_document(document)
+    try:
+        window.open_code_file(document.code_file_for_kind("code").id)
+        page = window.current_table_code_page()
+        page.show_error("模拟名称无效")
+        assert not window.bottom_dock.isHidden()
+        assert window.bottom_tabs.currentWidget() is window.output_panel.errors
+        assert "模拟名称无效" in window.output_panel.errors.toPlainText()
+        window.show_output_tab("输出")
+        window._finish_debug_build(BuildResult(False, False, output="main.cpp:3: 模拟编译错误"))
+        assert window.bottom_tabs.currentWidget() is window.output_panel.errors
+        assert "main.cpp:3: 模拟编译错误" in window.output_panel.errors.toPlainText()
+    finally:
+        window._close_all_tabs_without_prompt()
+        document.dirty = False
 
 
 @pytest.mark.parametrize("mode", ["e_source", "cpp_source"])

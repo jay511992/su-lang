@@ -21,6 +21,7 @@ from model.ast import (
 )
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
+from model.declarations import named_declarations
 from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
 from project_formats import (
@@ -186,19 +187,7 @@ class ProjectDocument:
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
-        # 回车新增的空名称行是表格正在编辑的临时草稿。它在用户填写名称前
-        # 本身不满足完整模型校验，但不应阻塞对其他声明的编辑；本次操作新
-        # 产生的错误仍然必须拦截，保存和构建时也会继续执行完整校验。
         project_root = self.path.parent if self.path is not None else None
-        draft_errors = {
-            (issue.code, issue.node_id, issue.message)
-            for issue in self.validator.validate(
-                self.program,
-                project_root,
-                validate_calls=False,
-            )
-            if issue.level == "error" and issue.code == "empty_name"
-        }
 
         def validated(program: Program) -> None:
             operation(program)
@@ -211,7 +200,6 @@ class ProjectDocument:
                     validate_calls=False,
                 )
                 if issue.level == "error"
-                and (issue.code, issue.node_id, issue.message) not in draft_errors
             ]
             if errors:
                 raise ValueError("\n".join(errors))
@@ -765,31 +753,39 @@ class ProjectDocument:
     @staticmethod
     def _resolve_program_types(program: Program) -> None:
         for assembly in program.assemblies:
-            for variable in assembly.global_variables:
+            for variable in named_declarations(assembly.global_variables):
                 if (
                     decode_index_value(variable.name) is not None
                     or type_label(variable.type) in {"", "通用型"}
                 ):
                     continue
                 variable.type = resolve_type(program, type_label(variable.type), variable.type, False)
-            for type_definition in assembly.type_definitions:
-                for member in type_definition.members:
+            for type_definition in named_declarations(assembly.type_definitions):
+                for member in named_declarations(type_definition.members):
                     if (
                         decode_index_value(member.name) is not None
                         or type_label(member.type) in {"", "通用型"}
                     ):
                         continue
                     member.type = resolve_type(program, type_label(member.type), member.type, False)
-            for subroutine in assembly.subroutines:
+            for subroutine in named_declarations(assembly.subroutines):
+                # 文件解析失败时清单只剩内部索引，不能再解析其占位类型，
+                # 否则会覆盖原始文件诊断并中断整个项目的非严格载入。
+                if decode_index_value(subroutine.name) is not None:
+                    continue
                 subroutine.return_type = resolve_type(
                     program,
                     type_label(subroutine.return_type),
                     subroutine.return_type,
                     True,
                 )
-                for parameter in subroutine.parameters:
+                for parameter in named_declarations(subroutine.parameters):
+                    if decode_index_value(parameter.name) is not None:
+                        continue
                     parameter.type = resolve_type(program, type_label(parameter.type), parameter.type, False)
-                for variable in subroutine.variables:
+                for variable in named_declarations(subroutine.variables):
+                    if decode_index_value(variable.name) is not None:
+                        continue
                     variable.type = resolve_type(program, type_label(variable.type), variable.type, False)
 
     @staticmethod

@@ -16,6 +16,7 @@ from model.data_types import (
     is_unspecified_type,
     type_label,
 )
+from model.declarations import named_declarations
 from model.flow_ast import (
     FlowAst,
     FlowBreak,
@@ -309,11 +310,11 @@ class CppGenerator:
             namespace = self._assembly_symbol(assembly)
             lines.extend([f"namespace {namespace} {{", ""])
             if code_file.file_kind == "types":
-                for definition in assembly.type_definitions:
+                for definition in named_declarations(assembly.type_definitions):
                     lines.extend(self._render_type_definition(definition))
                     lines.append("")
             else:
-                for variable in assembly.global_variables:
+                for variable in named_declarations(assembly.global_variables):
                     storage = "static " if variable.is_static else ""
                     lines.append(
                         f"{storage}{self._variable_type(variable)} {self._symbol(variable)}"
@@ -366,21 +367,21 @@ class CppGenerator:
         self._assembly_symbol_maps = {
             assembly.id: {
                 variable.name: self._symbol(variable)
-                for variable in assembly.global_variables
+                for variable in named_declarations(assembly.global_variables)
             }
             for assembly in program.assemblies
         }
         self._subroutine_symbol_maps = {
             assembly.id: {
                 subroutine.name: self._symbol(subroutine)
-                for subroutine in assembly.subroutines
+                for subroutine in named_declarations(assembly.subroutines)
             }
             for assembly in program.assemblies
         }
         self._qualified_subroutine_symbols = {
             f"{assembly.name}.{subroutine.name}": f"{self._assembly_symbol(assembly)}::{self._symbol(subroutine)}"
             for assembly in program.assemblies
-            for subroutine in assembly.subroutines
+            for subroutine in named_declarations(assembly.subroutines)
         }
         root = Path(project_root).resolve() if project_root else None
         output_root = Path(generated_root).resolve() if generated_root else None
@@ -412,29 +413,29 @@ class CppGenerator:
                 *assembly.type_definitions,
                 *assembly.subroutines,
             ]
-            for node in namespace_nodes:
+            for node in named_declarations(namespace_nodes):
                 self._symbol_names[node.id] = self._readable_identifier(
                     node.name,
                     "符号",
                     namespace_scope,
                 )
-            for type_definition in assembly.type_definitions:
+            for type_definition in named_declarations(assembly.type_definitions):
                 member_scope: set[str] = set()
-                for member in type_definition.members:
+                for member in named_declarations(type_definition.members):
                     self._symbol_names[member.id] = self._readable_identifier(
                         member.name,
                         "成员",
                         member_scope,
                     )
-            for subroutine in assembly.subroutines:
+            for subroutine in named_declarations(assembly.subroutines):
                 local_scope: set[str] = set()
-                for parameter in subroutine.parameters:
+                for parameter in named_declarations(subroutine.parameters):
                     self._symbol_names[parameter.id] = self._readable_identifier(
                         parameter.name,
                         "参数",
                         local_scope,
                     )
-                for variable in subroutine.variables:
+                for variable in named_declarations(subroutine.variables):
                     self._symbol_names[variable.id] = self._readable_identifier(
                         variable.name,
                         "变量",
@@ -455,19 +456,19 @@ class CppGenerator:
                 *assembly.type_definitions,
                 *assembly.subroutines,
             ]
-            for node in namespace_nodes:
+            for node in named_declarations(namespace_nodes):
                 self._symbol_names[node.id] = self._short_symbol(node.id, used_symbols)
-            for subroutine in assembly.subroutines:
-                for parameter in subroutine.parameters:
+            for subroutine in named_declarations(assembly.subroutines):
+                for parameter in named_declarations(subroutine.parameters):
                     self._symbol_names[parameter.id] = self._short_symbol(parameter.id, used_symbols)
-                for variable in subroutine.variables:
+                for variable in named_declarations(subroutine.variables):
                     self._symbol_names[variable.id] = self._short_symbol(variable.id, used_symbols)
 
     def _build_flow_cache(self, assemblies: Iterable[Assembly]) -> list[str]:
         """只解析本次生成范围内的流程 AST，并返回诊断。"""
         diagnostics: list[str] = []
         for assembly in assemblies:
-            for subroutine in assembly.subroutines:
+            for subroutine in named_declarations(assembly.subroutines):
                 flow = build_flow_ast(subroutine.statements)
                 self._flow_ast_cache[subroutine.id] = flow
                 diagnostics.extend(
@@ -828,7 +829,7 @@ class CppGenerator:
                 continue
             namespace = self._assembly_symbol(assembly)
             lines.extend([f"namespace {namespace} {{", ""])
-            for type_definition in assembly.type_definitions:
+            for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
                 lines.append("")
             lines.extend([f"}}  // namespace {namespace}", ""])
@@ -837,7 +838,7 @@ class CppGenerator:
                 continue
             namespace = self._assembly_symbol(assembly)
             lines.extend([f"namespace {namespace} {{", ""])
-            for subroutine in assembly.subroutines:
+            for subroutine in named_declarations(assembly.subroutines):
                 lines.append(self._render_subroutine_declaration(subroutine))
             if assembly.subroutines:
                 lines.append("")
@@ -862,7 +863,7 @@ class CppGenerator:
     def _render_subroutine_declaration(self, subroutine: Subroutine) -> str:
         params = ", ".join(
             self._parameter_type(parameter) + " " + self._symbol(parameter)
-            for parameter in subroutine.parameters
+            for parameter in named_declarations(subroutine.parameters)
         )
         return f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {self._symbol(subroutine)}({params});"
 
@@ -870,10 +871,10 @@ class CppGenerator:
         namespace = self._assembly_symbol(assembly)
         lines = [f"namespace {namespace} {{", ""]
         if include_types:
-            for type_definition in assembly.type_definitions:
+            for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
                 lines.append("")
-        for variable in assembly.global_variables:
+        for variable in named_declarations(assembly.global_variables):
             storage = "static " if variable.is_static else ""
             lines.append(
                 f"{storage}{self._variable_type(variable)} {self._symbol(variable)}"
@@ -881,7 +882,7 @@ class CppGenerator:
             )
         if assembly.global_variables:
             lines.append("")
-        for subroutine in assembly.subroutines:
+        for subroutine in named_declarations(assembly.subroutines):
             lines.extend(self._render_subroutine(assembly, subroutine))
             lines.append("")
         lines.extend([f"}}  // namespace {namespace}", ""])
@@ -892,7 +893,7 @@ class CppGenerator:
         lines = [f"{kind} {self._symbol(type_definition)} {{"]
         if kind == "class":
             lines.append("public:")
-        for member in type_definition.members:
+        for member in named_declarations(type_definition.members):
             storage = "static " if member.is_static else ""
             lines.append(
                 f"    {storage}{self._variable_type(member)} {self._symbol(member)}"
@@ -907,17 +908,17 @@ class CppGenerator:
             **self._subroutine_symbol_maps.get(assembly.id, {}),
             **{
                 parameter.name: self._symbol(parameter)
-                for parameter in subroutine.parameters
+                for parameter in named_declarations(subroutine.parameters)
             },
             **{
                 variable.name: self._symbol(variable)
-                for variable in subroutine.variables
+                for variable in named_declarations(subroutine.variables)
             },
         }
-        params = ", ".join(self._parameter_type(parameter) + " " + self._symbol(parameter) for parameter in subroutine.parameters)
+        params = ", ".join(self._parameter_type(parameter) + " " + self._symbol(parameter) for parameter in named_declarations(subroutine.parameters))
         name = self._symbol(subroutine)
         lines = [f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {name}({params}) {{"]
-        for variable in subroutine.variables:
+        for variable in named_declarations(subroutine.variables):
             storage = "static " if variable.is_static else ""
             lines.append(
                 f"    {storage}{self._variable_type(variable)} {self._symbol(variable)}"
@@ -1079,7 +1080,7 @@ class CppGenerator:
         name = self._symbol(subroutine)
         declarations: list[str] = []
         arguments: list[str] = []
-        for index, parameter in enumerate(subroutine.parameters):
+        for index, parameter in enumerate(named_declarations(subroutine.parameters)):
             if parameter.is_by_ref:
                 argument = f"su_arg_{index}"
                 base = self._data_type(effective_value_type(parameter.type))
@@ -1716,7 +1717,7 @@ class CppGenerator:
         result: dict[str, str] = {}
         for assembly in program.assemblies:
             namespace = self._assembly_symbol(assembly)
-            for definition in assembly.type_definitions:
+            for definition in named_declarations(assembly.type_definitions):
                 name = self._symbol(definition)
                 result[f"{assembly.name}.{definition.name}"] = f"{namespace}::{name}"
                 result.setdefault(definition.name, f"{namespace}::{name}")
@@ -1728,7 +1729,7 @@ class CppGenerator:
         return [
             (assembly, subroutine)
             for assembly in program.assemblies
-            for subroutine in assembly.subroutines
+            for subroutine in named_declarations(assembly.subroutines)
             if subroutine.name == cls.STARTUP_SUBROUTINE_NAME
         ]
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.data_types import effective_return_type, type_label
+from model.declarations import named_declarations
 from model.flow_ast import FlowReturn, build_flow_ast
 from model.module_fields import (
     is_library_path,
@@ -135,7 +136,7 @@ class ModelValidator:
                     issues.append(ValidationIssue("error", "empty_embed_path", f"C++ 嵌入文件路径不能为空：{embed.name}", embed.id))
         resource_names: set[str] = set()
         resource_identifiers: set[str] = set()
-        for resource in program.resources:
+        for resource in named_declarations(program.resources):
             check_id(resource.id, "资源")
             self._check_name(resource.name, "资源", resource.id, issues)
             self._check_unique(resource_names, resource.name, "资源", resource.id, issues)
@@ -286,23 +287,23 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "unassigned_assembly", f"程序集未归属代码文件：{assembly.name}", assembly.id))
             self._validate_variables(assembly.global_variables, "全局变量", ids, issues)
             type_names: set[str] = set()
-            for type_definition in assembly.type_definitions:
+            for type_definition in named_declarations(assembly.type_definitions):
                 check_id(type_definition.id, "数据类型")
                 self._check_name(type_definition.name, "数据类型", type_definition.id, issues)
                 self._check_unique(type_names, type_definition.name, "数据类型", type_definition.id, issues)
                 self._validate_variables(type_definition.members, "类型成员", ids, issues)
             subroutine_names: set[str] = set()
-            for subroutine in assembly.subroutines:
+            for subroutine in named_declarations(assembly.subroutines):
                 check_id(subroutine.id, "子程序")
                 self._check_name(subroutine.name, "子程序", subroutine.id, issues)
                 self._check_unique(subroutine_names, subroutine.name, "子程序", subroutine.id, issues)
                 parameter_names: set[str] = set()
-                for parameter in subroutine.parameters:
+                for parameter in named_declarations(subroutine.parameters):
                     check_id(parameter.id, "参数")
                     self._check_name(parameter.name, "参数", parameter.id, issues)
                     self._check_unique(parameter_names, parameter.name, "参数", parameter.id, issues)
                 variable_names: set[str] = set(parameter_names)
-                for variable in subroutine.variables:
+                for variable in named_declarations(subroutine.variables):
                     check_id(variable.id, "局部变量")
                     self._check_name(variable.name, "局部变量", variable.id, issues)
                     self._check_unique(variable_names, variable.name, "参数或局部变量", variable.id, issues)
@@ -374,7 +375,7 @@ class ModelValidator:
 
     def _validate_variables(self, variables, label, ids, issues):
         names: set[str] = set()
-        for variable in variables:
+        for variable in named_declarations(variables):
             if variable.id in ids:
                 issues.append(ValidationIssue("error", "duplicate_id", f"重复 ID：{variable.id}", variable.id))
             else:
@@ -396,7 +397,7 @@ class ModelValidator:
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称不符合标识符规则：{name}", node_id))
 
     def _check_unique(self, names, name, label, node_id, issues):
-        # 空名称是尚未填写的声明，由名称校验报告；不能占用重名集合，
+        # 空名称是尚未填写的声明，不参与名称及重名校验，
         # 否则连续回车产生的多条空行会阻塞后续编辑和删除。
         if not isinstance(name, str) or not name.strip():
             return

@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QLabel,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -81,6 +80,7 @@ class TableCodePage(QWidget):
         self.syntax_registry = syntax_registry or build_syntax_registry()
         self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.mode = "table"
+        self.last_error = ""
         self._context_menu_widgets: set[QWidget] = set()
         self._loading_source = False
         self._cpp_source_ready = False
@@ -156,15 +156,13 @@ class TableCodePage(QWidget):
         button.clicked.connect(callback)
         return button
 
-    def _create_navigation(self) -> tuple[QWidget, QHBoxLayout]:
-        header = QWidget()
-        header.setObjectName("CodeNavigation")
-        navigation = QHBoxLayout(header)
+    def _create_mode_bar(self) -> QWidget:
+        """视图切换统一放到编辑区底部，顶部直接显示表格内容。"""
+        bar = QWidget()
+        bar.setObjectName("CodeModes")
+        navigation = QHBoxLayout(bar)
         navigation.setContentsMargins(8, 4, 8, 4)
         navigation.setSpacing(6)
-        return header, navigation
-
-    def _add_mode_buttons(self, navigation: QHBoxLayout) -> None:
         self.table_button = self._button("表格", lambda: self.set_mode("table"))
         self.source_button = self._button("易源码", lambda: self.set_mode("e_source"))
         self.cpp_source_button = self._button("C++源码", lambda: self.set_mode("cpp_source"))
@@ -172,14 +170,12 @@ class TableCodePage(QWidget):
             button.setCheckable(True)
             navigation.addWidget(button)
         self.table_button.setChecked(True)
+        navigation.addStretch(1)
+        return bar
 
-    def _install_content(self, header: QWidget, tools: QWidget, table_content: QWidget) -> None:
-        """把具体绘制器放入公共页面，并统一创建预览和错误区域。"""
+    def _install_content(self, table_content: QWidget) -> None:
+        """把具体绘制器放入公共页面，并统一创建预览和底部视图切换。"""
         self.table_content = table_content
-        self.error_label = QLabel()
-        self.error_label.setObjectName("EditorError")
-        self.error_label.setWordWrap(True)
-        self.error_label.hide()
         self.source_stack = QStackedWidget()
         self.source_stack.addWidget(self.source_editor)
         self.source_stack.addWidget(self.cpp_source_editor)
@@ -189,27 +185,8 @@ class TableCodePage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(header)
-        # 顶部快捷新增按钮已经统一移到右键菜单和主菜单，保留 tools
-        # 参数是为了兼容扩展页面，但不再把快捷操作栏放进页面布局。
-        if tools is not None and tools.objectName() != "CodeActions":
-            layout.addWidget(tools)
-        elif tools is not None:
-            # 说明文字仍放在导航行，新增、删除和更多等快捷按钮不再占用
-            # 编辑区顶部空间；动作对象继续保留给右键菜单和扩展调用。
-            navigation = header.layout()
-            hint = tools.findChild(QLabel, "MutedLabel")
-            if hint is not None and navigation is not None:
-                tools.layout().removeWidget(hint)
-                hint.setParent(header)
-                navigation.addWidget(hint)
-            # 保留控件对象及其动作菜单，供右键/主菜单兼容代码调用，
-            # 但将其从可见布局中移除。
-            tools.setParent(self)
-            tools.hide()
-            self._hidden_tools = tools
-        # 错误统一显示在主窗口底部“错误列表”，页面顶部不再弹出错误条。
         layout.addWidget(self.stack, 1)
+        layout.addWidget(self._create_mode_bar())
         self._register_context_menu_widget(self)
         self._register_context_menu_widget(self.stack)
         self._register_context_menu_descendants(self.source_stack)
@@ -274,11 +251,6 @@ class TableCodePage(QWidget):
         self.table_button.setChecked(self.mode == "table")
         self.source_button.setChecked(self.mode == "e_source")
         self.cpp_source_button.setChecked(self.mode == "cpp_source")
-        self.hint.setText({
-            "table": self.profile.table_hint,
-            "e_source": "易源码查看 · 由结构生成",
-            "cpp_source": "C++源码查看 · 由结构生成",
-        }[self.mode])
 
     def _serialize_for_mode(self, mode: str) -> str:
         return self.document.read_code_file_source(self.code_file_id)
@@ -407,15 +379,11 @@ class TableCodePage(QWidget):
         normalized = "\n".join(
             line if count == 1 else f"{line}（{count} 处）" for line, count in counts.items()
         ) or str(message)
-        # 保留隐藏标签作为旧扩展和自动化测试的兼容接口；用户可见错误
-        # 由主窗口通过 validation_failed 信号写入底部错误列表。
-        self.error_label.setText(normalized)
-        self.error_label.hide()
+        self.last_error = normalized
         self.validation_failed.emit(normalized)
 
     def clear_error(self) -> None:
-        self.error_label.clear()
-        self.error_label.hide()
+        self.last_error = ""
 
     def _register_context_menu_widget(self, widget: QWidget) -> None:
         if widget not in self._context_menu_widgets:

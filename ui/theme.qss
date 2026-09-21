@@ -76,7 +76,7 @@ QComboBox::drop-down { border: none; width: 20px; }
 QComboBox QAbstractItemView { background: #252526; color: #d4d4d4; selection-background-color: #094771; border: 1px solid #454545; }
 QPlainTextEdit { background: #1e1e1e; color: #d4d4d4; border: 0; selection-background-color: #094771; padding: 6px; }
 QPlainTextEdit#CodeEditor { padding: 6px 2px; }
-QWidget#CodeNavigation { background: #252526; border-bottom: 1px solid #3c3c3c; }
+QWidget#CodeModes { background: #252526; border-top: 1px solid #3c3c3c; }
 QWidget#WorkspacePanel, QWidget#PropertyPanel, QWidget#LibraryPanel, QWidget#OutputPanel { background: #252526; }
 QWidget#EmptyEditor { background: #1e1e1e; }
 QWidget#StartupPage { background: #181a1f; }
@@ -132,7 +132,6 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QToolTip { background: #333337; color: #eeeeee; border: 1px solid #5b5b60; padding: 4px; }
 
 QWidget#StructuredCodeContent, QWidget#RoutineBlock, QScrollArea#StructuredCodeEditor { background: #1e1e1e; }
-QWidget#CodeActions { background: #252526; border-bottom: 1px solid #333337; }
 QWidget#FormToolboxPanel { background: #252526; border-right: 1px solid #333337; }
 QScrollArea#FormDesignerScrollArea, QScrollArea#FormDesignerScrollArea > QWidget > QWidget { background: #202124; }
 QScrollArea#FormPropertyScrollArea, QScrollArea#FormPropertyScrollArea > QWidget > QWidget { background: #252526; }

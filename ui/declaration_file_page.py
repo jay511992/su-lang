@@ -3,8 +3,6 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
-    QHBoxLayout,
-    QLabel,
     QMenu,
     QVBoxLayout,
     QWidget,
@@ -38,36 +36,12 @@ class DeclarationFilePage(TableCodePage):
             syntax_registry=syntax_registry, editor_settings=editor_settings,
         )
         self.code_file = code_file
-        header, navigation = self._create_navigation()
-        navigation.addWidget(QLabel(self.profile.title))
-        navigation.addStretch(1)
-        self._add_mode_buttons(navigation)
-
-        tools = QWidget()
-        tools.setObjectName("CodeActions")
-        actions = QHBoxLayout(tools)
-        actions.setContentsMargins(8, 1, 8, 1)
-        actions.setSpacing(2)
-        self.add_button = self._button(
-            "+ 全局变量" if self.code_file.file_kind == "globals" else "+ 数据类型",
-            self.add_row,
-        )
-        self.add_member_button = self._button("+ 成员", self.add_member)
-        self.add_member_button.setVisible(self.code_file.file_kind == "types")
-        self.remove_button = self._button("删除选中", self.remove_selected)
-        for button in (self.add_button, self.add_member_button, self.remove_button):
-            actions.addWidget(button)
-        actions.addStretch(1)
-        self.hint = QLabel(self.profile.table_hint)
-        self.hint.setObjectName("MutedLabel")
-        actions.addWidget(self.hint)
-
         self.content = QWidget()
         self._register_context_menu_widget(self.content)
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(8, 8, 24, 24)
         self.content_layout.setSpacing(8)
-        self._install_content(header, tools, self.content)
+        self._install_content(self.content)
         self.tables: list[StructureTableView] = []
         self._active_table: StructureTableView | None = None
         self._table_locations: dict[StructureTableView, tuple[str, str]] = {}
@@ -94,7 +68,6 @@ class DeclarationFilePage(TableCodePage):
             table.selectionModel().clearSelection()
             table.setCurrentIndex(table.model().index(-1, -1))
         self._active_table = None
-        self._update_actions()
 
     @property
     def has_pending(self) -> bool:
@@ -136,7 +109,6 @@ class DeclarationFilePage(TableCodePage):
             # 回车新增和单元格提交都会通知主窗口刷新，不能销毁刚获得焦点的编辑框。
             for table in self.tables:
                 table.refresh_from_document()
-            self._update_actions()
             return
         active = self.active_table()
         location = self._table_locations.get(active) if active is not None else None
@@ -167,11 +139,6 @@ class DeclarationFilePage(TableCodePage):
                 editing = (line.text(), line.cursorPosition(), line.selectionStart(), line.selectionLength())
         self._clear_tables()
         has_assembly = False
-        title = QLabel(
-            "全局变量声明" if self.code_file.file_kind == "globals" else "数据类型声明"
-        )
-        title.setObjectName("SectionTitle")
-        self.content_layout.addWidget(title)
         for assembly in self.document.program.assemblies:
             if assembly.id not in assembly_ids:
                 continue
@@ -238,7 +205,6 @@ class DeclarationFilePage(TableCodePage):
                 line.setCursorPosition(cursor)
                 if selection_start >= 0:
                     line.setSelection(selection_start, selection_length)
-        self._update_actions()
         self._register_context_menu_descendants(self)
 
     def _add_type_definition_block(
@@ -385,7 +351,6 @@ class DeclarationFilePage(TableCodePage):
 
     def _set_active_table(self, table: StructureTableView) -> None:
         self._active_table = table
-        self._update_actions()
 
     def add_row(self) -> None:
         assembly_id = self._target_assembly_id()
@@ -462,22 +427,6 @@ class DeclarationFilePage(TableCodePage):
     def _syntax_registry_changed(self) -> None:
         for table in self.tables:
             table.model().syntax_registry = self.syntax_registry
-
-    def _after_mode_changed(self) -> None:
-        self._update_actions()
-
-    def _update_actions(self) -> None:
-        table = self.active_table()
-        valid = table is not None and table.currentIndex().isValid()
-        table_mode = self.mode == "table"
-        self.add_button.setEnabled(table_mode)
-        self.remove_button.setEnabled(table_mode and valid)
-        self.add_member_button.setEnabled(
-            table_mode
-            and self.code_file.file_kind == "types"
-            and table is not None
-            and table.model().section in {"type_definitions", "members"}
-        )
 
     def _selection_changed(self, table: StructureTableView, index) -> None:
         if not index.isValid():

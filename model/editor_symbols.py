@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from model.ast import Program
+from model.declarations import named_declarations
 from storage.source_identity import visible_value
 
 
@@ -42,7 +43,7 @@ def collect_editor_symbols(
     routines = [
         routine
         for assembly in program.assemblies
-        for routine in assembly.subroutines
+        for routine in named_declarations(assembly.subroutines)
         if selected_routines is None or routine.id in selected_routines
     ]
     return EditorSymbolSet(
@@ -55,7 +56,7 @@ def collect_editor_symbols(
         user_types=_names(
             type_definition.name
             for assembly in program.assemblies
-            for type_definition in assembly.type_definitions
+            for type_definition in named_declarations(assembly.type_definitions)
         ),
         parameters=_names(
             parameter.name
@@ -75,7 +76,7 @@ def collect_editor_symbols(
         member_variables=_names(
             member.name
             for assembly in program.assemblies
-            for type_definition in assembly.type_definitions
+            for type_definition in named_declarations(assembly.type_definitions)
             for member in type_definition.members
         ),
     )

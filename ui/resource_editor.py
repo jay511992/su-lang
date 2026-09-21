@@ -4,7 +4,6 @@ import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -41,13 +40,6 @@ class ResourceEditorPage(QWidget):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.installEventFilter(self)
 
-        # 资源新增和删除统一通过右键菜单及主菜单执行，页面顶部不再显示
-        # 独立快捷工具栏；保留动作属性兼容外部扩展调用。
-        self.add_action = QAction("添加资源", self)
-        self.remove_action = QAction("删除资源", self)
-        self.add_action.triggered.connect(self.add_resource)
-        self.remove_action.triggered.connect(self.remove_selected)
-
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["名称", "类型", "资源 ID", "文件", "备注"])
         self.table.verticalHeader().hide()
@@ -58,7 +50,6 @@ class ResourceEditorPage(QWidget):
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self._register_context_menu_widget(self.table.viewport())
         self.table.cellChanged.connect(self._cell_changed)
-        self.table.itemSelectionChanged.connect(self._update_actions)
         self.table.itemSelectionChanged.connect(self._selection_changed)
 
         hint = QLabel("资源文件保存在项目 resources 目录；MFC 构建时自动写入资源脚本。")
@@ -131,7 +122,6 @@ class ResourceEditorPage(QWidget):
                         self.table.selectRow(row)
         finally:
             self._refreshing = False
-        self._update_actions()
 
     def selected_resource_id(self) -> str:
         row = self.table.currentRow()
@@ -142,7 +132,6 @@ class ResourceEditorPage(QWidget):
         """打开资源根节点时不自动选中资源行。"""
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
-        self._update_actions()
 
     def select_resource(self, resource_id: str) -> None:
         for row in range(self.table.rowCount()):
@@ -338,9 +327,6 @@ class ResourceEditorPage(QWidget):
 
         if self.document.commit("修改资源", update):
             self.document_changed.emit()
-
-    def _update_actions(self) -> None:
-        self.remove_action.setEnabled(bool(self.selected_resource_id()))
 
     def _selection_changed(self) -> None:
         window = self.window()

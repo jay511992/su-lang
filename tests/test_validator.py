@@ -25,8 +25,8 @@ def test_duplicate_names_are_rejected():
     assert any(issue.code == "duplicate_name" for issue in issues)
 
 
-def test_blank_declaration_names_are_incomplete_not_duplicates():
-    """空名称只报告待填写，不能在同一声明区或参数与变量之间产生重名。"""
+def test_blank_declaration_names_are_skipped_without_mutating_rows():
+    """空名称声明不参与校验，仍保留表格编辑占位行。"""
     program = _valid_program()
     assembly = program.assemblies[0]
     routine = assembly.subroutines[0]
@@ -39,18 +39,39 @@ def test_blank_declaration_names_are_incomplete_not_duplicates():
         for name in names
     ]
     assembly.subroutines.extend(Subroutine(name=name) for name in names)
-    unnamed = [
-        *routine.parameters, *routine.variables, *assembly.global_variables,
-        *assembly.type_definitions, *assembly.subroutines[1:],
-        *(member for definition in assembly.type_definitions for member in definition.members),
-    ]
+    assembly.type_definitions.append(TypeDefinition(
+        name="记录", members=[Variable(name=name) for name in names],
+    ))
+    program.resources = [ProjectResource(name=name) for name in names]
+    before = program.to_dict()
+
+    issues = ModelValidator().validate(program)
+
+    assert issues == []
+    assert program.to_dict() == before
+
+
+def test_blank_project_name_is_still_invalid():
+    program = _valid_program()
+    program.name = ""
 
     issues = ModelValidator().validate(program, validate_calls=False)
 
-    assert not any(issue.code == "duplicate_name" for issue in issues)
-    assert {issue.node_id for issue in issues if issue.code == "empty_name"} == {
-        node.id for node in unnamed
-    }
+    assert any(issue.code == "empty_name" and issue.node_id == program.id for issue in issues)
+
+
+def test_unnamed_function_and_type_do_not_validate_their_contents():
+    program = _valid_program()
+    assembly = program.assemblies[0]
+    assembly.subroutines.append(Subroutine(
+        name=" ", return_type=DataType("整数型"),
+        statements=[Statement(text=".否则")],
+    ))
+    assembly.type_definitions.append(TypeDefinition(
+        name="", members=[Variable(name="1未完成成员")],
+    ))
+
+    assert ModelValidator().validate(program) == []
 
 
 def test_named_parameter_and_variable_still_conflict_among_blank_rows():

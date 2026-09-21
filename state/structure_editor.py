@@ -7,6 +7,7 @@ from typing import Any
 
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import resolve_type
+from model.declarations import is_blank_name, named_declarations
 from model.resources import RESOURCE_DIRECTIVE_KINDS
 from state.document import ProjectDocument
 
@@ -306,20 +307,23 @@ class StructureEditor(ABC):
                     # 时保留声明字段，并把解析出的成员追加到当前类型，避免
                     # 原先只更新名称/类别而丢弃成员。
                     members = deepcopy(source_node.members)
-                    for member in members:
-                        member.type = resolve_type(
-                            program, member.type.name, DataType(""), False
-                        )
+                    if not is_blank_name(target.name):
+                        for member in named_declarations(members):
+                            member.type = resolve_type(
+                                program, member.type.name, DataType(""), False
+                            )
                     target.members.extend(members)
                 inserted_ids = [target.id]
                 return
 
             nodes = deepcopy(parsed)
             for node in nodes:
+                if isinstance(node, (Parameter, Variable, TypeDefinition)) and is_blank_name(node.name):
+                    continue
                 if isinstance(node, (Parameter, Variable)):
                     node.type = resolve_type(program, node.type.name, DataType(""), False)
                 elif isinstance(node, TypeDefinition):
-                    for member in node.members:
+                    for member in named_declarations(node.members):
                         member.type = resolve_type(
                             program, member.type.name, DataType(""), False
                         )

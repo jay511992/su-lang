@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from model.ast import Assembly, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from state.document import ProjectDocument
 from storage.source_identity import encode_index_value
 
@@ -153,3 +153,19 @@ def test_manifest_placeholders_are_hidden_from_table_values_and_diagnostics():
     issues = document.validate(validate_calls=False)
 
     assert not any("sulang_source_identity" in issue.message for issue in issues)
+
+
+def test_failed_function_source_keeps_original_diagnostic_and_loads_other_files(tmp_path):
+    """函数文件解析失败时，内部参数类型不能中断其他文件的载入。"""
+    document = _multifile_document()
+    routine = document.program.assemblies[0].subroutines[0]
+    routine.parameters = [Parameter(name=encode_index_value("b" * 64), type=DataType("通用型"))]
+    routine.name = encode_index_value("a" * 64)
+    first, second = document.program.code_files
+    (tmp_path / first.relative_path).write_text(
+        ".版本 2\n.程序集 主程序集\n.子程序 入口\n.无效指令\n", encoding="utf-8",
+    )
+    (tmp_path / second.relative_path).write_text(document.read_code_file_source(second.id), encoding="utf-8")
+    document.reload_all_code_files(tmp_path, require_all=True, strict=False)
+    assert any(first.relative_path in message for message in document.load_diagnostics)
+    assert document.program.assemblies[1].subroutines[0].name == "第二过程"

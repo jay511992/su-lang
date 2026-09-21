@@ -18,8 +18,10 @@ from compiler.environment import (
     tool_environment,
 )
 from compiler.mfc_generator import MfcProjectGenerator
+from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from model.declarations import named_declarations
 from model.module_fields import (
     is_library_path,
     normalize_compile_definition,
@@ -54,7 +56,7 @@ class BuildResult:
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
-    DIRECT_BUILD_RECIPE_VERSION = 3
+    DIRECT_BUILD_RECIPE_VERSION = 4
 
     def __init__(self, generator: CppGenerator | None = None):
         self.generator = generator or CppGenerator()
@@ -313,6 +315,17 @@ class BuildManager:
         if not compiler:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
+        object_cache = None
+        if msvc is None and target_kind != "static" and len(compile_sources) > 1 and len(commands) == 1:
+            # 源码支持库仍按用户源码编译，单文件修改时仅复用依赖未变化的
+            # 目标文件。缓存按项目、平台和配置存放，清理构建时一并删除。
+            mapping = dict(zip(compile_sources, sources, strict=True))
+            mapping.update({
+                compile_root / path.relative_to(source_dir): path
+                for path in generated if path.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}
+            })
+            object_cache = ObjectBuildCache(compile_root.parent / "objects", compile_root, mapping)
+            commands = object_cache.plan(commands[0], compile_sources, environment, rebuild=force_rebuild)
         result = self._run_compile(
             config,
             root,
@@ -325,11 +338,15 @@ class BuildManager:
             sources,
             runtime_files,
             environment=environment,
+            object_cache=object_cache,
         )
+        if object_cache is not None:
+            result.output = (f"[增量] 编译 {object_cache.compiled} 个源文件，复用 {object_cache.reused} 个目标文件。\n"
+                             + result.output).strip()
         if reference_messages:
             result.output = "\n".join((*reference_messages, result.output)).strip()
         if result.success:
-            self._write_build_state(build_dir, fingerprint)
+            self._write_build_state(build_dir, fingerprint, object_cache)
         result.generated_project = project
         return result
 
@@ -337,7 +354,7 @@ class BuildManager:
     def _resource_input_error(program: Program, root: Path) -> str:
         """构建前阻止未完成的资源声明进入生成器。"""
         issues: list[str] = []
-        for resource in program.resources:
+        for resource in named_declarations(program.resources):
             if not resource.resource_id.strip():
                 issues.append(f"资源“{resource.name}”缺少资源 ID")
             if not resource.path.strip():
@@ -393,8 +410,20 @@ class BuildManager:
                 header_inputs.append(cls._file_signature(header.resolve()))
         resource_inputs = [
             (resource.to_dict(), cls._file_signature(resource.source_path(root)))
-            for resource in program.resources
+            for resource in named_declarations(program.resources)
         ]
+        _includes, library_flags, libraries, _definitions = cls._module_build_flags(program, root)
+        library_inputs = []
+        search_dirs = [Path(value[2:]) for value in library_flags if value.startswith("-L")]
+        for value in (*library_flags, *libraries):
+            if value.startswith("-l"):
+                name = value[2:]
+                for directory in search_dirs:
+                    library_inputs.extend(cls._file_signature(directory / candidate) for candidate in (
+                        f"lib{name}.a", f"lib{name}.dll.a", f"lib{name}.so", f"{name}.lib",
+                    ))
+            elif not value.startswith("-L"):
+                library_inputs.append(cls._file_signature(Path(value)))
         payload = {
             "build_recipe_version": cls.DIRECT_BUILD_RECIPE_VERSION,
             "program": program.id,
@@ -406,6 +435,8 @@ class BuildManager:
             "sources": file_inputs,
             "headers": header_inputs,
             "runtime": runtime_inputs,
+            "libraries": library_inputs,
+            "environment": process_environment(config.environment),
             "resources": resource_inputs,
         }
         return hashlib.sha256(
@@ -431,17 +462,24 @@ class BuildManager:
             state = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             return False
-        if state.get("fingerprint") != fingerprint:
+        if not isinstance(state, dict) or state.get("fingerprint") != fingerprint:
+            return False
+        if state.get("dependencies_complete") is False:
+            return False
+        if state.get("dependencies") and not dependencies_unchanged(state["dependencies"]):
             return False
         return all((output_path.parent / target_name).is_file() for _source, target_name in runtime_files)
 
     @classmethod
-    def _write_build_state(cls, build_dir: Path, fingerprint: str) -> None:
+    def _write_build_state(cls, build_dir: Path, fingerprint: str, object_cache: ObjectBuildCache | None = None) -> None:
         """写入小型构建状态文件，失败不影响已经成功的产物。"""
         try:
             build_dir.mkdir(parents=True, exist_ok=True)
             cls._build_state_path(build_dir).write_text(
-                json.dumps({"fingerprint": fingerprint}, ensure_ascii=False),
+                json.dumps({"fingerprint": fingerprint,
+                            "dependencies_complete": object_cache is None or object_cache.recorded == object_cache.compiled,
+                            "dependencies": list(object_cache.dependencies.values()) if object_cache else []},
+                           ensure_ascii=False),
                 encoding="utf-8",
             )
         except OSError:
@@ -529,7 +567,8 @@ class BuildManager:
             compile_sources.append(target)
         for generated_file in generated:
             if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
-                generated_target = compile_root / generated_file.name
+                generated_target = compile_root / generated_file.relative_to(source_dir)
+                generated_target.parent.mkdir(parents=True, exist_ok=True)
                 if not self._same_file_state(generated_file, generated_target):
                     shutil.copy2(generated_file, generated_target)
         for resource in getattr(program, "resources", []):
@@ -732,7 +771,8 @@ class BuildManager:
                      commands: list[list[str]], generated: list[Path], output_path: Path,
                      compile_output: Path, sources: list[Path],
                      runtime_files: list[tuple[Path, str]] | None = None,
-                     environment: dict[str, str] | None = None) -> BuildResult:
+                     environment: dict[str, str] | None = None,
+                     object_cache: ObjectBuildCache | None = None) -> BuildResult:
         """顺序执行编译命令并处理超时、启动失败与产物发布。"""
         environment = environment or tool_environment(root, process_environment(config.environment))
         if not commands:
@@ -755,6 +795,8 @@ class BuildManager:
                     outputs.append(command_output)
                 if completed.returncode != 0:
                     break
+                if object_cache is not None:
+                    object_cache.record_success(command)
             assert completed is not None
         except subprocess.TimeoutExpired:
             shutil.rmtree(compile_root, ignore_errors=True)

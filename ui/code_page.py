@@ -6,19 +6,14 @@ from pathlib import Path
 from PySide6.QtCore import QSignalBlocker, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
-    QHBoxLayout,
     QInputDialog,
-    QLabel,
-    QMenu,
     QMessageBox,
-    QSizePolicy,
-    QToolButton,
     QWidget,
 )
 
 from compiler.cpp_generator import CppGenerator
 from model.ast import Assembly
+from model.declarations import named_declarations
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
 from model.window_form import component_definitions
@@ -204,52 +199,9 @@ class CodePage(TableCodePage):
             active_subroutine_id=self.subroutine_id,
             lazy_routines=True,
         )
-        self.object_combo = QComboBox()
-        self.member_combo = QComboBox()
-        for combo, name in ((self.object_combo, "程序集导航"), (self.member_combo, "子程序导航")):
-            combo.setAccessibleName(name)
-            combo.setMinimumWidth(100)
-            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(6)
-        header, navigation = self._create_navigation()
-        self.object_label = QLabel("程序集")
-        self.member_label = QLabel("子程序")
-        navigation.addWidget(self.object_label)
-        navigation.addWidget(self.object_combo, 1)
-        navigation.addWidget(self.member_label)
-        navigation.addWidget(self.member_combo, 1)
-        self._add_mode_buttons(navigation)
-
-        tools = QWidget()
-        tools.setObjectName("CodeActions")
-        actions = QHBoxLayout(tools)
-        actions.setContentsMargins(8, 1, 8, 1)
-        actions.setSpacing(2)
-        self.add_routine_button = self._button("+ 子程序", self.add_subroutine)
-        self.add_parameter_button = self._button("+ 参数", lambda: self.add_row("parameters"))
-        self.add_variable_button = self._button("+ 变量", lambda: self.add_row("variables"))
-        for button in (self.add_routine_button, self.add_parameter_button, self.add_variable_button):
-            actions.addWidget(button)
-        self.more_button = self._button("更多", lambda: None)
-        self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        more_menu = QMenu(self.more_button)
-        more_menu.addAction("删除选中声明行  Ctrl+Delete", self.delete_selected_row)
-        more_menu.addAction("上移选中行  Alt+↑", lambda: self.move_selected_row(-1))
-        more_menu.addAction("下移选中行  Alt+↓", lambda: self.move_selected_row(1))
-        more_menu.addSeparator()
-        more_menu.addAction("删除当前子程序…", self.delete_subroutine)
-        self.more_button.setMenu(more_menu)
-        actions.addWidget(self.more_button)
-        actions.addStretch(1)
-        self.hint = QLabel("声明表格 · 正文代码编辑器")
-        self.hint.setObjectName("MutedLabel")
-        actions.addWidget(self.hint)
-        self._install_content(header, tools, self.structured)
+        self._install_content(self.structured)
         self.source_editor.textChanged.connect(self._source_draft_changed)
         self.source_editor.breakpoint_requested.connect(self._breakpoint_requested)
-        self.object_combo.activated.connect(self._navigate_assembly)
-        self.member_combo.activated.connect(self._navigate_subroutine)
         self.structured.document_changed.connect(self._on_structure_changed)
         self.structured.draft_changed.connect(self._structured_draft_changed)
         self.structured.validation_failed.connect(self.show_error)
@@ -260,21 +212,6 @@ class CodePage(TableCodePage):
         self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
         self.refresh_navigation()
         self._refresh_completion_words()
-        self._update_compact_layout()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._update_compact_layout()
-
-    def _update_compact_layout(self) -> None:
-        """在窄编辑区隐藏冗余标签，保证导航和视图切换仍完整可用。"""
-        compact = self.width() < 720
-        self.object_label.setVisible(not compact)
-        self.member_label.setVisible(not compact)
-        self.hint.setVisible(not compact)
-        minimum_width = 72 if compact else 100
-        self.object_combo.setMinimumWidth(minimum_width)
-        self.member_combo.setMinimumWidth(minimum_width)
 
     def _syntax_registry_changed(self) -> None:
         self._completion_source_key = None
@@ -646,7 +583,7 @@ class CodePage(TableCodePage):
                         None,
                     )
                     if routine is not None:
-                        count = len(routine.parameters)
+                        count = len(named_declarations(routine.parameters))
                         insert_text, cursor_offset = empty_call_completion(value, count)
                 elif category in {"局部变量", "全局变量", "成员变量"}:
                     type_name = variable_types.get((category, value), "")
@@ -719,7 +656,7 @@ class CodePage(TableCodePage):
             for routine in assembly.subroutines:
                 parameters = "，".join(
                     f"{item.name}: {item.type.qualified_name or item.type.name}"
-                    for item in routine.parameters
+                    for item in named_declarations(routine.parameters)
                 ) or "无"
                 details[("函数", routine.name)] = (
                     f"函数：{routine.name}\n所属程序集：{assembly.name}"
@@ -878,32 +815,8 @@ class CodePage(TableCodePage):
         self.document_changed.emit()
 
     def refresh_navigation(self) -> None:
-        assembly = next((node for node in self.document.program.assemblies if node.id == self.assembly_id), None)
-        with QSignalBlocker(self.object_combo), QSignalBlocker(self.member_combo):
-            self.object_combo.clear()
-            self.member_combo.clear()
-            for node in self.document.program.assemblies:
-                self.object_combo.addItem(node.name, node.id)
-            self.object_combo.setCurrentIndex(self.object_combo.findData(self.assembly_id))
-            if assembly:
-                for member in assembly.subroutines:
-                    self.member_combo.addItem(member.name, member.id)
-                self.member_combo.setCurrentIndex(self.member_combo.findData(self.subroutine_id))
-                self.object_combo.setToolTip(assembly.name)
-                self.member_combo.setToolTip(self.member_combo.currentText())
         self.source_button.setEnabled(bool(self.code_file_id))
         self._refresh_completion_words()
-
-    def _navigate_assembly(self, index: int) -> None:
-        node_id = self.object_combo.itemData(index)
-        if node_id and node_id != self.assembly_id:
-            self.navigate_requested.emit(node_id)
-        self.refresh_navigation()
-
-    def _navigate_subroutine(self, index: int) -> None:
-        node_id = self.member_combo.itemData(index)
-        if node_id:
-            self.select_subroutine(node_id)
 
     def _active_changed(self, node_id: str) -> None:
         changed = self.subroutine_id != node_id
@@ -956,8 +869,6 @@ class CodePage(TableCodePage):
             self.sync()
 
     def _after_mode_changed(self) -> None:
-        for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
-            button.setEnabled(self.mode == "table")
         if self.mode == "table":
             self.structured.focus_subroutine(self.subroutine_id)
         if self.mode != "cpp_source":

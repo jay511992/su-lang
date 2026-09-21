@@ -12,7 +12,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
 from services.build_service import BuildService
@@ -119,7 +119,7 @@ class BuildMixin:
             return True
         except ValueError as error:
             self._sync_build_controls()
-            QMessageBox.warning(self, "环境配置无效", str(error))
+            self._report_execution_error(f"环境配置无效：{error}")
             return False
 
 
@@ -133,7 +133,7 @@ class BuildMixin:
             if dialog.exec() == dialog.DialogCode.Accepted:
                 self._apply_build_configuration(dialog.values())
         except (OSError, ValueError, TypeError) as error:
-            QMessageBox.warning(self, "环境配置无效", str(error))
+            self._report_execution_error(f"环境配置无效：{error}")
         finally:
             self._launch_debug_after_config = False
             dialog.deleteLater()
@@ -154,8 +154,7 @@ class BuildMixin:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                for issue in errors:
-                    self.output_message(f"[错误] {issue.message}")
+                self._report_execution_error("文档检查未通过：\n" + "\n".join(issue.message for issue in errors))
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
             self.output_message(f"[检查] {self.document.program.name}：结构与函数调用检查通过。")
