@@ -17,6 +17,7 @@ from model.ast import (
     TypeDefinition,
     Variable,
 )
+from model.resources import ProjectResource
 from model.window_form import WindowForm
 from project_formats import project_path
 from storage.atomic_file import atomic_write_text
@@ -24,6 +25,7 @@ from storage.source_identity import (
     cpp_embed_fingerprint,
     encode_index_value,
     name_fingerprint,
+    resource_fingerprint,
     statement_fingerprint,
 )
 
@@ -34,7 +36,7 @@ class ProjectStore:
     FORMAT = "sulang-project"
     LEGACY_FORMAT = "eide-project"
     VERSION = 2
-    MANIFEST_VERSION = 6
+    MANIFEST_VERSION = 7
 
     @staticmethod
     def _object(value: object, label: str) -> dict:
@@ -117,6 +119,15 @@ class ProjectStore:
             "source_index": [self._source_index_entry(assembly) for assembly in program.assemblies],
             "code_files": [self._code_file_manifest_entry(item) for item in program.code_files],
             "forms": [item.to_dict() for item in program.forms],
+            # 资源的名称、类型、路径和备注只保存在资源.su；项目清单仅保留
+            # 稳定 ID 与不可逆指纹，供载入源码后恢复界面引用。
+            "resource_index": [
+                {
+                    "id": item.id,
+                    "fingerprint": resource_fingerprint(item.name, item.resource_id),
+                }
+                for item in program.resources
+            ],
         }
         return atomic_write_text(
             target,
@@ -161,6 +172,10 @@ class ProjectStore:
         assemblies = self._object_list(payload.get(source_index_key, []), source_index_label)
         code_files = self._object_list(payload.get("code_files", []), "代码文件")
         forms = self._object_list(payload.get("forms", []), "窗体")
+        resource_index = self._object_list(
+            payload.get("resource_index", payload.get("resources", [])),
+            "资源索引",
+        )
         for assembly in assemblies:
             self._validate_manifest_assembly(assembly)
         required_sections = [
@@ -181,6 +196,7 @@ class ProjectStore:
             assemblies=[self._assembly_from_manifest_index(item) for item in assemblies],
             code_files=[CodeFile.from_dict(item) for item in code_files],
             forms=[WindowForm.from_dict(item) for item in forms],
+            resources=[self._resource_from_manifest_index(item) for item in resource_index],
         )
         if not program.id:
             program.id = Program().id
@@ -236,6 +252,7 @@ class ProjectStore:
             "name": code_file.name,
             "relative_path": code_file.relative_path,
             "assembly_ids": list(code_file.assembly_ids),
+            "file_kind": code_file.file_kind,
             "cpp_embeds": [
                 {
                     "id": embed.id,
@@ -250,6 +267,17 @@ class ProjectStore:
                 for embed in code_file.cpp_embeds
             ],
         }
+
+    @staticmethod
+    def _resource_from_manifest_index(item: dict) -> ProjectResource:
+        """读取资源稳定 ID 索引，并兼容旧清单中的完整资源对象。"""
+        fingerprint = str(item.get("fingerprint", ""))
+        if fingerprint:
+            return ProjectResource(
+                id=str(item.get("id") or ""),
+                name=encode_index_value(fingerprint),
+            )
+        return ProjectResource.from_dict(item)
 
     @staticmethod
     def _assembly_from_manifest_index(item: dict) -> Assembly:
@@ -303,4 +331,3 @@ class ProjectStore:
                 for subroutine in item.get("subroutines", [])
             ],
         )
-

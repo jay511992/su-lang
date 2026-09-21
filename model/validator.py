@@ -6,15 +6,18 @@ from pathlib import Path
 
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
-from model.flow_ast import build_flow_ast
+from model.data_types import effective_return_type, type_label
+from model.flow_ast import FlowReturn, build_flow_ast
 from model.module_fields import (
     is_library_path,
     normalize_compile_definition,
     validate_library_name,
     validate_package_name,
 )
+from model.resources import RESOURCE_KINDS
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
 from modules.call_validation import validate_function_calls
+from storage.source_identity import decode_index_value
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
@@ -88,6 +91,11 @@ class ModelValidator:
         for code_file in program.code_files:
             check_id(code_file.id, "代码文件")
             file_ids.add(code_file.id)
+            if code_file.file_kind not in {"code", "globals", "types", "resources"}:
+                issues.append(ValidationIssue(
+                    "error", "invalid_code_file_kind",
+                    f"不支持的源码文件类型：{code_file.file_kind}", code_file.id,
+                ))
             self._check_name(code_file.name, "代码文件", code_file.id, issues)
             self._check_unique(file_names, code_file.name, "代码文件", code_file.id, issues)
             if not isinstance(code_file.relative_path, str) or not code_file.relative_path.strip():
@@ -112,9 +120,9 @@ class ModelValidator:
                 ):
                     issues.append(ValidationIssue("error", "reserved_path", f"代码文件路径包含 Windows 保留名称：{code_file.relative_path}", code_file.id))
                 self._check_unique(file_paths, normalized_path, "代码文件路径", code_file.id, issues)
-            if not code_file.assembly_ids:
+            if not code_file.assembly_ids and code_file.file_kind not in {"resources", "globals", "types"}:
                 issues.append(ValidationIssue("error", "empty_file", f"代码文件没有关联程序集：{code_file.name}", code_file.id))
-            elif len(code_file.assembly_ids) > 1:
+            elif len(code_file.assembly_ids) > 1 and code_file.file_kind == "code":
                 issues.append(ValidationIssue("error", "multiple_assemblies_in_file", f"代码文件只能关联一个程序集：{code_file.name}", code_file.id))
             embed_names: set[str] = set()
             for embed in code_file.cpp_embeds:
@@ -125,6 +133,42 @@ class ModelValidator:
                     issues.append(ValidationIssue("error", "invalid_embed_mode", f"不支持的 C++ 嵌入模式：{embed.mode}", embed.id))
                 if embed.mode == "file" and not embed.path.strip():
                     issues.append(ValidationIssue("error", "empty_embed_path", f"C++ 嵌入文件路径不能为空：{embed.name}", embed.id))
+        resource_names: set[str] = set()
+        resource_identifiers: set[str] = set()
+        for resource in program.resources:
+            check_id(resource.id, "资源")
+            self._check_name(resource.name, "资源", resource.id, issues)
+            self._check_unique(resource_names, resource.name, "资源", resource.id, issues)
+            if resource.kind not in RESOURCE_KINDS:
+                issues.append(ValidationIssue(
+                    "error", "invalid_resource_kind", f"不支持的资源类型：{resource.kind}", resource.id,
+                ))
+            path = Path(resource.path)
+            if not resource.path.strip():
+                issues.append(ValidationIssue(
+                    "warning", "empty_resource_path", f"资源“{resource.name}”尚未选择文件", resource.id,
+                ))
+            elif path.is_absolute() or ".." in path.parts:
+                issues.append(ValidationIssue(
+                    "error", "invalid_resource_path", f"资源文件必须位于项目目录内：{resource.path}", resource.id,
+                ))
+            elif project_root is not None and not (Path(project_root) / path).is_file():
+                issues.append(ValidationIssue(
+                    "error", "missing_resource_file", f"找不到资源文件：{resource.path}", resource.id,
+                ))
+            identifier = resource.resource_id.strip()
+            if not identifier:
+                issues.append(ValidationIssue(
+                    "warning", "empty_resource_id", f"资源“{resource.name}”尚未设置资源 ID", resource.id,
+                ))
+            elif not (identifier.isdecimal() or re.fullmatch(r"[A-Za-z_]\w*", identifier)):
+                issues.append(ValidationIssue(
+                    "error", "invalid_resource_id", f"资源 ID 必须是整数或英文标识符：{identifier}", resource.id,
+                ))
+            elif identifier.casefold() in resource_identifiers:
+                issues.append(ValidationIssue("error", "duplicate_resource_id", f"资源 ID 重复：{identifier}", resource.id))
+            else:
+                resource_identifiers.add(identifier.casefold())
         reference_names: set[str] = set()
         for reference in program.module_references:
             check_id(reference.id, "模块引用")
@@ -210,7 +254,15 @@ class ModelValidator:
                         issues.append(ValidationIssue("error", "missing_event_target", f"组件事件目标子程序不存在：{component.name}", component.id))
         assembly_names: set[str] = set()
         referenced_assemblies: set[str] = set()
+        declaration_assemblies = {
+            assembly_id
+            for code_file in program.code_files
+            if code_file.file_kind in {"globals", "types"}
+            for assembly_id in code_file.assembly_ids
+        }
         for code_file in program.code_files:
+            if code_file.file_kind != "code":
+                continue
             for assembly_id in code_file.assembly_ids:
                 if assembly_id not in {assembly.id for assembly in program.assemblies}:
                     issues.append(ValidationIssue("error", "missing_assembly", f"代码文件引用了不存在的程序集：{assembly_id}", code_file.id))
@@ -222,7 +274,15 @@ class ModelValidator:
             check_id(assembly.id, "程序集")
             self._check_name(assembly.name, "程序集", assembly.id, issues)
             self._check_unique(assembly_names, assembly.name, "程序集", assembly.id, issues)
-            if program.code_files and assembly.id not in referenced_assemblies:
+            if (
+                program.code_files
+                and assembly.id not in referenced_assemblies
+                and not (
+                    program.metadata.get("split_declaration_files")
+                    and not assembly.subroutines
+                    and assembly.id in declaration_assemblies
+                )
+            ):
                 issues.append(ValidationIssue("error", "unassigned_assembly", f"程序集未归属代码文件：{assembly.name}", assembly.id))
             self._validate_variables(assembly.global_variables, "全局变量", ids, issues)
             type_names: set[str] = set()
@@ -256,6 +316,38 @@ class ModelValidator:
                         diagnostic.message,
                         diagnostic.statement_id or subroutine.id,
                     ))
+                return_type = type_label(effective_return_type(subroutine.return_type))
+                return_nodes = [
+                    node for node in flow.walk() if isinstance(node, FlowReturn)
+                ]
+                if return_type == "无返回值":
+                    for node in return_nodes:
+                        if node.value.strip():
+                            issues.append(ValidationIssue(
+                                "error",
+                                "void_return_value",
+                                f"无返回值函数“{subroutine.name}”不能返回一个值",
+                                node.statement_id or subroutine.id,
+                            ))
+                else:
+                    valued_returns = [
+                        node for node in return_nodes if node.value.strip()
+                    ]
+                    if not valued_returns:
+                        issues.append(ValidationIssue(
+                            "error",
+                            "missing_return_value",
+                            f"函数“{subroutine.name}”声明返回 {return_type}，但没有返回值语句",
+                            subroutine.id,
+                        ))
+                    for node in return_nodes:
+                        if not node.value.strip():
+                            issues.append(ValidationIssue(
+                                "error",
+                                "empty_return_value",
+                                f"函数“{subroutine.name}”的返回语句必须提供 {return_type} 值",
+                                node.statement_id or subroutine.id,
+                            ))
         if validate_calls:
             issues.extend(
                 ValidationIssue(
@@ -294,13 +386,21 @@ class ModelValidator:
         if not isinstance(name, str):
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称必须是文本：{name!r}", node_id))
             return
+        # 项目清单载入阶段使用不可逆指纹临时绑定源码节点。源码未恢复时，
+        # 该值不是用户声明名称，不能产生“标识符非法”噪声。
+        if decode_index_value(name) is not None:
+            return
         if not name.strip():
             issues.append(ValidationIssue("error", "empty_name", f"{label}名称不能为空", node_id))
         elif not _IDENTIFIER.match(name):
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称不符合标识符规则：{name}", node_id))
 
     def _check_unique(self, names, name, label, node_id, issues):
-        if not isinstance(name, str):
+        # 空名称是尚未填写的声明，由名称校验报告；不能占用重名集合，
+        # 否则连续回车产生的多条空行会阻塞后续编辑和删除。
+        if not isinstance(name, str) or not name.strip():
+            return
+        if decode_index_value(name) is not None:
             return
         key = name.casefold()
         if key in names:

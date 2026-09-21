@@ -14,16 +14,31 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_build_dialog_roundtrips_hash_symbol_option(qapp, tmp_path, enabled):
-    """项目环境对话框应显示并保存构建符号哈希开关。"""
-    dialog = BuildConfigurationDialog(
-        BuildConfiguration(auto_toolchain=False, hash_build_symbols=enabled),
-        project_root=tmp_path,
+def test_build_dialog_keeps_legacy_hidden_fields_and_updates_visible_settings(qapp, tmp_path):
+    """精简界面不能丢失旧项目字段，只更新用户实际可见的配置。"""
+    original = BuildConfiguration(
+        auto_toolchain=False,
+        hash_build_symbols=False,
+        cmake_path="legacy-cmake",
+        cmake_generator="Ninja",
+        build_dir="legacy-build",
+        output_dir="legacy-generated",
+        debug_dir="legacy-debug",
     )
+    dialog = BuildConfigurationDialog(original, project_root=tmp_path)
+    dialog.name_edit.setCurrentText("Release")
+    dialog.platform_edit.setCurrentText("Win32")
 
-    assert dialog.hash_build_symbols_check.isChecked() is enabled
-    dialog.hash_build_symbols_check.setChecked(not enabled)
+    result = dialog.values(validate=False)
 
-    assert dialog.values(validate=False).hash_build_symbols is (not enabled)
+    assert result.name == "Release"
+    assert result.platform == "Win32"
+    assert result.hash_build_symbols is False
+    assert result.cmake_path == "legacy-cmake"
+    assert result.cmake_generator == "Ninja"
+    assert result.build_dir == "legacy-build"
+    assert result.output_dir == "legacy-generated"
+    assert result.debug_dir == "legacy-debug"
+    assert not hasattr(dialog, "generator_edit")
+    assert not hasattr(dialog, "hash_build_symbols_check")
     dialog.close()

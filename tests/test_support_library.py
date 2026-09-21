@@ -569,6 +569,89 @@ SULANG_MFC_EVENT(click, sender);
     assert symbols.functions == []
 
 
+def test_regular_symbol_parser_reads_named_cpp_class_types():
+    """普通支持库中带中文名称的 C++ class 应进入类型接口。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 会话信息
+// @description 保存当前登录会话数据。
+class SAMPLE_API SessionInfo final : public BaseInfo {
+public:
+    int user_id;
+    bool active;
+};
+"""
+    )
+
+    assert len(symbols.types) == 1
+    type_definition = symbols.types[0]
+    assert type_definition.name == "SessionInfo"
+    assert type_definition.display_name == "会话信息"
+    assert type_definition.kind == "class"
+    assert type_definition.description == "保存当前登录会话数据。"
+    assert [member.name for member in type_definition.members] == ["user_id", "active"]
+
+
+def test_regular_symbol_parser_reads_named_using_alias_types():
+    """现代 C++ using 类型别名应与 typedef 一样进入支持库类型接口。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 文本列表
+// @description 一组文本值。
+using StringList = std::vector<std::string>;
+"""
+    )
+
+    assert len(symbols.types) == 1
+    type_definition = symbols.types[0]
+    assert type_definition.name == "StringList"
+    assert type_definition.display_name == "文本列表"
+    assert type_definition.kind == "using"
+    assert type_definition.description == "一组文本值。"
+
+
+def test_regular_symbol_parser_reads_split_braces_enum_class_and_anonymous_typedef():
+    """常见换行类声明、enum class 和匿名 typedef 结构都应进入类型接口。"""
+    from modules.header_parser import HeaderParser
+
+    symbols = HeaderParser().parse_text(
+        """
+// @name 分行记录
+class SplitRecord
+{
+public:
+    int value;
+};
+
+// @name 状态值
+enum class Status
+{
+    Ready,
+    Busy
+};
+
+// @name 坐标点
+typedef struct
+{
+    int x;
+    int y;
+} Point;
+"""
+    )
+
+    assert [(item.name, item.display_name, item.kind) for item in symbols.types] == [
+        ("SplitRecord", "分行记录", "class"),
+        ("Status", "状态值", "enum"),
+        ("Point", "坐标点", "struct"),
+    ]
+    assert [member.name for member in symbols.types[0].members] == ["value"]
+    assert [member.name for member in symbols.types[2].members] == ["x", "y"]
+
+
 def test_component_manifest_only_exposes_named_regular_symbols(tmp_path):
     """组件支持库隐藏实现辅助符号，并保留明确标注中文名称的普通接口。"""
     header = tmp_path / "component.h"

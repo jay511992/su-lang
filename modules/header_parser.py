@@ -22,9 +22,22 @@ _FUNCTION_RE = re.compile(
 
 # 匹配 typedef 类型别名
 _TYPEDEF_RE = re.compile(r"^\s*typedef\s+(.+?)\s+(\w+)\s*;")
+_USING_RE = re.compile(r"^\s*using\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*;")
+_TYPE_DECLARATION_START_RE = re.compile(
+    r"^\s*(?:typedef\s+)?(?:struct|class|enum)(?:\s+class)?\b"
+)
+_TYPEDEF_BODY_RE = re.compile(
+    r"^\s*typedef\s+(struct|class|enum)(?:\s+class)?"
+    r"(?:\s+(?:[A-Z_][A-Z0-9_]*\s+)*[A-Za-z_]\w*)?"
+    r"\s*\{(.*)\}\s*([A-Za-z_]\w*)\s*;?\s*$"
+)
 
-# 匹配 struct/enum 定义起始
-_STRUCT_START_RE = re.compile(r"^\s*(?:typedef\s+)?(struct|enum)\s+(\w+)?\s*\{?")
+# 匹配 struct/class/enum 定义起始；允许常见导出宏、final 和继承列表。
+_TYPE_START_RE = re.compile(
+    r"^\s*(?:typedef\s+)?(struct|class|enum)(?:\s+class)?\s+"
+    r"(?:(?:[A-Z_][A-Z0-9_]*\s+)*)([A-Za-z_]\w*)"
+    r"(?:\s+final)?(?:\s*:[^{]+)?\s*\{?"
+)
 _DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*?))?\s*$")
 _CONST_RE = re.compile(r"^\s*(?:extern\s+)?const\s+([\w:\s\*&<>]+?)\s+([A-Za-z_]\w*)\s*(?:=\s*(.*?))?\s*;\s*$")
 _COMPONENT_INTERFACE_RE = re.compile(
@@ -171,6 +184,7 @@ class HeaderParser:
         pending_continuation: tuple[str, str] | None = None
         buffer = ""
         type_buffer = ""
+        type_brace_depth = 0
 
         lines = text.splitlines()
         for line in lines:
@@ -178,7 +192,8 @@ class HeaderParser:
 
             if type_buffer:
                 type_buffer += " " + stripped
-                if stripped.endswith(("};", "}")):
+                type_brace_depth += stripped.count("{") - stripped.count("}")
+                if type_brace_depth <= 0 and ("}" in stripped or stripped.endswith(";")):
                     typ = self._try_parse_type(type_buffer, pending_meta)
                     if typ is not None:
                         symbols.types.append(typ)
@@ -189,9 +204,14 @@ class HeaderParser:
                     pending_continuation = None
                 continue
 
-            if re.match(r"^(?:typedef\s+)?(?:struct|enum)\s+\w+\s*\{", stripped):
+            if _TYPE_DECLARATION_START_RE.match(stripped):
                 type_buffer = stripped
-                if stripped.endswith("};"):
+                type_brace_depth = stripped.count("{") - stripped.count("}")
+                complete = (
+                    "{" not in stripped and stripped.endswith(";")
+                    or type_brace_depth <= 0 and "}" in stripped
+                )
+                if complete:
                     typ = self._try_parse_type(type_buffer, pending_meta)
                     if typ is not None:
                         symbols.types.append(typ)
@@ -584,21 +604,49 @@ class HeaderParser:
     def _try_parse_type(self, text: str, meta: dict[str, str] | None = None) -> LibraryType | None:
         """尝试将文本解析为类型定义（typedef 别名）。"""
         text = _strip_comment(text)
+        body_match = _TYPEDEF_BODY_RE.match(text)
+        if body_match:
+            meta = meta or {}
+            return LibraryType(
+                name=body_match.group(3),
+                kind=body_match.group(1),
+                description=meta.get("description", ""),
+                members=self._parse_type_members(body_match.group(2)),
+                display_name=meta.get("name", ""),
+            )
         match = _TYPEDEF_RE.match(text)
         if match:
             meta = meta or {}
             return LibraryType(name=match.group(2), kind="typedef", description=meta.get("description", ""),
                                display_name=meta.get("name", ""))
-        match = _STRUCT_START_RE.match(text)
+        match = _USING_RE.match(text)
+        if match:
+            meta = meta or {}
+            return LibraryType(
+                name=match.group(1),
+                kind="using",
+                description=meta.get("description", ""),
+                display_name=meta.get("name", ""),
+            )
+        match = _TYPE_START_RE.match(text)
         if match and match.group(2):
-            members: list[LibraryParameter] = []
             body = text[text.find("{") + 1:text.rfind("}")] if "{" in text and "}" in text else ""
-            for declaration in body.split(";"):
-                cleaned = declaration.strip().strip("{}")
-                member = re.match(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?$", cleaned)
-                if member:
-                    members.append(LibraryParameter(name=member.group(2), type=member.group(1).strip()))
             meta = meta or {}
             return LibraryType(name=match.group(2), kind=match.group(1), description=meta.get("description", ""),
-                               members=tuple(members), display_name=meta.get("name", ""))
+                               members=self._parse_type_members(body), display_name=meta.get("name", ""))
         return None
+
+    @staticmethod
+    def _parse_type_members(body: str) -> tuple[LibraryParameter, ...]:
+        """解析简单公开数据成员，忽略方法、访问标签和复杂实现。"""
+        members: list[LibraryParameter] = []
+        for declaration in body.split(";"):
+            cleaned = re.sub(
+                r"^(?:(?:public|protected|private)\s*:\s*)+",
+                "",
+                declaration.strip().strip("{}"),
+            )
+            member = re.match(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?$", cleaned)
+            if member:
+                members.append(LibraryParameter(name=member.group(2), type=member.group(1).strip()))
+        return tuple(members)

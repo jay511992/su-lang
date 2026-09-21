@@ -147,6 +147,10 @@ class SyntaxRegistry:
             for name in entry.names
         )
 
+    def primary_names(self, category: str) -> tuple[str, ...]:
+        """返回面向用户显示的主名称，不混入头文件英文别名。"""
+        return tuple(entry.name for entry in self.entries.get(category, ()))
+
     def all_names(self) -> tuple[str, ...]:
         return tuple(name for values in self.entries.values() for entry in values for name in entry.names)
 

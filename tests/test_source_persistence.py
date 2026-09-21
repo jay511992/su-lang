@@ -8,6 +8,7 @@ from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement
 from model.window_form import WindowComponent, WindowForm
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
+from storage.project_store import ProjectStore
 from storage.source_serializer import SourceSerializer
 from ui.flow_guides import build_flow_guides
 
@@ -154,7 +155,7 @@ def test_version_five_manifest_migrates_to_source_index(tmp_path):
 
     restored.save()
     migrated = json.loads(project_path.read_text(encoding="utf-8"))
-    assert migrated["version"] == 6
+    assert migrated["version"] == ProjectStore.MANIFEST_VERSION
     assert "source_index" in migrated
     assert "assemblies" not in migrated
     assert "旧项目" not in project_path.read_text(encoding="utf-8")
@@ -261,7 +262,7 @@ def test_source_index_restores_breakpoint_event_and_cpp_embed_ids(tmp_path):
 
 
 def test_e_language_if_end_is_parsed_into_table_flow_nodes():
-    """标准“如果结束”尾部解析后可直接用于表格流程绘制。"""
+    """标准“如果结束”尾部解析后可用于表格流程绘制并统一英文符号。"""
     source = """.版本 2
 
 .程序集 程序集1
@@ -284,7 +285,10 @@ def test_e_language_if_end_is_parsed_into_table_flow_nodes():
     serializer = SourceSerializer()
     program = serializer.deserialize_code_file(source)
     routine = program.assemblies[0].subroutines[0]
-    assert serializer.serialize_code_file(program, program.code_files[0].id) == source
+    restored_source = serializer.serialize_code_file(program, program.code_files[0].id)
+    assert '.如果 (变量1 = "")' in restored_source
+    assert '输出 ("变量1等于空")' in restored_source
+    assert restored_source.endswith(".如果结束\n")
     assert [parameter.name for parameter in routine.parameters] == ["参数1", "参数2"]
     assert [variable.name for variable in routine.variables] == ["变量1", "变量2"]
     assert routine.statements[-1].kind == "if_end"

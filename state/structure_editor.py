@@ -5,8 +5,9 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any
 
-from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, Variable
+from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import resolve_type
+from model.resources import RESOURCE_DIRECTIVE_KINDS
 from state.document import ProjectDocument
 
 SECTION_FIELDS = {
@@ -15,11 +16,14 @@ SECTION_FIELDS = {
     "declaration": ("name", "return_type", "is_public", "remark"),
     "parameters": ("name", "type", "is_by_ref", "is_nullable", "is_array", "remark"),
     "variables": ("name", "type", "is_static", "is_array", "remark"),
+    "type_definitions": ("name", "kind", "remark"),
+    "members": ("name", "type", "is_static", "is_array", "remark"),
     "statements": ("text",),
 }
 DECLARATION_DIRECTIVES = {
     ".版本", ".项目", ".说明", ".程序集", ".子程序", ".参数", ".局部变量",
-    ".全局变量", ".数据类型", ".成员",
+    ".全局变量", ".数据类型", ".成员", ".资源",
+    *(f".{name}" for name in RESOURCE_DIRECTIVE_KINDS),
 }
 
 
@@ -38,11 +42,20 @@ class StructureEditor(ABC):
         """根据稳定节点 ID 解析可编辑范围。"""
         raise NotImplementedError
 
-    def _rows(self, routine: Subroutine | Assembly, section: str) -> list:
-        allowed = {"assembly", "global_variables"} if isinstance(routine, Assembly) else {"declaration", "parameters", "variables", "statements"}
+    def _rows(self, routine: Subroutine | Assembly | TypeDefinition, section: str) -> list:
+        if isinstance(routine, Assembly):
+            allowed = {"assembly", "global_variables", "type_definitions"}
+        elif isinstance(routine, TypeDefinition):
+            allowed = {"type_definitions", "members"}
+        else:
+            allowed = {"declaration", "parameters", "variables", "statements"}
         if section not in allowed:
             raise ValueError(f"不支持的表格区域：{section}")
-        return [routine] if section in {"assembly", "declaration"} else getattr(routine, section)
+        if section in {"assembly", "declaration"}:
+            return [routine]
+        if section == "type_definitions" and isinstance(routine, TypeDefinition):
+            return [routine]
+        return getattr(routine, section)
 
     def _commit(self, description: str, operation: Callable[[Program], None]) -> bool:
         return self.document.commit_validated(description, operation)
@@ -93,24 +106,58 @@ class StructureEditor(ABC):
 
         return self._commit("修改表格单元格", operation)
 
-    def _new_row(self, routine: Subroutine | Assembly, section: str) -> Statement | Parameter | Variable:
+    def _new_row(
+        self,
+        routine: Subroutine | Assembly | TypeDefinition,
+        section: str,
+        *,
+        blank_name: bool = False,
+    ) -> Statement | Parameter | Variable | TypeDefinition:
         if section == "statements":
             return Statement()
-        if section not in {"parameters", "variables", "global_variables"}:
+        if section == "type_definitions":
+            if not isinstance(routine, Assembly):
+                raise ValueError("数据类型表必须属于程序集")
+            used = {node.name for node in routine.type_definitions}
+            suffix = 1
+            while f"数据类型{suffix}" in used:
+                suffix += 1
+            return TypeDefinition(
+                name="" if blank_name else f"数据类型{suffix}",
+                kind="" if blank_name else "struct",
+            )
+        if section not in {"parameters", "variables", "global_variables", "members"}:
             raise ValueError("不能插入子程序声明行")
-        if isinstance(routine, Assembly):
+        if section == "members":
+            if not isinstance(routine, TypeDefinition):
+                raise ValueError("成员表必须属于数据类型")
+            name_nodes = routine.members
+        elif isinstance(routine, Assembly):
             name_nodes: Sequence[Parameter | Variable] = routine.global_variables
         else:
             name_nodes = (*routine.parameters, *routine.variables)
         used = {node.name for node in name_nodes}
-        prefix = "参数" if section == "parameters" else "变量"
+        prefix = {
+            "parameters": "参数",
+            "members": "成员",
+            "global_variables": "全局变量",
+        }.get(section, "变量")
         suffix = 1
         while f"{prefix}{suffix}" in used:
             suffix += 1
         factory = Parameter if section == "parameters" else Variable
-        return factory(name=f"{prefix}{suffix}", type=DataType("整数型"))
+        return factory(
+            name="" if blank_name else f"{prefix}{suffix}",
+            type=DataType("" if blank_name else "整数型"),
+        )
 
-    def insert_row(self, section: str, position: int | None = None) -> str:
+    def insert_row(
+        self,
+        section: str,
+        position: int | None = None,
+        *,
+        blank_name: bool = False,
+    ) -> str:
         inserted_id = ""
 
         def operation(program: Program) -> None:
@@ -120,11 +167,16 @@ class StructureEditor(ABC):
             offset = len(rows) if position is None else position
             if not 0 <= offset <= len(rows):
                 raise ValueError("插入位置超出表格范围")
-            node = self._new_row(routine, section)
+            node = self._new_row(routine, section, blank_name=blank_name)
             rows.insert(offset, node)
             inserted_id = node.id
 
-        self._commit("插入表格行", operation)
+        # 特殊的“在函数名/数据类型名后回车新增”先创建空名称行，
+        # 由随后打开的单元格编辑器填写名称；普通新增继续走完整校验。
+        if blank_name:
+            self.document.commit("插入表格行", operation)
+        else:
+            self._commit("插入表格行", operation)
         return inserted_id
 
     def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
@@ -132,7 +184,10 @@ class StructureEditor(ABC):
             raise ValueError("不能删除子程序声明行")
 
         def operation(program: Program) -> None:
-            rows = self._rows(self._scope(program), section)
+            routine = self._scope(program)
+            if section == "type_definitions" and not isinstance(routine, Assembly):
+                raise ValueError("不能删除数据类型声明行")
+            rows = self._rows(routine, section)
             requested = set(node_ids)
             if not requested.issubset({node.id for node in rows}):
                 raise KeyError("待删除的表格行已不存在")
@@ -140,12 +195,28 @@ class StructureEditor(ABC):
 
         return self._commit("删除表格行", operation)
 
+    def serialize_rows(self, section: str, node_ids: Sequence[str]) -> str:
+        """按当前表格顺序把指定行导出为易源码。"""
+        rows = self._rows(self.snapshot(), section)
+        requested = set(node_ids)
+        if not requested:
+            return ""
+        if not requested.issubset({node.id for node in rows}):
+            raise KeyError("待复制的表格行已不存在")
+        return self.document.serializer.serialize_table_rows(
+            section,
+            [node for node in rows if node.id in requested],
+        )
+
     def move_row(self, section: str, node_id: str, direction: int) -> bool:
         if section in {"assembly", "declaration"} or direction not in {-1, 1}:
             raise ValueError("不支持的行移动操作")
 
         def operation(program: Program) -> None:
-            rows = self._rows(self._scope(program), section)
+            routine = self._scope(program)
+            if section == "type_definitions" and not isinstance(routine, Assembly):
+                raise ValueError("不支持的数据类型移动操作")
+            rows = self._rows(routine, section)
             index = next((offset for offset, node in enumerate(rows) if node.id == node_id), None)
             if index is None:
                 raise KeyError("待移动的表格行已不存在")
@@ -154,6 +225,112 @@ class StructureEditor(ABC):
                 rows.insert(destination, rows.pop(index))
 
         return self._commit("移动表格行", operation)
+
+    def move_rows(self, section: str, node_ids: Sequence[str], direction: int) -> bool:
+        """一次移动多条选中行，并保持它们原有的相对顺序。"""
+        if section in {"assembly", "declaration"} or direction not in {-1, 1}:
+            raise ValueError("不支持的行移动操作")
+
+        def operation(program: Program) -> None:
+            routine = self._scope(program)
+            if section == "type_definitions" and not isinstance(routine, Assembly):
+                raise ValueError("不支持的数据类型移动操作")
+            rows = self._rows(routine, section)
+            selected = set(node_ids)
+            if not selected:
+                return
+            if not selected.issubset({node.id for node in rows}):
+                raise KeyError("待移动的表格行已不存在")
+            indexes = (
+                range(1, len(rows))
+                if direction < 0
+                else range(len(rows) - 2, -1, -1)
+            )
+            for index in indexes:
+                destination = index + direction
+                if rows[index].id in selected and rows[destination].id not in selected:
+                    rows[index], rows[destination] = rows[destination], rows[index]
+
+        return self._commit("移动选中表格行", operation)
+
+    def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
+        """解析并原子插入易源码行；任一行无效时整体回滚。"""
+        pasted_type_name = ""
+        if section == "members" and any(
+            line.strip().startswith(".数据类型")
+            for line in str(source).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        ):
+            # 成员表也允许粘贴完整的数据类型代码。这样从数据类型表复制的
+            # “.数据类型 + .成员”代码可以直接落到当前类型，而不必手动删掉
+            # 类型声明行；类型名称用于校验粘贴目标，成员仍归当前类型维护。
+            type_rows = self.document.serializer.deserialize_table_rows(
+                "type_definitions", source
+            )
+            if len(type_rows) != 1:
+                raise ValueError("成员表一次只能粘贴一个数据类型代码块")
+            pasted_type_name = type_rows[0].name
+            parsed = list(type_rows[0].members)
+        else:
+            parsed = self.document.serializer.deserialize_table_rows(section, source)
+        inserted_ids: list[str] = []
+
+        def operation(program: Program) -> None:
+            nonlocal inserted_ids
+            routine = self._scope(program)
+            rows = self._rows(routine, section)
+            if not 0 <= position <= len(rows):
+                raise ValueError("粘贴行超出范围")
+            if section == "members" and pasted_type_name:
+                if not isinstance(routine, TypeDefinition):
+                    raise ValueError("成员表必须属于数据类型")
+                if pasted_type_name != routine.name:
+                    raise ValueError(
+                        f"粘贴的数据类型“{pasted_type_name}”与当前类型“{routine.name}”不一致"
+                    )
+            if section in {"assembly", "declaration"} or (
+                section == "type_definitions" and isinstance(routine, TypeDefinition)
+            ):
+                if position >= len(rows) or len(parsed) != 1:
+                    raise ValueError("当前声明表一次只能替换一条声明")
+                source_node = parsed[0]
+                target = rows[position]
+                for field in SECTION_FIELDS[section]:
+                    value = getattr(source_node, field)
+                    if isinstance(value, DataType):
+                        value = value.name
+                    self._assign(program, target, section, field, value)
+                if section == "type_definitions" and isinstance(
+                    source_node, TypeDefinition
+                ):
+                    # 数据类型声明表的行下方有独立成员表。粘贴完整类型代码
+                    # 时保留声明字段，并把解析出的成员追加到当前类型，避免
+                    # 原先只更新名称/类别而丢弃成员。
+                    members = deepcopy(source_node.members)
+                    for member in members:
+                        member.type = resolve_type(
+                            program, member.type.name, DataType(""), False
+                        )
+                    target.members.extend(members)
+                inserted_ids = [target.id]
+                return
+
+            nodes = deepcopy(parsed)
+            for node in nodes:
+                if isinstance(node, (Parameter, Variable)):
+                    node.type = resolve_type(program, node.type.name, DataType(""), False)
+                elif isinstance(node, TypeDefinition):
+                    for member in node.members:
+                        member.type = resolve_type(
+                            program, member.type.name, DataType(""), False
+                        )
+                elif isinstance(node, Statement):
+                    self._assign(program, node, "statements", "text", node.text)
+                    node.source_position = None
+            rows[position:position] = nodes
+            inserted_ids = [node.id for node in nodes]
+
+        self._commit("粘贴易源码行", operation)
+        return inserted_ids
 
     def paste_cells(self, section: str, row: int, column: int, matrix: Sequence[Sequence[Any]]) -> bool:
         fields = SECTION_FIELDS.get(section)
@@ -247,6 +424,41 @@ class AssemblyEditor(StructureEditor):
         self._commit("新建子程序", operation)
         return routine.id
 
+    def add_type_definition(self, name: str | None = None) -> str:
+        definition = TypeDefinition()
+
+        def operation(program: Program) -> None:
+            assembly = self._scope(program)
+            used = {item.name for item in assembly.type_definitions}
+            if name is not None:
+                requested = name.strip()
+                if not requested:
+                    raise ValueError("数据类型名称不能为空")
+                if requested in used:
+                    raise ValueError(f"数据类型名称重复：{requested}")
+                definition.name = requested
+            else:
+                suffix = 1
+                while f"数据类型{suffix}" in used:
+                    suffix += 1
+                definition.name = f"数据类型{suffix}"
+            assembly.type_definitions.append(definition)
+
+        self._commit("新建数据类型", operation)
+        return definition.id
+
+    def delete_type_definition(self, definition_id: str) -> bool:
+        """删除当前程序集中的数据类型及其成员。"""
+        def operation(program: Program) -> None:
+            assembly = self._scope(program)
+            if not any(item.id == definition_id for item in assembly.type_definitions):
+                raise KeyError("待删除的数据类型已不存在")
+            assembly.type_definitions[:] = [
+                item for item in assembly.type_definitions if item.id != definition_id
+            ]
+
+        return self._commit("删除数据类型", operation)
+
     def delete_subroutine(self, subroutine_id: str) -> bool:
         def operation(program: Program) -> None:
             assembly = self._scope(program)
@@ -255,3 +467,57 @@ class AssemblyEditor(StructureEditor):
             assembly.subroutines[:] = [node for node in assembly.subroutines if node.id != subroutine_id]
 
         return self._commit("删除子程序", operation)
+
+
+class DeclarationFileEditor(StructureEditor):
+    """让尚未建立程序集的空白项目也能直接录入工程级声明。"""
+
+    def _declaration_file(self, program: Program):
+        code_file = program.find_code_file(self.node_id)
+        if code_file is None or code_file.file_kind not in {"globals", "types"}:
+            raise KeyError(f"找不到声明文件：{self.node_id}")
+        return code_file
+
+    @staticmethod
+    def _next_assembly_name(program: Program) -> str:
+        names = {assembly.name for assembly in program.assemblies}
+        number = 1
+        while f"程序集{number}" in names:
+            number += 1
+        return f"程序集{number}"
+
+    def _existing_scope(self, program: Program) -> Assembly | None:
+        code_file = self._declaration_file(program)
+        assemblies = {assembly.id: assembly for assembly in program.assemblies}
+        return next((assemblies[item] for item in code_file.assembly_ids if item in assemblies), None)
+
+    def snapshot(self) -> Assembly:
+        assembly = self._existing_scope(self.document.program)
+        if assembly is None:
+            return Assembly(name=self._next_assembly_name(self.document.program))
+        return deepcopy(assembly)
+
+    def _scope(self, program: Program) -> Assembly:
+        code_file = self._declaration_file(program)
+        assembly = self._existing_scope(program)
+        if assembly is not None:
+            return assembly
+        if program.assemblies:
+            assembly = program.assemblies[0]
+        else:
+            assembly = Assembly(name=self._next_assembly_name(program))
+            program.assemblies.append(assembly)
+        if assembly.id not in code_file.assembly_ids:
+            code_file.assembly_ids.append(assembly.id)
+        return assembly
+
+
+class TypeDefinitionEditor(StructureEditor):
+    """提供独立数据类型源码文件的表格编辑范围。"""
+
+    def _scope(self, program: Program) -> TypeDefinition:
+        for assembly in program.assemblies:
+            definition = next((item for item in assembly.type_definitions if item.id == self.node_id), None)
+            if definition is not None:
+                return definition
+        raise KeyError(f"找不到数据类型：{self.node_id}")

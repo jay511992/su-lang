@@ -3,7 +3,17 @@ from __future__ import annotations
 import csv
 import io
 
-from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QPersistentModelIndex,
+    QPoint,
+    QRectF,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -37,6 +47,27 @@ from ui.table_models import StructureTableModel
 TABLE_CELL_HORIZONTAL_PADDING = 6
 TABLE_CELL_VERTICAL_PADDING = 3
 
+DECLARATION_CONTEXT_LABELS = {
+    "global_variables": "新建全局变量",
+    "type_definitions": "新建数据类型",
+    "members": "新建成员",
+    "constants": "新建常量",
+    "resources": "新建资源",
+}
+
+
+class CellLineEdit(QLineEdit):
+    """支持在程序化进入编辑时固定文本光标位置。"""
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        if self.property("cursor_at_start"):
+            self.deselect()
+            self.setCursorPosition(0)
+        elif self.property("cursor_at_end"):
+            self.deselect()
+            self.setCursorPosition(len(self.text()))
+
 
 class CellDelegate(QStyledItemDelegate):
     LINE_EDIT_HORIZONTAL_MARGIN = 2
@@ -49,6 +80,23 @@ class CellDelegate(QStyledItemDelegate):
         self.active_editor: QLineEdit | QComboBox | None = None
         self._submitting = False
         self._pressed_check_index = QPersistentModelIndex()
+        self._cursor_at_start_requested = False
+        self._cursor_at_end_requested = False
+
+    def request_cursor_at_start(self) -> None:
+        """让下一个文本单元格编辑器从内容最左侧开始输入。"""
+        self._cursor_at_start_requested = True
+        self._cursor_at_end_requested = False
+
+    def request_cursor_at_end(self) -> None:
+        """让下一个文本单元格编辑器从现有内容末尾继续输入。"""
+        self._cursor_at_start_requested = False
+        self._cursor_at_end_requested = True
+
+    def clear_cursor_request(self) -> None:
+        """清除尚未被编辑器消费的程序化光标请求。"""
+        self._cursor_at_start_requested = False
+        self._cursor_at_end_requested = False
 
     def paint(self, painter, option, index):
         cell_option = QStyleOptionViewItem(option)
@@ -61,7 +109,7 @@ class CellDelegate(QStyledItemDelegate):
             cell_option.fontMetrics = table.fontMetrics()
         cell_option.rect = self._content_rect(option.rect, index)
         cell_option.state &= ~(QStyle.StateFlag.State_HasFocus | QStyle.StateFlag.State_MouseOver)
-        if isinstance(table, QTableView) and len(table.selectedIndexes()) <= 1:
+        if isinstance(table, QTableView) and not table.selectedIndexes():
             cell_option.state &= ~QStyle.StateFlag.State_Selected
             cell_option.backgroundBrush = cell_option.palette.brush(QPalette.ColorRole.Base)
         is_boolean = index.model().columns[index.column()].kind == "bool"
@@ -146,10 +194,27 @@ class CellDelegate(QStyledItemDelegate):
             editor.addItems(index.model().available_types(index.column()))
             editor.setCompleter(None)
         else:
-            editor = QLineEdit(parent)
+            editor = CellLineEdit(parent)
             editor.setFrame(False)
         self.active_editor = editor
+        editor.setProperty("cursor_at_start", self._cursor_at_start_requested)
+        editor.setProperty("cursor_at_end", self._cursor_at_end_requested)
+        self.clear_cursor_request()
         table = self.parent()
+        if isinstance(table, StructureTableView):
+            # 单元格编辑器是双击时动态创建的，必须同步交给页面级右键
+            # 协调器，否则编辑状态下会重新出现 Qt 默认菜单。
+            controller = table._selection_controller
+            register = getattr(controller, "register_context_menu_widget", None)
+            if callable(register):
+                register(editor)
+        if isinstance(editor, QComboBox):
+            # QTableView 只会给组合框本身安装代理事件过滤器；键盘输入实际
+            # 落在内部文本框，必须显式接入相同的剪贴板和提交逻辑。
+            line_editor = self._line_editor(editor)
+            line_editor.installEventFilter(self)
+            if isinstance(table, StructureTableView) and callable(register):
+                register(line_editor)
         if isinstance(table, QTableView):
             # 创建编辑框时显式同步，确保设置早于本次编辑时也能立即生效。
             self.apply_editor_font(table.font())
@@ -166,7 +231,10 @@ class CellDelegate(QStyledItemDelegate):
         """返回单元格使用的文本编辑器，并防御异常 Qt 状态。"""
         if isinstance(editor, QLineEdit):
             return editor
-        line_editor = editor.lineEdit()
+        try:
+            line_editor = editor.lineEdit()
+        except RuntimeError as error:
+            raise RuntimeError("单元格编辑器已经销毁") from error
         if line_editor is None:
             raise RuntimeError("可编辑下拉框缺少文本编辑器")
         return line_editor
@@ -188,7 +256,14 @@ class CellDelegate(QStyledItemDelegate):
         else:
             editor.setText(value)
         line_editor = self._line_editor(editor)
-        line_editor.setSelection(len(value), -len(value))
+        if editor.property("cursor_at_start"):
+            line_editor.deselect()
+            line_editor.setCursorPosition(0)
+        elif editor.property("cursor_at_end"):
+            line_editor.deselect()
+            line_editor.setCursorPosition(len(value))
+        else:
+            line_editor.setSelection(len(value), -len(value))
 
     def updateEditorGeometry(self, editor, option, index):
         cell_option = QStyleOptionViewItem(option)
@@ -275,10 +350,44 @@ class CellDelegate(QStyledItemDelegate):
 
     def eventFilter(self, watched, event):
         active_editor = self.active_editor
-        if active_editor is not None and watched is active_editor:
-            if event.type() == QEvent.Type.KeyPress:
+        if active_editor is not None:
+            try:
+                line_editor = self._line_editor(active_editor)
+            except (RuntimeError, RuntimeWarning):
+                # Qt 在页面关闭时可能先销毁下拉框，再发送最后一个事件；
+                # 代理不能继续访问已失效的 C++ 对象。
+                self.active_editor = None
+                return False
+            if (
+                watched in {active_editor, line_editor}
+                and event.type() == QEvent.Type.KeyPress
+            ):
                 key = event.key()
+                table = self.parent()
+                if isinstance(table, StructureTableView):
+                    if table._selection_controller is not None and table._selection_key_handled(event):
+                        return True
+                    if event.matches(QKeySequence.StandardKey.SelectAll):
+                        table.select_all_rows()
+                        return True
+                    if event.matches(QKeySequence.StandardKey.Copy) and not line_editor.hasSelectedText():
+                        table.copy()
+                        return True
+                    if event.matches(QKeySequence.StandardKey.Cut) and not line_editor.hasSelectedText():
+                        table.cut()
+                        return True
+                    if event.matches(QKeySequence.StandardKey.Paste):
+                        clipboard_text = QApplication.clipboard().text()
+                        normalized = clipboard_text.replace("\r\n", "\n").replace("\r", "\n")
+                        if "\n" in normalized or "\t" in normalized or any(
+                            line.strip().startswith(".")
+                            for line in normalized.split("\n")
+                            if line.strip()
+                        ):
+                            table.paste()
+                            return True
                 if key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                    current_row = table.currentIndex().row() if isinstance(table, StructureTableView) else -1
                     self.commitData.emit(active_editor)
                     if active_editor.property("commit_ok"):
                         hint = QAbstractItemDelegate.EndEditHint.NoHint
@@ -287,8 +396,30 @@ class CellDelegate(QStyledItemDelegate):
                         elif key == Qt.Key.Key_Backtab:
                             hint = QAbstractItemDelegate.EndEditHint.EditPreviousItem
                         self.closeEditor.emit(active_editor, hint)
+                        if (
+                            key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+                            and isinstance(table, StructureTableView)
+                            and table.model().section
+                            not in {"assembly", "declaration", "statements"}
+                            and not callable(table._enter_add_callback)
+                        ):
+                            QTimer.singleShot(
+                                0,
+                            lambda target=table, row=current_row:
+                            target.add_row(row + 1, blank_name=True),
+                            )
+                        elif (
+                            key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+                            and isinstance(table, StructureTableView)
+                            and callable(table._enter_add_callback)
+                        ):
+                            QTimer.singleShot(
+                                0,
+                                lambda target=table, row=current_row:
+                                target.handle_enter_add(row),
+                            )
                     return True
-            if event.type() == QEvent.Type.FocusOut:
+            if watched is active_editor and event.type() == QEvent.Type.FocusOut:
                 if QApplication.activePopupWidget() is not None:
                     return False
                 self.submit()
@@ -305,9 +436,27 @@ class StructureTableView(QTableView):
         super().__init__(parent)
         self._edit_click_position = QPoint()
         self._first_line_number = 1
+        self._selection_controller = None
+        self._mouse_press_position = QPoint()
+        self._mouse_press_row = -1
+        self._mouse_dragged = False
+        self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+        self._context_add_callback = None
+        self._context_add_handles_rows = False
+        self._context_delete_callback = None
+        self._enter_add_callback = None
         self.setModel(model)
         self.setObjectName("StructureTable")
-        self.setAccessibleName({"assembly": "程序集声明表", "global_variables": "全局变量表", "declaration": "子程序声明表", "parameters": "参数表", "variables": "局部变量表", "statements": "代码行表"}[model.section])
+        self.setAccessibleName({
+            "assembly": "程序集声明表",
+            "global_variables": "全局变量表",
+            "type_definitions": "数据类型声明表",
+            "members": "数据类型成员表",
+            "declaration": "子程序声明表",
+            "parameters": "参数表",
+            "variables": "局部变量表",
+            "statements": "代码行表",
+        }[model.section])
         # 单元格显示状态由样式提供统一内边距；编辑器几何继续使用
         # SE_ItemViewItemText，因此双击进入编辑后文字不会跳回单元格边缘。
         self.setStyleSheet(
@@ -320,7 +469,7 @@ class StructureTableView(QTableView):
         self.setItemDelegate(self.cell_delegate)
         self.cell_delegate.draft_changed.connect(self.draft_changed)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed | QAbstractItemView.EditTrigger.AnyKeyPressed)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAlternatingRowColors(False)
@@ -350,6 +499,57 @@ class StructureTableView(QTableView):
         model.modelReset.connect(self.fit_height)
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self.fit_height()
+
+    def set_selection_controller(self, controller) -> None:
+        """接入组合代码页的跨控件选择协调器。"""
+        self._selection_controller = controller
+        register = getattr(controller, "register_context_menu_widget", None)
+        if callable(register):
+            register(self)
+            register(self.viewport())
+
+    def set_context_add_callback(
+        self,
+        callback,
+        *,
+        handles_row_insertion: bool = False,
+    ) -> None:
+        """设置声明文件菜单首项的新建动作。"""
+        self._context_add_callback = callback
+        self._context_add_handles_rows = bool(handles_row_insertion)
+
+    def set_context_delete_callback(self, callback) -> None:
+        """设置声明块整行删除动作，由页面处理跨表格结构刷新。"""
+        self._context_delete_callback = callback
+
+    def request_context_add(self) -> bool:
+        """请求页面执行结构级新增；普通表格返回未处理。"""
+        if (
+            not self._context_add_handles_rows
+            or not callable(self._context_add_callback)
+        ):
+            return False
+        self._context_add_callback()
+        return True
+
+    def set_enter_add_callback(self, callback, *, trigger_column: int = 0) -> None:
+        """设置当前行按回车新增关联结构项的回调。"""
+        del trigger_column
+        self._enter_add_callback = callback
+
+    def handle_enter_add(self, row: int) -> None:
+        """按当前结构块新增下一项，名称先保持为空。"""
+        if callable(self._enter_add_callback):
+            self._enter_add_callback(self, row)
+            return
+        self.add_row(row + 1, blank_name=True)
+
+    def _selection_key_handled(self, event) -> bool:
+        controller = self._selection_controller
+        return bool(
+            controller is not None
+            and controller.handle_selection_key(self, event)
+        )
 
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """把系统字体同步到表格、表头和正在编辑的单元格。"""
@@ -418,29 +618,88 @@ class StructureTableView(QTableView):
         if self.cell_delegate.active_editor is not None:
             return
         index = self.currentIndex()
-        node_id = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        current_node_id = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        selected_node_ids = [
+            self.model().node_id(row)
+            for row in self.selected_rows()
+            if 0 <= row < self.model().rowCount()
+        ]
         column = index.column()
         with QSignalBlocker(self.selectionModel()):
             self.model().refresh()
-            if node_id is not None:
-                for row in range(self.model().rowCount()):
-                    if self.model().node_id(row) == node_id:
-                        self.setCurrentIndex(self.model().index(row, column))
-                        break
+            self.select_node_ids(
+                selected_node_ids,
+                column,
+                current_node_id=current_node_id,
+            )
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.focused.emit(self)
 
     def mousePressEvent(self, event):
+        self._mouse_press_position = event.position().toPoint()
+        pressed_index = self.indexAt(self._mouse_press_position)
+        self._mouse_press_row = pressed_index.row() if pressed_index.isValid() else -1
+        self._mouse_dragged = False
+        self._mouse_press_modifiers = event.modifiers()
+        controller = self._selection_controller
+        if controller is not None and event.button() == Qt.MouseButton.LeftButton:
+            controller.selection_mouse_press(
+                self,
+                event.globalPosition().toPoint(),
+                event.modifiers(),
+            )
         index = self.indexAt(event.position().toPoint())
         if index != self.currentIndex() and not self.submit():
             event.accept()
             return
         super().mousePressEvent(event)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+        ):
+            # 普通单击只移动当前单元格。真正发生拖动后再建立整行选区，
+            # 避免光标定位被误显示成已选择一行。
+            self.selectionModel().clearSelection()
+        if controller is not None and event.button() == Qt.MouseButton.LeftButton:
+            controller.selection_mouse_pressed(
+                self,
+                event.globalPosition().toPoint(),
+                event.modifiers(),
+            )
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if (
+            event.buttons() & Qt.MouseButton.LeftButton
+            and not self._mouse_dragged
+            and (
+                event.position().toPoint() - self._mouse_press_position
+            ).manhattanLength() >= QApplication.startDragDistance()
+        ):
+            self._mouse_dragged = True
+        if (
+            self._mouse_dragged
+            and self._mouse_press_row >= 0
+            and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
+        ):
+            target = self.indexAt(event.position().toPoint())
+            if target.isValid():
+                first, last = sorted((self._mouse_press_row, target.row()))
+                self.select_rows(list(range(first, last + 1)), target.column())
+        controller = self._selection_controller
+        if controller is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            controller.selection_mouse_move(
+                self,
+                event.globalPosition().toPoint(),
+            )
 
     def _edit_clicked_cell(self, index) -> None:
-        if QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier or len(self.selectedIndexes()) != 1:
+        if (
+            QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier
+            or self._mouse_dragged
+        ):
             return
         if index.flags() & Qt.ItemFlag.ItemIsEditable and self.cell_delegate.active_editor is None:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -455,6 +714,18 @@ class StructureTableView(QTableView):
     def mouseReleaseEvent(self, event):
         self._edit_click_position = event.position().toPoint()
         super().mouseReleaseEvent(event)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self._mouse_dragged
+            and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
+        ):
+            self.selectionModel().clearSelection()
+        controller = self._selection_controller
+        if controller is not None and event.button() == Qt.MouseButton.LeftButton:
+            controller.selection_mouse_release(
+                self,
+                event.globalPosition().toPoint(),
+            )
 
     def submit(self) -> bool:
         return self.cell_delegate.submit()
@@ -462,118 +733,480 @@ class StructureTableView(QTableView):
     def first_editable_column(self) -> int:
         return 1 if self.model().section == "statements" else 0
 
-    def add_row(self, position: int | None = None) -> None:
+    def edit_from_start(self, index) -> bool:
+        """打开指定文本单元格，并把输入光标放在文本最左侧。"""
+        return self._edit_with_cursor(index, at_end=False)
+
+    def edit_from_end(self, index) -> bool:
+        """打开指定文本单元格，并把输入光标放在现有内容末尾。"""
+        return self._edit_with_cursor(index, at_end=True)
+
+    def _edit_with_cursor(self, index, *, at_end: bool) -> bool:
+        """按指定光标位置进入单元格编辑，同时取消整行选择。"""
+        if not index.isValid() or not index.flags() & Qt.ItemFlag.ItemIsEditable:
+            return False
+        self.setCurrentIndex(index)
+        self.selectionModel().clearSelection()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        if at_end:
+            self.cell_delegate.request_cursor_at_end()
+        else:
+            self.cell_delegate.request_cursor_at_start()
+        # QTableView.edit() 在不同 Qt 平台上成功时可能返回 None，不能把
+        # 返回值当作编辑是否启动的唯一依据；委托是否创建编辑器才是准确信号。
+        self.edit(index)
+        editor = self.cell_delegate.active_editor
+        if editor is None:
+            self.cell_delegate.clear_cursor_request()
+            return False
+        line_editor = self.cell_delegate._line_editor(editor)
+        line_editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        line_editor.deselect()
+        line_editor.setCursorPosition(len(line_editor.text()) if at_end else 0)
+        self.selectionModel().clearSelection()
+        return True
+
+    def add_row(
+        self,
+        position: int | None = None,
+        *,
+        blank_name: bool = False,
+    ) -> None:
         if not self.submit():
             return
+        if self.request_context_add():
+            return
         offset = self.model().rowCount() if position is None else position
-        if self.model().insert_row(offset):
+        if self.model().insert_row(offset, blank_name=blank_name):
             index = self.model().index(offset, self.first_editable_column())
-            self.setCurrentIndex(index)
-            self.setFocus()
-            self.edit(index)
+            self.edit_from_end(index)
 
     def delete_selected(self) -> None:
         if self.submit():
-            rows = [index.row() for index in self.selectedIndexes()]
+            rows = self.selected_rows()
             if rows:
+                if callable(self._context_delete_callback):
+                    self._context_delete_callback([
+                        self.model().node_id(row) for row in rows
+                    ])
+                    return
+                if self.model().section == "declaration":
+                    controller = self._selection_controller
+                    if controller is not None:
+                        controller.delete_selected_routines([
+                            self.model().node_id(row) for row in rows
+                        ])
+                    return
                 first = min(rows)
-                self.model().delete_rows(rows)
+                current = self.currentIndex()
+                current_column = (
+                    current.column()
+                    if current.isValid()
+                    else self.first_editable_column()
+                )
+                # 删除后模型刷新可能短暂把当前项落到首行；按删除位置
+                # 恢复光标，删除中间行时优先定位后继行。
+                with QSignalBlocker(self.model()):
+                    changed = self.model().delete_rows(rows)
+                if not changed:
+                    return
                 if self.model().rowCount():
-                    self.setCurrentIndex(self.model().index(min(first, self.model().rowCount() - 1), self.first_editable_column()))
+                    target_row = min(first, self.model().rowCount() - 1)
+                    self.selectionModel().clearSelection()
+                    self.selectionModel().setCurrentIndex(
+                        self.model().index(target_row, current_column),
+                        QItemSelectionModel.SelectionFlag.NoUpdate,
+                    )
+                self.model().changed.emit()
 
     def move_selected(self, direction: int) -> None:
-        if self.submit() and self.currentIndex().isValid():
-            row = self.currentIndex().row()
-            column = self.currentIndex().column()
-            if self.model().move_row(row, direction):
-                self.setCurrentIndex(self.model().index(row + direction, column))
+        if not self.submit():
+            return
+        rows = self.selected_rows()
+        if not rows:
+            return
+        if direction < 0 and rows[0] == 0:
+            return
+        if direction > 0 and rows[-1] == self.model().rowCount() - 1:
+            return
+        node_ids = [self.model().node_id(row) for row in rows]
+        column = self.currentIndex().column() if self.currentIndex().isValid() else self.first_editable_column()
+        if self.model().move_rows(rows, direction):
+            self.select_node_ids(node_ids, column)
+
+    def selected_rows(self, *, include_current: bool = False) -> list[int]:
+        """返回真实选中行；复制等兼容操作可按需使用当前光标行。"""
+        rows = sorted({index.row() for index in self.selectedIndexes()})
+        if not rows and include_current and self.currentIndex().isValid():
+            return [self.currentIndex().row()]
+        return rows
+
+    def select_node_ids(
+        self,
+        node_ids: list[str],
+        column: int | None = None,
+        *,
+        current_node_id: str | None = None,
+    ) -> None:
+        """刷新模型后按稳定 ID 恢复整行多选。"""
+        requested = set(node_ids)
+        rows = [
+            row for row in range(self.model().rowCount())
+            if self.model().node_id(row) in requested
+        ]
+        current_row = next((
+            row for row in range(self.model().rowCount())
+            if self.model().node_id(row) == current_node_id
+        ), None)
+        if not rows:
+            self.selectionModel().clearSelection()
+            if current_row is not None:
+                target_column = (
+                    self.first_editable_column() if column is None else column
+                )
+                self.selectionModel().setCurrentIndex(
+                    self.model().index(current_row, target_column),
+                    QItemSelectionModel.SelectionFlag.NoUpdate,
+                )
+            return
+        selection = self.selectionModel()
+        target_column = self.first_editable_column() if column is None else column
+        selected_current_row = next((
+            row for row in rows
+            if self.model().node_id(row) == current_node_id
+        ), rows[0])
+        selection.setCurrentIndex(
+            self.model().index(selected_current_row, target_column),
+            QItemSelectionModel.SelectionFlag.NoUpdate,
+        )
+        selection.clearSelection()
+        for row in rows:
+            selection.select(
+                self.model().index(row, target_column),
+                QItemSelectionModel.SelectionFlag.Select
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+
+    def select_all_rows(self) -> None:
+        """选择当前表格的全部结构行。"""
+        if self.submit() and self.model().rowCount():
+            self.selectAll()
+
+    def select_rows(self, rows: list[int], column: int | None = None) -> None:
+        """由组合页面选中指定整行，不修改文档。"""
+        valid_rows = sorted({
+            row for row in rows if 0 <= row < self.model().rowCount()
+        })
+        selection = self.selectionModel()
+        selection.clearSelection()
+        if not valid_rows:
+            return
+        target_column = self.first_editable_column() if column is None else column
+        selection.setCurrentIndex(
+            self.model().index(valid_rows[0], target_column),
+            QItemSelectionModel.SelectionFlag.NoUpdate,
+        )
+        for row in valid_rows:
+            selection.select(
+                self.model().index(row, target_column),
+                QItemSelectionModel.SelectionFlag.Select
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
 
     def copy(self) -> None:
+        controller = self._selection_controller
+        if controller is not None and controller.has_composite_selection():
+            controller.copy_composite_selection()
+            return
         editor = self.cell_delegate.active_editor
         if editor is not None:
-            self.cell_delegate._line_editor(editor).copy()
+            line_editor = self.cell_delegate._line_editor(editor)
+            if line_editor.hasSelectedText():
+                line_editor.copy()
+                return
+            if not self.submit():
+                return
+        rows = self.selected_rows(include_current=True)
+        if not rows:
             return
-        indexes = [index for index in self.selectedIndexes() if self.model().columns[index.column()].kind not in {"flow", "reserved"}]
-        if not indexes:
+        try:
+            text = self.model().serialize_rows(rows)
+        except (ValueError, KeyError) as error:
+            self.model().fail(error)
             return
-        first_row, last_row = min(index.row() for index in indexes), max(index.row() for index in indexes)
-        first_column, last_column = min(index.column() for index in indexes), max(index.column() for index in indexes)
-        selected = {(index.row(), index.column()) for index in indexes}
-        matrix = []
-        for row in range(first_row, last_row + 1):
-            values = []
-            for column in range(first_column, last_column + 1):
-                value = self.model().index(row, column).data(Qt.ItemDataRole.EditRole)
-                values.append(("1" if value else "0") if isinstance(value, bool) else str(value or ""))
-                if (row, column) not in selected:
-                    values[-1] = ""
-            matrix.append(values)
-        if self.model().section == "statements":
-            text = "\n".join(values[0] for values in matrix)
-        else:
-            stream = io.StringIO(newline="")
-            csv.writer(stream, delimiter="\t", lineterminator="\n").writerows(matrix)
-            text = stream.getvalue().removesuffix("\n")
-        QApplication.clipboard().setText(text)
+        if text:
+            QApplication.clipboard().setText(text)
 
     def cut(self) -> None:
+        controller = self._selection_controller
+        if controller is not None and controller.has_composite_selection():
+            controller.cut_composite_selection()
+            return
         editor = self.cell_delegate.active_editor
         if editor is not None:
-            self.cell_delegate._line_editor(editor).cut()
+            line_editor = self.cell_delegate._line_editor(editor)
+            if line_editor.hasSelectedText():
+                line_editor.cut()
+                return
+            if not self.submit():
+                return
+        rows = self.selected_rows()
+        if not rows and self.model().section != "declaration":
+            rows = self.selected_rows(include_current=True)
+        if not rows:
             return
         self.copy()
-        if self.model().section not in {"assembly", "declaration"}:
-            self.delete_selected()
+        if self.model().section != "assembly":
+            if callable(self._context_delete_callback):
+                self._context_delete_callback([
+                    self.model().node_id(row) for row in rows
+                ])
+                return
+            if self.model().section == "declaration":
+                controller = self._selection_controller
+                if controller is not None:
+                    controller.delete_selected_routines([
+                        self.model().node_id(row) for row in rows
+                    ])
+            else:
+                first = min(rows)
+                current = self.currentIndex()
+                current_column = (
+                    current.column()
+                    if current.isValid()
+                    else self.first_editable_column()
+                )
+                with QSignalBlocker(self.model()):
+                    changed = self.model().delete_rows(rows)
+                if not changed:
+                    return
+                if self.model().rowCount():
+                    target_row = min(first, self.model().rowCount() - 1)
+                    self.selectionModel().clearSelection()
+                    self.setCurrentIndex(self.model().index(
+                        target_row,
+                        current_column,
+                    ))
+                self.model().changed.emit()
 
     def paste(self) -> None:
-        editor = self.cell_delegate.active_editor
+        controller = self._selection_controller
         text = QApplication.clipboard().text()
-        if editor is not None and "\n" not in text and "\t" not in text:
+        if (
+            controller is not None
+            and controller.should_handle_composite_paste(self, text)
+        ):
+            controller.paste_composite_selection(self)
+            return
+        editor = self.cell_delegate.active_editor
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        has_directive = any(
+            line.strip().startswith(".")
+            for line in normalized.split("\n")
+            if line.strip()
+        )
+        if (
+            editor is not None
+            and "\n" not in normalized
+            and "\t" not in normalized
+            and not has_directive
+        ):
             self.cell_delegate._line_editor(editor).paste()
             return
         if not text or not self.submit():
             return
-        if self.model().section == "statements":
-            matrix = [[line] for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        current = self.currentIndex()
+        row = current.row() if current.isValid() else self.model().rowCount()
+        if has_directive or self.model().section == "statements":
+            node_ids = self.model().paste_source_rows(row, normalized)
+            if node_ids:
+                self.select_node_ids(node_ids, current.column() if current.isValid() else None)
+            return
+        if "\t" not in normalized:
+            matrix = [[line] for line in normalized.split("\n")]
         else:
             try:
-                matrix = list(csv.reader(io.StringIO(text), delimiter="\t", strict=True))
+                matrix = list(csv.reader(io.StringIO(normalized), delimiter="\t", strict=True))
             except csv.Error as error:
                 self.model().fail(ValueError(f"粘贴格式不正确：{error}"))
                 return
-        current = self.currentIndex()
-        row, column = (current.row(), current.column()) if current.isValid() else (0, self.first_editable_column())
+        if not matrix:
+            return
+        column = current.column() if current.isValid() else self.first_editable_column()
         if self.model().paste_cells(row, column, matrix):
             self.setCurrentIndex(self.model().index(row, column))
 
     def keyPressEvent(self, event):
-        if event.matches(QKeySequence.StandardKey.Copy):
+        if self._selection_key_handled(event):
+            return
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.select_all_rows()
+        elif event.matches(QKeySequence.StandardKey.Copy):
             self.copy()
         elif event.matches(QKeySequence.StandardKey.Paste):
             self.paste()
         elif event.matches(QKeySequence.StandardKey.Cut):
             self.cut()
-        elif event.key() == Qt.Key.Key_Delete and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        elif (
+            event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}
+            and event.modifiers() in {
+                Qt.KeyboardModifier.NoModifier,
+                Qt.KeyboardModifier.ControlModifier,
+            }
+            and self.model().section != "assembly"
+        ):
             self.delete_selected()
         elif event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down} and event.modifiers() == Qt.KeyboardModifier.AltModifier:
             self.move_selected(-1 if event.key() == Qt.Key.Key_Up else 1)
-        elif event.key() in {Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter} and self.model().section not in {"assembly", "declaration"}:
+        elif event.key() in {
+            Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter
+        } and callable(self._enter_add_callback):
+            self.handle_enter_add(
+                self.currentIndex().row() if self.currentIndex().isValid() else -1
+            )
+            return
+        elif event.key() in {
+            Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter
+        } and self.model().section not in {"assembly", "declaration"}:
             offset = self.currentIndex().row() + 1 if self.currentIndex().isValid() else 0
-            self.add_row(offset)
+            self.add_row(offset, blank_name=True)
         else:
             super().keyPressEvent(event)
 
-    def _context_menu(self, position) -> None:
+    def _selection_routine_block(self):
+        controller = self._selection_controller
+        resolver = getattr(controller, "_routine_block_for_widget", None)
+        return resolver(self) if callable(resolver) else None
+
+    def _trigger_history(self, redo: bool = False) -> None:
+        """通过页面或主窗口统一执行撤销/重做。"""
+        if not self.submit():
+            return
+        controller = self._selection_controller
+        signal = getattr(controller, "history_requested", None)
+        if signal is not None:
+            signal.emit(bool(redo))
+            return
+        callback = getattr(self.window(), "redo_current" if redo else "undo_current", None)
+        if callable(callback):
+            callback()
+
+    def _edit_current_row(self) -> None:
+        if not self.submit():
+            return
+        index = self.currentIndex()
+        if not index.isValid() or not index.flags() & Qt.ItemFlag.ItemIsEditable:
+            return
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.edit(index)
+
+    def _collapse_current_subroutine(self) -> None:
+        block = self._selection_routine_block()
+        controller = self._selection_controller
+        if block is not None and controller is not None:
+            controller.set_routine_collapsed(block.subroutine_id, True)
+
+    def _expand_current_subroutine(self) -> None:
+        block = self._selection_routine_block()
+        controller = self._selection_controller
+        if block is not None and controller is not None:
+            controller.set_routine_collapsed(block.subroutine_id, False)
+
+    def _expand_all_subroutines(self) -> None:
+        controller = self._selection_controller
+        if controller is None:
+            return
+        show_all = getattr(controller, "show_all_subroutines", None)
+        if callable(show_all):
+            show_all()
+        for block in list(getattr(controller, "blocks", {}).values()):
+            controller.set_routine_collapsed(block.subroutine_id, False)
+
+    def build_context_menu(self, position) -> QMenu:
+        """构建表格编辑器右键菜单，供界面和自动化测试复用。"""
         index = self.indexAt(position)
         if index.isValid() and not self.selectionModel().isSelected(index):
-            self.setCurrentIndex(index)
+            self.select_rows([index.row()], index.column())
+        section = self.model().section
+        can_insert = section not in {"assembly", "declaration"}
+        can_delete = section != "assembly"
+        controller = self._selection_controller
+        has_routine_actions = self._selection_routine_block() is not None
+        is_declaration_file = section in DECLARATION_CONTEXT_LABELS
+
         menu = QMenu(self)
-        menu.addAction("复制\tCtrl+C", self.copy)
-        menu.addAction("粘贴\tCtrl+V", self.paste)
-        if self.model().section not in {"assembly", "declaration"}:
-            menu.addSeparator()
-            menu.addAction("在下方插入行\tInsert", lambda: self.add_row(self.currentIndex().row() + 1))
-            menu.addAction("删除选中行\tCtrl+Delete", self.delete_selected)
-            menu.addAction("上移\tAlt+↑", lambda: self.move_selected(-1))
-            menu.addAction("下移\tAlt+↓", lambda: self.move_selected(1))
-        menu.exec(self.viewport().mapToGlobal(position))
+        if is_declaration_file:
+            add_label = DECLARATION_CONTEXT_LABELS[section]
+            add_callback = self._context_add_callback
+            if not callable(add_callback):
+                add_callback = lambda: self.add_row(
+                    self.currentIndex().row() + 1
+                    if self.currentIndex().isValid()
+                    else self.model().rowCount()
+                )
+            new_action = menu.addAction(f"N.{add_label}\tCtrl+N")
+            new_action.triggered.connect(add_callback)
+        else:
+            new_action = menu.addAction("N.新子程序\tCtrl+N")
+            add_subroutine = getattr(controller, "add_subroutine", None)
+            if callable(add_subroutine):
+                new_action.triggered.connect(add_subroutine)
+            else:
+                new_action.setEnabled(False)
+        menu.addAction("U.撤销\tCtrl+Z", lambda: self._trigger_history(False))
+        menu.addAction("C.复制\tCtrl+C", self.copy)
+        menu.addAction("T.剪切\tCtrl+X", self.cut)
+        paste_action = menu.addAction("P.粘贴\tCtrl+V", self.paste)
+        paste_action.setEnabled(bool(QApplication.clipboard().text()))
+        menu.addAction("F.全选\tCtrl+A", self.select_all_rows)
+        menu.addSeparator()
+
+        delete_action = menu.addAction("E.删除行\tF10", self.delete_selected)
+        delete_action.setEnabled(can_delete and bool(self.selected_rows()))
+        insert_action = menu.addAction(
+            "I.插入新行\tIns",
+            lambda: self.add_row(self.currentIndex().row() + 1),
+        )
+        insert_action.setEnabled(can_insert)
+        edit_action = menu.addAction("K.编辑当前行\tShift+Enter", self._edit_current_row)
+        edit_action.setEnabled(self.currentIndex().isValid())
+
+        # 全局变量、数据类型、成员、常量和资源属于独立声明文件，只有
+        # 基础表格编辑命令；代码块转换、跳转和函数折叠只在代码文件显示。
+        if is_declaration_file:
+            return menu
+        menu.addSeparator()
+
+        block_menu = menu.addMenu("L.加到当前块首尾")
+        block_menu.addAction("加到当前块首部").setEnabled(False)
+        block_menu.addAction("加到当前块尾部").setEnabled(False)
+
+        convert_menu = menu.addMenu("H.转换为 ->")
+        convert_menu.addAction("转换为流程命令").setEnabled(False)
+        convert_menu.addAction("转换为普通代码").setEnabled(False)
+        menu.addAction("W.插入判断分支").setEnabled(False)
+
+        move_menu = menu.addMenu("R.相对双击移动")
+        move_up = move_menu.addAction("向上移动\tAlt+↑", lambda: self.move_selected(-1))
+        move_down = move_menu.addAction("向下移动\tAlt+↓", lambda: self.move_selected(1))
+        move_up.setEnabled(can_insert and bool(self.selected_rows()))
+        move_down.setEnabled(can_insert and bool(self.selected_rows()))
+
+        menu.addAction("S.跳转到定义\tCtrl+B / Ctrl+单击").setEnabled(False)
+        menu.addAction("Z.跳回先前位置\tCtrl+J").setEnabled(False)
+        menu.addAction("J.到对应窗口\tCtrl+U").setEnabled(False)
+        menu.addSeparator()
+
+        collapse_action = menu.addAction("A.收缩", self._collapse_current_subroutine)
+        collapse_action.setEnabled(has_routine_actions)
+        expand_action = menu.addAction("X.展开子程序", self._expand_current_subroutine)
+        expand_action.setEnabled(has_routine_actions)
+        expand_all_action = menu.addAction("D.展开所有子程序", self._expand_all_subroutines)
+        expand_all_action.setEnabled(callable(getattr(controller, "show_all_subroutines", None)))
+        menu.addAction("G.屏蔽\tCtrl+K").setEnabled(False)
+        menu.addAction("B.解除屏蔽\tCtrl+M").setEnabled(False)
+        menu.addAction("Y.高亮标记待搜单词\tCtrl+Q / Alt+双击").setEnabled(False)
+        return menu
+
+    def _context_menu(self, position) -> None:
+        self.build_context_menu(position).exec(self.viewport().mapToGlobal(position))

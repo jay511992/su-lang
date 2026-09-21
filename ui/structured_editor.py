@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from difflib import SequenceMatcher
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter
-from PySide6.QtWidgets import QLayout, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QTextCursor
+from PySide6.QtWidgets import QApplication, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
 
 from model.editor_settings import EditorSettings
 from model.editor_symbols import EditorSymbolSet
@@ -203,6 +204,7 @@ class RoutineBlock(QWidget):
         self.subroutine_id = subroutine_id
         self.commands = SubroutineEditor(owner.document, subroutine_id)
         self.setObjectName("RoutineBlock")
+        owner.register_context_menu_widget(self)
         self._collapsed = False
         self.tables: dict[str, StructureTableView] = {}
         layout = QVBoxLayout(self)
@@ -210,14 +212,22 @@ class RoutineBlock(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         declarations = QWidget(self)
+        owner._register_background_selection_widget(declarations)
+        owner.register_context_menu_widget(declarations)
         declarations_layout = QVBoxLayout(declarations)
         self.declarations_layout = declarations_layout
         declarations_layout.setContentsMargins(36, 0, 0, 0)
         declarations_layout.setSpacing(DECLARATION_TABLE_SPACING)
         for section in ("declaration", "parameters", "variables"):
-            model = StructureTableModel(self.commands, section, self)
+            model = StructureTableModel(
+                self.commands,
+                section,
+                self,
+                syntax_registry=syntax_registry,
+            )
             model.before_edit = owner.try_sync_bodies
             table = StructureTableView(model, declarations, syntax_registry)
+            table.set_selection_controller(owner)
             table.apply_editor_settings(owner.editor_settings)
             table.focused.connect(lambda table_ref, node_id=subroutine_id: owner.table_focused(table_ref, node_id))
             table.draft_changed.connect(owner.draft_changed)
@@ -226,6 +236,10 @@ class RoutineBlock(QWidget):
             model.validation_failed.connect(owner.validation_failed)
             self.tables[section] = table
             declarations_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
+        self.tables["declaration"].set_enter_add_callback(
+            lambda _target, _row, owner=owner, routine_id=subroutine_id:
+            owner.add_row_for_routine(routine_id, "parameters", blank_name=True)
+        )
         layout.addWidget(declarations)
         self.body = PlainBodyEditor(
             self.commands,
@@ -233,6 +247,7 @@ class RoutineBlock(QWidget):
             embedded=True,
             source_file_id=owner.source_file_id,
         )
+        self.body.set_selection_controller(owner)
         self.body.apply_editor_settings(owner.editor_settings)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
         self.body.history_requested.connect(owner.history_requested)
@@ -327,6 +342,7 @@ class StructuredCodeEditor(QScrollArea):
         self.commands = AssemblyEditor(document, assembly_id)
         self.active_id = str(active_subroutine_id)
         self._lazy_routines = bool(lazy_routines)
+        self._show_all_routines = False
         self.last_table: StructureTableView | None = None
         self.blocks: dict[str, RoutineBlock] = {}
         self._statement_breakpoint_offsets: dict[str, set[int]] = {}
@@ -339,6 +355,13 @@ class StructuredCodeEditor(QScrollArea):
         self._completion_entries_by_routine: dict[str, tuple] = {}
         self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
         self._committing_body_layout = False
+        self._selection_anchor: tuple[StructureTableView | PlainBodyEditor, int] | None = None
+        self._mouse_selection_anchor: tuple[StructureTableView | PlainBodyEditor, int] | None = None
+        self._composite_selection_active = False
+        self._composite_selection_range: tuple[
+            tuple[StructureTableView | PlainBodyEditor, int],
+            tuple[StructureTableView | PlainBodyEditor, int],
+        ] | None = None
         self.setObjectName("StructuredCodeEditor")
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -347,25 +370,45 @@ class StructuredCodeEditor(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.content = QWidget()
         self.content.setObjectName("StructuredCodeContent")
+        self._background_selection_widgets: set[QWidget] = set()
+        self._context_menu_widgets: set[QWidget] = set()
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._background_selection_widgets.add(self)
+        self.installEventFilter(self)
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(8, 10, 24, 30)
         self.content_layout.setSpacing(0)
         self.content_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._gutter_width = 0
         self.shared_line_number_area = StructuredLineNumberArea(self)
+        self._register_background_selection_widget(self.content)
+        self._register_background_selection_widget(self.viewport())
+        self._register_background_selection_widget(self.shared_line_number_area)
+        self.register_context_menu_widget(self)
+        self.register_context_menu_widget(self.content)
+        self.register_context_menu_widget(self.viewport())
+        self.register_context_menu_widget(self.shared_line_number_area)
         self.shared_line_number_area.setFont(
             QFont(self.editor_settings.font_family, self.editor_settings.font_size)
         )
         assembly_header = QWidget(self.content)
+        self._register_background_selection_widget(assembly_header)
+        self.register_context_menu_widget(assembly_header)
         header_layout = QVBoxLayout(assembly_header)
         self.header_layout = header_layout
         header_layout.setContentsMargins(36, 0, 0, 14)
         header_layout.setSpacing(DECLARATION_TABLE_SPACING)
         self.tables: dict[str, StructureTableView] = {}
-        for section in ("assembly", "global_variables"):
-            model = StructureTableModel(self.commands, section, self)
+        for section in ("assembly",):
+            model = StructureTableModel(
+                self.commands,
+                section,
+                self,
+                syntax_registry=self.syntax_registry,
+            )
             model.before_edit = self.try_sync_bodies
             table = StructureTableView(model, assembly_header, self.syntax_registry)
+            table.set_selection_controller(self)
             table.apply_editor_settings(self.editor_settings)
             table.draft_changed.connect(self.draft_changed)
             table.focused.connect(lambda table_ref: self.table_focused(table_ref))
@@ -379,7 +422,131 @@ class StructuredCodeEditor(QScrollArea):
         # 其声明表格在块内居中，导致正文首尾出现不对称的空白行。
         self.content_layout.addStretch(1)
         self.setWidget(self.content)
+        self._register_context_menu_descendants(self)
         self.refresh()
+
+    def _register_background_selection_widget(self, widget: QWidget) -> None:
+        """监听编辑页容器的空白点击，统一退出页面级组合选区。"""
+        self._background_selection_widgets.add(widget)
+        widget.installEventFilter(self)
+
+    def register_context_menu_widget(self, widget: QWidget) -> None:
+        """让表格、正文和其视口统一转发右键菜单。"""
+        if widget is None:
+            return
+        if widget in self._context_menu_widgets:
+            return
+        self._context_menu_widgets.add(widget)
+        widget.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        widget.installEventFilter(self)
+
+    def _register_context_menu_descendants(self, widget: QWidget) -> None:
+        """递归接管编辑页子控件，覆盖表头、滚动条和空白子区域。"""
+        self.register_context_menu_widget(widget)
+        for child in widget.findChildren(QWidget):
+            self.register_context_menu_widget(child)
+
+    @staticmethod
+    def _event_global_position(event) -> QPoint:
+        """兼容 Qt 右键事件返回的 QPoint 与 QPointF。"""
+        getter = getattr(event, "globalPosition", None)
+        if callable(getter):
+            position = getter()
+        else:
+            getter = getattr(event, "globalPos", None)
+            if not callable(getter):
+                return QPoint()
+            position = getter()
+        to_point = getattr(position, "toPoint", None)
+        return to_point() if callable(to_point) else QPoint(position)
+
+    def _context_menu_position(self, widget: QWidget, event) -> QPoint:
+        """把任意子控件的右键位置转换到组合编辑器坐标。"""
+        return self.mapFromGlobal(self._event_global_position(event))
+
+    def build_context_menu_for_widget(
+        self, widget: QWidget, global_position: QPoint
+    ) -> QMenu | None:
+        """根据右键来源构造统一菜单，不直接进入模态菜单循环。"""
+        table = self._table_for_any_widget(widget)
+        if table is None:
+            block = self._routine_block_for_any_widget(widget)
+            if block is not None:
+                table = block.tables.get("declaration")
+        if table is None:
+            focused = self.focusWidget()
+            while focused is not None and focused is not self:
+                if isinstance(focused, StructureTableView):
+                    table = focused
+                    break
+                focused = focused.parentWidget()
+        if table is None:
+            table = self.last_table
+        if table is not None:
+            local = table.viewport().mapFromGlobal(global_position)
+            return table.build_context_menu(local)
+        else:
+            fallback = self.tables.get("assembly")
+            if fallback is None:
+                return None
+            return fallback.build_context_menu(QPoint(-1, -1))
+
+    @staticmethod
+    def _table_for_any_widget(widget: QWidget) -> StructureTableView | None:
+        """按父级链查找右键所在的具体表格。"""
+        current = widget
+        while current is not None:
+            if isinstance(current, StructureTableView):
+                return current
+            current = current.parentWidget()
+        return None
+
+    def _show_context_menu(self, widget: QWidget, event) -> None:
+        """在整个组合编辑页显示统一表格/代码菜单。"""
+        global_position = self._event_global_position(event)
+        menu = self.build_context_menu_for_widget(widget, global_position)
+        if menu is not None:
+            menu.exec(global_position)
+
+    def _routine_block_for_any_widget(self, widget: QWidget) -> RoutineBlock | None:
+        """按父级链查找右键所在的函数块。"""
+        current = widget
+        while current is not None and current is not self:
+            if isinstance(current, RoutineBlock):
+                return current
+            current = current.parentWidget()
+        return None
+
+    def _clear_selection_from_background(self) -> None:
+        """点击编辑页空白区域时清除选区并恢复普通光标状态。"""
+        self._clear_composite_selection()
+        self._selection_anchor = None
+        self._mouse_selection_anchor = None
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            watched in getattr(self, "_background_selection_widgets", ())
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._clear_selection_from_background()
+        if (
+            watched in getattr(self, "_context_menu_widgets", ())
+            and event.type() == QEvent.Type.ContextMenu
+        ):
+            self._show_context_menu(watched, event)
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
+    def contextMenuEvent(self, event) -> None:
+        self._show_context_menu(self, event)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._clear_selection_from_background()
+        super().mousePressEvent(event)
 
     @property
     def pending(self) -> bool:
@@ -394,6 +561,672 @@ class StructuredCodeEditor(QScrollArea):
             for block in self.blocks.values()
             for table in block.tables.values()
         ]
+
+    def _selection_segments(self) -> list[StructureTableView | PlainBodyEditor]:
+        """按表格页视觉顺序返回可参与连续选择的声明表和正文。"""
+        segments: list[StructureTableView | PlainBodyEditor] = []
+        assembly = self.tables.get("assembly")
+        if assembly is not None and assembly.isVisible() and assembly.model().rowCount():
+            segments.append(assembly)
+        for block in self._ordered_routine_blocks():
+            for section in ("declaration", "parameters", "variables"):
+                table = block.tables[section]
+                if table.isVisible() and table.model().rowCount():
+                    segments.append(table)
+            if block.body.isVisible():
+                segments.append(block.body)
+        return segments
+
+    @staticmethod
+    def _segment_count(widget: StructureTableView | PlainBodyEditor) -> int:
+        if isinstance(widget, StructureTableView):
+            return widget.model().rowCount()
+        return widget.document().blockCount()
+
+    @staticmethod
+    def _segment_position(
+        widget: StructureTableView | PlainBodyEditor,
+    ) -> int:
+        if isinstance(widget, StructureTableView):
+            index = widget.currentIndex()
+            return index.row() if index.isValid() else 0
+        return widget.textCursor().blockNumber()
+
+    def _selection_point_from_global(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        global_position: QPoint,
+    ) -> tuple[StructureTableView | PlainBodyEditor, int]:
+        segments = self._selection_segments()
+        if segments:
+            y = global_position.y()
+            widget = min(
+                segments,
+                key=lambda candidate: (
+                    0
+                    if candidate.mapToGlobal(QPoint(0, 0)).y()
+                    <= y
+                    < candidate.mapToGlobal(QPoint(0, candidate.height())).y()
+                    else min(
+                        abs(y - candidate.mapToGlobal(QPoint(0, 0)).y()),
+                        abs(y - candidate.mapToGlobal(QPoint(0, candidate.height())).y()),
+                    )
+                ),
+            )
+        count = self._segment_count(widget)
+        if not count:
+            return widget, 0
+        if isinstance(widget, StructureTableView):
+            local = widget.viewport().mapFromGlobal(global_position)
+            index = widget.indexAt(local)
+            row = index.row() if index.isValid() else (
+                0 if local.y() < 0 else count - 1
+            )
+            return widget, max(0, min(row, count - 1))
+        local = widget.viewport().mapFromGlobal(global_position)
+        cursor = widget.cursorForPosition(local)
+        return widget, max(0, min(cursor.blockNumber(), count - 1))
+
+    def _selection_order_key(
+        self,
+        point: tuple[StructureTableView | PlainBodyEditor, int],
+    ) -> tuple[int, int]:
+        widget, row = point
+        segments = self._selection_segments()
+        try:
+            return segments.index(widget), row
+        except ValueError:
+            return -1, row
+
+    def _clear_composite_selection(
+        self,
+        *,
+        except_widget: StructureTableView | PlainBodyEditor | None = None,
+    ) -> None:
+        """清除组合页其他区域选区，保留用户正在操作的控件。"""
+        for table in self._all_tables():
+            if table is except_widget:
+                continue
+            table.selectionModel().clearSelection()
+        for block in self.blocks.values():
+            body = block.body
+            if body is except_widget:
+                continue
+            cursor = body.textCursor()
+            if cursor.hasSelection():
+                cursor.clearSelection()
+                body.setTextCursor(cursor)
+        self._composite_selection_active = False
+        self._composite_selection_range = None
+
+    def _apply_composite_selection(
+        self,
+        anchor: tuple[StructureTableView | PlainBodyEditor, int],
+        target: tuple[StructureTableView | PlainBodyEditor, int],
+    ) -> None:
+        """把两个端点间的声明行和正文行映射为一个连续视觉选区。"""
+        segments = self._selection_segments()
+        if anchor[0] not in segments or target[0] not in segments:
+            return
+        start, end = sorted((anchor, target), key=self._selection_order_key)
+        start_index = segments.index(start[0])
+        end_index = segments.index(end[0])
+        for index, widget in enumerate(segments):
+            count = self._segment_count(widget)
+            if index < start_index or index > end_index or not count:
+                if isinstance(widget, StructureTableView):
+                    widget.selectionModel().clearSelection()
+                else:
+                    cursor = widget.textCursor()
+                    cursor.clearSelection()
+                    widget.setTextCursor(cursor)
+                continue
+            first = start[1] if index == start_index else 0
+            last = end[1] if index == end_index else count - 1
+            first = max(0, min(first, count - 1))
+            last = max(first, min(last, count - 1))
+            if isinstance(widget, StructureTableView):
+                widget.select_rows(list(range(first, last + 1)))
+                continue
+            first_block = widget.document().findBlockByNumber(first)
+            last_block = widget.document().findBlockByNumber(last)
+            cursor = QTextCursor(first_block)
+            cursor.setPosition(first_block.position())
+            end_position = (
+                last_block.next().position()
+                if last_block.next().isValid()
+                else last_block.position() + len(last_block.text())
+            )
+            if last_block.next().isValid():
+                end_position -= 1
+            cursor.setPosition(end_position, QTextCursor.MoveMode.KeepAnchor)
+            widget.setTextCursor(cursor)
+        self._selection_anchor = anchor
+        self._composite_selection_active = start_index != end_index
+        self._composite_selection_range = (start, end) if self._composite_selection_active else None
+
+    def selection_mouse_press(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        global_position: QPoint,
+        modifiers: Qt.KeyboardModifier,
+    ) -> None:
+        """记录跨控件鼠标选择的起点，并处理 Shift 连续扩展。"""
+        point = self._selection_point_from_global(widget, global_position)
+        if modifiers & Qt.KeyboardModifier.ShiftModifier and self._selection_anchor is not None:
+            self._mouse_selection_anchor = self._selection_anchor
+            if self._selection_anchor[0] is not point[0]:
+                self._apply_composite_selection(self._selection_anchor, point)
+            else:
+                self._clear_composite_selection(except_widget=widget)
+            return
+        # 普通单击表示重新放置光标，先清除包括当前控件在内的旧选区。
+        # 原生表格或正文控件会在随后 mousePressEvent 中建立新的光标状态。
+        self._clear_composite_selection()
+        self._selection_anchor = point
+        self._mouse_selection_anchor = point
+
+    def selection_mouse_pressed(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        global_position: QPoint,
+        modifiers: Qt.KeyboardModifier,
+    ) -> None:
+        """控件完成原生按下处理后，重新覆盖 Shift 跨控件选择。"""
+        if modifiers & Qt.KeyboardModifier.ShiftModifier and self._mouse_selection_anchor:
+            target = self._selection_point_from_global(widget, global_position)
+            if self._mouse_selection_anchor[0] is not target[0]:
+                self._apply_composite_selection(
+                    self._mouse_selection_anchor,
+                    target,
+                )
+
+    def selection_mouse_move(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        global_position: QPoint,
+    ) -> None:
+        """鼠标拖动经过当前控件时更新跨声明表和正文的连续选区。"""
+        if self._mouse_selection_anchor is None:
+            return
+        target = self._selection_point_from_global(widget, global_position)
+        if self._mouse_selection_anchor[0] is target[0]:
+            if self._composite_selection_active:
+                # 鼠标回到起始控件后继续使用该控件的原生选择粒度。
+                # 正文保留按字符选择，表格保留按整行扩展选择。
+                self._clear_composite_selection(except_widget=widget)
+            return
+        self._apply_composite_selection(
+            self._mouse_selection_anchor,
+            target,
+        )
+
+    def selection_mouse_release(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        global_position: QPoint,
+    ) -> None:
+        """鼠标松开后用最终位置覆盖原生控件对选区的最后一次修改。"""
+        if (
+            self._mouse_selection_anchor is not None
+            and self._composite_selection_active
+        ):
+            self._apply_composite_selection(
+                self._mouse_selection_anchor,
+                self._selection_point_from_global(widget, global_position),
+            )
+        self._mouse_selection_anchor = None
+
+    def select_all_content(self) -> None:
+        """选择当前表格代码页中全部声明表和正文代码。"""
+        segments = self._selection_segments()
+        if not segments:
+            return
+        for table in self._all_tables():
+            if not table.submit():
+                return
+        start = (segments[0], 0)
+        end = (segments[-1], max(0, self._segment_count(segments[-1]) - 1))
+        self._apply_composite_selection(start, end)
+
+    def has_composite_selection(self) -> bool:
+        return self._composite_selection_active
+
+    def clear_table_selection(self) -> None:
+        """清除树形导航触发的表格选中状态，保留页面定位。"""
+        self._clear_composite_selection()
+        self._selection_anchor = None
+        self._mouse_selection_anchor = None
+
+    def handle_selection_key(
+        self,
+        _widget: StructureTableView | PlainBodyEditor,
+        event,
+    ) -> bool:
+        """统一处理组合页中的全选、复制、剪切、粘贴与删除快捷键。"""
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.select_all_content()
+            return True
+        if not self.has_composite_selection():
+            return False
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.copy_composite_selection()
+            return True
+        if event.matches(QKeySequence.StandardKey.Cut):
+            self.cut_composite_selection()
+            return True
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_composite_selection()
+            return True
+        if event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}:
+            self.delete_composite_selection()
+            return True
+        return False
+
+    def _selected_source_parts(self) -> list[str]:
+        """按视觉顺序导出全部声明表和正文选区。"""
+        parts: list[str] = []
+        selection_range = self._composite_selection_range
+        for widget in self._selection_segments():
+            if isinstance(widget, StructureTableView):
+                rows = widget.selected_rows() if widget.selectedIndexes() else []
+                if rows:
+                    text = widget.model().serialize_rows(rows)
+                    if text:
+                        parts.append(text)
+                continue
+            source = widget._selected_source_text()
+            if source and selection_range is not None:
+                start, end = selection_range
+                if widget is end[0] and widget is not start[0]:
+                    source_lines = source.split("\n")
+                    visible_prefix = source_lines[:end[1] + 1]
+                    if end[1] + 1 < len(source_lines):
+                        source = "\n".join(visible_prefix)
+            if source:
+                parts.append(source)
+        return parts
+
+    def copy_composite_selection(self) -> bool:
+        parts = self._selected_source_parts()
+        if parts:
+            QApplication.clipboard().setText("\n".join(parts))
+            return True
+        return False
+
+    def cut_composite_selection(self) -> None:
+        if not self.copy_composite_selection():
+            return
+        self.delete_composite_selection()
+
+    def should_handle_composite_paste(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+        text: str,
+    ) -> bool:
+        """判断剪贴板内容是否跨越声明表和正文，需要页面级解析。"""
+        if self.has_composite_selection():
+            return True
+        directives = {
+            parts[0]
+            for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if (parts := line.split(maxsplit=1))
+            and parts[0] in {".子程序", ".参数", ".局部变量"}
+        }
+        if len(directives) > 1:
+            return True
+        if isinstance(widget, StructureTableView):
+            expected = {
+                "declaration": ".子程序",
+                "parameters": ".参数",
+                "variables": ".局部变量",
+            }.get(widget.model().section)
+            return bool(directives and directives != {expected})
+        return bool(directives)
+
+    def paste_composite_selection(
+        self,
+        target_widget: StructureTableView | PlainBodyEditor | None = None,
+    ) -> None:
+        text = QApplication.clipboard().text()
+        if not text:
+            return
+        selection_range = self._composite_selection_range
+        start = selection_range[0] if selection_range is not None else None
+        if start is None and target_widget is not None:
+            start = (target_widget, self._segment_position(target_widget))
+        if start is None:
+            start = self._selection_anchor
+        if start is None:
+            return
+        replacing_selection = self.has_composite_selection()
+        history_start = len(self.document.history.past)
+        previous_program = self.document.snapshot() if replacing_selection else None
+        previous_history = (
+            deepcopy(self.document.history.past),
+            deepcopy(self.document.history.future),
+        ) if replacing_selection else None
+        if replacing_selection and not self.delete_composite_selection():
+            return
+        try:
+            if self._paste_composite_source(start, text):
+                if replacing_selection:
+                    self.document.coalesce_history_from(
+                        history_start,
+                        "替换表格与代码选区",
+                    )
+                self.refresh()
+                self.document_changed.emit()
+                return
+            if replacing_selection:
+                self._rollback_composite_paste(previous_program, previous_history)
+        except (KeyError, ValueError) as error:
+            if replacing_selection:
+                self._rollback_composite_paste(previous_program, previous_history)
+            self.validation_failed.emit(str(error))
+
+    def _rollback_composite_paste(self, program, history_state) -> None:
+        """组合替换粘贴失败时恢复文档和原有撤销历史。"""
+        if program is None or history_state is None:
+            return
+        self.document.program = program
+        self.document.history.past = history_state[0]
+        self.document.history.future = history_state[1]
+        self.document._refresh_dirty_state()
+        self.refresh()
+
+    def _routine_block_for_widget(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+    ) -> RoutineBlock | None:
+        return next((
+            block
+            for block in self.blocks.values()
+            if widget is block.body or widget in block.tables.values()
+        ), None)
+
+    def _parse_composite_routine_fragments(
+        self,
+        start: tuple[StructureTableView | PlainBodyEditor, int],
+        source: str,
+    ) -> list[tuple[RoutineBlock, object, bool]]:
+        """把混合易源码按子程序拆分，首段归属选择起点所在函数。"""
+        start_block = self._routine_block_for_widget(start[0])
+        lines = [
+            line
+            for line in source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if line.strip() != self.document.serializer.VERSION_LINE
+            and not line.strip().startswith(".程序集 ")
+        ]
+        chunks: list[tuple[list[str], bool]] = []
+        current: list[str] = []
+        explicit_header = False
+        for line in lines:
+            if line.strip().startswith(".子程序 "):
+                if current and any(item.strip() for item in current):
+                    chunks.append((current, explicit_header))
+                current = [line]
+                explicit_header = True
+            else:
+                current.append(line)
+        if current and any(item.strip() for item in current):
+            chunks.append((current, explicit_header))
+        if not chunks:
+            return []
+
+        assembly = next(
+            (item for item in self.document.program.assemblies if item.id == self.assembly_id),
+            None,
+        )
+        if assembly is None:
+            raise KeyError("找不到当前程序集")
+        parsed_fragments: list[tuple[RoutineBlock, object, bool]] = []
+        for chunk_index, (chunk_lines, has_header) in enumerate(chunks):
+            while chunk_lines and not chunk_lines[0].strip():
+                chunk_lines.pop(0)
+            while chunk_lines and not chunk_lines[-1].strip():
+                chunk_lines.pop()
+            block = start_block if chunk_index == 0 and not has_header else None
+            if not has_header:
+                if block is None:
+                    raise ValueError("混合易源码缺少所属子程序声明")
+                declaration = self.document.serializer.serialize_table_rows(
+                    "declaration",
+                    [self.document.get_subroutine(block.subroutine_id)],
+                )
+                chunk_lines = [declaration, *chunk_lines]
+            has_body = False
+            for chunk_line in chunk_lines:
+                stripped = chunk_line.strip()
+                if not stripped:
+                    continue
+                directive = stripped.split(maxsplit=1)[0]
+                if directive not in {".子程序", ".参数", ".局部变量"}:
+                    has_body = True
+                    break
+            parsed = self.document.serializer.deserialize_subroutine(
+                "\n".join(chunk_lines),
+            )
+            if has_body:
+                while parsed.statements and not parsed.statements[0].text:
+                    parsed.statements.pop(0)
+            if block is None:
+                target = next(
+                    (item for item in assembly.subroutines if item.name == parsed.name),
+                    None,
+                )
+                if target is None:
+                    raise KeyError(f"找不到粘贴目标子程序：{parsed.name}")
+                block = self._ensure_routine_block(target.id)
+            if block is None:
+                raise KeyError(f"无法打开粘贴目标子程序：{parsed.name}")
+            parsed_fragments.append((block, parsed, chunk_index == 0))
+        return parsed_fragments
+
+    def _paste_composite_source(
+        self,
+        start: tuple[StructureTableView | PlainBodyEditor, int],
+        source: str,
+    ) -> bool:
+        """按函数范围原子插入混合参数、变量和正文易源码。"""
+        fragments = self._parse_composite_routine_fragments(start, source)
+        if not fragments:
+            return False
+        sources: dict[str, str] = {}
+        start_widget, start_row = start
+        for block, parsed, is_first in fragments:
+            current = self.document.get_subroutine(block.subroutine_id)
+            candidate = deepcopy(current)
+            if is_first and start_widget is block.tables.get("parameters"):
+                parameter_position = min(start_row, len(candidate.parameters))
+            elif is_first and start_widget in {
+                block.tables.get("variables"), block.body,
+            }:
+                parameter_position = len(candidate.parameters)
+            else:
+                parameter_position = 0
+            if is_first and start_widget is block.tables.get("variables"):
+                variable_position = min(start_row, len(candidate.variables))
+            elif is_first and start_widget is block.body:
+                variable_position = len(candidate.variables)
+            else:
+                variable_position = 0
+            statement_position = (
+                min(start_row, len(candidate.statements))
+                if is_first and start_widget is block.body
+                else 0
+            )
+            candidate.parameters[parameter_position:parameter_position] = deepcopy(
+                parsed.parameters
+            )
+            candidate.variables[variable_position:variable_position] = deepcopy(
+                parsed.variables
+            )
+            candidate.statements[statement_position:statement_position] = deepcopy(
+                parsed.statements
+            )
+            while candidate.statements and not candidate.statements[0].text:
+                candidate.statements.pop(0)
+            assembly_name = next(
+                assembly.name
+                for assembly in self.document.program.assemblies
+                if any(item.id == block.subroutine_id for item in assembly.subroutines)
+            )
+            lines = self.document.serializer.serialize_subroutine_lines(candidate)
+            if candidate.statements:
+                separator = 1 + len(candidate.parameters) + len(candidate.variables)
+                if separator < len(lines) and not lines[separator]:
+                    del lines[separator]
+            sources[block.subroutine_id] = (
+                f".程序集 {assembly_name}\n\n" + "\n".join(lines) + "\n"
+            )
+        return self.document.write_subroutine_sources(sources)
+
+    def delete_composite_selection(self) -> bool:
+        """一次文档事务删除声明、函数和正文组成的组合选区。"""
+        selected_tables = [
+            (table, table.selected_rows())
+            for table in self._all_tables()
+            if table.selectedIndexes()
+        ]
+        routine_ids_to_delete = {
+            table.model().node_id(row)
+            for table, rows in selected_tables
+            if table.model().section == "declaration"
+            for row in rows
+            if 0 <= row < table.model().rowCount()
+        }
+        body_ranges: dict[str, tuple[int, int]] = {}
+        selection_range = self._composite_selection_range
+        for block in self.blocks.values():
+            cursor = block.body.textCursor()
+            if not cursor.hasSelection():
+                continue
+            first_row = block.body.document().findBlock(
+                cursor.selectionStart()
+            ).blockNumber()
+            last_row = block.body.document().findBlock(
+                cursor.selectionEnd()
+            ).blockNumber()
+            if selection_range is not None:
+                start, end = selection_range
+                if block.body is start[0]:
+                    first_row = start[1]
+                if block.body is end[0]:
+                    last_row = end[1]
+            body_ranges[block.subroutine_id] = (first_row, last_row)
+        if not selected_tables and not body_ranges:
+            return False
+        try:
+            for table in self._all_tables():
+                if not table.submit():
+                    return False
+
+            def operation(program) -> None:
+                for table, rows in selected_tables:
+                    section = table.model().section
+                    if section in {"assembly", "declaration"}:
+                        continue
+                    block = self._routine_block_for_widget(table)
+                    if block is not None and block.subroutine_id in routine_ids_to_delete:
+                        continue
+                    scope = table.model().commands._scope(program)
+                    target_rows = table.model().commands._rows(scope, section)
+                    node_ids = {
+                        table.model().node_id(row)
+                        for row in rows
+                        if 0 <= row < table.model().rowCount()
+                    }
+                    target_rows[:] = [node for node in target_rows if node.id not in node_ids]
+                for routine_id, (first_row, last_row) in body_ranges.items():
+                    if routine_id in routine_ids_to_delete:
+                        continue
+                    found = program.find_subroutine(routine_id)
+                    if found is None:
+                        raise KeyError(f"找不到子程序：{routine_id}")
+                    _assembly, routine = found
+                    source_lines = self.blocks[routine_id].body.to_source_text().split("\n")
+                    if not source_lines:
+                        continue
+                    first_row = max(0, min(first_row, len(source_lines) - 1))
+                    last_row = max(first_row, min(last_row, len(source_lines) - 1))
+                    del source_lines[first_row:last_row + 1]
+                    replacement = "\n".join(source_lines)
+                    parsed = (
+                        self.document.serializer.deserialize_statements(replacement)
+                        if replacement
+                        else []
+                    )
+                    self.document._preserve_statement_ids(routine.statements, parsed)
+                    for statement in parsed:
+                        statement.source_position = None
+                    routine.statements = parsed
+                if routine_ids_to_delete:
+                    assembly = next(
+                        (
+                            item for item in program.assemblies
+                            if item.id == self.assembly_id
+                        ),
+                        None,
+                    )
+                    if assembly is None:
+                        raise KeyError("找不到当前程序集")
+                    existing_ids = {item.id for item in assembly.subroutines}
+                    if not routine_ids_to_delete.issubset(existing_ids):
+                        raise KeyError("待删除的子程序已不存在")
+                    assembly.subroutines[:] = [
+                        item for item in assembly.subroutines
+                        if item.id not in routine_ids_to_delete
+                    ]
+
+            changed = self.document.commit_validated("删除表格与代码选区", operation)
+        except (KeyError, ValueError) as error:
+            self.validation_failed.emit(str(error))
+            return False
+        if changed:
+            self._clear_composite_selection()
+            self.refresh()
+            self.document_changed.emit()
+        return changed
+
+    def delete_selected_routines(self, routine_ids: list[str]) -> bool:
+        """删除函数声明表中真实选中的函数及其全部从属内容。"""
+        requested = set(routine_ids)
+        if not requested:
+            return False
+        try:
+            for table in self._all_tables():
+                if not table.submit():
+                    return False
+
+            def operation(program) -> None:
+                assembly = next(
+                    (
+                        item for item in program.assemblies
+                        if item.id == self.assembly_id
+                    ),
+                    None,
+                )
+                if assembly is None:
+                    raise KeyError("找不到当前程序集")
+                existing_ids = {item.id for item in assembly.subroutines}
+                if not requested.issubset(existing_ids):
+                    raise KeyError("待删除的子程序已不存在")
+                assembly.subroutines[:] = [
+                    item for item in assembly.subroutines
+                    if item.id not in requested
+                ]
+
+            changed = self.document.commit_validated("删除选中子程序", operation)
+        except (KeyError, ValueError) as error:
+            self.validation_failed.emit(str(error))
+            return False
+        if changed:
+            self._clear_composite_selection()
+            self.refresh()
+            self.document_changed.emit()
+            self.active_changed.emit(self.active_id)
+        return changed
 
     def set_completion_entries(
         self,
@@ -421,6 +1254,7 @@ class StructuredCodeEditor(QScrollArea):
         self.syntax_registry = registry
         for table in self._all_tables():
             table.set_syntax_registry(registry)
+            table.model().syntax_registry = registry
         for block in self.blocks.values():
             block.body.set_syntax_registry(registry)
 
@@ -445,12 +1279,10 @@ class StructuredCodeEditor(QScrollArea):
     def _assembly_selected(self, table: StructureTableView) -> None:
         index = table.currentIndex()
         if index.isValid():
-            kind = "assembly" if table.model().section == "assembly" else "global_variable"
-            self.node_selected.emit(kind, table.model().node_id(index.row()))
+            self.node_selected.emit("assembly", table.model().node_id(index.row()))
             self.cursor_changed.emit()
 
     def _assembly_changed(self) -> None:
-        self.tables["global_variables"].setVisible(self.tables["global_variables"].model().rowCount() > 0)
         self.document_changed.emit()
 
     def table_focused(self, table: StructureTableView, subroutine_id: str = "") -> None:
@@ -494,15 +1326,48 @@ class StructuredCodeEditor(QScrollArea):
         self.active_id = subroutine_id
         self.active_changed.emit(subroutine_id)
 
-    def focus_subroutine(self, subroutine_id: str) -> None:
-        block = self._ensure_routine_block(subroutine_id)
+    def focus_subroutine(
+        self,
+        subroutine_id: str,
+        *,
+        cursor_at_name_start: bool = False,
+        cursor_at_name_end: bool = False,
+    ) -> None:
+        block = self.reveal_subroutine(subroutine_id)
         if block is None:
             return
+        table = block.tables["declaration"]
+        index = table.model().index(0, 0)
+        if cursor_at_name_end:
+            # 新建函数直接续写默认名称，不留下整行或整段文本选择。
+            table.edit_from_end(index)
+        elif cursor_at_name_start:
+            # 从显式跳转入口进入函数名编辑位置，光标位于名称最左侧。
+            table.edit_from_start(index)
+        else:
+            table.setCurrentIndex(index)
+            table.setFocus()
+
+    def reveal_subroutine(self, subroutine_id: str) -> RoutineBlock | None:
+        """显示并滚动到函数区域，不改变表格当前项或编辑焦点。"""
+        block = self._ensure_routine_block(subroutine_id)
+        if block is None:
+            return None
         self.activate(subroutine_id)
         table = block.tables["declaration"]
-        table.setCurrentIndex(table.model().index(0, 0))
-        table.setFocus()
         self.ensureWidgetVisible(table, 20, 30)
+        return block
+
+    def show_all_subroutines(self) -> None:
+        """显示当前代码文件的全部函数；仅在用户明确打开文件节点时创建。"""
+        assembly = self.commands.snapshot()
+        self._show_all_routines = True
+        for routine in assembly.subroutines:
+            self._ensure_routine_block(routine.id)
+        self._place_cached_blocks(assembly)
+        for block in self.blocks.values():
+            block.show()
+        self.refresh_line_numbers()
 
     def body_cursor_changed(self, editor: PlainBodyEditor) -> None:
         if editor.hasFocus():
@@ -534,6 +1399,8 @@ class StructuredCodeEditor(QScrollArea):
         if routine is None:
             return None
         block = RoutineBlock(self, routine.id, self.syntax_registry)
+        self._register_background_selection_widget(block)
+        self._register_context_menu_descendants(block)
         block.body.set_completion_entries(
             self._completion_entries_by_routine.get(
                 routine.id,
@@ -561,10 +1428,12 @@ class StructuredCodeEditor(QScrollArea):
             position += 1
 
     def _show_routine_block(self, subroutine_id: str) -> None:
-        """只显示活动子程序，已访问块留在内存中供再次切换。"""
+        """按当前文件或函数范围显示代码块，已访问块继续缓存。"""
         for routine_id, block in self.blocks.items():
             block.setVisible(
-                not self._lazy_routines or routine_id == subroutine_id
+                self._show_all_routines
+                or not self._lazy_routines
+                or routine_id == subroutine_id
             )
         self.refresh_line_numbers()
 
@@ -610,7 +1479,8 @@ class StructuredCodeEditor(QScrollArea):
         """按内容布局顺序收集共享行号栏需要覆盖的表格与正文段。"""
         ordered_blocks = self._ordered_routine_blocks()
         segments: list[tuple[str, StructureTableView | CodeEditor, int, int]] = []
-        for section in ("assembly", "global_variables"):
+        # 全局变量由独立声明文件维护，普通函数代码页只显示程序集信息。
+        for section in ("assembly",):
             table = self.tables[section]
             if table.model().rowCount() > 0:
                 count = table.model().rowCount()
@@ -791,7 +1661,7 @@ class StructuredCodeEditor(QScrollArea):
         if self.active_id not in existing_ids:
             self.active_id = assembly.subroutines[0].id if assembly.subroutines else ""
         active_block = self._ensure_routine_block(self.active_id) if self.active_id else None
-        if not self._lazy_routines:
+        if not self._lazy_routines or self._show_all_routines:
             for routine in assembly.subroutines:
                 self._ensure_routine_block(routine.id)
         for routine in assembly.subroutines:
@@ -811,7 +1681,6 @@ class StructuredCodeEditor(QScrollArea):
             self._show_routine_block(active_block.subroutine_id)
         for table in self.tables.values():
             table.refresh_from_document()
-        self.tables["global_variables"].setVisible(bool(assembly.global_variables))
         self.refresh_line_numbers()
 
     def add_row(self, section: str) -> None:
@@ -826,12 +1695,31 @@ class StructuredCodeEditor(QScrollArea):
         table.add_row()
         self.ensureWidgetVisible(table, 20, 30)
 
+    def add_row_for_routine(
+        self,
+        subroutine_id: str,
+        section: str,
+        *,
+        blank_name: bool = False,
+    ) -> None:
+        """从函数声明行新增参数或其他函数级表格行。"""
+        self.submit()
+        block = self.blocks.get(subroutine_id) or self._ensure_routine_block(subroutine_id)
+        if block is None:
+            raise ValueError("请先选择一个子程序")
+        self.set_routine_collapsed(subroutine_id, False)
+        table = block.tables.get(section)
+        if table is None:
+            raise ValueError(f"不支持的函数表格区域：{section}")
+        table.add_row(blank_name=blank_name)
+        self.ensureWidgetVisible(table, 20, 30)
+
     def add_subroutine(self) -> str:
         self.submit()
         node_id = self.commands.add_subroutine()
         self.refresh()
         self.document_changed.emit()
-        self.focus_subroutine(node_id)
+        self.focus_subroutine(node_id, cursor_at_name_end=True)
         return node_id
 
     def delete_subroutine(self, subroutine_id: str) -> None:

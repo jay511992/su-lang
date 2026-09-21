@@ -2,9 +2,9 @@
 
 import pytest
 
-from model.ast import Assembly, DataType, Program, Subroutine, TypeDefinition, Variable
+from model.ast import Assembly, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from state.document import ProjectDocument
-from state.structure_editor import AssemblyEditor, SubroutineEditor
+from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinitionEditor
 
 
 def _editors() -> tuple[ProjectDocument, AssemblyEditor, SubroutineEditor]:
@@ -29,6 +29,32 @@ def test_insert_move_delete_rows_and_undo_keep_stable_ids():
     assert [item.id for item in editor.snapshot().parameters] == [first]
     assert document.undo() is True
     assert [item.id for item in editor.snapshot().parameters] == [second, first]
+
+
+@pytest.mark.parametrize("section", ["parameters", "variables", "global_variables", "members", "type_definitions"])
+def test_multiple_blank_declarations_can_be_edited_and_deleted(section):
+    """多条空声明不阻塞提交、改名、删除与撤销，真实重名仍原子回滚。"""
+    document, assembly_editor, routine_editor = _editors()
+    if section == "members":
+        definition_id = assembly_editor.add_type_definition("用户信息")
+        editor = TypeDefinitionEditor(document, definition_id)
+    elif section in {"global_variables", "type_definitions"}:
+        editor = assembly_editor
+    else:
+        editor = routine_editor
+    rows = [editor.insert_row(section, blank_name=True) for _ in range(3)]
+
+    assert editor.update_field(section, rows[1], "name", "") is False
+    assert editor.update_field(section, rows[2], "name", "已填写") is True
+    snapshot = document.snapshot().to_dict()
+    history_size = len(document.history.past)
+    with pytest.raises(ValueError, match="名称重复"):
+        editor.update_field(section, rows[1], "name", "已填写")
+    assert document.snapshot().to_dict() == snapshot
+    assert len(document.history.past) == history_size
+    assert editor.delete_rows(section, [rows[0]]) is True
+    assert document.undo() is True
+    assert [node.name for node in getattr(editor.snapshot(), section)] == ["", "", "已填写"]
 
 
 def test_paste_cells_rolls_back_all_rows_when_later_value_is_invalid():
@@ -64,7 +90,10 @@ def test_statement_edit_rejects_declaration_and_preserves_existing_row():
 def test_assembly_rename_updates_qualified_custom_type_references():
     """验证程序集重命名同步参数、变量和返回值中的自定义限定类型。"""
     custom = DataType("记录", "程序集1.记录", True)
-    routine = Subroutine(name="读取", return_type=custom, variables=[Variable(name="结果", type=custom)])
+    routine = Subroutine(
+        name="读取", return_type=custom, variables=[Variable(name="结果", type=custom)],
+        statements=[Statement(text="返回 (结果)")],
+    )
     assembly = Assembly(
         name="程序集1",
         type_definitions=[TypeDefinition(name="记录")],
@@ -98,3 +127,134 @@ def test_structure_editor_rejects_missing_scope_rows_and_invalid_operations():
     with pytest.raises(KeyError, match="待删除的子程序"):
         assembly_editor.delete_subroutine("missing")
 
+
+def test_type_definition_editor_adds_members_and_assembly_editor_deletes_type():
+    document, assembly_editor, _subroutine_editor = _editors()
+    definition_id = assembly_editor.add_type_definition("用户信息")
+    definition_editor = TypeDefinitionEditor(document, definition_id)
+
+    member_id = definition_editor.insert_row("members")
+
+    definition = definition_editor.snapshot()
+    assert definition.members[0].id == member_id
+    assert definition.members[0].name == "成员1"
+    assert assembly_editor.delete_type_definition(definition_id) is True
+    assert assembly_editor.snapshot().type_definitions == []
+
+
+def test_paste_source_rows_is_atomic_and_records_one_history_entry():
+    """多行易源码粘贴应一次提交，失败时不保留任何行。"""
+    document, _assembly_editor, editor = _editors()
+
+    inserted = editor.paste_source_rows(
+        "parameters",
+        0,
+        ".参数 参数1, 文本型, 参考\n.参数 参数2, 整数型, 数组",
+    )
+
+    assert len(inserted) == 2
+    assert [item.name for item in editor.snapshot().parameters] == ["参数1", "参数2"]
+    assert len(document.history.past) == 1
+    before = document.snapshot().to_dict()
+    with pytest.raises(ValueError, match="参数表不能粘贴"):
+        editor.paste_source_rows(
+            "parameters",
+            2,
+            ".参数 参数3, 文本型\n.局部变量 错误行, 整数型",
+        )
+    assert document.snapshot().to_dict() == before
+    assert len(document.history.past) == 1
+
+
+def test_move_rows_keeps_selected_relative_order_and_uses_one_commit():
+    """多行上移或下移时保持选中项相对顺序。"""
+    document, _assembly_editor, editor = _editors()
+    editor.paste_source_rows(
+        "variables",
+        0,
+        "\n".join(f".局部变量 变量{index}, 整数型" for index in range(1, 5)),
+    )
+    rows = editor.snapshot().variables
+    history_count = len(document.history.past)
+
+    assert editor.move_rows("variables", [rows[1].id, rows[2].id], 1) is True
+
+    assert [item.name for item in editor.snapshot().variables] == [
+        "变量1", "变量4", "变量2", "变量3",
+    ]
+    assert len(document.history.past) == history_count + 1
+
+
+def test_type_definition_rows_support_multi_delete_and_source_paste():
+    """数据类型主表与其他声明表使用同一套多行剪贴板和删除事务。"""
+    document, assembly_editor, _subroutine_editor = _editors()
+    inserted = assembly_editor.paste_source_rows(
+        "type_definitions",
+        0,
+        ".数据类型 类型1\n.成员 编号, 整数型\n.数据类型 类型2, class",
+    )
+    assert [item.name for item in assembly_editor.snapshot().type_definitions] == [
+        "类型1", "类型2",
+    ]
+    assert assembly_editor.snapshot().type_definitions[0].members[0].name == "编号"
+
+    assert assembly_editor.delete_rows("type_definitions", inserted) is True
+    assert assembly_editor.snapshot().type_definitions == []
+    assert len(document.history.past) == 2
+
+
+def test_type_definition_declaration_paste_keeps_members_in_current_type():
+    """在数据类型声明行粘贴完整代码时，成员应追加到当前类型。"""
+    document, _assembly_editor, _subroutine_editor = _editors()
+    _assembly_editor.add_type_definition("原类型")
+    definition = document.program.assemblies[0].type_definitions[0]
+    editor = TypeDefinitionEditor(document, definition.id)
+
+    inserted = editor.paste_source_rows(
+        "type_definitions",
+        0,
+        ".数据类型 记录, class\n.成员 编号, 整数型\n.成员 名称, 文本型",
+    )
+
+    assert inserted == [definition.id]
+    restored = editor.snapshot()
+    assert restored.name == "记录"
+    assert restored.kind == "class"
+    assert [(member.name, member.type.name) for member in restored.members] == [
+        ("编号", "整数型"),
+        ("名称", "文本型"),
+    ]
+
+
+def test_member_table_paste_full_type_code_adds_to_matching_type():
+    """成员表粘贴完整数据类型代码时自动解析并写入当前类型。"""
+    document, _assembly_editor, _subroutine_editor = _editors()
+    _assembly_editor.add_type_definition("原类型")
+    definition = document.program.assemblies[0].type_definitions[0]
+    definition.name = "用户信息"
+    editor = TypeDefinitionEditor(document, definition.id)
+
+    inserted = editor.paste_source_rows(
+        "members",
+        0,
+        ".版本 2\n.数据类型 用户信息\n.成员 编号, 整数型\n.成员 启用, 逻辑型",
+    )
+
+    assert len(inserted) == 2
+    assert [member.name for member in editor.snapshot().members] == ["编号", "启用"]
+
+
+def test_member_table_paste_rejects_different_type_code():
+    """成员表不能把完整代码误粘贴到另一个数据类型。"""
+    document, _assembly_editor, _subroutine_editor = _editors()
+    _assembly_editor.add_type_definition("原类型")
+    definition = document.program.assemblies[0].type_definitions[0]
+    definition.name = "用户信息"
+    editor = TypeDefinitionEditor(document, definition.id)
+
+    with pytest.raises(ValueError, match="与当前类型"):
+        editor.paste_source_rows(
+            "members",
+            0,
+            ".数据类型 订单信息\n.成员 编号, 整数型",
+        )

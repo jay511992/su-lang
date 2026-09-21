@@ -55,6 +55,8 @@ def test_bundled_support_library_symbols_are_registered():
     assert "SuTestAdd" in registry.names("library_function")
     assert "SuTestPoint" in registry.names("library_type")
     assert "SU_TEST_ENABLED" in registry.names("library_constant")
+    assert "测试点" in registry.primary_names("library_type")
+    assert "SuTestPoint" not in registry.primary_names("library_type")
 
 
 def test_support_library_function_completion_contains_empty_argument_slots():

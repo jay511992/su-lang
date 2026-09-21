@@ -249,7 +249,6 @@ def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
     tables = editor._all_tables()
     assert {table.model().section for table in tables} == {
         "assembly",
-        "global_variables",
         "declaration",
         "parameters",
         "variables",

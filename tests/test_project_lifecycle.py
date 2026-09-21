@@ -168,6 +168,7 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
     qtbot.addWidget(window)
     document = window.project_service.create()
     window._activate_project_document(document)
+    window.document.program.metadata["default_support_initialized"] = True
     document.dirty = True
     messages: list[str] = []
     sync_calls: list[dict] = []
@@ -186,7 +187,7 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
 
 @pytest.mark.ui
 def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
-    """启动页保留支持库入口，进入项目后恢复其他侧栏并按需打开输出区。"""
+    """启动页默认显示解决方案，进入项目后恢复其他侧栏并按需打开输出区。"""
     from ui.main_window import MainWindow
 
     window = MainWindow()
@@ -194,7 +195,7 @@ def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
     window.show()
 
     assert window.project_dock.isVisible()
-    assert window.left_tabs.currentIndex() == window.project_panel.support_library_tab_index
+    assert window.left_tabs.currentIndex() == window.project_panel.solution_tab_index
     assert window.property_dock.isHidden()
     assert window.bottom_dock.isHidden()
 
@@ -208,6 +209,144 @@ def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
     window.show_output_tab("输出")
     assert window.bottom_dock.isVisible()
 
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_workspace_session_restores_open_tabs_and_active_page(qtbot):
+    """项目只记录内容区标签及活动页，并能恢复代码、窗口和资源编辑器。"""
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+    from ui.resource_editor import ResourceEditorPage
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = window.project_service.create(create_project("window", "会话项目"))
+    window._activate_project_document(document)
+    form = document.program.forms[0]
+    window.open_form_designer(form.id)
+    window.open_resource_editor()
+
+    window._capture_workspace_session()
+    session = document.program.metadata["workspace_session"]
+    assert [item["kind"] for item in session["tabs"]] == ["code_file", "form", "resources"]
+    assert session["active"]["kind"] == "resources"
+
+    window._close_all_tabs_without_prompt()
+    assert window._restore_workspace_session() is True
+    assert window.code_tabs.count() == 3
+    assert isinstance(window.code_tabs.currentWidget(), ResourceEditorPage)
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_workspace_session_restores_declaration_view_mode(qtbot):
+    """声明文件标签恢复后应保留用户上次查看的源码模式。"""
+    from model.project_templates import create_project
+    from ui.declaration_file_page import DeclarationFilePage
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = window.project_service.create(create_project("console", "声明会话项目"))
+    window._activate_project_document(document)
+    types_file = document.code_file_for_kind("types")
+    assert types_file is not None
+
+    window.open_code_file(types_file.id)
+    page = window.current_declaration_page()
+    assert isinstance(page, DeclarationFilePage)
+    assert page.set_mode("cpp_source")
+
+    window._capture_workspace_session()
+    window._close_all_tabs_without_prompt()
+
+    assert window._restore_workspace_session() is True
+    restored = window.current_declaration_page()
+    assert isinstance(restored, DeclarationFilePage)
+    assert restored.code_file_id == types_file.id
+    assert restored.mode == "cpp_source"
+    assert restored.cpp_source_button.isChecked()
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_clicking_code_file_shows_all_routines(qtbot):
+    """解决方案树选择代码文件必须打开完整文件范围。"""
+    from model.ast import Statement, Subroutine
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    program = create_project("console", "代码文件显示测试")
+    assembly = program.assemblies[0]
+    second = Subroutine(name="第二个函数", statements=[Statement(text="输出（2）")])
+    assembly.subroutines.append(second)
+    document = window.project_service.create(program)
+    window._activate_project_document(document)
+    page = window.current_page()
+    assert page is not None
+    assert set(page.structured.blocks) == {item.id for item in assembly.subroutines}
+    assert all(not block.isHidden() for block in page.structured.blocks.values())
+
+    window._on_node_selected("code_file", program.code_files[0].id)
+
+    assert set(page.structured.blocks) == {item.id for item in assembly.subroutines}
+    assert all(not block.isHidden() for block in page.structured.blocks.values())
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_open_project_defaults_to_complete_code_file(qtbot):
+    """项目首次打开代码文件时默认创建并显示全部函数。"""
+    from model.ast import Statement, Subroutine
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    program = create_project("console", "默认完整源码测试")
+    assembly = program.assemblies[0]
+    assembly.subroutines.append(
+        Subroutine(name="第二个函数", statements=[Statement(text="输出（2）")])
+    )
+    document = window.project_service.create(program)
+    window._activate_project_document(document)
+
+    page = window.current_page()
+    assert page is not None
+    assert set(page.structured.blocks) == {item.id for item in assembly.subroutines}
+    assert all(not block.isHidden() for block in page.structured.blocks.values())
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_clicking_subroutine_focuses_target_without_hiding_other_routines(qtbot):
+    """解决方案树选择函数时只定位目标，完整代码仍保持可见。"""
+    from model.ast import Statement, Subroutine
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    program = create_project("console", "函数定位测试")
+    assembly = program.assemblies[0]
+    first = assembly.subroutines[0]
+    second = Subroutine(name="第二个函数", statements=[Statement(text="输出（2）")])
+    assembly.subroutines.append(second)
+    document = window.project_service.create(program)
+    window._activate_project_document(document)
+    page = window.current_page()
+    assert page is not None
+
+    window._on_node_selected("subroutine", second.id)
+
+    assert window.current_page() is page
+    assert page.subroutine_id == second.id
+    assert page.structured.active_id == second.id
+    assert set(page.structured.blocks) == {first.id, second.id}
+    assert all(not block.isHidden() for block in page.structured.blocks.values())
     document.dirty = False
 
 

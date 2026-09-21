@@ -182,7 +182,8 @@ class DebugMixin:
             self.output.clear()
         try:
             self.sync_all_pages()
-            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            # 函数调用校验由构建线程执行一次，避免调试启动前重复扫描完整项目。
+            errors = [issue.message for issue in self.document.validate(validate_calls=False) if issue.level == "error"]
             if errors:
                 self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="输出")
                 return

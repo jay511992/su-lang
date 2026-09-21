@@ -195,7 +195,8 @@ class BuildMixin:
         self.show_output_tab("输出")
         try:
             self.sync_all_pages()
-            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            # 函数调用校验由构建线程执行一次，避免界面线程和后台重复解析支持库。
+            errors = [issue.message for issue in self.document.validate(validate_calls=False) if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
             configuration = self._effective_build_configuration()

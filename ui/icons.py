@@ -50,6 +50,7 @@ _GLYPHS = {
     "watch": ('#9cdcfe', '<path d="M1 8q7-10 14 0-7 10-14 0z"/><circle cx="8" cy="8" r="2"/>'),
     "program": ('#c5a5ee', '<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 6h12M6 6v8"/>'),
     "form": ('#7fc98d', '<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 5h12M4 3.5h.5M6 3.5h.5M4 8h3v3H4zM9 8h3"/>'),
+    "resource": ('#d9ad68', '<path d="M3 2h7l3 3v9H3z"/><path d="M10 2v4h4M5 9h6M5 12h4"/>'),
     "component": ('#9cdcfe', '<rect x="2.5" y="3" width="11" height="10"/><path d="M5 6h6M5 9h4"/><path d="M1 1h3v3H1zM12 1h3v3h-3zM1 12h3v3H1zM12 12h3v3h-3z"/>'),
     "component_label": ('#dcdcaa', '<path d="M2 3h12M8 3v10M5.5 13h5"/>'),
     "component_button": ('#9cdcfe', '<rect x="1.5" y="4" width="13" height="8" rx="2"/><path d="M5 8h6"/>'),
@@ -79,8 +80,6 @@ _GLYPHS = {
     "syntax_hidden": ('#929298', '<path d="M2 8q6-7 12 0-6 7-12 0z"/><path d="m3 3 10 10"/>'),
     "library_function": ('#7fc98d', '<path d="M2 4h5M5 2l2 2-2 2M14 12H9M11 10l-2 2 2 2"/><path d="M8 4a4 4 0 0 1 4 4v4M8 12a4 4 0 0 0-4-4V4"/>'),
     "library_constant": ('#d7ba7d', '<path d="M3 3h10v10H3zM5 6h6M5 9h4"/>'),
-    "generated_root": ('#96c6a1', '<path stroke-dasharray="2 2" d="M3 1.5h6l4 3.5v9.5H3z"/><path d="m5 9 2 2 4-4"/>'),
-    "build_root": ('#b8c5d1', '<path d="M10 2a4 4 0 0 0-4.6 5.4l-3 3a2.1 2.1 0 0 0 3 3l3-3A4 4 0 0 0 14 6l-3 2-3-3z"/>'),
     "collapse": ('#c5c5cc', '<path d="M4 3V1.5h10.5V12H13"/><rect x="1.5" y="4" width="10.5" height="10.5" rx="1"/><path d="M4 9.2h5.5"/>'),
     "locate": ('#9cdcfe', '<circle cx="8" cy="8" r="4.5"/><circle cx="8" cy="8" r="1.5"/><path d="M8 1v2.5M8 12.5V15M1 8h2.5M12.5 8H15"/>'),
     "search": ('#9d9da5', '<circle cx="6.5" cy="6.5" r="4.5"/><path d="m10 10 4 4"/>'),
@@ -90,8 +89,8 @@ _ALIASES = {
     "globals": "global_variable", "types": "type_definition", "subroutines": "subroutine",
     "parameters": "parameter", "variables": "variable",
     "module_reference": "references_root", "reference_group": "references_root",
-    "generated_cpp": "source_folder", "build_config": "build_root",
     "form_component": "component",
+    "windows_root": "form", "resources_root": "resource", "resource_editor": "resource",
 }
 
 

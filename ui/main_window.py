@@ -35,7 +35,7 @@ from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
 from model.ast import Program
 from model.editor_settings import EditorSettings
-from model.window_form import COMPONENT_DEFINITION_BY_KEY
+from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
 from modules.syntax_registry import build_syntax_registry
@@ -44,13 +44,14 @@ from services.build_service import BuildService
 from services.debug_service import DebugService
 from services.project_service import ProjectService
 from state.form_editor import FormEditor
-from state.structure_editor import AssemblyEditor
+from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinitionEditor
 from storage.editor_settings import EditorSettingsStore
 from storage.recent_projects import RecentProjects
 from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.debug_mixin import DebugMixin
+from ui.declaration_file_page import DeclarationFilePage
 from ui.form_designer import FormDesignerPage
 from ui.icons import SolutionIcons
 from ui.module_reference_mixin import ModuleReferenceMixin
@@ -59,7 +60,9 @@ from ui.options_dialog import EditorOptionsDialog
 from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, SupportLibraryPage
 from ui.process_runner import ProcessRunner
 from ui.project_lifecycle import ProjectLifecycleMixin
+from ui.resource_editor import ResourceEditorPage
 from ui.startup_page import StartupPage
+from ui.table_code_page import TableCodePage
 from ui.toolbar_controls import ToolbarComboBox
 
 
@@ -301,7 +304,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 dock: not dock.isHidden()
                 for dock in (self.project_dock, self.property_dock, self.bottom_dock)
             }
-        self.project_panel.show_support_libraries()
+        self.project_panel.show_solution()
         self.project_dock.show()
         self.property_dock.hide()
         self.bottom_dock.hide()
@@ -324,7 +327,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage) and page.document is self.document:
+            if isinstance(page, TableCodePage) and page.document is self.document:
                 page.refresh_navigation()
         self._refresh_breakpoint_markers()
         self._refresh_properties()
@@ -431,7 +434,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         icons = SolutionIcons()
         for action, icon in (
             (self.new_action, "code_file"), (self.open_action, "source_folder"),
-            (self.save_action, "save"), (self.save_all_action, "save_all"), (self.save_source_action, "generated_root"),
+            (self.save_action, "save"), (self.save_all_action, "save_all"), (self.save_source_action, "code_file"),
             (self.undo_action, "undo"), (self.redo_action, "redo"),
             (self.cut_action, "cut"), (self.copy_action, "copy"), (self.paste_action, "paste"),
             (self.new_file_action, "code_file"), (self.new_page_action, "subroutine"), (self.add_reference_action, "references_root"),
@@ -443,7 +446,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             (self.breakpoint_action, "breakpoint"),
             (self.remove_breakpoints_action, "breakpoint_remove_all"),
             (self.show_breakpoints_action, "breakpoint_list"),
-            (self.build_action, "build_root"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
+            (self.build_action, "check"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
             (self.check_action, "check"),
             (self.environment_action, "settings"), (self.detect_environment_action, "search"),
             (self.options_action, "settings"),
@@ -778,11 +781,35 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             else:
                 action.setToolTip(f"{action.text()}：请先中断程序或等待断点命中")
         current_page = self.current_page()
+        current_table_page = self.current_table_code_page()
         current_designer = self.current_form_designer()
-        editable_page_open = current_page is not None or current_designer is not None
+        current_resource = self.current_resource_editor()
+        editable_page_open = (
+            current_table_page is not None
+            or current_designer is not None
+            or current_resource is not None
+        )
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
-                       self.cut_action, self.copy_action, self.paste_action, self.rename_action):
+                       self.copy_action):
             action.setEnabled(project_open and editable_page_open)
+        # 资源页目前使用专用表格编辑，不提供通用文本剪切、粘贴和标识符重命名；
+        # 声明源码预览只读，不能误显示为可编辑代码页。
+        editable_content = (
+            current_table_page is not None and current_table_page.mode == "table"
+            or current_designer is not None
+        )
+        self.cut_action.setEnabled(project_open and editable_content)
+        self.paste_action.setEnabled(project_open and editable_content)
+        self.rename_action.setEnabled(
+            project_open
+            and (
+                current_page is not None and current_page.mode == "table"
+                or current_designer is not None
+            )
+        )
+        self.format_action.setEnabled(
+            project_open and current_page is not None and current_page.mode == "table" and not active
+        )
         # 调试暂停时允许编辑断点；程序运行期间保持源码和断点状态稳定。
         breakpoint_editable = (not self.process_runner.active and
                                current_page is not None and current_page.current_editor() is not None and
@@ -824,18 +851,26 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._on_node_selected(*data)
 
     def locate_current_code_file(self) -> None:
-        page = self.current_page()
-        if page is not None and page.document is self.document:
+        target = self.current_table_code_page()
+        if target is not None and target.document is self.document:
             self.project_dock.show()
             self.project_dock.raise_()
-            self.project_panel.select_node("code_file", page.code_file_id, reveal=True)
-            self.property_panel.show_node(self.document.program, "code_file", page.code_file_id)
-            self.property_panel.set_pending(page.has_pending)
+            if target.file_kind != "code":
+                kind = (
+                    "global_variables_root"
+                    if target.file_kind == "globals"
+                    else "types_root"
+                )
+                self.project_panel.select_node(kind, self.document.program.id, reveal=True)
+            else:
+                self.project_panel.select_node("code_file", target.code_file_id, reveal=True)
+            self.property_panel.show_node(self.document.program, "code_file", target.code_file_id)
+            self.property_panel.set_pending(target.has_pending)
             self.project_tree.setFocus()
 
     def _on_context_node_selected(self, kind: str, node_id: str) -> None:
         self.property_panel.show_node(self.document.program, kind, node_id)
-        page = self.current_page()
+        page = self.current_table_code_page()
         self.property_panel.set_pending(bool(page and page.has_pending))
 
     def _on_project_node_action(self, command: str, kind: str, node_id: str) -> None:
@@ -843,10 +878,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             return
         try:
             if command == "open_code_file":
-                self.open_code_file(node_id)
+                self.open_code_file(node_id, show_all=True)
             elif command == "open_source":
                 self.open_code_file(node_id)
-                page = self.current_page()
+                page = self.current_table_code_page()
                 if page is not None:
                     page.set_mode("source")
             elif command == "open_code_page":
@@ -855,6 +890,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.open_symbol_from_tree(kind, node_id)
             elif command == "open_form_designer":
                 self.open_form_designer(node_id)
+            elif command == "open_resource_editor":
+                self.open_resource_editor(node_id)
+            elif command == "open_declaration_file":
+                self.open_declaration_file_for_node(kind)
             elif command == "show_properties":
                 self.property_dock.show()
                 self.property_dock.raise_()
@@ -863,8 +902,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.new_code_file_for_node(kind, node_id)
             elif command == "new_source_folder":
                 self.new_source_folder_for_node(kind, node_id)
+            elif command == "rename_source_folder":
+                self.rename_source_folder(node_id)
+            elif command == "remove_source_folder":
+                self.remove_source_folder(node_id)
             elif command == "add_module_reference":
                 self.add_module_reference()
+            elif command == "new_form":
+                self.new_form()
             elif command == "new_subroutine":
                 self.new_subroutine_for_node(kind, node_id)
             elif command in {"add_global_variable", "add_parameter", "add_variable"}:
@@ -874,6 +919,19 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     "add_variable": "variables",
                 }[command]
                 self.add_declaration_for_node(kind, node_id, section)
+            elif command == "add_type_definition":
+                self.add_type_definition_from_tree()
+            elif command == "add_type_member":
+                self.add_type_member_from_tree(node_id)
+            elif command == "add_resource":
+                self.open_resource_editor()
+                resource_page = self.current_resource_editor()
+                if resource_page is not None:
+                    resource_page.add_resource()
+            elif command == "rename_node":
+                self.rename_solution_node(kind, node_id)
+            elif command == "delete_node":
+                self.delete_solution_node(kind, node_id)
             elif command == "rename_code_file":
                 self.rename_code_file(node_id)
             elif command == "move_code_file":
@@ -890,26 +948,280 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.remove_module_reference(node_id)
             elif command == "build_cpp":
                 self.build_cpp_project()
+            elif command == "rebuild_cpp":
+                self.build_cpp_project("rebuild")
+            elif command == "clean_cpp":
+                self.build_cpp_project("clean")
+            elif command == "save_project":
+                self.save_project()
+            elif command == "check_project":
+                self.check_project()
+            elif command == "run_project":
+                self.run_project()
+            elif command == "start_without_debug":
+                self.start_without_debug()
             elif command == "configure_environment":
                 self.configure_build_environment()
+            elif command == "refresh_solution":
+                self.refresh_project_tree()
         except (KeyError, ValueError, OSError) as error:
             QMessageBox.critical(self, "解决方案操作失败", str(error))
+
+    def open_declaration_file_for_node(self, kind: str) -> None:
+        """打开现代解决方案树中的工程级声明文件。"""
+        file_kind = "globals" if kind == "global_variables_root" else "types"
+        code_file = self.document.code_file_for_kind(file_kind)
+        if code_file is None:
+            raise KeyError(f"找不到{file_kind}声明文件")
+        self.open_code_file(code_file.id)
+
+    def _first_declaration_assembly_id(self, file_kind: str) -> str:
+        """返回声明文件使用的程序集，空白项目则由声明编辑器按需创建。"""
+        code_file = self.document.code_file_for_kind(file_kind)
+        if code_file is None:
+            raise KeyError(f"找不到{file_kind}声明文件")
+        return next((
+            assembly_id
+            for assembly_id in code_file.assembly_ids
+            if any(item.id == assembly_id for item in self.document.program.assemblies)
+        ), self.document.program.assemblies[0].id if self.document.program.assemblies else "")
+
+    def add_type_definition_from_tree(self) -> None:
+        """从数据类型根节点新建类型，并进入名称编辑。"""
+        code_file = self.document.code_file_for_kind("types")
+        if code_file is None:
+            raise KeyError("找不到数据类型声明文件")
+        self.open_code_file(code_file.id)
+        page = self.current_declaration_page()
+        if page is None:
+            raise KeyError("无法打开数据类型声明表格")
+        page.add_row()
+
+    def add_type_member_from_tree(self, definition_id: str) -> None:
+        """从数据类型节点新增成员，并把光标放到成员名称末尾。"""
+        code_file = self.document.code_file_for_kind("types")
+        if code_file is None:
+            raise KeyError("找不到数据类型声明文件")
+        self.open_code_file(code_file.id)
+        page = self.current_declaration_page()
+        if page is None:
+            raise KeyError("无法打开数据类型声明表格")
+        TypeDefinitionEditor(self.document, definition_id).insert_row("members")
+        page.refresh_from_document()
+        definition = TypeDefinitionEditor(self.document, definition_id).snapshot()
+        if definition.members:
+            page.select_node(definition.members[-1].id, edit_name_at_end=True)
+        page.document_changed.emit()
+
+    def new_form(self) -> None:
+        """创建一个空白 MFC 窗口并立即打开设计器。"""
+        if self.document.program.metadata.get("ui_framework") != "mfc":
+            raise ValueError("当前项目不是 MFC 窗口项目")
+        used = {item.name for item in self.document.program.forms}
+        number = 1
+        while f"窗口{number}" in used:
+            number += 1
+        form = WindowForm(name=f"窗口{number}", title=f"窗口{number}")
+        self.document.commit_validated(
+            "新建窗口",
+            lambda program: program.forms.append(form),
+        )
+        self.refresh_project_tree()
+        self.open_form_designer(form.id)
+        self._update_window_title()
+
+    def rename_solution_node(self, kind: str, node_id: str) -> None:
+        """重命名解决方案树中的可编辑声明、函数、窗口或资源。"""
+        current = self._solution_node_name(kind, node_id)
+        name, accepted = QInputDialog.getText(
+            self,
+            "重命名",
+            "新名称：",
+            text=current,
+        )
+        value = name.strip()
+        if not accepted or not value or value == current:
+            return
+        self.sync_all_pages()
+        if kind == "subroutine":
+            found = self.document.program.find_subroutine(node_id)
+            if found is None:
+                raise KeyError(f"找不到子程序：{node_id}")
+            SubroutineEditor(self.document, node_id).update_field(
+                "declaration", node_id, "name", value
+            )
+        elif kind in {"global_variable", "type_definition", "type_member", "parameter", "variable"}:
+            self._rename_declaration_node(kind, node_id, value)
+        elif kind == "form":
+            FormEditor(self.document, node_id).update_form(name=value)
+        elif kind == "resource":
+            def rename_resource(program) -> None:
+                resource = program.find_resource(node_id)
+                if resource is None:
+                    raise KeyError(f"找不到资源：{node_id}")
+                resource.name = value
+            self.document.commit_validated("重命名资源", rename_resource)
+        else:
+            raise ValueError("当前节点不支持重命名")
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+
+    def _rename_declaration_node(self, kind: str, node_id: str, value: str) -> None:
+        """通过所属结构编辑器重命名声明节点。"""
+        for assembly in self.document.program.assemblies:
+            if kind == "global_variable" and any(item.id == node_id for item in assembly.global_variables):
+                AssemblyEditor(self.document, assembly.id).update_field("global_variables", node_id, "name", value)
+                return
+            if kind == "type_definition" and any(item.id == node_id for item in assembly.type_definitions):
+                AssemblyEditor(self.document, assembly.id).update_field("type_definitions", node_id, "name", value)
+                return
+            for definition in assembly.type_definitions:
+                if kind == "type_member" and any(item.id == node_id for item in definition.members):
+                    TypeDefinitionEditor(self.document, definition.id).update_field("members", node_id, "name", value)
+                    return
+            for routine in assembly.subroutines:
+                section = "parameters" if kind == "parameter" else "variables"
+                if kind in {"parameter", "variable"} and any(
+                    item.id == node_id for item in getattr(routine, section)
+                ):
+                    SubroutineEditor(self.document, routine.id).update_field(section, node_id, "name", value)
+                    return
+        raise KeyError(f"找不到待重命名声明：{node_id}")
+
+    def delete_solution_node(self, kind: str, node_id: str) -> None:
+        """删除树形声明、窗口或资源，并保留文档撤销记录。"""
+        name = self._solution_node_name(kind, node_id)
+        answer = QMessageBox.question(
+            self,
+            "删除项目项",
+            f"确定删除“{name}”吗？可通过撤销恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.sync_all_pages()
+        if kind in {"global_variable", "type_definition", "type_member", "parameter", "variable"}:
+            self._delete_declaration_node(kind, node_id)
+        elif kind == "form":
+            if len(self.document.program.forms) <= 1:
+                raise ValueError("窗口项目至少保留一个窗口")
+            self.document.commit_validated(
+                "删除窗口",
+                lambda program: setattr(
+                    program,
+                    "forms",
+                    [item for item in program.forms if item.id != node_id],
+                ),
+            )
+        elif kind == "resource":
+            self.document.commit_validated(
+                "移除资源",
+                lambda program: setattr(
+                    program,
+                    "resources",
+                    [item for item in program.resources if item.id != node_id],
+                ),
+            )
+        else:
+            raise ValueError("当前节点不支持删除")
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+
+    def _delete_declaration_node(self, kind: str, node_id: str) -> None:
+        """通过稳定 ID 删除声明节点。"""
+        for assembly in self.document.program.assemblies:
+            if kind == "global_variable" and any(item.id == node_id for item in assembly.global_variables):
+                AssemblyEditor(self.document, assembly.id).delete_rows("global_variables", [node_id])
+                return
+            if kind == "type_definition" and any(item.id == node_id for item in assembly.type_definitions):
+                AssemblyEditor(self.document, assembly.id).delete_type_definition(node_id)
+                return
+            for definition in assembly.type_definitions:
+                if kind == "type_member" and any(item.id == node_id for item in definition.members):
+                    TypeDefinitionEditor(self.document, definition.id).delete_rows("members", [node_id])
+                    return
+            for routine in assembly.subroutines:
+                section = "parameters" if kind == "parameter" else "variables"
+                if kind in {"parameter", "variable"} and any(
+                    item.id == node_id for item in getattr(routine, section)
+                ):
+                    SubroutineEditor(self.document, routine.id).delete_rows(section, [node_id])
+                    return
+        raise KeyError(f"找不到待删除声明：{node_id}")
+
+    def _solution_node_name(self, kind: str, node_id: str) -> str:
+        """解析树形节点当前名称。"""
+        if kind == "subroutine":
+            found = self.document.program.find_subroutine(node_id)
+            if found is not None:
+                return found[1].name
+        if kind == "form":
+            form = self.document.program.find_form(node_id)
+            if form is not None:
+                return form.name
+        if kind == "resource":
+            resource = self.document.program.find_resource(node_id)
+            if resource is not None:
+                return resource.name
+        for assembly in self.document.program.assemblies:
+            groups = (
+                assembly.global_variables,
+                assembly.type_definitions,
+                *(definition.members for definition in assembly.type_definitions),
+                *(routine.parameters for routine in assembly.subroutines),
+                *(routine.variables for routine in assembly.subroutines),
+            )
+            for group in groups:
+                found = next((item for item in group if item.id == node_id), None)
+                if found is not None:
+                    return found.name
+        raise KeyError(f"找不到项目项：{node_id}")
 
     def new_subroutine_for_node(self, kind: str, node_id: str) -> None:
         assembly_id = node_id if kind in {"assembly", "subroutines"} else None
         if assembly_id is None and kind == "code_file":
             code_file = self.document.get_code_file(node_id)
+            if code_file.file_kind != "code":
+                raise ValueError("声明文件不能创建子程序")
             assembly_id = code_file.assembly_ids[0] if code_file.assembly_ids else None
         if assembly_id is None:
             self.new_subroutine()
             return
         self.sync_all_pages()
         node_id = AssemblyEditor(self.document, assembly_id).add_subroutine()
+        self._open_new_subroutine_for_edit(node_id)
+
+    def _open_new_subroutine_for_edit(self, node_id: str) -> None:
+        """打开新建函数并把名称输入光标置于默认名称末尾。"""
         self.refresh_project_tree()
-        self.open_code_page(node_id)
+        self.open_code_page(node_id, select_table_item=False)
+        page = self.current_page()
+        if page is not None:
+            page.structured.focus_subroutine(node_id, cursor_at_name_end=True)
         self._update_window_title()
 
     def add_declaration_for_node(self, kind: str, node_id: str, section: str) -> None:
+        if section == "global_variables":
+            assembly_id = node_id if kind in {"assembly", "globals"} else ""
+            declaration_file = self.document.code_file_for_kind("globals")
+            if declaration_file is not None:
+                self.open_code_file(declaration_file.id)
+                declaration_page = self.current_declaration_page()
+                if declaration_page is None:
+                    raise KeyError("无法打开全局变量声明表格")
+                if kind == "global_variables_root":
+                    declaration_page.add_row()
+                    self._update_window_title()
+                    return
+                if not assembly_id:
+                    raise KeyError("找不到全局变量所属程序集")
+                node_id = AssemblyEditor(self.document, assembly_id).insert_row("global_variables")
+                declaration_page.refresh_from_document()
+                declaration_page.select_node(node_id, edit_name_at_end=True)
+                declaration_page.document_changed.emit()
+                self._update_window_title()
+                return
         if kind in {"assembly", "globals"}:
             assembly_id = node_id
             code_file = self.document.program.code_file_for_assembly(assembly_id)
@@ -951,7 +1263,41 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "新建文件夹失败", str(error))
 
-    def open_symbol_from_tree(self, kind: str, node_id: str) -> None:
+    def rename_source_folder(self, relative_path: str) -> None:
+        """重命名项目源码目录并刷新所有已打开代码页。"""
+        current = PurePosixPath(relative_path).name
+        name, accepted = QInputDialog.getText(
+            self,
+            "重命名源码文件夹",
+            "文件夹名称：",
+            text=current,
+        )
+        if not accepted or not name.strip() or name.strip() == current:
+            return
+        self.sync_all_pages()
+        target = self.document.rename_source_folder(relative_path, name)
+        self.refresh_project_tree()
+        self.refresh_open_pages()
+        self.output_message(f"已更新源码文件夹路径：{relative_path} → {target}")
+
+    def remove_source_folder(self, relative_path: str) -> None:
+        """从项目索引移除空源码目录，保留磁盘内容。"""
+        answer = QMessageBox.question(
+            self,
+            "移除源码文件夹",
+            f"确定从项目移除空文件夹“{relative_path}”吗？\n磁盘目录不会被删除。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.document.remove_empty_source_folder(relative_path)
+        self.refresh_project_tree()
+        self._update_window_title()
+
+    def open_symbol_from_tree(
+        self, kind: str, node_id: str, *, select_table_item: bool = True
+    ) -> None:
         if kind in {"parameter", "variable"}:
             self._on_node_selected(kind, node_id)
             return
@@ -970,6 +1316,18 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 break
         if owner is None:
             raise KeyError(f"找不到声明所属程序集：{node_id}")
+        file_kind = "globals" if kind == "global_variable" else "types"
+        declaration_file = self.document.code_file_for_kind(file_kind)
+        if declaration_file is not None:
+            self.open_code_file(declaration_file.id)
+            declaration_page = self.current_declaration_page()
+            if declaration_page is not None:
+                if select_table_item:
+                    declaration_page.select_node(node_id)
+                else:
+                    declaration_page.clear_table_selection()
+            self._on_editor_selection(kind, node_id)
+            return
         code_file = self.document.program.code_file_for_assembly(owner.id)
         if code_file is None:
             raise KeyError(f"找不到程序集所属代码文件：{owner.name}")
@@ -1040,84 +1398,62 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def _on_node_selected(self, kind: str, node_id: str) -> None:
         if kind == "code_file":
-            self.open_code_file(node_id)
-        elif kind == "fixed_file":
-            self._open_fixed_file(node_id)
+            self.open_code_file(node_id, show_all=True)
+        elif kind in {"resource_editor", "resource"} or kind == "resources_root":
+            self.open_resource_editor()
+            resource_page = self.current_resource_editor()
+            if resource_page is not None:
+                resource_page.clear_selection()
         elif kind in {"assembly", "subroutine"}:
-            self.open_code_page(node_id)
+            self.open_code_page(node_id, select_table_item=False)
         elif kind == "module_reference":
             self.property_panel.show_node(self.document.program, kind, node_id)
         elif kind in {"form", "form_component"}:
             self.open_form_designer(node_id)
+        elif kind in {"global_variables_root", "types_root"}:
+            file_kind = "globals" if kind == "global_variables_root" else "types"
+            code_file = self.document.code_file_for_kind(file_kind)
+            if code_file is not None:
+                self.open_code_file(code_file.id)
+                page = self.current_declaration_page()
+                if page is not None:
+                    page.clear_table_selection()
+        elif kind in {"globals", "types"}:
+            file_kind = "globals" if kind == "globals" else "types"
+            code_file = self.document.code_file_for_kind(file_kind)
+            if code_file is not None:
+                self.open_code_file(code_file.id)
+                page = self.current_declaration_page()
+                if page is not None:
+                    page.clear_table_selection()
+        elif kind == "fixed_file":
+            self._open_fixed_file(node_id)
+            return
+        elif kind == "subroutines":
+            code_file = self.document.program.code_file_for_assembly(node_id)
+            if code_file is not None:
+                self.open_code_file(code_file.id, show_all=True)
+        elif kind in {"parameters", "variables"}:
+            self.open_code_page(node_id)
+        elif kind in {"global_variable", "type_definition", "type_member"}:
+            self.open_symbol_from_tree(kind, node_id, select_table_item=False)
         elif kind in {"parameter", "variable"}:
             for routine in self.document.program.all_subroutines():
                 found_parameter = any(node.id == node_id for node in routine.parameters)
                 found_variable = any(node.id == node_id for node in routine.variables)
                 if found_parameter or found_variable:
-                    self.open_code_page(routine.id)
-                    page = self.current_page()
-                    if page is None:
-                        break
-                    if page.mode == "table":
-                        section = "parameters" if kind == "parameter" else "variables"
-                        table = page.structured.blocks[routine.id].tables[section]
-                        for row in range(table.model().rowCount()):
-                            if table.model().node_id(row) == node_id:
-                                table.setCurrentIndex(table.model().index(row, 0))
-                                table.setFocus()
-                                page.structured.ensureWidgetVisible(table)
-                                break
+                    code_file = self.document.code_file_for_subroutine(routine.id)
+                    if code_file is not None:
+                        self.open_code_file(code_file.id)
+                        page = self.current_page()
+                        if page is not None:
+                            page.select_subroutine(routine.id, focus=False, select_table_item=False)
                     break
         self._on_editor_selection(kind, node_id)
 
     def _on_node_activated(self, kind: str, node_id: str) -> None:
-        """Open the editor or the relevant designer for an activated tree node."""
-        if kind in {"code_file", "assembly", "subroutine"}:
-            self.open_code_page(node_id)
-            return
-        if kind in {"form", "form_component"}:
-            self.open_form_designer(node_id)
-            return
-        if kind == "fixed_file":
-            self._open_fixed_file(node_id)
-            return
-        if kind in {"global_variable", "type_definition", "type_member"}:
-            self.open_symbol_from_tree(kind, node_id)
-            return
-        if kind in {"parameter", "variable"}:
-            self._on_node_selected(kind, node_id)
-            return
-        if kind in {"globals", "types", "subroutines"}:
-            code_file = self.document.program.code_file_for_assembly(node_id)
-            if code_file is not None:
-                self.open_code_file(code_file.id)
-                page = self.current_page()
-                if page is not None:
-                    page.set_mode("table")
-            self._on_editor_selection(kind, node_id)
-            return
-        if kind in {"global_variables_root", "types_root"}:
-            selector = (lambda assembly: bool(assembly.global_variables)) if kind == "global_variables_root" else (lambda assembly: bool(assembly.type_definitions))
-            assembly = next((item for item in self.document.program.assemblies if selector(item)), None)
-            if assembly is not None:
-                code_file = self.document.program.code_file_for_assembly(assembly.id)
-                if code_file is not None:
-                    self.open_code_file(code_file.id)
-                    page = self.current_page()
-                    if page is not None:
-                        page.set_mode("table")
-            self._on_editor_selection(kind, node_id)
-            return
-        if kind == "module_reference":
-            self._open_default_code_page()
-            self._on_editor_selection(kind, node_id)
-            return
-        if kind in {"program", "sources_root", "source_folder", "references_root", "reference_group",
-                    "global_variables_root", "types_root", "modules_root", "module_group",
-                    "resources_root", "resource_files", "generated_root", "generated_cpp",
-                    "build_root", "build_config"}:
-            self._open_default_code_page()
-            self._on_editor_selection(kind, node_id)
+        """双击与单击使用同一导航规则，避免分类节点误打开默认代码页。"""
+        self._on_node_selected(kind, node_id)
 
     def _open_fixed_file(self, node_id: str) -> None:
         """Open the source block represented by a project fixed-file node.
@@ -1127,44 +1463,21 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         declaration section when one exists.
         """
         category = node_id.rsplit(":", 1)[-1]
-        assemblies = self.document.program.assemblies
-        if category == "global_variables":
-            assembly = next((item for item in assemblies if item.global_variables), None)
-        elif category == "types":
-            assembly = next((item for item in assemblies if item.type_definitions), None)
-        else:
-            assembly = next(iter(assemblies), None)
-        if assembly is None:
-            self._on_editor_selection("fixed_file", node_id)
-            return
-        code_file = self.document.program.code_file_for_assembly(assembly.id)
+        file_kind = {
+            "global_variables": "globals",
+            "globals": "globals",
+            "types": "types",
+            "resources": "resources",
+        }.get(category)
+        code_file = self.document.code_file_for_kind(file_kind) if file_kind else None
         if code_file is not None:
             self.open_code_file(code_file.id)
-            page = self.current_page()
-            if page is not None:
-                page.set_mode("table" if category == "global_variables" else "source")
-                if category == "global_variables":
-                    table = page.structured.tables.get("global_variables")
-                    if table is not None and table.model().rowCount():
-                        table.setCurrentIndex(table.model().index(0, 0))
-                        page.structured.ensureWidgetVisible(table)
         self._on_editor_selection("fixed_file", node_id)
-
-    def _open_default_code_page(self) -> CodePage | None:
-        """Open the current code page, or the first source page when none is open."""
-        page = self.current_page()
-        if page is not None:
-            return page
-        code_file = next(iter(self.document.program.code_files), None)
-        if code_file is None:
-            return None
-        self.open_code_file(code_file.id)
-        return self.current_page()
 
     def _on_editor_selection(self, kind: str, node_id: str) -> None:
         self.project_panel.select_node(kind, node_id)
         self.property_panel.show_node(self.document.program, kind, node_id)
-        page = self.current_page()
+        page = self.current_table_code_page()
         self.property_panel.set_pending(bool(page and page.has_pending))
         self._update_cursor_status()
 
@@ -1272,14 +1585,19 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         except (KeyError, TypeError, ValueError) as error:
             self.statusBar().showMessage(str(error), 7000)
 
-    def open_code_file(self, code_file_id: str):
+    def open_code_file(self, code_file_id: str, *, show_all: bool = False):
         try:
             code_file = self.document.get_code_file(code_file_id)
+            if code_file.file_kind == "resources":
+                self.open_resource_editor()
+                return
             page = next((widget for index in range(self.code_tabs.count())
-                         if isinstance((widget := self.code_tabs.widget(index)), CodePage)
-                         and widget.code_file_id == code_file.id), None)
+                         if isinstance((widget := self.code_tabs.widget(index)), TableCodePage)
+                         and widget.document is self.document and widget.code_file_id == code_file.id), None)
             if page is None:
                 page = self._create_code_page(code_file.id)
+            if show_all:
+                page.show_code_file()
             index = self.code_tabs.indexOf(page)
             self.code_tabs.setCurrentIndex(index)
             self.on_code_tab_changed(index)
@@ -1317,6 +1635,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.select_component(component_id)
         self.on_code_tab_changed(self.code_tabs.indexOf(page))
 
+    def open_resource_editor(self, node_id: str = "") -> None:
+        """打开项目资源编辑页，并按需选中树中的资源。"""
+        page = next((
+            widget for index in range(self.code_tabs.count())
+            if isinstance((widget := self.code_tabs.widget(index)), ResourceEditorPage)
+            and widget.document is self.document
+        ), None)
+        if page is None:
+            page = ResourceEditorPage(self.document, self)
+            page.document_changed.connect(self._on_document_changed)
+            index = self.code_tabs.addTab(page, page.page_name)
+            self.code_tabs.setTabToolTip(index, "项目资源编辑器")
+        self.code_tabs.setCurrentWidget(page)
+        if self.document.program.find_resource(node_id) is not None:
+            page.select_resource(node_id)
+        self.on_code_tab_changed(self.code_tabs.indexOf(page))
+
     def _open_diagnostic_location(self, file_name: str, line: int) -> None:
         candidate = Path(file_name)
         for code_file in self.document.program.code_files:
@@ -1334,30 +1669,47 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 editor.ensureCursorVisible()
             return
 
-    def open_code_page(self, node_id: str):
+    def open_code_page(self, node_id: str, *, select_table_item: bool = True):
         code_file = self.document.code_file_for_node(node_id)
         if code_file is not None:
             self.open_code_file(code_file.id)
             page = self.current_page()
             if page and self.document.program.find_subroutine(node_id):
-                page.select_subroutine(node_id)
+                page.select_subroutine(
+                    node_id,
+                    select_table_item=select_table_item,
+                )
+                if not select_table_item:
+                    page.structured.clear_table_selection()
             return
         self.open_code_file(node_id)
 
-    def _create_code_page(self, node_id: str) -> CodePage:
-        page = CodePage(self.document, node_id, self.syntax_registry, self.editor_settings)
+    def _create_code_page(self, node_id: str) -> TableCodePage:
+        """按文件类型创建统一表格页，仅函数布局额外连接断点功能。"""
+        code_file = self.document.program.find_code_file(node_id) or self.document.code_file_for_node(node_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{node_id}")
+        page = TableCodePage.create_for_file(
+            self.document, code_file.id, self,
+            syntax_registry=self.syntax_registry, editor_settings=self.editor_settings,
+        )
+        self._connect_table_code_page(page)
+        if isinstance(page, CodePage):
+            page.breakpoint_requested.connect(self._on_breakpoint_requested)
+            page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
+        index = self.code_tabs.addTab(page, page.page_name)
+        self.code_tabs.setTabToolTip(index, f"{page.profile.title} · {page.page_name}")
+        return page
+
+    def _connect_table_code_page(self, page: TableCodePage) -> None:
+        """所有表格代码页统一接入文档、历史、定位与错误提示。"""
         page.navigate_requested.connect(self.open_code_page)
         page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
-        page.draft_changed.connect(lambda page_ref=page: self.on_page_modified(page_ref, page_ref.has_pending))
+        page.draft_changed.connect(lambda: self.on_page_modified(page, page.has_pending))
         page.document_changed.connect(self._on_document_changed)
         page.selection_changed.connect(self._on_editor_selection)
         page.cursor_changed.connect(self._update_cursor_status)
-        page.validation_failed.connect(lambda message, page_ref=page: self._on_page_validation_failed(page_ref, message))
-        page.breakpoint_requested.connect(self._on_breakpoint_requested)
-        page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
-        index = self.code_tabs.addTab(page, page.page_name)
-        self.code_tabs.setTabToolTip(index, page.page_name)
-        return page
+        page.validation_failed.connect(lambda message: self._on_page_validation_failed(page, message))
 
     def show_options(self) -> None:
         """打开 IDE 级选项，并把修改即时应用到所有代码页。"""
@@ -1370,12 +1722,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.editor_settings_store.save(self.editor_settings)
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
+            if isinstance(page, TableCodePage):
                 page.apply_editor_settings(self.editor_settings)
         self._update_cursor_status()
         self.statusBar().showMessage("编辑器设置已应用", 3000)
 
-    def _on_page_validation_failed(self, page: CodePage, message: str) -> None:
+    def _on_page_validation_failed(self, page: TableCodePage, message: str) -> None:
         """把代码页校验错误同步到统一的底部错误列表。"""
         text = f"[代码] {page.page_name}：{message}"
         self.output_panel.errors.appendPlainText(text)
@@ -1394,7 +1746,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.support_library_page.show_empty()
             self.on_code_tab_changed(self.code_tabs.currentIndex())
             return
-        if isinstance(page, CodePage) and page.has_pending:
+        if isinstance(page, TableCodePage) and page.has_pending:
             result = QMessageBox.question(
                 self, "关闭代码页", f"代码页“{page.page_name}”有尚未同步的输入，是否保存项目？\n放弃仅丢弃当前草稿；已提交到项目的结构修改仍然保留。",
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
@@ -1406,7 +1758,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.save_project()
                 if self.document.dirty or page.has_pending:
                     return
-        if isinstance(page, CodePage):
+        if isinstance(page, TableCodePage):
             page.shutdown()
         self.code_tabs.removeTab(index)
         page.deleteLater()
@@ -1425,15 +1777,20 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._current_workspace_location = current_widget
         page = self.current_page()
         designer = self.current_form_designer()
+        resource_editor = self.current_resource_editor()
+        declaration_page = self.current_declaration_page()
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)
         if self.has_open_project:
             self._restore_workspace_panels()
-        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or is_support_info else
+        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or resource_editor or declaration_page or is_support_info else
                                           self.empty_editor if self.has_open_project else self.startup_page)
         # 支持库信息标签在工作区初始化阶段创建，项目面板可能尚未建立。
         if not hasattr(self, "project_panel"):
             return
-        self.project_panel.locate_action.setEnabled(page is not None and page.document is self.document)
+        self.project_panel.locate_action.setEnabled(
+            (page is not None and page.document is self.document)
+            or (declaration_page is not None and declaration_page.document is self.document)
+        )
         if page and page.document is self.document:
             page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
             page.refresh_navigation()
@@ -1447,12 +1804,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.project_panel.select_node(kind, node_id)
             self.property_panel.show_node(self.document.program, kind, node_id)
             self.property_panel.set_pending(False)
+        elif resource_editor is not None:
+            resource_id = resource_editor.selected_resource_id()
+            kind, node_id = ("resource", resource_id) if resource_id else ("resource_editor", self.document.program.id)
+            self.project_panel.select_node(kind, node_id)
+            self.property_panel.show_node(self.document.program, kind, node_id)
+            self.property_panel.set_pending(False)
+        elif declaration_page is not None:
+            declaration_kind = (
+                "global_variables_root"
+                if declaration_page.code_file.file_kind == "globals"
+                else "types_root"
+            )
+            self.project_panel.select_node(declaration_kind, self.document.program.id)
+            self.property_panel.show_node(self.document.program, "code_file", declaration_page.code_file_id)
+            self.property_panel.set_pending(declaration_page.has_pending)
         elif not is_support_info:
             self._refresh_properties()
-        if hasattr(self, "close_page_action"):
-            for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
-                           self.cut_action, self.copy_action, self.paste_action, self.rename_action):
-                action.setEnabled(page is not None or designer is not None)
         self._update_cursor_status()
 
     def _update_cursor_status(self) -> None:
@@ -1460,14 +1828,21 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             return
         page = self.current_page()
         designer = self.current_form_designer()
+        declaration = self.current_declaration_page()
         self.cursor_status.setText(
             page.cursor_text() if page else
             f"窗体设计 · {designer.editor.form.name}" if designer else
+            "资源编辑" if self.current_resource_editor() is not None else
+            {
+                "table": "声明表格",
+                "e_source": "声明易源码",
+                "cpp_source": "声明 C++ 源码",
+            }.get(declaration.mode, "声明表格") if declaration is not None else
             "未打开代码页"
         )
         self._update_debug_actions()
 
-    def on_page_modified(self, page: CodePage, changed: bool):
+    def on_page_modified(self, page: TableCodePage, changed: bool):
         if self._syncing_page:
             return
         self.document.dirty = self.document.dirty or changed
@@ -1483,8 +1858,20 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.code_tabs.currentWidget()
         return page if isinstance(page, FormDesignerPage) else None
 
+    def current_resource_editor(self) -> ResourceEditorPage | None:
+        page = self.code_tabs.currentWidget()
+        return page if isinstance(page, ResourceEditorPage) else None
+
+    def current_declaration_page(self) -> DeclarationFilePage | None:
+        page = self.code_tabs.currentWidget()
+        return page if isinstance(page, DeclarationFilePage) else None
+
+    def current_table_code_page(self) -> TableCodePage | None:
+        page = self.code_tabs.currentWidget()
+        return page if isinstance(page, TableCodePage) else None
+
     def current_editor(self) -> CodeEditor | None:
-        page = self.current_page()
+        page = self.current_table_code_page()
         return page.current_editor() if page else None
 
     def format_current(self) -> None:
@@ -1516,7 +1903,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page.write_source(source)
         self.refresh_project_tree()
 
-    def sync_page_to_document(self, page: CodePage, *, validate: bool = True) -> None:
+    def sync_page_to_document(
+        self,
+        page: TableCodePage,
+        *,
+        validate: bool = True,
+        refresh_ui: bool = True,
+    ) -> None:
         if self._syncing_page:
             return
         self._syncing_page = True
@@ -1530,30 +1923,40 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.output_panel.errors.appendPlainText(f"[代码] 关闭时未同步 {page.page_name}：{error}")
         finally:
             self._syncing_page = False
-        self.refresh_project_tree()
-        self._update_tab_titles()
-        self._update_window_title()
+        if refresh_ui:
+            self.refresh_project_tree()
+            self._update_tab_titles()
+            self._update_window_title()
 
     def sync_all_pages(self, *, validate: bool = True) -> None:
+        changed = False
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
-                self.sync_page_to_document(page, validate=validate)
+            if isinstance(page, TableCodePage):
+                changed = changed or page.has_pending
+                self.sync_page_to_document(page, validate=validate, refresh_ui=False)
+        if changed:
+            self.refresh_project_tree()
+            self._update_tab_titles()
+            self._update_window_title()
 
     def _update_tab_titles(self):
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
+            if isinstance(page, TableCodePage):
                 self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
-                self.code_tabs.setTabToolTip(index, page.page_name)
+                self.code_tabs.setTabToolTip(index, f"{page.profile.title} · {page.page_name}")
                 page.refresh_navigation()
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {page.editor.form.title}")
+            elif isinstance(page, ResourceEditorPage):
+                self.code_tabs.setTabText(index, page.page_name)
+                self.code_tabs.setTabToolTip(index, "项目资源编辑器")
         self._refresh_properties()
 
     def _local_history(self, redo: bool) -> bool:
-        page = self.current_page()
+        page = self.current_table_code_page()
         if page is None:
             return False
         table = page.active_table()
@@ -1562,6 +1965,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             target = editor.lineEdit() if hasattr(editor, "lineEdit") else editor
             getattr(target, "redo" if redo else "undo")()
             return True
+        if page.file_kind != "code":
+            return False
         code_editor = page.current_editor()
         if code_editor is None:
             return False
@@ -1604,7 +2009,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         code_file_ids = {item.id for item in self.document.program.code_files}
         for index in reversed(range(self.code_tabs.count())):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
+            if isinstance(page, TableCodePage):
                 if page.code_file_id not in code_file_ids:
                     page.shutdown()
                     self.code_tabs.removeTab(index)
@@ -1617,6 +2022,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     page.deleteLater()
                 else:
                     page.refresh_from_document()
+            elif isinstance(page, ResourceEditorPage):
+                page.refresh_from_document()
         self._refresh_breakpoint_markers()
         self._update_tab_titles()
         self._update_window_title()
@@ -1690,21 +2097,36 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 else None
             )
             node_id = AssemblyEditor(self.document, assembly.id).add_subroutine(routine_name)
-            self.refresh_project_tree()
-            self.open_code_page(node_id)
-            self._update_window_title()
+            self._open_new_subroutine_for_edit(node_id)
+            return
+        # 空白项目可以先录入全局变量或数据类型，此时程序集已经存在，
+        # 但还没有函数源码文件。复用该程序集创建首个函数文件，避免子程序无归属。
+        declaration_assembly = next((
+            assembly for assembly in self.document.program.assemblies
+            if self.document.program.code_file_for_assembly(assembly.id) is None
+        ), None)
+        if declaration_assembly is not None:
+            code_file_id = self.document.create_code_file(
+                name="程序启动",
+                relative_path="程序启动.su",
+                assembly_id=declaration_assembly.id,
+            )
+            node_id = AssemblyEditor(self.document, declaration_assembly.id).add_subroutine(
+                "_启动子程序"
+                if self.document.program.metadata.get("target_kind", "executable") == "executable"
+                else None
+            )
+            self._open_new_subroutine_for_edit(node_id)
             return
         commands = AssemblyEditor(self.document, self.document.program.assemblies[0].id)
         node_id = commands.add_subroutine()
-        self.refresh_project_tree()
-        self.open_code_page(node_id)
-        self._update_window_title()
+        self._open_new_subroutine_for_edit(node_id)
 
     def _close_all_tabs_without_prompt(self):
         while self.code_tabs.count():
             index = 0
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
+            if isinstance(page, TableCodePage):
                 page.shutdown()
             self.code_tabs.removeTab(index)
             if page and page is not getattr(self, "support_library_page", None):
@@ -1712,21 +2134,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
 
     def cut_current(self):
-        page = self.current_page()
+        page = self.current_table_code_page()
         if page:
             page.clipboard_action("cut")
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("cut")
 
     def copy_current(self):
-        page = self.current_page()
+        page = self.current_table_code_page()
         if page:
             page.clipboard_action("copy")
+        elif (resource := self.current_resource_editor()) is not None:
+            resource.copy_selection()
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("copy")
 
     def paste_current(self):
-        page = self.current_page()
+        page = self.current_table_code_page()
         if page:
             page.clipboard_action("paste")
         elif (designer := self.current_form_designer()) is not None:
@@ -1775,7 +2199,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.process_runner.shutdown()
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, CodePage):
+            if isinstance(page, TableCodePage):
                 page.shutdown()
         event.accept()
 

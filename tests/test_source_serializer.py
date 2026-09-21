@@ -13,7 +13,167 @@ from model.ast import (
     TypeDefinition,
     Variable,
 )
+from model.resources import ProjectResource
 from storage.source_serializer import SourceSerializer
+
+
+def test_split_declaration_files_serialize_only_their_own_sections():
+    serializer = SourceSerializer()
+    assembly = Assembly(
+        name="主程序集",
+        global_variables=[Variable(name="应用名称", type=DataType("文本型"))],
+        type_definitions=[TypeDefinition(
+            name="用户信息",
+            members=[Variable(name="编号", type=DataType("整数型"))],
+        )],
+        subroutines=[Subroutine(name="启动")],
+    )
+    program = Program(
+        assemblies=[assembly],
+        metadata={"split_declaration_files": True},
+        resources=[ProjectResource(
+            name="程序图标",
+            kind="icon",
+            resource_id="IDI_APP",
+            path="resources/app.ico",
+            remark="主图标",
+        )],
+    )
+    program.ensure_code_files()
+
+    sources = {
+        item.file_kind: serializer.serialize_code_file(program, item.id)
+        for item in program.code_files
+    }
+
+    assert ".子程序 启动" in sources["code"]
+    assert ".全局变量" not in sources["code"]
+    assert ".数据类型" not in sources["code"]
+    assert ".全局变量 应用名称, 文本型" in sources["globals"]
+    assert ".子程序" not in sources["globals"]
+    assert ".程序集" not in sources["globals"]
+    assert ".数据类型 用户信息" in sources["types"]
+    assert ".数据类型 用户信息, struct" not in sources["types"]
+    assert ".程序集" not in sources["types"]
+    assert ".成员 编号, 整数型" in sources["types"]
+    assert sources["resources"].endswith(
+        ".图标 程序图标, IDI_APP, resources/app.ico  // 主图标\n"
+    )
+
+
+def test_resource_source_roundtrip_preserves_all_declaration_fields():
+    serializer = SourceSerializer()
+    source = ".版本 2\n.资源 程序图标, icon, IDI_APP, resources/app.ico  // 主图标\n"
+
+    restored = serializer.deserialize_code_file(source, "资源")
+
+    assert restored.resources[0].to_dict() | {"id": ""} == {
+        "id": "",
+        "name": "程序图标",
+        "kind": "icon",
+        "path": "resources/app.ico",
+        "resource_id": "IDI_APP",
+        "remark": "主图标",
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        (".版本 2\n\n.数据类型 数据类型1\n", ("types", "数据类型1", "struct")),
+        (".版本 2\n\n.全局变量 全局变量1\n", ("globals", "全局变量1", "")),
+        (".版本 2\n\n.图片 图片1\n", ("resources", "图片1", "bitmap")),
+    ),
+)
+def test_minimal_project_declaration_source_format(source, expected):
+    """工程级声明应按用户格式直接解析，不要求程序集或扩展字段。"""
+    restored = SourceSerializer().deserialize_code_file(source)
+    kind, name, detail = expected
+
+    if kind == "types":
+        item = restored.assemblies[0].type_definitions[0]
+        assert (item.name, item.kind) == (name, detail)
+    elif kind == "globals":
+        item = restored.assemblies[0].global_variables[0]
+        assert (item.name, item.type.name) == (name, detail)
+    else:
+        item = restored.resources[0]
+        assert (item.name, item.kind, item.resource_id, item.path) == (name, detail, "", "")
+
+
+def test_minimal_project_declarations_serialize_to_exact_user_format():
+    assembly = Assembly(
+        global_variables=[Variable(name="全局变量1")],
+        type_definitions=[TypeDefinition(name="数据类型1")],
+    )
+    program = Program(
+        assemblies=[assembly],
+        metadata={"split_declaration_files": True},
+        resources=[ProjectResource(name="图片1", kind="bitmap")],
+    )
+    program.ensure_code_files()
+    serializer = SourceSerializer()
+    sources = {
+        item.file_kind: serializer.serialize_code_file(program, item.id)
+        for item in program.code_files
+    }
+
+    assert sources["globals"] == ".版本 2\n\n.全局变量 全局变量1\n"
+    assert sources["types"] == ".版本 2\n\n.数据类型 数据类型1\n"
+    assert sources["resources"] == ".版本 2\n\n.图片 图片1\n"
+
+
+def test_empty_declaration_types_roundtrip_without_inserting_defaults():
+    """空类型应保留为空，C++ 转换阶段再应用默认类型。"""
+    routine = Subroutine(
+        name="处理",
+        return_type=DataType(""),
+        parameters=[Parameter(name="输入", type=DataType(""))],
+        variables=[Variable(name="结果", type=DataType(""))],
+    )
+    program = Program(assemblies=[Assembly(
+        name="主程序集",
+        type_definitions=[TypeDefinition(
+            name="记录",
+            members=[Variable(name="编号", type=DataType(""))],
+        )],
+        subroutines=[routine],
+    )])
+    serializer = SourceSerializer()
+
+    source = serializer.serialize(program)
+    restored = serializer.deserialize(source)
+    restored_routine = restored.assemblies[0].subroutines[0]
+
+    assert ".子程序 处理" in source
+    assert ".参数 输入" in source
+    assert ".局部变量 结果" in source
+    assert ".成员 编号" in source
+    assert restored_routine.return_type.name == ""
+    assert restored_routine.parameters[0].type.name == ""
+    assert restored_routine.variables[0].type.name == ""
+    assert restored.assemblies[0].type_definitions[0].members[0].type.name == ""
+
+
+def test_chinese_resource_directives_roundtrip_extended_fields():
+    serializer = SourceSerializer()
+    source = (
+        ".版本 2\n\n"
+        ".图片 背景, 2000, resources/background.bmp\n"
+        ".图标 图标1, IDI_APP, resources/app.ico\n"
+        ".光标 光标1, IDC_MAIN, resources/main.cur\n"
+        ".文件 配置, 2100, resources/config.bin\n"
+    )
+
+    restored = serializer.deserialize_code_file(source)
+    assert [(item.name, item.kind) for item in restored.resources] == [
+        ("背景", "bitmap"), ("图标1", "icon"), ("光标1", "cursor"), ("配置", "rcdata"),
+    ]
+    output = serializer.serialize_resource_file(restored)
+    assert ".图片 背景, 2000, resources/background.bmp" in output
+    assert ".图标 图标1, IDI_APP, resources/app.ico" in output
+    assert ".光标 光标1, IDC_MAIN, resources/main.cur" in output
+    assert ".文件 配置, 2100, resources/config.bin" in output
 
 
 def test_table_flow_normalization_uses_e_source_contract():
@@ -296,10 +456,58 @@ def test_cpp_parser_ignores_braces_inside_strings_and_inline_comments():
     "source, message",
     [
         (".程序集 核心\n.成员 编号, 整数型\n", "位置错误"),
-        (".程序集 核心\n.数据类型 记录, struct\n.成员 编号\n", "需要有效"),
         ("// SuLang source v1\nnamespace 核心 {\n    void 测试(void 参数) {\n", "不能使用 void"),
     ],
 )
 def test_deserialize_rejects_invalid_combined_declarations(source, message):
     with pytest.raises(ValueError, match=message):
         SourceSerializer().deserialize(source)
+
+
+def test_table_rows_round_trip_preserves_declaration_flags_and_members():
+    """表格剪贴板源码应完整保留声明标志、备注和数据类型成员。"""
+    serializer = SourceSerializer()
+    parameters = [Parameter(
+        name="内容",
+        type=DataType("文本型"),
+        is_by_ref=True,
+        is_nullable=True,
+        is_array=True,
+        remark="输入参数",
+    )]
+    definitions = [TypeDefinition(
+        name="用户信息",
+        kind="class",
+        remark="用户记录",
+        members=[Variable(
+            name="编号",
+            type=DataType("整数型"),
+            is_static=True,
+            is_array=True,
+            remark="索引",
+        )],
+    )]
+
+    parameter_source = serializer.serialize_table_rows("parameters", parameters)
+    type_source = serializer.serialize_table_rows("type_definitions", definitions)
+    restored_parameters = serializer.deserialize_table_rows("parameters", parameter_source)
+    restored_types = serializer.deserialize_table_rows("type_definitions", type_source)
+
+    assert parameter_source == ".参数 内容, 文本型, 参考, 可空, 数组  // 输入参数"
+    assert restored_parameters[0].to_dict() | {"id": ""} == parameters[0].to_dict() | {"id": ""}
+    assert type_source == (
+        ".数据类型 用户信息, class  // 用户记录\n"
+        ".成员 编号, 整数型, 静态, 数组  // 索引"
+    )
+    assert restored_types[0].kind == "class"
+    assert restored_types[0].members[0].is_static is True
+    assert restored_types[0].members[0].is_array is True
+
+
+def test_table_rows_reject_directives_for_another_section():
+    """易源码粘贴不能把局部变量声明误送入参数表。"""
+    with pytest.raises(ValueError, match="参数表不能粘贴 .局部变量"):
+        SourceSerializer().deserialize_table_rows(
+            "parameters",
+            ".参数 参数1, 整数型\n.局部变量 变量1, 文本型",
+        )

@@ -6,11 +6,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QTextCursor
+from PySide6.QtGui import QColor, QContextMenuEvent, QFont, QFontDatabase, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from model.ast import Parameter, Program, Statement, Subroutine, Variable
+from model.ast import DataType, Parameter, Program, Statement, Subroutine, Variable
 from model.editor_settings import EditorSettings
 from state.document import ProjectDocument
 from state.structure_editor import SubroutineEditor
@@ -94,6 +94,57 @@ def test_structured_editor_hides_horizontal_scrollbar_for_narrow_pages(qapp):
 
     assert editor.horizontalScrollBarPolicy().name == "ScrollBarAlwaysOff"
     assert not editor.horizontalScrollBar().isVisible()
+
+
+def test_add_subroutine_edits_name_at_end_without_row_selection(qapp):
+    """新建子程序后直接续写默认名称，不选中函数声明行。"""
+    document = ProjectDocument(Program.create_default())
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.show()
+    qapp.processEvents()
+
+    node_id = editor.add_subroutine()
+    qapp.processEvents()
+
+    table = editor.blocks[node_id].tables["declaration"]
+    cell_editor = table.cell_delegate.active_editor
+    assert cell_editor is not None
+    line_editor = table.cell_delegate._line_editor(cell_editor)
+    expected = document.get_subroutine(node_id).name
+    assert line_editor.text() == expected
+    assert line_editor.cursorPosition() == len(expected)
+    assert not line_editor.hasSelectedText()
+    assert table.selectedIndexes() == []
+    editor.stop_timers()
+    editor.close()
+
+
+def test_routine_name_enter_adds_blank_parameter(qapp):
+    """函数名称按回车后新增空名称参数并进入参数编辑。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.show()
+    qapp.processEvents()
+
+    declaration = editor.blocks[routine.id].tables["declaration"]
+    assert declaration.edit_from_end(declaration.model().index(0, 0))
+    QTest.keyClick(declaration.cell_delegate._line_editor(
+        declaration.cell_delegate.active_editor
+    ), Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    routine = document.get_subroutine(routine.id)
+    assert [parameter.name for parameter in routine.parameters] == [""]
+    assert routine.parameters[0].type.name == ""
+    parameters = editor.blocks[routine.id].tables["parameters"]
+    assert parameters.currentIndex().row() == 0
+    assert parameters.cell_delegate.active_editor is not None
+    assert parameters.cell_delegate._line_editor(
+        parameters.cell_delegate.active_editor
+    ).text() == ""
+    editor.stop_timers()
+    editor.close()
 
 
 def test_plain_body_expands_to_show_all_code_without_internal_scroll(qapp):
@@ -737,7 +788,7 @@ def test_structured_editor_uses_one_shared_line_number_area(qapp):
     assert all(not block.body.line_number_area.isVisible() for block in blocks)
     # 声明表格与正文按布局顺序连续编号，正文起始行号需跳过前置表格行。
     first_body_line = 1
-    for section in ("assembly", "global_variables"):
+    for section in ("assembly",):
         first_body_line += editor.tables[section].model().rowCount()
     for section in ("declaration", "parameters", "variables"):
         first_body_line += blocks[0].tables[section].model().rowCount()
@@ -1062,4 +1113,634 @@ def test_plain_body_sync_cleans_unused_line_end_space(qapp):
     assert editor.toPlainText() == "代码"
     assert SubroutineEditor(document, routine.id).read_body() == "代码"
     editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_plain_body_copy_outputs_e_source_and_paste_restores_table_rendering(qapp):
+    """正文多选复制输出易源码，粘贴后继续显示表格流程样式。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(SubroutineEditor(document, routine.id), embedded=True)
+    editor.setPlainText(
+        ".如果 (条件)\n"
+        "    输出调试文本 (\"真\")\n"
+        ".否则\n"
+        "    输出调试文本 (\"假\")\n"
+        ".如果结束"
+    )
+    cursor = editor.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    editor.setTextCursor(cursor)
+
+    editor.copy()
+
+    copied = QApplication.clipboard().text()
+    assert copied == (
+        ".如果 (条件)\n"
+        "    输出调试文本 (\"真\")\n"
+        ".否则\n"
+        "    输出调试文本 (\"假\")\n"
+        ".如果结束"
+    )
+    editor.setPlainText("")
+    QApplication.clipboard().setText(copied)
+    editor.paste()
+    editor._flush_pending_flow_layout()
+    qapp.processEvents()
+    assert editor.to_source_text() == copied
+    assert editor.toPlainText().splitlines()[0] == "如果 (条件)"
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert not editor.document().findBlockByNumber(4).isVisible()
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_plain_body_flow_cut_and_undo_restore_complete_source(qapp):
+    """剪切完整流程代码块后，一次撤销应恢复正文、分支和结束命令。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = PlainBodyEditor(SubroutineEditor(document, routine.id), embedded=True)
+    source = (
+        ".如果 (条件)\n"
+        "    输出调试文本 (\"真\")\n"
+        ".否则\n"
+        "    输出调试文本 (\"假\")\n"
+        ".如果结束"
+    )
+    editor.setPlainText(source)
+    cursor = editor.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    editor.setTextCursor(cursor)
+
+    editor.cut()
+
+    assert QApplication.clipboard().text() == source
+    assert source not in editor.to_source_text()
+    editor.undo()
+    qapp.processEvents()
+    assert editor.to_source_text() == source
+    assert not editor.document().findBlockByNumber(2).isVisible()
+    assert not editor.document().findBlockByNumber(4).isVisible()
+    assert editor.sync()
+    assert SubroutineEditor(document, routine.id).read_body() == source
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_structured_editor_ctrl_a_selects_tables_and_body_as_one_source(qapp):
+    """表格页 Ctrl+A 应同时选择声明表和正文，并按易源码顺序复制。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text='输出调试文本 ("内容")')],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    body = editor.blocks[routine.id].body
+    body.setFocus()
+
+    QTest.keyClick(body, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    body.copy()
+
+    assert editor.has_composite_selection()
+    assert editor.blocks[routine.id].tables["declaration"].selected_rows() == [0]
+    assert editor.blocks[routine.id].tables["parameters"].selected_rows() == [0]
+    assert editor.blocks[routine.id].tables["variables"].selected_rows() == [0]
+    copied = QApplication.clipboard().text()
+    assert ".程序集" in copied
+    assert ".子程序 测试函数" in copied
+    assert ".参数 参数1" in copied
+    assert ".局部变量 变量1" in copied
+    assert '输出调试文本 ("内容")' in copied
+    editor.stop_timers()
+    editor.close()
+
+
+def test_code_page_menu_copy_uses_composite_table_and_body_selection(qapp):
+    """代码页主菜单复制应识别声明与正文组成的页面级选区。"""
+    from ui.code_page import CodePage
+
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        statements=[Statement(text="代码1")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    page = CodePage(document, routine.id)
+    page.show()
+    qapp.processEvents()
+    block = page.structured.blocks[routine.id]
+    page.structured._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 0),
+    )
+
+    page.clipboard_action("copy")
+
+    assert QApplication.clipboard().text() == ".参数 参数1, 文本型\n代码1"
+    page.shutdown()
+    page.close()
+
+
+def test_code_page_delete_command_uses_composite_table_and_body_selection(qapp):
+    """代码页删除命令应整体删除声明与正文组合选区。"""
+    from ui.code_page import CodePage
+
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    page = CodePage(document, routine.id)
+    page.show()
+    qapp.processEvents()
+    block = page.structured.blocks[routine.id]
+    page.structured._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 0),
+    )
+
+    page.delete_selected_row()
+
+    changed = document.get_subroutine(routine.id)
+    assert changed.parameters == []
+    assert changed.variables == []
+    assert [statement.text for statement in changed.statements] == ["代码2"]
+    page.shutdown()
+    page.close()
+
+
+def test_structured_editor_shift_selects_table_and_body_range(qapp):
+    """从参数表用 Shift 扩展到正文时，应同时保留中间变量表和代码行。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[
+            Parameter(name="参数1", type=DataType("文本型")),
+            Parameter(name="参数2", type=DataType("整数型")),
+        ],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    parameter_table = block.tables["parameters"]
+    anchor = (parameter_table, 1)
+    editor._selection_anchor = anchor
+
+    editor._apply_composite_selection(anchor, (block.body, 0))
+    editor.copy_composite_selection()
+
+    assert editor.has_composite_selection()
+    assert parameter_table.selected_rows() == [1]
+    assert block.tables["variables"].selected_rows() == [0]
+    assert block.body.textCursor().hasSelection()
+    assert QApplication.clipboard().text() == (
+        ".参数 参数2, 整数型\n"
+        ".局部变量 变量1, 整数型\n"
+        "代码1"
+    )
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_composite_delete_is_one_document_transaction(qapp):
+    """参数、变量和正文组合选区删除应一次提交并可一次撤销。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    start = (block.tables["parameters"], 0)
+    editor._apply_composite_selection(start, (block.body, 0))
+
+    assert editor.delete_composite_selection()
+
+    changed = document.get_subroutine(routine.id)
+    assert changed.parameters == []
+    assert changed.variables == []
+    assert [statement.text for statement in changed.statements] == ["代码2"]
+    assert len(document.history.past) == 1
+    assert document.undo()
+    restored = document.get_subroutine(routine.id)
+    assert [item.name for item in restored.parameters] == ["参数1"]
+    assert [item.name for item in restored.variables] == ["变量1"]
+    assert [statement.text for statement in restored.statements] == ["代码1", "代码2"]
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_composite_paste_restores_mixed_declarations_and_body(qapp):
+    """组合剪切内容粘贴后应分别恢复参数、变量和正文，而不误写表格区域。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    start = (block.tables["parameters"], 0)
+    editor._apply_composite_selection(start, (block.body, 0))
+
+    editor.cut_composite_selection()
+    block.tables["parameters"].setCurrentIndex(
+        block.tables["parameters"].model().index(0, 0)
+    )
+    editor.paste_composite_selection(block.tables["parameters"])
+
+    restored = document.get_subroutine(routine.id)
+    assert [item.name for item in restored.parameters] == ["参数1"]
+    assert [item.name for item in restored.variables] == ["变量1"]
+    assert [statement.text for statement in restored.statements] == ["代码1", "代码2"]
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_composite_replace_paste_is_one_undo_step(qapp):
+    """组合选区直接粘贴替换时，一次撤销应恢复替换前的全部内容。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="旧参数", type=DataType("文本型"))],
+        variables=[Variable(name="旧变量", type=DataType("整数型"))],
+        statements=[Statement(text="旧代码"), Statement(text="保留代码")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    editor._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 0),
+    )
+    QApplication.clipboard().setText(
+        ".参数 新参数, 文本型\n"
+        ".局部变量 新变量, 整数型\n"
+        "新代码"
+    )
+
+    editor.paste_composite_selection(block.tables["parameters"])
+
+    changed = document.get_subroutine(routine.id)
+    assert [item.name for item in changed.parameters] == ["新参数"]
+    assert [item.name for item in changed.variables] == ["新变量"]
+    assert [statement.text for statement in changed.statements] == ["新代码", "保留代码"]
+    assert len(document.history.past) == 1
+    assert document.undo()
+    restored = document.get_subroutine(routine.id)
+    assert [item.name for item in restored.parameters] == ["旧参数"]
+    assert [item.name for item in restored.variables] == ["旧变量"]
+    assert [statement.text for statement in restored.statements] == ["旧代码", "保留代码"]
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_invalid_composite_replace_paste_rolls_back(qapp):
+    """组合替换内容解析失败时，不应删除原选区或污染撤销历史。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="旧参数", type=DataType("文本型"))],
+        variables=[Variable(name="旧变量", type=DataType("整数型"))],
+        statements=[Statement(text="旧代码"), Statement(text="保留代码")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    editor._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 0),
+    )
+    QApplication.clipboard().setText(".参数")
+
+    editor.paste_composite_selection(block.tables["parameters"])
+
+    restored = document.get_subroutine(routine.id)
+    assert [item.name for item in restored.parameters] == ["旧参数"]
+    assert [item.name for item in restored.variables] == ["旧变量"]
+    assert [statement.text for statement in restored.statements] == ["旧代码", "保留代码"]
+    assert document.history.past == []
+    editor.stop_timers()
+    editor.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_structured_editor_mouse_release_keeps_table_and_body_selection(qapp, reverse):
+    """跨表格和正文拖选松开后，不应被原生控件清除其中一段选区。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    parameter_table = block.tables["parameters"]
+    parameter_position = parameter_table.viewport().mapToGlobal(
+        parameter_table.visualRect(parameter_table.model().index(0, 0)).center()
+    )
+    body_cursor = QTextCursor(block.body.document().findBlockByNumber(1))
+    body_position = block.body.viewport().mapToGlobal(
+        block.body.cursorRect(body_cursor).center()
+    )
+    anchor_widget, anchor_position = (
+        (block.body, body_position)
+        if reverse
+        else (parameter_table, parameter_position)
+    )
+    target_widget, target_position = (
+        (parameter_table, parameter_position)
+        if reverse
+        else (block.body, body_position)
+    )
+
+    editor.selection_mouse_press(
+        anchor_widget,
+        anchor_position,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    editor.selection_mouse_move(target_widget, target_position)
+    assert editor.has_composite_selection()
+
+    # Qt 的表格或文本控件会在自身 mouseReleaseEvent 中更新原生选区，
+    # 用清空模拟这一时序，页面协调器必须按最终鼠标位置恢复完整选区。
+    parameter_table.selectionModel().clearSelection()
+    cursor = block.body.textCursor()
+    cursor.clearSelection()
+    block.body.setTextCursor(cursor)
+    editor.selection_mouse_release(target_widget, target_position)
+    editor.copy_composite_selection()
+
+    assert parameter_table.selected_rows() == [0]
+    assert block.tables["variables"].selected_rows() == [0]
+    assert block.body.textCursor().hasSelection()
+    assert QApplication.clipboard().text() == (
+        ".参数 参数1, 文本型\n"
+        ".局部变量 变量1, 整数型\n"
+        "代码1\n"
+        "代码2"
+    )
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_body_drag_keeps_character_selection(qapp):
+    """正文内部拖选继续按字符选择，不能被页面级整行选择覆盖。"""
+    routine = Subroutine(
+        name="测试函数",
+        statements=[Statement(text="代码内容")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 420)
+    editor.show()
+    qapp.processEvents()
+    body = editor.blocks[routine.id].body
+    start_cursor = QTextCursor(body.document())
+    start_cursor.setPosition(0)
+    end_cursor = QTextCursor(body.document())
+    end_cursor.setPosition(2)
+    start = body.cursorRect(start_cursor).center()
+    end = body.cursorRect(end_cursor).center()
+
+    QTest.mousePress(body.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(body.viewport(), end, delay=20)
+    QTest.mouseRelease(body.viewport(), Qt.MouseButton.LeftButton, pos=end)
+
+    assert not editor.has_composite_selection()
+    assert body.textCursor().selectedText() == "代码"
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_body_click_clears_composite_selection(qapp):
+    """组合选择后单击正文，应退出整页选择并只保留正文光标。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 420)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    editor._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 1),
+    )
+    target = block.body.cursorRect(
+        QTextCursor(block.body.document().findBlockByNumber(0))
+    ).center()
+
+    QTest.mouseClick(block.body.viewport(), Qt.MouseButton.LeftButton, pos=target)
+
+    assert not editor.has_composite_selection()
+    assert block.tables["parameters"].selected_rows() == []
+    assert not block.body.textCursor().hasSelection()
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_background_click_clears_composite_selection(qapp):
+    """点击代码页的空白容器区域也应退出组合选区。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        statements=[Statement(text="代码1")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(900, 700)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    editor._apply_composite_selection(
+        (block.tables["parameters"], 0),
+        (block.body, 0),
+    )
+
+    QTest.mouseClick(editor.content, Qt.MouseButton.LeftButton, pos=QPoint(850, 650))
+
+    assert not editor.has_composite_selection()
+    assert block.tables["parameters"].selected_rows() == []
+    assert not block.body.textCursor().hasSelection()
+    editor.stop_timers()
+    editor.close()
+
+
+@pytest.mark.parametrize("area", ["body", "block", "content", "scrollbar"])
+def test_structured_editor_context_menu_is_available_on_whole_edit_area(qapp, area):
+    """编辑页各区域右键都应使用统一的表格编辑菜单。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        statements=[Statement(text="代码1")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(900, 700)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    widgets = {
+        "body": block.body,
+        "block": block,
+        "content": editor.content,
+        "scrollbar": editor.viewport(),
+    }
+    target = widgets[area]
+    global_position = target.mapToGlobal(target.rect().center())
+    built = editor.build_context_menu_for_widget(target, global_position)
+
+    assert built is not None
+    assert target.contextMenuPolicy() == Qt.ContextMenuPolicy.NoContextMenu
+    assert any(action.text() == "C.复制\tCtrl+C" for action in built.actions())
+    built.deleteLater()
+
+    dispatched = []
+    editor._show_context_menu = lambda widget, event: dispatched.append(widget)
+    local_position = target.rect().center()
+    global_position = target.mapToGlobal(local_position)
+    context_event = QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse,
+        local_position,
+        global_position,
+    )
+    QApplication.sendEvent(target, context_event)
+    assert dispatched == [target]
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_selected_declaration_can_delete_routine(qapp):
+    """函数声明行被明确选中后，Delete 应删除整个函数并支持撤销。"""
+    first = Subroutine(
+        name="函数1",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        statements=[Statement(text="代码1")],
+    )
+    second = Subroutine(name="函数2", statements=[Statement(text="代码2")])
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [first, second]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show_all_subroutines()
+    editor.show()
+    qapp.processEvents()
+    declaration = editor.blocks[first.id].tables["declaration"]
+    declaration.select_rows([0])
+
+    QTest.keyClick(declaration, Qt.Key.Key_Delete)
+
+    assert [item.name for item in document.program.assemblies[0].subroutines] == ["函数2"]
+    assert len(document.history.past) == 1
+    assert document.undo()
+    assert [item.name for item in document.program.assemblies[0].subroutines] == [
+        "函数1", "函数2",
+    ]
+    editor.stop_timers()
+    editor.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_structured_editor_real_mouse_drag_selects_table_and_body(qapp, reverse):
+    """真实鼠标事件双向跨越参数表和正文后，应形成可复制的组合选区。"""
+    routine = Subroutine(
+        name="测试函数",
+        parameters=[Parameter(name="参数1", type=DataType("文本型"))],
+        variables=[Variable(name="变量1", type=DataType("整数型"))],
+        statements=[Statement(text="代码1"), Statement(text="代码2")],
+    )
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [routine]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.resize(720, 520)
+    editor.show()
+    qapp.processEvents()
+    block = editor.blocks[routine.id]
+    table = block.tables["parameters"]
+    table_global = table.viewport().mapToGlobal(
+        table.visualRect(table.model().index(0, 0)).center()
+    )
+    body_cursor = QTextCursor(block.body.document().findBlockByNumber(1))
+    body_global = block.body.viewport().mapToGlobal(
+        block.body.cursorRect(body_cursor).center()
+    )
+    anchor = block.body if reverse else table
+    start_global = body_global if reverse else table_global
+    target_global = table_global if reverse else body_global
+    start = anchor.viewport().mapFromGlobal(start_global)
+    target = anchor.viewport().mapFromGlobal(target_global)
+
+    QTest.mousePress(anchor.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(anchor.viewport(), target, delay=20)
+    QTest.mouseRelease(anchor.viewport(), Qt.MouseButton.LeftButton, pos=target)
+    editor.copy_composite_selection()
+
+    assert editor.has_composite_selection()
+    assert QApplication.clipboard().text() == (
+        ".参数 参数1, 文本型\n"
+        ".局部变量 变量1, 整数型\n"
+        "代码1\n"
+        "代码2"
+    )
+    editor.stop_timers()
     editor.close()

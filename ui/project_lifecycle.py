@@ -16,8 +16,10 @@ from modules.reference_sync import (
 )
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
 from state.document import ProjectDocument
-from ui.code_page import CodePage
+from ui.form_designer import FormDesignerPage
 from ui.project_template_dialog import ProjectTemplateDialog
+from ui.resource_editor import ResourceEditorPage
+from ui.table_code_page import TableCodePage
 
 if TYPE_CHECKING:
     from ui.main_window_protocol import MainWindowProtocol
@@ -188,11 +190,14 @@ class ProjectLifecycleMixin:
                 "[支持库] 已加入项目默认支持库：" + "、".join(default_references)
             )
         self.refresh_project_tree()
-        first_file = next(iter(self.document.program.code_files), None)
-        if first_file:
-            self.open_code_file(first_file.id)
-        else:
-            self.on_code_tab_changed(-1)
+        if not self._restore_workspace_session():
+            first_file = next(iter(self.document.program.code_files), None)
+            if first_file:
+                # 项目首次打开默认展示代码文件的全部函数，避免懒加载只显示
+                # 当前函数导致用户误以为源码丢失。
+                self.open_code_file(first_file.id, show_all=True)
+            else:
+                self.on_code_tab_changed(-1)
         if recent_path is not None:
             self.recent_projects.add(recent_path)
             self.startup_page.refresh()
@@ -280,6 +285,7 @@ class ProjectLifecycleMixin:
         if not self.has_open_project:
             return False
         try:
+            self._capture_workspace_session()
             if sync_pages:
                 self.sync_all_pages(validate=validate)
             saved = self.document.save(path, validate=validate)
@@ -292,7 +298,7 @@ class ProjectLifecycleMixin:
             self.startup_page.refresh()
             for index in range(self.code_tabs.count()):
                 page = self.code_tabs.widget(index)
-                if isinstance(page, CodePage):
+                if isinstance(page, TableCodePage):
                     page.mark_saved()
             self._update_tab_titles()
             self._update_window_title()
@@ -327,10 +333,16 @@ class ProjectLifecycleMixin:
     def _confirm_discard_or_save(self: MainWindowProtocol) -> bool:
         if not self.has_open_project:
             return True
-        if not self.document.dirty and not any(
-            isinstance((page := self.code_tabs.widget(index)), CodePage) and page.has_pending
+        has_pending = any(
+            isinstance((page := self.code_tabs.widget(index)), TableCodePage)
+            and page.has_pending
             for index in range(self.code_tabs.count())
-        ):
+        )
+        if not self.document.dirty and not has_pending:
+            if self.current_file is not None:
+                self._capture_workspace_session()
+                if self.document.dirty:
+                    return self._save_to(self.current_file, validate=False, sync_pages=False)
             return True
         result = QMessageBox.question(
             self,
@@ -353,9 +365,12 @@ class ProjectLifecycleMixin:
         if not self.has_open_project:
             return True
         try:
+            if self.current_file is not None:
+                self._capture_workspace_session()
             self.sync_all_pages(validate=False)
             if self.current_file is not None and (self.document.dirty or any(
-                isinstance((page := self.code_tabs.widget(index)), CodePage) and page.has_pending
+                isinstance((page := self.code_tabs.widget(index)), TableCodePage)
+                and page.has_pending
                 for index in range(self.code_tabs.count())
             )):
                 return self._save_to(self.current_file, validate=False)
@@ -366,3 +381,65 @@ class ProjectLifecycleMixin:
         except (OSError, ValueError, KeyError) as error:
             QMessageBox.critical(self, "自动保存失败", str(error))
             return False
+
+    def _capture_workspace_session(self: MainWindowProtocol) -> None:
+        """只保存内容区标签顺序和当前页，不保存解决方案树展开状态。"""
+        if not self.has_open_project:
+            return
+        tabs: list[dict[str, str]] = []
+        current = self.code_tabs.currentWidget() if hasattr(self.code_tabs, "currentWidget") else None
+        active: dict[str, str] | None = None
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            item: dict[str, str] | None = None
+            if isinstance(page, TableCodePage) and page.document is self.document:
+                item = {"kind": "code_file", "id": page.code_file_id, "mode": page.mode}
+            elif isinstance(page, FormDesignerPage) and page.document is self.document:
+                item = {"kind": "form", "id": page.form_id}
+            elif isinstance(page, ResourceEditorPage) and page.document is self.document:
+                item = {"kind": "resources", "id": self.document.program.id}
+            if item is None:
+                continue
+            tabs.append(item)
+            if page is current:
+                active = dict(item)
+        session = {"tabs": tabs, "active": active}
+        self.document.set_workspace_session(session)
+
+    def _restore_workspace_session(self: MainWindowProtocol) -> bool:
+        """按项目清单恢复内容区页面；旧项目没有会话时返回 False。"""
+        session = self.document.program.metadata.get("workspace_session")
+        if not isinstance(session, dict) or not isinstance(session.get("tabs"), list):
+            return False
+        opened = False
+        for item in session["tabs"]:
+            if not isinstance(item, dict):
+                continue
+            kind, node_id = str(item.get("kind", "")), str(item.get("id", ""))
+            if kind == "code_file" and self.document.program.find_code_file(node_id) is not None:
+                self.open_code_file(node_id, show_all=True)
+                page = self.code_tabs.currentWidget()
+                mode = str(item.get("mode", ""))
+                if isinstance(page, TableCodePage) and mode:
+                    page.set_mode(mode)
+                opened = True
+            elif kind == "form" and self.document.program.find_form(node_id) is not None:
+                self.open_form_designer(node_id)
+                opened = True
+            elif kind == "resources":
+                self.open_resource_editor()
+                opened = True
+        active = session.get("active")
+        if isinstance(active, dict):
+            kind, node_id = str(active.get("kind", "")), str(active.get("id", ""))
+            if kind == "code_file":
+                self.open_code_file(node_id, show_all=True)
+                page = self.code_tabs.currentWidget()
+                mode = str(active.get("mode", ""))
+                if isinstance(page, TableCodePage) and mode:
+                    page.set_mode(mode)
+            elif kind == "form":
+                self.open_form_designer(node_id)
+            elif kind == "resources":
+                self.open_resource_editor()
+        return opened

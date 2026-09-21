@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit
 
 from compiler.cpp_generator import GeneratedCppFile
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, Variable
@@ -146,6 +146,36 @@ def test_cpp_source_page_uses_single_file_generator(monkeypatch):
         app.processEvents()
 
 
+def test_main_window_disables_edit_commands_in_read_only_code_views(qtbot):
+    """普通代码页切换只读源码后应立即禁用无效的编辑命令。"""
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = window.project_service.create(create_project("console", "只读命令状态"))
+    window._activate_project_document(document)
+    page = window.current_page()
+    assert page is not None
+    assert window.cut_action.isEnabled()
+    assert window.paste_action.isEnabled()
+    assert window.rename_action.isEnabled()
+    assert window.format_action.isEnabled()
+
+    assert page.set_mode("e_source")
+    assert window.copy_action.isEnabled()
+    assert not window.cut_action.isEnabled()
+    assert not window.paste_action.isEnabled()
+    assert not window.rename_action.isEnabled()
+    assert not window.format_action.isEnabled()
+
+    assert page.set_mode("table")
+    assert window.cut_action.isEnabled()
+    assert window.paste_action.isEnabled()
+    assert window.rename_action.isEnabled()
+    assert window.format_action.isEnabled()
+    document.dirty = False
+
+
 def test_project_type_code_pages_show_consistent_table_source_and_cpp_views():
     """所有带源码的内置项目都应显示一致的表格、易源码和 C++ 源码。"""
     app = QApplication.instance() or QApplication([])
@@ -173,7 +203,7 @@ def test_project_type_code_pages_show_consistent_table_source_and_cpp_views():
 
 
 def test_code_page_lazily_creates_routine_editors():
-    """代码页初次只创建当前子程序，切换后再创建并缓存编辑块。"""
+    """代码页初次只创建当前函数，选择函数后显示全部并定位目标。"""
     app = QApplication.instance() or QApplication([])
     document = ProjectDocument(create_project("window", "组件候选测试"))
     assembly = document.program.assemblies[0]
@@ -188,8 +218,45 @@ def test_code_page_lazily_creates_routine_editors():
         page.select_subroutine(second.id)
 
         assert set(page.structured.blocks) == {first.id, second.id}
-        assert page.structured.blocks[first.id].isHidden()
+        assert not page.structured.blocks[first.id].isHidden()
         assert not page.structured.blocks[second.id].isHidden()
+    finally:
+        page.close()
+        app.processEvents()
+
+
+def test_code_file_view_materializes_and_displays_all_routines():
+    """点击代码文件后显示全部函数，选择函数只定位且不隐藏其他代码。"""
+    app = QApplication.instance() or QApplication([])
+    document = ProjectDocument(create_project("console", "整文件显示测试"))
+    assembly = document.program.assemblies[0]
+    first = assembly.subroutines[0]
+    second = Subroutine(name="第二个子程序", statements=[Statement(text="输出（2）")])
+    assembly.subroutines.append(second)
+
+    page = CodePage(document, first.id)
+    try:
+        page.resize(1000, 700)
+        page.show()
+        app.processEvents()
+        assert set(page.structured.blocks) == {first.id}
+
+        page.show_code_file()
+
+        assert set(page.structured.blocks) == {first.id, second.id}
+        assert not page.structured.blocks[first.id].isHidden()
+        assert not page.structured.blocks[second.id].isHidden()
+
+        page.select_subroutine(second.id)
+
+        assert not page.structured.blocks[first.id].isHidden()
+        assert not page.structured.blocks[second.id].isHidden()
+        app.processEvents()
+        editor = page.structured.blocks[second.id].tables["declaration"].cell_delegate.active_editor
+        assert isinstance(editor, QLineEdit)
+        assert editor.text() == second.name
+        assert editor.cursorPosition() == 0
+        assert not editor.hasSelectedText()
     finally:
         page.close()
         app.processEvents()
@@ -481,6 +548,37 @@ def test_body_completion_contains_declared_symbols_for_each_routine():
         assert {"函数二参数", "函数二变量", "全局计数", "函数一", "函数二"} <= second_names
         assert "函数一参数" not in second_names
         assert "函数一变量" not in second_names
+    finally:
+        page.close()
+        app.processEvents()
+
+
+def test_code_page_does_not_repeat_independent_global_variable_declarations():
+    """普通函数代码页不再显示或创建工程级全局变量声明。"""
+    app = QApplication.instance() or QApplication([])
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.global_variables.append(Variable(name="工程全局值"))
+    routine = assembly.subroutines[0]
+
+    page = CodePage(document, routine.id)
+    try:
+        assert "global_variables" not in page.structured.tables
+        assert all(
+            table.model().section != "global_variables"
+            for table in page.structured._all_tables()
+        )
+        assert "添加全局变量" not in {
+            action.text() for action in page.more_button.menu().actions()
+        }
+        # 声明虽然不在函数页重复显示，正文仍可使用工程级全局变量候选。
+        model = page.structured.blocks[routine.id].body._completer.source_model
+        names = {
+            str(model.item(row).data(Qt.ItemDataRole.DisplayRole))
+            for row in range(model.rowCount())
+        }
+        assert "工程全局值" in names
+        assert ".全局变量 工程全局值" not in page.source_editor.toPlainText()
     finally:
         page.close()
         app.processEvents()

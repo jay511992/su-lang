@@ -9,6 +9,7 @@ from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppProject
 from model.ast import Assembly, CodeFile, DataType, ModuleReference, Parameter, Program, Statement, Subroutine, Variable
 from model.build_configuration import BuildConfiguration
+from model.resources import ProjectResource
 
 
 def test_build_dry_run_has_no_file_system_side_effects(tmp_path):
@@ -52,6 +53,22 @@ def test_build_rejects_unknown_operation_before_writing(tmp_path):
     else:
         raise AssertionError("未知构建操作必须失败")
 
+    assert not (tmp_path / ".sulang").exists()
+
+
+def test_build_reports_incomplete_resource_before_generation(tmp_path):
+    """最简资源声明可编辑，但实际构建必须明确指出缺少的字段。"""
+    program = Program(name="资源待完善", resources=[ProjectResource(name="图片1", kind="bitmap")])
+    manager = BuildManager()
+    configuration = BuildConfiguration(auto_toolchain=False, compiler="missing-compiler")
+
+    result = manager.build(program, tmp_path, configuration)
+
+    assert result.success is False
+    assert "资源检查失败" in result.output
+    assert "图片1" in result.output
+    assert "缺少资源 ID" in result.output
+    assert "尚未选择文件" in result.output
     assert not (tmp_path / ".sulang").exists()
 
 
@@ -609,6 +626,7 @@ def test_mfc_debug_uses_compact_runtime_and_keeps_external_symbols(tmp_path):
     assert "libcmt.lib" in command
     assert "libcmtd.lib" not in command
     assert all(option in command for option in ("/Zi", "/Od", "/DEBUG", "/Gy", "/Gw"))
+    assert all(option in command for option in ("/MP", "/FS"))
     assert all(option in command for option in ("/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO"))
     assert "/PDB:sample.pdb" in command
 
@@ -722,6 +740,7 @@ def test_compile_workspace_keeps_support_sources_with_duplicate_names(tmp_path):
     _source_dir, build_dir = config.resolve_directories(tmp_path)
 
     compile_root, sources = manager._prepare_compile_workspace(
+        Program(),
         config,
         tmp_path,
         build_dir,
@@ -750,6 +769,7 @@ def test_compile_workspace_preserves_generated_relative_paths(tmp_path):
     second.write_text("int second() {}", encoding="utf-8")
 
     compile_root, sources = manager._prepare_compile_workspace(
+        Program(),
         config,
         tmp_path,
         build_dir,

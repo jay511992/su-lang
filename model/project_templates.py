@@ -178,7 +178,12 @@ def create_project(template_id="console", name="未命名项目") -> Program:
         )]
         assemblies = [Assembly(name=template.assembly_name or "程序集1", subroutines=routines)]
     program = Program(name=name, assemblies=assemblies)
-    program.metadata.update({"project_template": template.id, "target_kind": template.target_kind, "subsystem": template.subsystem, "fixed_files": {"resources": "资源.su", "global_variables": "全局变量.su", "types": "数据类型.su"}})
+    program.metadata.update({
+        "project_template": template.id,
+        "target_kind": template.target_kind,
+        "subsystem": template.subsystem,
+        "split_declaration_files": True,
+    })
     if template.ui_framework:
         program.metadata["ui_framework"] = template.ui_framework
     if template.ui_framework == "mfc":

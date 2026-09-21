@@ -46,11 +46,11 @@ class ModuleReferenceMixin:
         module_ids = self._enabled_support_library_ids() if self.has_open_project else ()
         self.syntax_registry = build_syntax_registry(self.module_registry, module_ids)
         if hasattr(self, "code_tabs"):
-            from ui.code_page import CodePage
+            from ui.table_code_page import TableCodePage
 
             for index in range(self.code_tabs.count()):
                 page = self.code_tabs.widget(index)
-                if isinstance(page, CodePage) and page.document is self.document:
+                if isinstance(page, TableCodePage) and page.document is self.document:
                     page.set_syntax_registry(self.syntax_registry)
         support_page = getattr(self, "support_library_page", None)
         if support_page is not None:

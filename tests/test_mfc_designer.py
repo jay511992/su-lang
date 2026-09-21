@@ -385,13 +385,15 @@ def test_mfc_build_uses_static_mfc_and_crt_flags(tmp_path):
     )
 
     command = commands[-1]
-    assert "/MTd" in command
+    assert "/MT" in command
     assert "/MDd" not in command
     assert "/D_AFXDLL" not in command
     assert "/INCLUDE:wWinMain" in command
-    assert "/NODEFAULTLIB:libcmtd.lib" in command
-    assert "uafxcwd.lib" in command
-    assert "libcmtd.lib" in command
+    assert "/NODEFAULTLIB:libcmt.lib" in command
+    assert "uafxcw.lib" in command
+    assert "libcmt.lib" in command
+    assert "/MP" in command
+    assert "/FS" in command
     assert "/DEBUG" in command
     assert "/PDB:app.pdb" in command
 

@@ -6,6 +6,7 @@ import pytest
 
 from model.ast import Assembly, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from state.document import ProjectDocument
+from storage.source_identity import encode_index_value
 
 
 def _multifile_document() -> ProjectDocument:
@@ -118,3 +119,17 @@ def test_cross_file_custom_type_resolves_after_later_definition(tmp_path):
     data_type = document.program.assemblies[0].global_variables[0].type
     assert data_type.is_custom is True
     assert data_type.qualified_name == "第二程序集.新增记录"
+
+
+def test_manifest_placeholders_are_hidden_from_table_values_and_diagnostics():
+    """源码文件缺失时，清单指纹只用于内部匹配，不显示为声明名称。"""
+    document = _multifile_document()
+    placeholder = encode_index_value("a" * 64)
+    document.program.assemblies[0].name = placeholder
+    document.program.assemblies[0].type_definitions = [
+        TypeDefinition(name=placeholder, members=[Variable(name=placeholder)])
+    ]
+
+    issues = document.validate(validate_calls=False)
+
+    assert not any("sulang_source_identity" in issue.message for issue in issues)

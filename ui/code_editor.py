@@ -52,6 +52,7 @@ from ui.completion import (
     COMPLETION_TOOLTIP_STYLE,
     SUPPORT_LIBRARY_CONSTANT_CATEGORY,
     SmartCompleter,
+    avoid_duplicate_call_parentheses,
     configure_line_edit_completion,
     constant_completion_context,
 )
@@ -2323,8 +2324,14 @@ class CodeEditor(QPlainTextEdit):
         self._prepare_cursor_for_edit()
         cursor = self.textCursor()
         word, start, end, constant_mode = self._completion_context()
+        block = cursor.block()
+        right_text = block.text()[max(0, end - block.position()):]
+        insertion, cursor_offset = avoid_duplicate_call_parentheses(
+            insertion,
+            right_text,
+            cursor_offset,
+        )
         if category in {"局部变量", "全局变量", "成员变量"} and " = " in insertion:
-            block = cursor.block()
             prefix = block.text()[: max(0, start - block.position())]
             if prefix.strip():
                 # 函数参数和表达式中只插入变量名；行首选择变量时才展开赋值模板。
@@ -2650,6 +2657,17 @@ class CodeEditor(QPlainTextEdit):
         event.accept()
 
     def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Undo) and self.delegate_history:
+            self.history_requested.emit(False)
+            return
+        if event.matches(QKeySequence.StandardKey.Redo) and self.delegate_history:
+            self.history_requested.emit(True)
+            return
+        if self.isReadOnly():
+            # 预览仅保留复制和导航，不能进入自定义缩进、补全或流程插入逻辑。
+            self._completer.popup().hide()
+            super().keyPressEvent(event)
+            return
         popup = self._completer.popup()
         if popup.isVisible():
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
@@ -2672,12 +2690,6 @@ class CodeEditor(QPlainTextEdit):
                 # 原光标位置替换文本。按键随后继续交给编辑器移动光标。
                 popup.hide()
                 QTimer.singleShot(0, popup.hide)
-        if event.matches(QKeySequence.StandardKey.Undo) and self.delegate_history:
-            self.history_requested.emit(False)
-            return
-        if event.matches(QKeySequence.StandardKey.Redo) and self.delegate_history:
-            self.history_requested.emit(True)
-            return
         changes_text = bool(event.text()) or event.key() in {
             Qt.Key.Key_Backspace,
             Qt.Key.Key_Delete,
@@ -2841,7 +2853,9 @@ class CodeEditor(QPlainTextEdit):
             self._completion_input = False
 
     def insertFromMimeData(self, source) -> None:
-        """Treat paste as user input while keeping programmatic loads silent."""
+        """粘贴按用户输入处理；只读预览禁止从剪贴板或拖放写入。"""
+        if self.isReadOnly():
+            return
         if not source.hasText():
             super().insertFromMimeData(source)
             return
@@ -2875,7 +2889,7 @@ class CodeEditor(QPlainTextEdit):
     def inputMethodEvent(self, event: QInputMethodEvent) -> None:
         """输入法提交中文后按真实用户输入刷新智能候选。"""
         if self.isReadOnly():
-            super().inputMethodEvent(event)
+            event.ignore()
             return
         commit_text = event.commitString()
         if not commit_text:

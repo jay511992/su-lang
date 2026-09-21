@@ -78,6 +78,50 @@ def test_line_edit_hash_completion_only_filters_constants():
     editor.close()
 
 
+@pytest.mark.parametrize("opening, closing", (("(", ")"), ("（", "）")))
+def test_line_edit_function_completion_reuses_existing_parentheses(opening, closing):
+    """右侧已有参数括号时，行内候选只替换函数名。"""
+    app = _app()
+    registry = SyntaxRegistry()
+    registry.register(SyntaxEntry(
+        "信息框",
+        "library_function",
+        completion_text="信息框 (, , )",
+        completion_cursor_offset=-5,
+    ))
+    editor = QLineEdit()
+    editor.show()
+    editor.setFocus()
+    completer = configure_line_edit_completion(editor, registry)
+    editor.setText(f"信息{opening}标题, 0{closing}")
+    editor.setCursorPosition(2)
+    completer.set_completion_query("信息")
+    index = completer.proxy_model.index(0, 0)
+
+    completer._accept_index(index)
+    app.processEvents()
+
+    assert editor.text() == f"信息框{opening}标题, 0{closing}"
+    assert editor.cursorPosition() == len("信息框")
+    editor.close()
+
+
+@pytest.mark.parametrize("opening, closing", (("(", ")"), ("（", "）")))
+def test_code_editor_function_completion_reuses_existing_parentheses(opening, closing):
+    """正文候选不能在已有调用括号前重复插入空参数槽。"""
+    editor = TableCodeEditor()
+    editor.setPlainText(f"信息{opening}标题, 0{closing}")
+    cursor = editor.textCursor()
+    cursor.setPosition(2)
+    editor.setTextCursor(cursor)
+
+    editor._insert_completion("信息框 (, , )", -5, "支持库函数")
+
+    assert editor.toPlainText() == f"信息框{opening}标题, 0{closing}"
+    assert editor.textCursor().positionInBlock() == len("信息框")
+    _close_editor(editor)
+
+
 def test_table_code_editor_import_does_not_load_main_window():
     """导入公共控件时不能连带初始化完整主窗口模块。"""
     result = subprocess.run(

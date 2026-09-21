@@ -61,6 +61,9 @@ def test_project_template_creates_type_specific_initial_structure(
     assert program.metadata["target_kind"] == target_kind
     assert program.assemblies[0].name == assembly_name
     assert program.code_files[0].relative_path == file_name
+    assert [item.file_kind for item in program.code_files] == [
+        "code", "globals", "types", "resources",
+    ]
     routine = program.assemblies[0].subroutines[0]
     assert routine.name == routine_name
     assert routine.is_public is (target_kind in {"static", "shared", "module"})
@@ -73,16 +76,23 @@ def test_blank_project_has_no_generated_source_and_roundtrips(tmp_path: Path):
     document = service.create(create_project("blank", "空白项目验证"))
 
     assert document.program.assemblies == []
-    assert document.program.code_files == []
+    assert [item.file_kind for item in document.program.code_files] == [
+        "globals", "types", "resources",
+    ]
     assert document.program.forms == []
     assert not [issue for issue in document.validate() if issue.level == "error"]
 
     project_path = service.save(document, tmp_path / "空白项目验证.suproj")
+    assert {path.name for path in tmp_path.glob("*.su")} == {
+        "全局变量.su", "数据类型.su", "资源.su",
+    }
     reopened = service.open(project_path)
 
     assert reopened.program.metadata["project_template"] == "blank"
     assert reopened.program.assemblies == []
-    assert reopened.program.code_files == []
+    assert [item.file_kind for item in reopened.program.code_files] == [
+        "globals", "types", "resources",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +139,7 @@ def test_new_project_dialog_lists_all_builtin_types(qtbot):
 
     dialog.template_list.setCurrentRow(0)
     assert dialog.template_info_title.text() == "空白项目"
-    assert "不创建程序集和源码文件" in dialog.template_info_description.text()
+    assert "创建空的全局变量.su、数据类型.su、资源.su" in dialog.template_info_description.text()
 
 
 @pytest.mark.ui
@@ -145,7 +155,7 @@ def test_blank_project_first_subroutine_creates_buildable_startup(qtbot):
     window.new_subroutine()
 
     assert len(document.program.assemblies) == 1
-    assert len(document.program.code_files) == 1
+    assert len(document.program.code_files) == 4
     assert document.program.code_files[0].relative_path == "程序启动.su"
     routine = next(document.program.all_subroutines())
     assert routine.name == "_启动子程序"
@@ -174,4 +184,31 @@ def test_blank_project_first_code_file_still_creates_startup_subroutine(qtbot):
     assert document.program.code_file_for_subroutine(routine.id) is document.get_code_file(code_file_id)
     assert CppGenerator().generate(document.program).diagnostics == []
 
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_blank_project_declaration_then_subroutine_reuses_declaration_assembly(qtbot):
+    """先录入工程声明再建函数时，函数文件应复用同一程序集。"""
+    from state.structure_editor import DeclarationFileEditor
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = window.project_service.create(create_project("blank", "声明后入口验证"))
+    window._activate_project_document(document)
+    globals_file = document.code_file_for_kind("globals")
+    assert globals_file is not None
+    DeclarationFileEditor(document, globals_file.id).insert_row("global_variables")
+    declaration_assembly = document.program.assemblies[0]
+    assert not document.program.code_file_for_assembly(declaration_assembly.id)
+
+    window.new_subroutine()
+
+    assert len(document.program.assemblies) == 1
+    assert document.program.code_file_for_assembly(declaration_assembly.id) is not None
+    current_assembly = document.program.assemblies[0]
+    assert current_assembly.id == declaration_assembly.id
+    assert current_assembly.subroutines
+    assert document.program.code_file_for_subroutine(current_assembly.subroutines[0].id) is not None
     document.dirty = False

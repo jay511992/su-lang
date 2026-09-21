@@ -37,8 +37,10 @@ from storage.project_store import ProjectStore
 from storage.source_file_store import SourceFileStore
 from storage.source_identity import (
     cpp_embed_match_key,
+    decode_index_value,
     name_match_key,
     normalize_statement_text,
+    resource_match_key,
     statement_match_key,
 )
 from storage.source_serializer import SourceSerializer
@@ -73,6 +75,12 @@ class ProjectDocument:
         self._migrate_debug_breakpoints()
         # 保存检查点独立于撤销栈；撤销回该状态时应恢复“已保存”标记。
         self._clean_state = deepcopy(self.program.to_dict())
+
+    def _append_load_diagnostic(self, message: str) -> None:
+        """按文件载入批次去重诊断，避免同一错误在界面重复刷屏。"""
+        text = str(message).strip()
+        if text and text not in self.load_diagnostics:
+            self.load_diagnostics.append(text)
 
     @classmethod
     def create_default(cls) -> ProjectDocument:
@@ -177,6 +185,20 @@ class ProjectDocument:
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
+        # 回车新增的空名称行是表格正在编辑的临时草稿。它在用户填写名称前
+        # 本身不满足完整模型校验，但不应阻塞对其他声明的编辑；本次操作新
+        # 产生的错误仍然必须拦截，保存和构建时也会继续执行完整校验。
+        project_root = self.path.parent if self.path is not None else None
+        draft_errors = {
+            (issue.code, issue.node_id, issue.message)
+            for issue in self.validator.validate(
+                self.program,
+                project_root,
+                validate_calls=False,
+            )
+            if issue.level == "error" and issue.code == "empty_name"
+        }
+
         def validated(program: Program) -> None:
             operation(program)
             program.ensure_code_files()
@@ -184,10 +206,11 @@ class ProjectDocument:
                 issue.message
                 for issue in self.validator.validate(
                     program,
-                    self.path.parent if self.path is not None else None,
+                    project_root,
                     validate_calls=False,
                 )
                 if issue.level == "error"
+                and (issue.code, issue.node_id, issue.message) not in draft_errors
             ]
             if errors:
                 raise ValueError("\n".join(errors))
@@ -305,6 +328,14 @@ class ProjectDocument:
 
         return self.commit("更新断点", operation)
 
+    def set_workspace_session(self, session: dict[str, object]) -> bool:
+        """保存内容区标签会话，不写入撤销栈。"""
+        if self.program.metadata.get("workspace_session") == session:
+            return False
+        self.program.metadata["workspace_session"] = deepcopy(session)
+        self._refresh_dirty_state()
+        return True
+
     def write_source(self, source: str) -> None:
         parsed = self.serializer.deserialize(source)
         for key in ("build_configuration", "debug_breakpoints", *PROJECT_METADATA_KEYS, "source_folders"):
@@ -381,7 +412,11 @@ class ProjectDocument:
             self._apply_source_format(target, self.program)
             self._normalize_debug_breakpoints(self.program, source_program=self.program)
             if validate:
-                errors = [issue for issue in self.validate(target.parent) if issue.level == "error"]
+                # 保存只检查结构和资源完整性；函数调用由显式检查或构建线程统一校验。
+                errors = [
+                    issue for issue in self.validate(target.parent, validate_calls=False)
+                    if issue.level == "error"
+                ]
                 if errors:
                     details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
                     raise ValueError(f"项目校验失败：\n{details}")
@@ -572,7 +607,12 @@ class ProjectDocument:
         code_file = self.get_code_file(code_file_id)
         parsed = self.serializer.deserialize_code_file(source, code_file.name)
         candidate = self.snapshot()
-        self._apply_parsed_code_file(candidate, code_file_id, parsed)
+        if code_file.file_kind == "resources":
+            self._apply_parsed_resource_file(candidate, parsed)
+        elif code_file.file_kind in {"globals", "types"}:
+            self._apply_parsed_declaration_file(candidate, code_file_id, parsed)
+        else:
+            self._apply_parsed_code_file(candidate, code_file_id, parsed)
         self._resolve_program_types(candidate)
         if validate:
             errors = [
@@ -587,6 +627,86 @@ class ProjectDocument:
             if errors:
                 raise ValueError("\n".join(errors))
         return candidate
+
+    @staticmethod
+    def _apply_parsed_resource_file(program: Program, parsed: Program) -> None:
+        """使用资源源码替换项目资源，并尽量保留稳定 ID。"""
+        ProjectDocument._preserve_resource_ids(program.resources, parsed.resources)
+        program.resources = parsed.resources
+
+    @staticmethod
+    def _apply_parsed_declaration_file(
+        program: Program,
+        code_file_id: str,
+        parsed: Program,
+    ) -> None:
+        """合并工程级声明文件，并按清单指纹恢复原程序集归属。"""
+        code_file = program.find_code_file(code_file_id)
+        if code_file is None:
+            raise KeyError(f"找不到代码文件：{code_file_id}")
+        referenced = [
+            assembly
+            for assembly in program.assemblies
+            if assembly.id in set(code_file.assembly_ids)
+        ]
+        attribute = "global_variables" if code_file.file_kind == "globals" else "type_definitions"
+        incoming = [
+            declaration
+            for assembly in parsed.assemblies
+            for declaration in getattr(assembly, attribute)
+        ]
+        existing_with_owners = [
+            (assembly, declaration)
+            for assembly in referenced
+            for declaration in getattr(assembly, attribute)
+        ]
+        existing = [declaration for _assembly, declaration in existing_with_owners]
+
+        # 新格式不再记录程序集名称，优先复用原本承载同类声明的程序集；
+        # 若文件是空的，则只清空旧声明，不为纯空白项目创建占位程序集。
+        target = next((assembly for assembly in referenced if getattr(assembly, attribute)), None)
+        target = target or next(iter(referenced), None)
+        if target is None and incoming:
+            target = program.assemblies[0] if program.assemblies else Assembly()
+            if not program.assemblies:
+                program.assemblies.append(target)
+            if target.id not in code_file.assembly_ids:
+                code_file.assembly_ids.append(target.id)
+
+        matches = ProjectDocument._match_indices(
+            existing,
+            incoming,
+            lambda item: name_match_key(item.name),
+        )
+        owners: dict[int, Assembly] = {}
+        for old_index, new_index in matches:
+            owner, old = existing_with_owners[old_index]
+            new = incoming[new_index]
+            owners[new_index] = owner
+            new.id = old.id
+            if code_file.file_kind == "types":
+                for old_member, new_member in ProjectDocument._match_nodes(
+                    old.members,
+                    new.members,
+                    lambda item: name_match_key(item.name),
+                ):
+                    new_member.id = old_member.id
+
+        for assembly in referenced:
+            setattr(assembly, attribute, [])
+        if target is not None:
+            for index, declaration in enumerate(incoming):
+                owner = owners.get(index, target)
+                getattr(owner, attribute).append(declaration)
+
+    @staticmethod
+    def _preserve_resource_ids(old_resources, new_resources) -> None:
+        for old, new in ProjectDocument._match_nodes(
+            old_resources,
+            new_resources,
+            lambda item: resource_match_key(item.name, item.resource_id),
+        ):
+            new.id = old.id
 
     @staticmethod
     def _apply_parsed_code_file(program: Program, code_file_id: str, parsed: Program) -> None:
@@ -613,6 +733,11 @@ class ProjectDocument:
                 old_assemblies[index] if index < len(old_assemblies) else None,
             )
             if old_assembly is not None:
+                if program.metadata.get("split_declaration_files"):
+                    # 函数文件不再重复保存全局变量和数据类型；载入函数文件
+                    # 时保留清单索引或已载入声明文件中的对应节点。
+                    new_assembly.global_variables = deepcopy(old_assembly.global_variables)
+                    new_assembly.type_definitions = deepcopy(old_assembly.type_definitions)
                 ProjectDocument._preserve_assembly_ids(old_assembly, new_assembly)
             replacements.append(new_assembly)
         if not replacements:
@@ -634,9 +759,19 @@ class ProjectDocument:
     def _resolve_program_types(program: Program) -> None:
         for assembly in program.assemblies:
             for variable in assembly.global_variables:
+                if (
+                    decode_index_value(variable.name) is not None
+                    or type_label(variable.type) in {"", "通用型"}
+                ):
+                    continue
                 variable.type = resolve_type(program, type_label(variable.type), variable.type, False)
             for type_definition in assembly.type_definitions:
                 for member in type_definition.members:
+                    if (
+                        decode_index_value(member.name) is not None
+                        or type_label(member.type) in {"", "通用型"}
+                    ):
+                        continue
                     member.type = resolve_type(program, type_label(member.type), member.type, False)
             for subroutine in assembly.subroutines:
                 subroutine.return_type = resolve_type(
@@ -704,18 +839,30 @@ class ProjectDocument:
             raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
         return target
 
-    def load_code_file_source(self, code_file_id: str, path: str | Path, *, strict: bool = True) -> bool:
+    def load_code_file_source(
+        self,
+        code_file_id: str,
+        path: str | Path,
+        *,
+        strict: bool = True,
+        validate_candidate: bool | None = None,
+        collect_diagnostics: bool = True,
+    ) -> bool:
         source_path = Path(path)
         try:
             source = source_path.read_text(encoding="utf-8")
-            candidate = self.parse_code_file_source(code_file_id, source, validate=strict)
+            candidate = self.parse_code_file_source(
+                code_file_id,
+                source,
+                validate=strict if validate_candidate is None else validate_candidate,
+            )
         except (OSError, UnicodeError, ValueError, KeyError) as error:
             if strict:
                 raise
             message = "文件不是有效的 UTF-8 文本" if isinstance(error, UnicodeError) else str(error)
-            self.load_diagnostics.append(f"{source_path.name}：{message}")
+            self._append_load_diagnostic(f"{source_path.name}：{message}")
             return False
-        if not strict:
+        if not strict and collect_diagnostics:
             diagnostics = [
                 issue.message
                 for issue in self.validator.validate(
@@ -725,7 +872,8 @@ class ProjectDocument:
                 )
                 if issue.level == "error"
             ]
-            self.load_diagnostics.extend(f"{source_path.name}：{message}" for message in diagnostics)
+            for message in diagnostics:
+                self._append_load_diagnostic(f"{source_path.name}：{message}")
         changed = candidate.to_dict() != self.program.to_dict()
         if changed:
             self.program = candidate
@@ -739,13 +887,40 @@ class ProjectDocument:
         previous_diagnostics = list(self.load_diagnostics)
         self.load_diagnostics.clear()
         try:
-            for code_file in list(self.program.code_files):
+            order = {"code": 0, "globals": 1, "types": 2, "resources": 3}
+            code_files = sorted(
+                self.program.code_files,
+                key=lambda item: (order.get(item.file_kind, 99), item.relative_path.casefold()),
+            )
+            for code_file in code_files:
                 source_path = self.source_path_for_code_file(code_file.id, project_root)
                 if not source_path.exists():
                     if require_all:
                         raise FileNotFoundError(f"找不到代码文件源码：{source_path}")
                     continue
-                self.load_code_file_source(code_file.id, source_path, strict=strict)
+                self.load_code_file_source(
+                    code_file.id,
+                    source_path,
+                    strict=strict,
+                    validate_candidate=False,
+                    collect_diagnostics=False,
+                )
+            # 独立文件可能互相引用数据类型，全部合并后再统一解析一次，
+            # 避免函数或全局变量先于数据类型文件载入时丢失自定义类型关系。
+            self._resolve_program_types(self.program)
+            errors = [
+                issue for issue in self.validator.validate(
+                    self.program,
+                    Path(project_root),
+                    validate_calls=False,
+                )
+                if issue.level == "error"
+            ]
+            if strict and errors:
+                raise ValueError("\n".join(issue.message for issue in errors))
+            if not strict:
+                for issue in errors:
+                    self._append_load_diagnostic(issue.message)
         except Exception:
             self.program = before
             self.load_diagnostics[:] = previous_diagnostics
@@ -773,7 +948,17 @@ class ProjectDocument:
             None,
         )
 
-    def create_code_file(self, name: str | None = None, relative_path: str | None = None) -> str:
+    def code_file_for_kind(self, file_kind: str) -> CodeFile | None:
+        """返回指定类型的独立声明源码文件。"""
+        return next((item for item in self.program.code_files if item.file_kind == file_kind), None)
+
+    def create_code_file(
+        self,
+        name: str | None = None,
+        relative_path: str | None = None,
+        assembly_id: str | None = None,
+    ) -> str:
+        """创建函数源码文件，可选择复用已有的声明程序集。"""
         names = {item.name.casefold() for item in self.program.code_files}
         requested_path = self._normalized_code_file_path(relative_path) if relative_path is not None else None
         if requested_path is not None:
@@ -792,7 +977,12 @@ class ProjectDocument:
             normalized_path = normalized_path.with_name(f"{candidate_name}{SOURCE_SUFFIX}")
         self._ensure_unique_code_file_path(self.program, normalized_path)
 
-        assembly = Assembly(name=self._next_assembly_name())
+        if assembly_id is not None:
+            assembly = next((item for item in self.program.assemblies if item.id == assembly_id), None)
+            if assembly is None:
+                raise KeyError(f"找不到程序集：{assembly_id}")
+        else:
+            assembly = Assembly(name=self._next_assembly_name())
         code_file = CodeFile(
             name=candidate_name,
             relative_path=normalized_path.as_posix(),
@@ -800,7 +990,8 @@ class ProjectDocument:
         )
 
         def operation(program: Program) -> None:
-            program.assemblies.append(assembly)
+            if assembly_id is None:
+                program.assemblies.append(assembly)
             program.code_files.append(code_file)
 
         self.commit_validated("新建代码文件", operation)
@@ -822,6 +1013,84 @@ class ProjectDocument:
 
         self.commit_validated("新建源码文件夹", operation)
         return normalized
+
+    def rename_source_folder(self, relative_path: str, name: str) -> str:
+        """重命名源码文件夹，并同步其子目录和代码文件相对路径。"""
+        source = self._normalize_source_folder(relative_path)
+        leaf = str(name).strip()
+        if not leaf or "/" in leaf or "\\" in leaf:
+            raise ValueError("文件夹名称不能为空或包含目录分隔符")
+        parent = PurePosixPath(source).parent
+        target = self._normalize_source_folder(
+            leaf if parent == PurePosixPath(".") else f"{parent.as_posix()}/{leaf}"
+        )
+        if self._path_key(source) == self._path_key(target):
+            return source
+        prefix = source + "/"
+
+        def replace_prefix(value: str) -> str:
+            normalized = value.replace("\\", "/")
+            if self._path_key(normalized) == self._path_key(source):
+                return target
+            if normalized.casefold().startswith(prefix.casefold()):
+                return target + "/" + normalized[len(prefix):]
+            return normalized
+
+        def operation(program: Program) -> None:
+            folders = program.metadata.get("source_folders", [])
+            if not isinstance(folders, list) or not any(
+                self._path_key(item) == self._path_key(source)
+                for item in folders
+                if isinstance(item, str)
+            ):
+                raise KeyError(f"找不到源码文件夹：{source}")
+            updated_folders = [replace_prefix(str(item)) for item in folders]
+            folder_keys = [self._path_key(item) for item in updated_folders]
+            if len(folder_keys) != len(set(folder_keys)):
+                raise ValueError(f"目标源码文件夹已存在：{target}")
+            updated_paths = [replace_prefix(item.relative_path) for item in program.code_files]
+            path_keys = [self._path_key(item) for item in updated_paths]
+            if len(path_keys) != len(set(path_keys)):
+                raise ValueError(f"目标文件夹中存在同名代码文件：{target}")
+            program.metadata["source_folders"] = sorted(
+                updated_folders,
+                key=lambda item: (item.casefold().count("/"), item.casefold()),
+            )
+            for code_file, updated_path in zip(program.code_files, updated_paths, strict=True):
+                code_file.relative_path = updated_path
+
+        self.commit_validated("重命名源码文件夹", operation)
+        return target
+
+    def remove_empty_source_folder(self, relative_path: str) -> bool:
+        """从项目索引移除空源码文件夹，不删除磁盘目录。"""
+        source = self._normalize_source_folder(relative_path)
+        prefix = source.casefold() + "/"
+
+        def operation(program: Program) -> None:
+            folders = program.metadata.get("source_folders", [])
+            if not isinstance(folders, list):
+                raise ValueError("源码目录索引格式无效")  # noqa: TRY004
+            if any(
+                isinstance(item, str)
+                and item.casefold().startswith(prefix)
+                for item in folders
+            ) or any(
+                item.relative_path.replace("\\", "/").casefold().startswith(prefix)
+                for item in program.code_files
+            ):
+                raise ValueError("只能移除不包含子目录和代码文件的空文件夹")
+            remaining = [
+                item
+                for item in folders
+                if not isinstance(item, str)
+                or self._path_key(item) != self._path_key(source)
+            ]
+            if len(remaining) == len(folders):
+                raise KeyError(f"找不到源码文件夹：{source}")
+            program.metadata["source_folders"] = remaining
+
+        return self.commit_validated("移除空源码文件夹", operation)
 
     @staticmethod
     def _path_key(value: str | PurePosixPath) -> str:
@@ -899,6 +1168,8 @@ class ProjectDocument:
             target = program.find_code_file(code_file_id)
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
+            if target.file_kind != "code":
+                raise ValueError("系统声明文件使用固定名称，不能重命名")
             if any(item.id != code_file_id and item.name.casefold() == new_name.casefold()
                    for item in program.code_files):
                 raise ValueError(f"代码文件名称重复：{new_name}")
@@ -918,6 +1189,8 @@ class ProjectDocument:
             target = program.find_code_file(code_file_id)
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
+            if target.file_kind != "code":
+                raise ValueError("系统声明文件位于项目根目录，不能移动")
             current_path = self._normalized_code_file_path(target.relative_path)
             moved_path = (
                 PurePosixPath(normalized_folder, current_path.name)
@@ -934,11 +1207,13 @@ class ProjectDocument:
             target = program.find_code_file(code_file_id)
             if target is None:
                 raise KeyError(f"找不到代码文件：{code_file_id}")
+            if target.file_kind != "code":
+                raise ValueError("全局变量、数据类型和资源声明文件不能从项目移除")
             owned_assembly_ids = set(target.assembly_ids)
             other_references = {
                 assembly_id
                 for code_file in program.code_files
-                if code_file.id != code_file_id
+                if code_file.id != code_file_id and code_file.file_kind == "code"
                 for assembly_id in code_file.assembly_ids
             }
             if owned_assembly_ids & other_references:
@@ -1178,11 +1453,16 @@ class ProjectDocument:
             if temporary.exists():
                 temporary.unlink()
 
-    def validate(self, project_root: str | Path | None = None) -> list[ValidationIssue]:
+    def validate(
+        self,
+        project_root: str | Path | None = None,
+        *,
+        validate_calls: bool = True,
+    ) -> list[ValidationIssue]:
         root = project_root
         if root is None and self.path is not None:
             root = self.path.parent
-        return self.validator.validate(self.program, root)
+        return self.validator.validate(self.program, root, validate_calls=validate_calls)
 
     def get_subroutine(self, subroutine_id: str) -> Subroutine:
         found = self.program.find_subroutine(subroutine_id)
@@ -1211,6 +1491,8 @@ class ProjectDocument:
             new.module_references = deepcopy(old.module_references)
         if not new.forms:
             new.forms = deepcopy(old.forms)
+        if not new.resources:
+            new.resources = deepcopy(old.resources)
         assembly_pairs = list(ProjectDocument._match_nodes(
             old.assemblies, new.assemblies, lambda item: name_match_key(item.name)
         ))

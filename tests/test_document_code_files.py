@@ -141,3 +141,50 @@ def test_move_code_file_supports_nested_folder_root_undo_and_redo():
     assert document.move_code_file(code_file.id, "") is True
     assert document.get_code_file(code_file.id).relative_path == "入口.su"
     assert document.move_code_file(code_file.id, "") is False
+
+
+def test_rename_source_folder_updates_nested_files_and_folder_index():
+    """重命名源码目录时同步更新子目录和代码文件相对路径。"""
+    document = _nested_document()
+    document.program.metadata["source_folders"] = ["src", "src/子目录"]
+    nested_id = document.create_code_file(relative_path="src/子目录/工具.su")
+    document.history.clear()
+
+    target = document.rename_source_folder("src", "源码")
+
+    assert target == "源码"
+    assert document.program.metadata["source_folders"] == ["源码", "源码/子目录"]
+    assert document.program.code_files[0].relative_path == "源码/入口.su"
+    assert document.get_code_file(nested_id).relative_path == "源码/子目录/工具.su"
+    assert document.undo()
+    assert document.program.code_files[0].relative_path == r"src\入口.su"
+
+
+def test_remove_source_folder_only_accepts_empty_leaf_folder():
+    """项目索引只能移除不含子目录和源码文件的空目录。"""
+    document = _nested_document()
+    document.program.metadata["source_folders"] = ["src", "空目录"]
+
+    assert document.remove_empty_source_folder("空目录")
+    assert document.program.metadata["source_folders"] == ["src"]
+
+    with pytest.raises(ValueError, match="空文件夹"):
+        document.remove_empty_source_folder("src")
+
+
+def test_system_declaration_files_cannot_be_renamed_moved_or_removed():
+    assembly = Assembly(name="主程序集")
+    document = ProjectDocument(Program(
+        name="拆分项目",
+        assemblies=[assembly],
+        metadata={"split_declaration_files": True},
+    ))
+    declaration = document.code_file_for_kind("globals")
+    assert declaration is not None
+
+    with pytest.raises(ValueError, match="不能重命名"):
+        document.rename_code_file(declaration.id, "其他名称")
+    with pytest.raises(ValueError, match="不能移动"):
+        document.move_code_file(declaration.id, "src")
+    with pytest.raises(ValueError, match="不能从项目移除"):
+        document.remove_code_file(declaration.id)

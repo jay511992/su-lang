@@ -15,6 +15,7 @@ from model.window_form import (
 )
 from modules.loader import ModuleRegistry
 from modules.manifest import ModuleManifest
+from modules.symbols import LibraryConstant, LibraryFunction, LibrarySymbolSet, LibraryType
 from state.document import ProjectDocument
 from ui.module_reference_mixin import ModuleReferenceMixin
 from ui.panels import NODE_ROLE, ProjectPanel, SupportLibraryPage, walk_tree
@@ -307,6 +308,69 @@ def test_support_library_tree_groups_by_source_name_and_shows_symbol_icons(qtbot
 
     panel.library_tree.setCurrentItem(text_category)
     assert selections[-1] == (manifest.id, "group", "文本操作")
+
+
+@pytest.mark.ui
+def test_support_library_tree_only_shows_symbols_with_chinese_public_names(
+    qtbot,
+    monkeypatch,
+    tmp_path,
+):
+    """未声明中文公开名称的实现符号不能进入树，也不能占用分类数量。"""
+    manifest = ModuleManifest(
+        id="sample-library",
+        name="示例支持库",
+        capabilities=("symbol_categories",),
+        headers=("include/公开分类.h",),
+        root=tmp_path,
+    )
+    symbols = LibrarySymbolSet(
+        functions=[
+            LibraryFunction("VisibleFunction", display_name="公开函数", category="公开分类"),
+            LibraryFunction("InternalFunction", category="公开分类"),
+        ],
+        types=[
+            LibraryType("VisibleType", display_name="公开类型", category="公开分类"),
+            LibraryType("InternalType", category="内部分类"),
+        ],
+        constants=[
+            LibraryConstant("VISIBLE_VALUE", display_name="公开常量"),
+            LibraryConstant("INTERNAL_VALUE"),
+        ],
+        # 模拟旧符号索引漏写公开符号所属分类的情况。
+        categories=["内部分类"],
+    )
+    monkeypatch.setattr(ModuleManifest, "parse_symbols", lambda _manifest: symbols)
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+
+    panel.set_support_libraries([manifest])
+
+    items = list(walk_tree(panel.library_tree))
+    texts = {item.text(0) for item in items}
+    assert "公开分类 (2)" in texts
+    assert "内部分类 (0)" not in texts
+    assert {"公开函数", "公开类型", "公开常量"} <= texts
+    assert "未设置中文名称" not in texts
+    assert not any("Internal" in text or "INTERNAL" in text for text in texts)
+
+    page = SupportLibraryPage()
+    qtbot.addWidget(page)
+    page.show_symbol(manifest, "group", "公开分类")
+    category_text = page.browser.toPlainText()
+    assert "函数 (1)" in category_text
+    assert "数据类型 (1)" in category_text
+    assert "include/公开分类.h" in category_text
+    assert "InternalFunction" not in category_text
+    assert "InternalType" not in category_text
+
+    page.show_manifest(manifest)
+    manifest_text = page.browser.toPlainText()
+    assert "函数数量\n1" in manifest_text
+    assert "数据类型数量\n1" in manifest_text
+    assert "常量数量\n1" in manifest_text
+    assert "未设置中文名称" not in manifest_text
+    assert "INTERNAL_VALUE" not in manifest_text
 
 
 @pytest.mark.ui

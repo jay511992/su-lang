@@ -9,8 +9,9 @@ if TYPE_CHECKING:
     from ui.code_page import CodePage
     from ui.main_window import MainWindow
     from ui.table_code_editor import TableCodeEditor
+    from ui.table_code_page import TableCodePage
 
-__all__ = ["CodeEditor", "CodePage", "MainWindow", "TableCodeEditor"]
+__all__ = ["CodeEditor", "CodePage", "MainWindow", "TableCodeEditor", "TableCodePage"]
 
 
 def __getattr__(name: str):
@@ -31,4 +32,8 @@ def __getattr__(name: str):
         from ui.main_window import MainWindow
 
         return MainWindow
+    if name == "TableCodePage":
+        from ui.table_code_page import TableCodePage
+
+        return TableCodePage
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

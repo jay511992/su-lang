@@ -13,9 +13,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QSizePolicy,
-    QStackedWidget,
     QToolButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -24,15 +22,16 @@ from model.ast import Assembly
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
 from model.window_form import component_definitions
-from modules.code_formatter import trim_nonblank_line_ends
 from modules.code_punctuation import empty_call_completion
 from modules.pinyin import search_keys
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
-from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
+from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
+from storage.source_identity import visible_value
 from storage.source_serializer import SourceSerializer
 from ui.code_editor import CodeEditor
 from ui.structured_editor import StructuredCodeEditor
+from ui.table_code_page import TableCodePage
 from ui.table_view import StructureTableView
 
 
@@ -92,16 +91,7 @@ class _CppPreviewWorker(QThread):
             self.completed.emit(generated.content)
 
 
-class CodePage(QWidget):
-    navigate_requested = Signal(str)
-    document_changed = Signal()
-    draft_changed = Signal()
-    selection_changed = Signal(str, str)
-    cursor_changed = Signal()
-    validation_failed = Signal(str)
-    history_requested = Signal(bool)
-    breakpoint_requested = Signal(str, int)
-
+class CodePage(TableCodePage):
     # 生成器会按语句解析流程、表达式和支持库映射。小文件保留同步路径，
     # 大文件放入后台线程，避免普通项目测试和小页面出现异步时序变化。
     _CPP_PREVIEW_ASYNC_STATEMENT_THRESHOLD = 120
@@ -172,9 +162,7 @@ class CodePage(QWidget):
 
     def __init__(self, document: ProjectDocument, node_id: str,
                  syntax_registry: SyntaxRegistry | None = None,
-                 editor_settings: EditorSettings | None = None):
-        super().__init__()
-        self.document = document
+                 editor_settings: EditorSettings | None = None, *, parent=None):
         document.program.ensure_code_files()
         found = document.program.find_subroutine(node_id)
         code_file = document.program.find_code_file(node_id) or document.code_file_for_node(node_id)
@@ -189,41 +177,22 @@ class CodePage(QWidget):
             raise KeyError(f"找不到代码页：{node_id}")
         if code_file is None:
             code_file = document.program.code_file_for_assembly(assembly.id)
-        self.code_file_id = code_file.id if code_file is not None else ""
+        if code_file is None or code_file.file_kind != "code":
+            raise ValueError("函数布局只支持普通代码文件")
+        super().__init__(
+            document, code_file.id, parent,
+            syntax_registry=syntax_registry, editor_settings=editor_settings,
+        )
         self.assembly_id = assembly.id
         self.subroutine_id = found[1].id if found else (assembly.subroutines[0].id if assembly.subroutines else "")
-        self.syntax_registry = syntax_registry or build_syntax_registry()
-        self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
-        self.source_editor = CodeEditor(self.syntax_registry)
-        self.source_editor.set_source_mapping_context(self.code_file_id)
-        self.source_editor.apply_editor_settings(self.editor_settings)
-        self.source_editor.setReadOnly(True)
-        self.source_editor.delegate_history = True
-        self.source_editor.history_requested.connect(self.history_requested)
-        self.source_editor.setAccessibleName("当前代码文件源码")
-        # C++ 预览是只读文本，不需要 SuLang 支持库符号、流程线、折叠和
-        # 结构布局。使用独立轻量注册表，避免每行生成代码匹配数百个中文符号。
-        self.cpp_source_editor = CodeEditor(
-            SyntaxRegistry(),
-            show_flow_guides=False,
-            language="cpp",
-        )
-        self.cpp_source_editor.set_source_mapping_context(self.code_file_id)
-        self.cpp_source_editor.apply_editor_settings(self.editor_settings)
-        self.cpp_source_editor.setReadOnly(True)
-        self.cpp_source_editor.setAccessibleName("当前代码文件 C++ 源码")
-        self._cpp_source_ready = False
         self._cpp_source_generation = 0
         self._cpp_preview_workers: set[_CppPreviewWorker] = set()
         self._cpp_preview_running_generation: int | None = None
-        self.source_baseline = self._serialize_for_mode("e_source")
-        self._loading_source = False
         self._completion_source_key: tuple | None = None
         self._breakpoint_lines: set[int] = set()
         self._saved_assembly = assembly.to_dict()
         self._saved_source = self.source_baseline
         # 声明区保留表格；子程序正文使用普通代码编辑器。
-        self.mode = "table"
         self.setObjectName("CodePage")
         self.structured = StructuredCodeEditor(
             document,
@@ -243,24 +212,14 @@ class CodePage(QWidget):
             combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(6)
-        header = QWidget()
-        header.setObjectName("CodeNavigation")
-        navigation = QHBoxLayout(header)
-        navigation.setContentsMargins(8, 4, 8, 4)
-        navigation.setSpacing(6)
+        header, navigation = self._create_navigation()
         self.object_label = QLabel("程序集")
         self.member_label = QLabel("子程序")
         navigation.addWidget(self.object_label)
         navigation.addWidget(self.object_combo, 1)
         navigation.addWidget(self.member_label)
         navigation.addWidget(self.member_combo, 1)
-        self.table_button = self._button("表格", lambda: self.set_mode("table"))
-        self.source_button = self._button("易源码", lambda: self.set_mode("e_source"))
-        self.cpp_source_button = self._button("C++源码", lambda: self.set_mode("cpp_source"))
-        for button in (self.table_button, self.source_button, self.cpp_source_button):
-            button.setCheckable(True)
-            navigation.addWidget(button)
-        self.table_button.setChecked(True)
+        self._add_mode_buttons(navigation)
 
         tools = QWidget()
         tools.setObjectName("CodeActions")
@@ -275,8 +234,6 @@ class CodePage(QWidget):
         self.more_button = self._button("更多", lambda: None)
         self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         more_menu = QMenu(self.more_button)
-        more_menu.addAction("添加全局变量", lambda: self.add_row("global_variables"))
-        more_menu.addSeparator()
         more_menu.addAction("删除选中声明行  Ctrl+Delete", self.delete_selected_row)
         more_menu.addAction("上移选中行  Alt+↑", lambda: self.move_selected_row(-1))
         more_menu.addAction("下移选中行  Alt+↓", lambda: self.move_selected_row(1))
@@ -288,27 +245,9 @@ class CodePage(QWidget):
         self.hint = QLabel("声明表格 · 正文代码编辑器")
         self.hint.setObjectName("MutedLabel")
         actions.addWidget(self.hint)
-        self.error_label = QLabel()
-        self.error_label.setObjectName("EditorError")
-        self.error_label.setWordWrap(True)
-        self.error_label.hide()
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self.structured)
-        self.source_stack = QStackedWidget()
-        self.source_stack.addWidget(self.source_editor)
-        self.source_stack.addWidget(self.cpp_source_editor)
-        self.stack.addWidget(self.source_stack)
-        self._load_source(self.source_baseline)
+        self._install_content(header, tools, self.structured)
         self.source_editor.textChanged.connect(self._source_draft_changed)
-        self.source_editor.cursorPositionChanged.connect(self.cursor_changed)
         self.source_editor.breakpoint_requested.connect(self._breakpoint_requested)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(header)
-        layout.addWidget(tools)
-        layout.addWidget(self.error_label)
-        layout.addWidget(self.stack, 1)
         self.object_combo.activated.connect(self._navigate_assembly)
         self.member_combo.activated.connect(self._navigate_subroutine)
         self.structured.document_changed.connect(self._on_structure_changed)
@@ -337,34 +276,31 @@ class CodePage(QWidget):
         self.object_combo.setMinimumWidth(minimum_width)
         self.member_combo.setMinimumWidth(minimum_width)
 
-    def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
-        """替换项目语法范围，并刷新高亮和补全数据。"""
-        if registry is self.syntax_registry:
-            return
-        self.syntax_registry = registry
-        self.source_editor.set_syntax_registry(registry)
-        self.structured.set_syntax_registry(registry)
+    def _syntax_registry_changed(self) -> None:
         self._completion_source_key = None
         self._refresh_completion_words()
+
+    def _table_settings_targets(self) -> list[QWidget]:
+        return [self.structured]
 
     def _refresh_completion_words(self) -> None:
         """从文档收集补全候选词，并同步项目符号的分类高亮。"""
         # 导航下拉框会在光标移动、表格选中等高频路径触发刷新。只有
         # 程序符号集合实际变化时才重建补全模型，避免反复解析头文件。
         symbol_key = tuple(
-            (assembly.id, assembly.name,
-             tuple((item.id, item.name) for item in assembly.global_variables),
+            (assembly.id, visible_value(assembly.name),
+             tuple((item.id, visible_value(item.name)) for item in assembly.global_variables),
              tuple(
                  (
                      item.id,
-                     item.name,
-                     tuple((member.id, member.name) for member in item.members),
+                     visible_value(item.name),
+                     tuple((member.id, visible_value(member.name)) for member in item.members),
                  )
                  for item in assembly.type_definitions
              ),
-             tuple((routine.id, routine.name,
-                    tuple((item.id, item.name) for item in routine.parameters),
-                    tuple((item.id, item.name) for item in routine.variables))
+             tuple((routine.id, visible_value(routine.name),
+                    tuple((item.id, visible_value(item.name)) for item in routine.parameters),
+                    tuple((item.id, visible_value(item.name)) for item in routine.variables))
                    for routine in assembly.subroutines))
             for assembly in self.document.program.assemblies
         )
@@ -899,31 +835,9 @@ class CodePage(QWidget):
             editor.source_line_number(block_number),
         )
 
-    @staticmethod
-    def _button(text: str, callback) -> QToolButton:
-        button = QToolButton()
-        button.setText(text)
-        button.clicked.connect(callback)
-        return button
-
-    @property
-    def page_name(self) -> str:
-        code_file = self.document.program.find_code_file(self.code_file_id) if self.code_file_id else None
-        if code_file is not None:
-            return code_file.name
-        assembly = next((node for node in self.document.program.assemblies if node.id == self.assembly_id), None)
-        return assembly.name if assembly else "已删除代码文件"
-
     @property
     def editor(self) -> CodeEditor:
         return self.source_editor
-
-    def apply_editor_settings(self, settings: EditorSettings) -> None:
-        """把全局编辑器设置同步到源码和表格正文编辑器。"""
-        self.editor_settings = settings.normalized()
-        self.source_editor.apply_editor_settings(self.editor_settings)
-        self.cpp_source_editor.apply_editor_settings(self.editor_settings)
-        self.structured.apply_editor_settings(self.editor_settings)
 
     def _source_draft_changed(self) -> None:
         if not self._loading_source:
@@ -955,25 +869,6 @@ class CodePage(QWidget):
         self._saved_source = self.source_editor.toPlainText()
         self.source_baseline = self._saved_source
         self.source_editor.document().setModified(False)
-
-    def show_error(self, message: str) -> None:
-        # 同一次模型校验可能在多个残留结构行上生成完全相同的提示。
-        # 错误栏按内容合并并保留出现次数，避免用户看到无法区分的重复行。
-        lines = [line.strip() for line in str(message).splitlines() if line.strip()]
-        counts: dict[str, int] = {}
-        for line in lines:
-            counts[line] = counts.get(line, 0) + 1
-        normalized = "\n".join(
-            line if count == 1 else f"{line}（{count} 处）"
-            for line, count in counts.items()
-        ) or str(message)
-        self.error_label.setText(normalized)
-        self.error_label.show()
-        self.validation_failed.emit(normalized)
-
-    def clear_error(self) -> None:
-        self.error_label.clear()
-        self.error_label.hide()
 
     def _on_structure_changed(self) -> None:
         self.clear_error()
@@ -1017,10 +912,18 @@ class CodePage(QWidget):
         if changed:
             self.selection_changed.emit("subroutine" if node_id else "assembly", node_id or self.assembly_id)
 
-    def select_subroutine(self, node_id: str, focus: bool = True) -> None:
+    def select_subroutine(
+        self,
+        node_id: str,
+        focus: bool = True,
+        select_table_item: bool = True,
+    ) -> None:
         found = self.document.program.find_subroutine(node_id)
         if found is None or found[0].id != self.assembly_id:
             raise KeyError("子程序不属于当前代码页")
+        # 函数节点只负责定位。代码文件中的其他函数继续显示，避免用户
+        # 在树形导航后误以为源码被过滤或丢失。
+        self.structured.show_all_subroutines()
         self.subroutine_id = node_id
         self.structured.active_id = node_id
         self.structured.activate(node_id)
@@ -1031,96 +934,44 @@ class CodePage(QWidget):
             elif self.mode == "cpp_source":
                 self.cpp_source_editor.setFocus()
             else:
-                self.structured.focus_subroutine(node_id)
+                if select_table_item:
+                    self.structured.focus_subroutine(
+                        node_id,
+                        cursor_at_name_start=True,
+                    )
+                else:
+                    self.structured.reveal_subroutine(node_id)
         self.refresh_navigation()
         self.selection_changed.emit("subroutine", node_id)
         self.cursor_changed.emit()
 
-    def set_mode(self, mode: str) -> bool:
-        if mode == "source":
-            mode = "e_source"
-        if mode not in {"table", "e_source", "cpp_source"}:
-            raise ValueError("未知的代码编辑模式")
-        try:
-            # 模式按钮允许重复点击。即使当前已经处于易源码或 C++ 源码页，
-            # 也要重新提交表格草稿并生成只读视图，避免继续显示切换前缓存。
-            # C++ 预览切换是高频只读操作；没有待提交草稿时无需同步整个
-            # 结构编辑器。易源码页仍保留原有同步行为，以便外部模型修改
-            # 后重复点击按钮可以刷新当前视图。
-            if mode == "cpp_source":
-                self._submit_cpp_preview_table_drafts()
-            else:
-                self.sync()
-        except (ValueError, KeyError) as error:
-            self.show_error(str(error))
-            self.table_button.setChecked(self.mode == "table")
-            self.source_button.setChecked(self.mode == "e_source")
-            self.cpp_source_button.setChecked(self.mode == "cpp_source")
-            return False
-        self._show_mode(mode)
-        # C++ 预览不显示断点，也没有在切换前改写项目模型。跳过正文断点
-        # 重映射可避免大型文件逐条重新序列化语句。
-        if mode != "cpp_source":
-            self.set_breakpoint_lines(self._breakpoint_lines)
-        self.clear_error()
-        return True
+    def _show_all_table_content(self) -> None:
+        self.structured.show_all_subroutines()
 
-    def _show_mode(self, mode: str) -> None:
-        self.mode = mode
-        self.stack.setCurrentWidget(self.structured if mode == "table" else self.source_stack)
-        self.table_button.setChecked(mode == "table")
-        self.source_button.setChecked(mode == "e_source")
-        self.cpp_source_button.setChecked(mode == "cpp_source")
-        for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
-            button.setEnabled(mode == "table")
-        self.hint.setText({"table": "声明表格 · 正文代码编辑器", "e_source": "易语言源码查看 · 由结构生成", "cpp_source": "C++源码查看 · 由结构生成"}[mode])
-        if mode == "e_source":
-            self.source_stack.setCurrentWidget(self.source_editor)
-            self.source_editor.setFocus()
-        elif mode == "cpp_source":
-            self.source_stack.setCurrentWidget(self.cpp_source_editor)
-            if not self._cpp_source_ready:
-                self._refresh_cpp_source()
-            self.cpp_source_editor.setFocus()
+    def _prepare_mode(self, mode: str) -> None:
+        # 大型正文草稿交给后台预览解析，避免切换时同步整个结构编辑器。
+        if mode == "cpp_source":
+            self._submit_cpp_preview_table_drafts()
         else:
+            self.sync()
+
+    def _after_mode_changed(self) -> None:
+        for button in (self.add_parameter_button, self.add_variable_button, self.more_button):
+            button.setEnabled(self.mode == "table")
+        if self.mode == "table":
             self.structured.focus_subroutine(self.subroutine_id)
+        if self.mode != "cpp_source":
+            self.set_breakpoint_lines(self._breakpoint_lines)
         self.refresh_navigation()
-        self.cursor_changed.emit()
+
+    def build_context_menu(self, position, source=None):
+        return self.structured.build_context_menu_for_widget(source or self.structured, position)
+
+    def clear_table_selection(self) -> None:
+        self.structured.clear_table_selection()
 
     def read_source(self) -> str:
         return self.source_editor.toPlainText()
-
-    def _serialize_for_mode(self, mode: str) -> str:
-        program = self.document.snapshot()
-        return self.document.serializer.serialize_code_file(program, self.code_file_id)
-
-    def _generate_cpp_source(self) -> str:
-        """生成当前代码文件对应的真实 C++ 编译源码，不写入磁盘。"""
-        program = self.document.snapshot()
-        root = self.document.path.parent.resolve() if self.document.path else Path.cwd().resolve()
-        configuration = self.document.get_build_configuration()
-        output_root, _build_root = configuration.resolve_directories(root)
-        generator = CppGenerator()
-        try:
-            generated = generator.generate_code_file(
-                program,
-                self.code_file_id,
-                root,
-                output_root,
-                include_source_mappings=False,
-            )
-        except TypeError as error:
-            # 兼容外部扩展或旧版测试替换的四参数生成器；内置生成器始终
-            # 使用无映射预览路径，避免重复序列化全部源码行。
-            if "include_source_mappings" not in str(error):
-                raise
-            generated = generator.generate_code_file(
-                program,
-                self.code_file_id,
-                root,
-                output_root,
-            )
-        return generated.content
 
     def _submit_cpp_preview_table_drafts(self) -> None:
         """提交活动声明单元格，同时保留正文给后台预览解析。"""
@@ -1139,8 +990,7 @@ class CodePage(QWidget):
             self._refresh_cpp_source_async(body_drafts)
             return
         text = self._generate_cpp_source()
-        self.cpp_source_editor.setPlainText(text)
-        self.cpp_source_editor.document().setModified(False)
+        self._set_preview_text(self.cpp_source_editor, text)
         self._cpp_source_ready = True
 
     def _cpp_statement_count(self) -> int:
@@ -1177,8 +1027,7 @@ class CodePage(QWidget):
         generation = self._cpp_source_generation
         if self._cpp_preview_running_generation == generation:
             return
-        self.cpp_source_editor.setPlainText("正在生成 C++ 源码，请稍候…")
-        self.cpp_source_editor.document().setModified(False)
+        self._set_preview_text(self.cpp_source_editor, "正在生成 C++ 源码，请稍候…")
         self._cpp_source_ready = False
         self._cpp_preview_running_generation = generation
         program = self.document.snapshot()
@@ -1217,8 +1066,7 @@ class CodePage(QWidget):
         if generation != self._cpp_source_generation or worker not in self._cpp_preview_workers:
             return
         self._cpp_preview_running_generation = None
-        self.cpp_source_editor.setPlainText(text)
-        self.cpp_source_editor.document().setModified(False)
+        self._set_preview_text(self.cpp_source_editor, text)
         self._cpp_source_ready = True
 
     def _cpp_preview_failed(
@@ -1268,25 +1116,7 @@ class CodePage(QWidget):
         self.refresh_from_document()
         self.clear_error()
 
-    def _load_source(self, source: str) -> None:
-        self._loading_source = True
-        try:
-            cleaned = trim_nonblank_line_ends(source)
-            if cleaned != self.source_editor.toPlainText():
-                position = self.source_editor.textCursor().position()
-                self.source_editor.setPlainText(cleaned)
-                cursor = self.source_editor.textCursor()
-                cursor.setPosition(min(position, self.source_editor.document().characterCount() - 1))
-                self.source_editor.setTextCursor(cursor)
-            self.source_editor.document().clearUndoRedoStacks()
-            self.source_editor.document().setModified(False)
-            # 保留存储层原文作为并发校验基线；若载入时清理了尾随空白，
-            # 编辑器会形成一个可保存的规范化草稿。
-            self.source_baseline = source
-        finally:
-            self._loading_source = False
-
-    def refresh_from_document(self) -> None:
+    def _refresh_table_content(self) -> None:
         self.structured.refresh()
         assembly = next((node for node in self.document.program.assemblies if node.id == self.assembly_id), None)
         if assembly is None:
@@ -1296,14 +1126,12 @@ class CodePage(QWidget):
                 self.assembly_id = assembly.id
         if self.subroutine_id and self.document.program.find_subroutine(self.subroutine_id) is None:
             self.subroutine_id = assembly.subroutines[0].id if assembly and assembly.subroutines else ""
-        self._load_source(self._serialize_for_mode("e_source"))
         self.structured.active_id = self.subroutine_id
         if self.mode in {"e_source", "cpp_source"}:
             self.source_stack.setCurrentWidget(
                 self.cpp_source_editor if self.mode == "cpp_source" else self.source_editor
             )
         self.refresh_navigation()
-        self._invalidate_cpp_source()
         self.set_breakpoint_lines(self._breakpoint_lines)
 
     def add_subroutine(self) -> None:
@@ -1312,7 +1140,12 @@ class CodePage(QWidget):
             node_id = self.structured.add_subroutine()
             self.subroutine_id = node_id
             self.set_mode("table")
-            self.select_subroutine(node_id)
+            # 切换回表格时同步过程会结束先前的编辑器，因此在页面可见后
+            # 重新进入名称编辑，并把光标稳定放到默认名称末尾。
+            self.structured.focus_subroutine(node_id, cursor_at_name_end=True)
+            self.refresh_navigation()
+            self.selection_changed.emit("subroutine", node_id)
+            self.cursor_changed.emit()
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
 
@@ -1346,8 +1179,11 @@ class CodePage(QWidget):
         return self.structured.last_table if fallback and self.mode == "table" else None
 
     def delete_selected_row(self) -> None:
+        if self.mode == "table" and self.structured.has_composite_selection():
+            self.structured.delete_composite_selection()
+            return
         table = self.active_table(True)
-        if table and table.model().section not in {"assembly", "declaration"}:
+        if table and table.model().section != "assembly":
             table.delete_selected()
 
     def move_selected_row(self, direction: int) -> None:
@@ -1355,15 +1191,14 @@ class CodePage(QWidget):
         if table and table.model().section not in {"assembly", "declaration"}:
             table.move_selected(direction)
 
-    def current_editor(self) -> CodeEditor | None:
-        if self.mode == "e_source":
-            return self.source_editor
-        if self.mode == "cpp_source":
-            return self.cpp_source_editor
+    def _current_table_editor(self) -> CodeEditor | None:
         block = self.structured.blocks.get(self.subroutine_id)
         return block.body if block else None
 
-    def clipboard_action(self, action: str) -> None:
+    def _table_clipboard_action(self, action: str) -> None:
+        if self.structured.has_composite_selection():
+            getattr(self.structured, f"{action}_composite_selection")()
+            return
         table = self.active_table(True)
         target = table or self.current_editor()
         if target:
@@ -1395,13 +1230,11 @@ class CodePage(QWidget):
             return f"行 {editor.display_line_number(cursor.blockNumber())}，列 {cursor.positionInBlock() + 1}"
         return "未选中子程序"
 
-    def shutdown(self) -> None:
-        self.blockSignals(True)
+    def _shutdown_table_content(self) -> None:
         self._cpp_source_generation += 1
         self._cpp_preview_running_generation = None
         for worker in tuple(self._cpp_preview_workers):
             worker.requestInterruption()
-        self.source_editor.stop_deferred_updates()
         self.structured.stop_timers()
         tables = list(self.structured.tables.values()) + [table for block in self.structured.blocks.values() for table in block.tables.values()]
         for table in tables:

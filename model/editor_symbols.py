@@ -4,11 +4,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from model.ast import Program
+from storage.source_identity import visible_value
 
 
 def _names(values: Iterable[str]) -> tuple[str, ...]:
     """清理空名称并保持项目中的声明顺序。"""
-    return tuple(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+    return tuple(dict.fromkeys(
+        visible_value(value).strip()
+        for value in values
+        if visible_value(value).strip()
+    ))
 
 
 @dataclass(frozen=True, slots=True)

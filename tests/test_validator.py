@@ -1,7 +1,9 @@
 """model.validator 的模型校验边界测试。"""
 
-from model.ast import Assembly, Program, Statement, Subroutine
+from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.resources import ProjectResource
 from model.validator import ModelValidator
+from storage.source_identity import encode_index_value
 
 
 def _valid_program() -> Program:
@@ -23,11 +25,75 @@ def test_duplicate_names_are_rejected():
     assert any(issue.code == "duplicate_name" for issue in issues)
 
 
+def test_blank_declaration_names_are_incomplete_not_duplicates():
+    """空名称只报告待填写，不能在同一声明区或参数与变量之间产生重名。"""
+    program = _valid_program()
+    assembly = program.assemblies[0]
+    routine = assembly.subroutines[0]
+    names = ("", "", " \t", " \t")
+    routine.parameters = [Parameter(name=name) for name in names]
+    routine.variables = [Variable(name=name) for name in names]
+    assembly.global_variables = [Variable(name=name) for name in names]
+    assembly.type_definitions = [
+        TypeDefinition(name=name, members=[Variable(name=member) for member in names])
+        for name in names
+    ]
+    assembly.subroutines.extend(Subroutine(name=name) for name in names)
+    unnamed = [
+        *routine.parameters, *routine.variables, *assembly.global_variables,
+        *assembly.type_definitions, *assembly.subroutines[1:],
+        *(member for definition in assembly.type_definitions for member in definition.members),
+    ]
+
+    issues = ModelValidator().validate(program, validate_calls=False)
+
+    assert not any(issue.code == "duplicate_name" for issue in issues)
+    assert {issue.node_id for issue in issues if issue.code == "empty_name"} == {
+        node.id for node in unnamed
+    }
+
+
+def test_named_parameter_and_variable_still_conflict_among_blank_rows():
+    """存在空行时仍须检查参数与局部变量的非空名称冲突。"""
+    program = _valid_program()
+    routine = program.assemblies[0].subroutines[0]
+    routine.parameters = [Parameter(name=""), Parameter(name="Count")]
+    routine.variables = [Variable(name=""), Variable(name="count")]
+
+    duplicates = [
+        issue for issue in ModelValidator().validate(program, validate_calls=False)
+        if issue.code == "duplicate_name"
+    ]
+
+    assert len(duplicates) == 1
+    assert duplicates[0].node_id == routine.variables[1].id
+
+
 def test_invalid_identifier_is_rejected():
     program = _valid_program()
     program.assemblies[0].subroutines[0].name = "1子程序"
     issues = ModelValidator().validate(program)
     assert any(issue.code == "invalid_name" for issue in issues)
+
+
+def test_manifest_identity_placeholders_are_not_user_name_errors():
+    """源码尚未恢复时的内部指纹不能污染表格校验提示。"""
+    program = _valid_program()
+    assembly = program.assemblies[0]
+    assembly.name = encode_index_value("a" * 64)
+    routine = assembly.subroutines[0]
+    routine.name = encode_index_value("b" * 64)
+    routine.parameters = [Parameter(name=encode_index_value("c" * 64))]
+    assembly.global_variables = [Variable(name=encode_index_value("d" * 64))]
+    assembly.type_definitions = [TypeDefinition(
+        name=encode_index_value("e" * 64),
+        members=[Variable(name=encode_index_value("f" * 64))],
+    )]
+
+    issues = ModelValidator().validate(program, validate_calls=False)
+
+    assert not any(issue.code == "invalid_name" for issue in issues)
+    assert not any(issue.code == "duplicate_name" for issue in issues)
 
 
 def test_reserved_windows_path_is_rejected():
@@ -72,3 +138,57 @@ def test_switch_without_explicit_tail_passes_debug_preflight_validation():
 
     assert not any(issue.code == "flow_unclosed_flow" for issue in issues)
     assert not any("FlowSwitch" in issue.message for issue in issues)
+
+
+def test_incomplete_resource_declaration_is_editable_but_warned():
+    """只有名称的资源声明可载入表格，构建前再要求补齐 ID 和文件。"""
+    program = _valid_program()
+    program.resources.append(ProjectResource(name="图片1", kind="bitmap"))
+
+    issues = ModelValidator().validate(program)
+
+    assert not [
+        issue for issue in issues
+        if issue.level == "error" and issue.node_id == program.resources[0].id
+    ]
+    assert {issue.code for issue in issues if issue.level == "warning"} >= {
+        "empty_resource_path", "empty_resource_id",
+    }
+
+
+def test_empty_return_type_is_treated_as_void():
+    """未填写返回类型时按 void 校验，不能返回具体值。"""
+    program = _valid_program()
+    routine = program.assemblies[0].subroutines[0]
+    routine.return_type = DataType("")
+    routine.statements = [Statement(text="返回 (1)")]
+
+    issues = ModelValidator().validate(program)
+
+    assert any(issue.code == "void_return_value" for issue in issues)
+
+
+def test_non_void_function_requires_valued_return_statement():
+    """声明返回类型后必须至少包含一条带返回值的返回语句。"""
+    program = _valid_program()
+    routine = program.assemblies[0].subroutines[0]
+    routine.return_type = DataType("整数型")
+    routine.statements = [Statement(text="输出 (\"没有返回值\")")]
+
+    issues = ModelValidator().validate(program)
+
+    assert any(issue.code == "missing_return_value" for issue in issues)
+
+
+def test_non_void_function_rejects_empty_return_statement():
+    """有返回值函数不能使用空返回语句。"""
+    program = _valid_program()
+    routine = program.assemblies[0].subroutines[0]
+    routine.return_type = DataType("整数型")
+    routine.statements = [Statement(text="返回 ()")]
+
+    issues = ModelValidator().validate(program)
+
+    codes = {issue.code for issue in issues}
+    assert "missing_return_value" in codes
+    assert "empty_return_value" in codes

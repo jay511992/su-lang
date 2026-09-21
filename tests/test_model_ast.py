@@ -52,6 +52,23 @@ def test_ensure_code_files_creates_one_file_per_assembly():
     assert [item.name for item in files] == ["程序集1", "程序集2"]
 
 
+def test_split_project_creates_three_shared_declaration_files():
+    program = Program(
+        name="示例",
+        assemblies=[Assembly(name="程序集1"), Assembly(name="程序集2")],
+        metadata={"split_declaration_files": True},
+    )
+
+    files = program.ensure_code_files()
+
+    assert [item.file_kind for item in files] == [
+        "code", "code", "globals", "types", "resources",
+    ]
+    assert files[2].assembly_ids == [item.id for item in program.assemblies]
+    assert files[3].assembly_ids == [item.id for item in program.assemblies]
+    assert files[4].assembly_ids == []
+
+
 def test_find_subroutine_and_code_file():
     routine = Subroutine(name="子程序1")
     program = Program(name="示例", assemblies=[Assembly(name="程序集1", subroutines=[routine])])

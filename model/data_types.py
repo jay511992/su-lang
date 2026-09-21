@@ -11,6 +11,21 @@ BUILTIN_TYPE_NAMES = (
 _TYPE_NAME = re.compile(r"[^\W\d]\w*(?:\.[^\W\d]\w*)*", re.UNICODE)
 
 
+def is_unspecified_type(data_type: DataType) -> bool:
+    """判断声明类型是否为空；空类型仅表示等待用户填写或使用默认转换。"""
+    return not (data_type.qualified_name or data_type.name).strip()
+
+
+def effective_value_type(data_type: DataType) -> DataType:
+    """参数、变量和成员在转换阶段把空类型解释为整数型。"""
+    return DataType("整数型") if is_unspecified_type(data_type) else data_type
+
+
+def effective_return_type(data_type: DataType) -> DataType:
+    """函数返回类型为空时按无返回值处理。"""
+    return DataType("无返回值") if is_unspecified_type(data_type) else data_type
+
+
 def type_choices(program: Program, allow_void: bool = False) -> list[str]:
     names = (["无返回值"] if allow_void else []) + list(BUILTIN_TYPE_NAMES)
     for assembly in program.assemblies:
@@ -25,10 +40,12 @@ def type_label(data_type: DataType) -> str:
 
 def resolve_type(program: Program, value: str, current: DataType, allow_void: bool) -> DataType:
     name = value.strip()
+    if not name:
+        return DataType("")
     if current.is_custom and name in {current.name, type_label(current)}:
         return current
     if not _TYPE_NAME.fullmatch(name):
-        raise ValueError("类型名称不能为空，且必须是有效的类型名或限定名称")
+        raise ValueError("类型名称必须是有效的类型名或限定名称")
     if name == "无返回值" and not allow_void:
         raise ValueError("参数和变量不能使用无返回值类型")
     if name == "通用型":

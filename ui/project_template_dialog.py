@@ -139,8 +139,8 @@ class ProjectTemplateDialog(QDialog):
         self.template_info_kind.setText(f"{target_name}  ·  {subsystem_name}")
         initial_text = {
             "blank": (
-                "初始内容：不创建程序集和源码文件\n\n"
-                "首次新建子程序时，将自动创建默认源码文件和可执行入口。"
+                "初始内容：创建空的全局变量.su、数据类型.su、资源.su\n\n"
+                "首次新建子程序时，再创建默认源码文件和可执行入口。"
             ),
             "startup": (
                 f"初始结构：{template.assembly_name}  ·  "

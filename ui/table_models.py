@@ -6,9 +6,11 @@ from typing import Any
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor
 
-from model.ast import DataType
+from model.ast import Assembly, DataType, TypeDefinition
 from model.data_types import type_choices, type_label
+from modules.syntax_registry import SyntaxRegistry
 from state.structure_editor import SECTION_FIELDS, StructureEditor
+from storage.source_identity import visible_value
 
 # 作为 rowCount/columnCount 的默认父索引，避免在函数默认参数中重复构造。
 _INVALID_INDEX = QModelIndex()
@@ -44,6 +46,16 @@ TABLE_COLUMNS = {
         TableColumn("静态", "is_static", "bool", 44), TableColumn("数组", "is_array", "bool", 44),
         TableColumn("备注", "remark", width=150),
     ),
+    "type_definitions": (
+        TableColumn("数据类型名", "name", width=180),
+        TableColumn("类型", "kind", width=100),
+        TableColumn("备注", "remark", width=180),
+    ),
+    "members": (
+        TableColumn("成员名", "name", width=180), TableColumn("类型", "type", "type"),
+        TableColumn("静态", "is_static", "bool", 44), TableColumn("数组", "is_array", "bool", 44),
+        TableColumn("备注", "remark", width=180),
+    ),
     "statements": (TableColumn("流程", "", "flow", 36), TableColumn("代码语句", "text", width=600)),
 }
 
@@ -54,18 +66,31 @@ class StructureTableModel(QAbstractTableModel):
     changed = Signal()
     validation_failed = Signal(str)
 
-    def __init__(self, commands: StructureEditor, section: str, parent=None):
+    def __init__(
+        self,
+        commands: StructureEditor,
+        section: str,
+        parent=None,
+        syntax_registry: SyntaxRegistry | None = None,
+    ):
         super().__init__(parent)
         self.commands = commands
         self.section = section
         self.columns = TABLE_COLUMNS[section]
+        self.syntax_registry = syntax_registry
         self._rows = self._read_rows()
         self.before_edit = lambda: True
         self.last_error = ""
 
     def _read_rows(self) -> list:
         routine = self.commands.snapshot()
-        return [routine] if self.section in {"assembly", "declaration"} else getattr(routine, self.section)
+        if self.section in {"assembly", "declaration"}:
+            return [routine]
+        if self.section == "type_definitions" and isinstance(routine, TypeDefinition):
+            return [routine]
+        if self.section == "type_definitions" and isinstance(routine, Assembly):
+            return routine.type_definitions
+        return getattr(routine, self.section)
 
     def refresh(self) -> None:
         rows = self._read_rows()
@@ -114,7 +139,9 @@ class StructureTableModel(QAbstractTableModel):
                 return value
             return None
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole):
-            return type_label(value) if isinstance(value, DataType) else value
+            if isinstance(value, DataType):
+                return visible_value(type_label(value))
+            return visible_value(value)
         if role == Qt.ItemDataRole.ForegroundRole:
             if column.kind == "type":
                 return QColor("#4ec9b0")
@@ -169,13 +196,28 @@ class StructureTableModel(QAbstractTableModel):
         return True
 
     def available_types(self, column: int) -> list[str]:
-        return type_choices(self.commands.document.program, self.columns[column].field == "return_type")
+        names = type_choices(
+            self.commands.document.program,
+            self.columns[column].field == "return_type",
+        )
+        if self.syntax_registry is not None:
+            names.extend(self.syntax_registry.primary_names("library_type"))
+        return list(dict.fromkeys(names))
 
-    def insert_row(self, position: int | None = None) -> str | None:
+    def insert_row(
+        self,
+        position: int | None = None,
+        *,
+        blank_name: bool = False,
+    ) -> str | None:
         if not self.before_edit():
             return None
         try:
-            node_id = self.commands.insert_row(self.section, position)
+            node_id = self.commands.insert_row(
+                self.section,
+                position,
+                blank_name=blank_name,
+            )
         except (ValueError, KeyError) as error:
             self.fail(error)
             return None
@@ -195,6 +237,16 @@ class StructureTableModel(QAbstractTableModel):
             self.changed.emit()
         return changed
 
+    def serialize_rows(self, rows: list[int]) -> str:
+        """把所选整行按模型顺序导出为易源码。"""
+        selected = sorted({row for row in rows if 0 <= row < self.rowCount()})
+        if not selected:
+            return ""
+        return self.commands.serialize_rows(
+            self.section,
+            [self.node_id(row) for row in selected],
+        )
+
     def move_row(self, row: int, direction: int) -> bool:
         if not self.before_edit():
             return False
@@ -206,6 +258,39 @@ class StructureTableModel(QAbstractTableModel):
             self.refresh()
             self.changed.emit()
         return changed
+
+    def move_rows(self, rows: list[int], direction: int) -> bool:
+        if not self.before_edit():
+            return False
+        selected = sorted({row for row in rows if 0 <= row < self.rowCount()})
+        if not selected:
+            return False
+        try:
+            changed = self.commands.move_rows(
+                self.section,
+                [self.node_id(row) for row in selected],
+                direction,
+            )
+        except (ValueError, KeyError) as error:
+            return self.fail(error)
+        if changed:
+            self.refresh()
+            self.changed.emit()
+        return changed
+
+    def paste_source_rows(self, row: int, source: str) -> list[str]:
+        """把易源码作为结构行插入，并返回最终选中的稳定 ID。"""
+        if not self.before_edit():
+            return []
+        try:
+            node_ids = self.commands.paste_source_rows(self.section, row, source)
+        except (ValueError, KeyError) as error:
+            self.fail(error)
+            return []
+        if node_ids:
+            self.refresh()
+            self.changed.emit()
+        return node_ids
 
     def paste_cells(self, row: int, column: int, matrix: list[list[str]]) -> bool:
         fields = SECTION_FIELDS[self.section]

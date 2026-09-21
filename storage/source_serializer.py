@@ -16,7 +16,16 @@ from model.ast import (
     TypeDefinition,
     Variable,
 )
-from model.data_types import type_label
+from model.data_types import (
+    effective_return_type,
+    effective_value_type,
+    type_label,
+)
+from model.resources import (
+    RESOURCE_DIRECTIVE_KINDS,
+    RESOURCE_KIND_DIRECTIVES,
+    ProjectResource,
+)
 from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import (
     canonical_flow_command,
@@ -86,19 +95,78 @@ class SourceSerializer:
         code_file = program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
+        if code_file.file_kind == "resources":
+            return self.serialize_resource_file(program)
         assembly_ids = set(code_file.assembly_ids)
         assemblies = [assembly for assembly in program.assemblies if assembly.id in assembly_ids]
         if not assemblies:
+            if code_file.file_kind in {"globals", "types"}:
+                return f"{self.VERSION_LINE}\n"
             raise ValueError(f"代码文件没有可序列化的程序集：{code_file.name}")
-        # 项目名称由 .suproj 清单保存；单个 .su 文件只保留版本、程序集和
-        # 源码声明，避免每个代码页重复显示项目级信息。
+        # 项目名称由 .suproj 清单保存；函数文件保留程序集归属，工程级
+        # 声明文件只保存对应声明，避免重复写入项目结构信息。
         lines = [self.VERSION_LINE]
-        for assembly in assemblies:
-            lines.extend(self._serialize_assembly_lines(assembly))
+        if code_file.file_kind == "globals":
+            declarations = [
+                line
+                for assembly in assemblies
+                for line in self._serialize_global_file_lines(assembly)
+            ]
+            if declarations:
+                lines.extend(("", *declarations))
+        elif code_file.file_kind == "types":
+            declarations = [
+                line
+                for assembly in assemblies
+                for line in self._serialize_type_file_lines(assembly)
+            ]
+            if declarations:
+                lines.extend(("", *declarations))
+        else:
+            for assembly in assemblies:
+                if program.metadata.get("split_declaration_files"):
+                    lines.extend(self._serialize_code_file_lines(assembly))
+                else:
+                    lines.extend(self._serialize_assembly_lines(assembly))
         if code_file.cpp_embeds:
             lines.append("")
             lines.extend(self._serialize_cpp_embeds(code_file.cpp_embeds))
         return "\n".join(lines) + "\n"
+
+    def serialize_resource_file(self, program: Program) -> str:
+        """序列化独立资源源码文件。"""
+        lines = [self.VERSION_LINE]
+        if program.resources:
+            lines.append("")
+        for resource in program.resources:
+            directive = RESOURCE_KIND_DIRECTIVES.get(resource.kind, "文件")
+            fields = [resource.name]
+            if resource.resource_id or resource.path:
+                fields.append(resource.resource_id)
+            if resource.path:
+                fields.append(resource.path)
+            lines.append(f".{directive} {', '.join(fields)}" + self._remark(resource.remark))
+        return "\n".join(lines) + "\n"
+
+    def _serialize_global_file_lines(self, assembly: Assembly) -> list[str]:
+        return [self._global_variable_line(variable) for variable in assembly.global_variables]
+
+    def _serialize_type_file_lines(self, assembly: Assembly) -> list[str]:
+        lines: list[str] = []
+        for definition in assembly.type_definitions:
+            kind = f", {definition.kind}" if definition.kind and definition.kind != "struct" else ""
+            lines.append(f".数据类型 {definition.name}{kind}" + self._remark(definition.remark))
+            for member in definition.members:
+                lines.append(self._variable_line(".成员", member))
+        return lines
+
+    def _serialize_code_file_lines(self, assembly: Assembly) -> list[str]:
+        """序列化拆分项目中的函数文件，不重复写入声明文件内容。"""
+        lines = ["", f".程序集 {assembly.name}" + self._remark(assembly.remark)]
+        for routine in assembly.subroutines:
+            lines.append("")
+            lines.extend(self.serialize_subroutine_lines(routine))
+        return lines
 
     def statement_line_ranges(self, program: Program, code_file_id: str) -> dict[str, tuple[int, int]]:
         """Return serialized source line ranges for statements in one code file.
@@ -111,7 +179,11 @@ class SourceSerializer:
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
         assembly_ids = set(code_file.assembly_ids)
-        assembly_lines = self._serialize_assembly_lines
+        assembly_lines = (
+            self._serialize_code_file_lines
+            if code_file.file_kind == "code" and program.metadata.get("split_declaration_files")
+            else self._serialize_assembly_lines
+        )
         routine_lines = self.serialize_subroutine_lines
         ranges: dict[str, tuple[int, int]] = {}
         next_line = 2
@@ -186,7 +258,7 @@ class SourceSerializer:
     def _serialize_cpp_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
         parameters = ", ".join(self._cpp_parameter(parameter) for parameter in subroutine.parameters)
         comment = self._cpp_subroutine_comment(subroutine)
-        lines = [f"    {self._cpp_type(subroutine.return_type)} {subroutine.name}({parameters}) {{{comment}"]
+        lines = [f"    {self._cpp_type(effective_return_type(subroutine.return_type))} {subroutine.name}({parameters}) {{{comment}"]
         for variable in subroutine.variables:
             lines.append(f"        {self._cpp_variable_declaration(variable)};" + self._remark(variable.remark))
         for statement in subroutine.statements:
@@ -199,12 +271,12 @@ class SourceSerializer:
         prefix = "const " if parameter.is_nullable else ""
         reference = "&" if parameter.is_by_ref else ""
         array = "[]" if parameter.is_array else ""
-        return f"{prefix}{self._cpp_type(parameter.type)}{reference} {parameter.name}{array}"
+        return f"{prefix}{self._cpp_type(effective_value_type(parameter.type))}{reference} {parameter.name}{array}"
 
     def _cpp_variable_declaration(self, variable: Variable) -> str:
         prefix = "static " if variable.is_static else ""
         array = "[]" if variable.is_array else ""
-        return f"{prefix}{self._cpp_type(variable.type)} {variable.name}{array}"
+        return f"{prefix}{self._cpp_type(effective_value_type(variable.type))} {variable.name}{array}"
 
     def _cpp_subroutine_comment(self, subroutine: Subroutine) -> str:
         values = (["公开"] if subroutine.is_public else []) + ([subroutine.remark] if subroutine.remark else [])
@@ -236,7 +308,7 @@ class SourceSerializer:
         for type_definition in assembly.type_definitions:
             lines.append(f".数据类型 {type_definition.name}, {type_definition.kind}" + self._remark(type_definition.remark))
             for member in type_definition.members:
-                lines.append(f".成员 {member.name}, {self._variable_flags(type_label(member.type), member.is_static, member.is_array)}" + self._remark(member.remark))
+                lines.append(self._variable_line(".成员", member))
         for subroutine in assembly.subroutines:
             lines.append("")
             lines.extend(self.serialize_subroutine_lines(subroutine))
@@ -251,25 +323,149 @@ class SourceSerializer:
         return "\n".join(lines) + "\n"
 
     def serialize_subroutine_lines(self, subroutine: Subroutine) -> list[str]:
-        signature = [subroutine.name, type_label(subroutine.return_type)]
+        signature = [subroutine.name]
+        return_type = type_label(subroutine.return_type)
+        if return_type:
+            signature.append(return_type)
         if subroutine.is_public:
             signature.append("公开")
         lines = [f".子程序 {', '.join(signature)}" + self._remark(subroutine.remark)]
         for parameter in subroutine.parameters:
-            flags = [type_label(parameter.type)]
+            flags = [type_label(parameter.type)] if type_label(parameter.type) else []
             if parameter.is_by_ref:
                 flags.append("参考")
             if parameter.is_nullable:
                 flags.append("可空")
             if parameter.is_array:
                 flags.append("数组")
-            lines.append(f".参数 {parameter.name}, {', '.join(flags)}" + self._remark(parameter.remark))
+            suffix = f", {', '.join(flags)}" if flags else ""
+            lines.append(f".参数 {parameter.name}{suffix}" + self._remark(parameter.remark))
         for variable in subroutine.variables:
-            lines.append(f".局部变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark))
+            lines.append(self._variable_line(".局部变量", variable))
         if subroutine.statements:
             lines.append("")
             lines.extend(self._serialize_body_lines(subroutine.statements))
         return lines
+
+    def serialize_table_rows(self, section: str, rows: list[object] | tuple[object, ...]) -> str:
+        """把表格选中行序列化为可再次粘贴的易源码。"""
+        lines: list[str] = []
+        for row in rows:
+            if section == "assembly" and isinstance(row, Assembly):
+                lines.append(f".程序集 {row.name}" + self._remark(row.remark))
+            elif section == "declaration" and isinstance(row, Subroutine):
+                signature = [row.name]
+                return_type = type_label(row.return_type)
+                if return_type:
+                    signature.append(return_type)
+                if row.is_public:
+                    signature.append("公开")
+                lines.append(f".子程序 {', '.join(signature)}" + self._remark(row.remark))
+            elif section == "parameters" and isinstance(row, Parameter):
+                flags = [type_label(row.type)] if type_label(row.type) else []
+                if row.is_by_ref:
+                    flags.append("参考")
+                if row.is_nullable:
+                    flags.append("可空")
+                if row.is_array:
+                    flags.append("数组")
+                suffix = f", {', '.join(flags)}" if flags else ""
+                lines.append(f".参数 {row.name}{suffix}" + self._remark(row.remark))
+            elif section == "variables" and isinstance(row, Variable):
+                lines.append(self._variable_line(".局部变量", row))
+            elif section == "global_variables" and isinstance(row, Variable):
+                lines.append(self._global_variable_line(row))
+            elif section == "members" and isinstance(row, Variable):
+                lines.append(self._variable_line(".成员", row))
+            elif section == "type_definitions" and isinstance(row, TypeDefinition):
+                kind = f", {row.kind}" if row.kind and row.kind != "struct" else ""
+                lines.append(f".数据类型 {row.name}{kind}" + self._remark(row.remark))
+                lines.extend(self.serialize_table_rows("members", row.members).splitlines())
+            elif section == "statements" and isinstance(row, Statement):
+                lines.extend(self.statement_source(row).split("\n"))
+            else:
+                raise ValueError(f"表格区域 {section} 包含不兼容的行")
+        return "\n".join(lines)
+
+    def deserialize_table_rows(self, section: str, source: str) -> list[object]:
+        """按目标表格解析易源码，禁止把其他声明误写入当前区域。"""
+        lines = self._source_lines(source)
+        if section == "statements":
+            source_lines = [
+                raw_line for raw_line in lines
+                if raw_line.strip() != self.VERSION_LINE
+            ]
+            if not source_lines or not any(line.strip() for line in source_lines):
+                raise ValueError("粘贴内容中没有可用的代码行")
+            return self.deserialize_statements("\n".join(source_lines))
+        meaningful = [
+            (line_number, raw_line.strip())
+            for line_number, raw_line in enumerate(lines, 1)
+            if raw_line.strip() and raw_line.strip() != self.VERSION_LINE
+        ]
+        if not meaningful:
+            raise ValueError("粘贴内容中没有可用的易源码行")
+
+        directives = {
+            "assembly": ".程序集",
+            "declaration": ".子程序",
+            "parameters": ".参数",
+            "variables": ".局部变量",
+            "global_variables": ".全局变量",
+            "type_definitions": ".数据类型",
+            "members": ".成员",
+        }
+        expected = directives.get(section)
+        if expected is None:
+            raise ValueError(f"不支持的表格区域：{section}")
+
+        parsed: list[object] = []
+        current_type: TypeDefinition | None = None
+        for line_number, stripped in meaningful:
+            value, remark = self._split_remark(stripped)
+            directive = value.split(maxsplit=1)[0]
+            content = value[len(directive):].strip()
+            if section == "type_definitions" and directive == ".成员":
+                if current_type is None:
+                    raise ValueError(f"第 {line_number} 行：.成员 前缺少 .数据类型 声明")
+                current_type.members.append(
+                    self._parse_member_declaration(content, remark, line_number)
+                )
+                continue
+            if directive != expected:
+                raise ValueError(
+                    f"第 {line_number} 行：当前{expected[1:]}表不能粘贴 {directive or '普通代码'}"
+                )
+            if section == "assembly":
+                if not content:
+                    raise ValueError(f"第 {line_number} 行：程序集名称不能为空")
+                node: object = Assembly(name=content, remark=remark)
+            elif section == "declaration":
+                node = self._parse_subroutine_declaration(content, remark, line_number)
+            elif section == "parameters":
+                node = self._parse_parameter_declaration(content, remark, line_number)
+            elif section == "variables":
+                node = self._parse_variable_declaration(content, remark, line_number)
+            elif section == "global_variables":
+                node = self._parse_optional_variable_declaration(
+                    content, remark, line_number, ".全局变量"
+                )
+            elif section == "members":
+                node = self._parse_member_declaration(content, remark, line_number)
+            else:
+                parts = self._parts(content)
+                if not parts or not parts[0]:
+                    raise ValueError(f"第 {line_number} 行：.数据类型 需要有效的名称")
+                node = TypeDefinition(
+                    name=parts[0],
+                    kind=parts[1] if len(parts) > 1 else "struct",
+                    remark=remark,
+                )
+                current_type = node
+            parsed.append(node)
+        if section in {"assembly", "declaration"} and len(parsed) != 1:
+            raise ValueError(f"{expected[1:]}表一次只能粘贴一条声明")
+        return parsed
 
     def deserialize(self, source: str) -> Program:
         if self._looks_like_cpp_source(source):
@@ -284,6 +480,7 @@ class SourceSerializer:
         current_cpp_assembly_id: str | None = None
         current_cpp_subroutine: Subroutine | None = None
         current_cpp_file_scope = False
+        resources: list[ProjectResource] = []
         subroutine_body_started = False
         subroutine_variable_started = False
         subroutine_separator_consumed = False
@@ -358,6 +555,38 @@ class SourceSerializer:
             if line.startswith(".说明 "):
                 program.description = line[4:].strip()
                 continue
+            resource_directive = next((
+                name for name in RESOURCE_DIRECTIVE_KINDS
+                if line.startswith(f".{name} ")
+            ), None)
+            if resource_directive is not None:
+                value = line[len(resource_directive) + 2:].strip()
+                parts = [part.strip() for part in value.split(",")]
+                if not parts or not parts[0]:
+                    raise ValueError(f"第 {line_index + 1} 行：.{resource_directive} 需要有效的名称")
+                resources.append(ProjectResource(
+                    name=parts[0],
+                    kind=RESOURCE_DIRECTIVE_KINDS[resource_directive],
+                    resource_id=parts[1] if len(parts) > 1 else "",
+                    path=",".join(parts[2:]).strip() if len(parts) > 2 else "",
+                    remark=remark,
+                ))
+                current_assembly = None
+                current_subroutine = None
+                current_type = None
+                continue
+            if line.startswith(".资源 "):
+                parts = self._parts(line[4:].strip())
+                if len(parts) < 4:
+                    raise ValueError(f"第 {line_index + 1} 行：.资源 需要名称、类型、资源 ID 和文件路径")
+                resources.append(ProjectResource(
+                    name=parts[0], kind=parts[1], resource_id=parts[2],
+                    path=",".join(parts[3:]).strip(), remark=remark,
+                ))
+                current_assembly = None
+                current_subroutine = None
+                current_type = None
+                continue
             if line.startswith(".程序集 "):
                 name = line[5:].strip()
                 if not name:
@@ -374,9 +603,13 @@ class SourceSerializer:
                 current_assembly = self._ensure_assembly(program, current_assembly)
                 value = line[6:].strip()
                 parts = self._parts(value)
-                if len(parts) < 2 or not parts[0] or not parts[1]:
-                    raise ValueError(f"第 {line_index + 1} 行：.数据类型 需要有效的名称和类型")
-                current_type = TypeDefinition(name=parts[0], kind=parts[1], remark=remark)
+                if not parts or not parts[0]:
+                    raise ValueError(f"第 {line_index + 1} 行：.数据类型 需要有效的名称")
+                current_type = TypeDefinition(
+                    name=parts[0],
+                    kind=parts[1] if len(parts) > 1 else "struct",
+                    remark=remark,
+                )
                 current_assembly.type_definitions.append(current_type)
                 current_subroutine = None
                 subroutine_body_started = False
@@ -388,7 +621,11 @@ class SourceSerializer:
                 continue
             if line.startswith(".全局变量 "):
                 current_assembly = self._ensure_assembly(program, current_assembly)
-                current_assembly.global_variables.append(self._parse_variable_declaration(line[6:].strip(), remark, line_index + 1))
+                current_assembly.global_variables.append(
+                    self._parse_optional_variable_declaration(
+                        line[6:].strip(), remark, line_index + 1, ".全局变量",
+                    )
+                )
                 current_subroutine = None
                 current_type = None
                 subroutine_body_started = False
@@ -431,6 +668,7 @@ class SourceSerializer:
         if not program.assemblies:
             program.assemblies.append(Assembly())
         program.metadata["cpp_embeds"] = [item.to_dict() for item in cpp_embeds]
+        program.resources = resources
         program.ensure_code_files()
         for code_file in program.code_files:
             embeds: list[CppEmbed] = []
@@ -711,7 +949,10 @@ class SourceSerializer:
         body_started = False
         variable_started = False
         current_cpp: CppEmbed | None = None
-        forbidden = {".版本", ".项目", ".说明", ".全局变量", ".数据类型", ".成员"}
+        forbidden = {
+            ".版本", ".项目", ".说明", ".全局变量", ".数据类型", ".成员", ".资源",
+            *(f".{name}" for name in RESOURCE_DIRECTIVE_KINDS),
+        }
         for line_number, preserved in enumerate(source.splitlines(), 1):
             stripped = preserved.strip()
             if current_cpp is not None:
@@ -792,7 +1033,9 @@ class SourceSerializer:
         )
 
     def _parse_parameter_declaration(self, value: str, remark: str, line_number: int) -> Parameter:
-        return self._parse_declaration(".参数", value, remark, line_number)
+        return self._parse_optional_typed_declaration(
+            ".参数", value, remark, line_number
+        )
 
     def _parse_variable_parts(self, parts: list[str], remark: str) -> Variable:
         return Variable(
@@ -804,49 +1047,95 @@ class SourceSerializer:
         )
 
     def _parse_variable_declaration(self, value: str, remark: str, line_number: int) -> Variable:
-        return self._parse_declaration(".局部变量", value, remark, line_number)
+        return self._parse_optional_typed_declaration(
+            ".局部变量", value, remark, line_number
+        )
 
-    def _parse_member_declaration(self, value: str, remark: str, line_number: int) -> Variable:
-        return self._parse_declaration(".局部变量", value, remark, line_number)
-
-    def _parse_subroutine_declaration(self, value: str, remark: str, line_number: int) -> Subroutine:
-        return self._parse_declaration(".子程序", value, remark, line_number)
-
-    def _parse_declaration(self, directive: str, value: str, remark: str, line_number: int):
+    def _parse_optional_variable_declaration(
+        self,
+        value: str,
+        remark: str,
+        line_number: int,
+        directive: str,
+    ) -> Variable:
+        """解析允许省略类型的工程级变量声明。"""
         parts = [part.strip() for part in value.split(",")]
+        if not parts or not parts[0]:
+            raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称")
+        if len(parts) == 1:
+            return Variable(name=parts[0], type=DataType(""), remark=remark)
+        return self._parse_optional_typed_declaration(
+            ".局部变量", value, remark, line_number
+        )
+
+    def _parse_optional_typed_declaration(
+        self,
+        directive: str,
+        value: str,
+        remark: str,
+        line_number: int,
+    ) -> Parameter | Variable | Subroutine:
+        """解析允许省略类型的函数、参数、变量和成员声明。"""
+        parts = [part.strip() for part in value.split(",")]
+        if not parts or not parts[0]:
+            raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称")
         allowed = {
             ".子程序": {"公开", "易包"},
             ".参数": {"参考", "可空", "数组"},
             ".局部变量": {"静态", "数组"},
+            ".成员": {"静态", "数组"},
         }[directive]
-        if len(parts) < 2 or not parts[0] or not parts[1] or any(flag not in allowed for flag in parts[2:]):
-            raise ValueError(f"第 {line_number} 行：{directive} 需要有效的名称、类型和受支持的标志")
-        if len(set(parts[2:])) != len(parts[2:]):
+        has_second_field = len(parts) > 1
+        type_name = (
+            parts[1]
+            if has_second_field and parts[1] and parts[1] not in allowed
+            else ""
+        )
+        flag_start = 2 if has_second_field and parts[1] not in allowed else 1
+        flags = [flag for flag in parts[flag_start:] if flag]
+        if any(flag not in allowed for flag in flags):
+            raise ValueError(f"第 {line_number} 行：{directive} 包含不支持的声明标志")
+        if len(set(flags)) != len(flags):
             raise ValueError(f"第 {line_number} 行：声明标志重复")
-        if parts[1] == "无返回值" and directive != ".子程序":
+        if type_name == "无返回值" and directive != ".子程序":
             raise ValueError(f"第 {line_number} 行：参数和变量不能使用无返回值类型")
         if directive == ".子程序":
             return Subroutine(
                 name=parts[0],
-                return_type=DataType(parts[1]),
-                is_public="公开" in parts[2:],
+                return_type=DataType(type_name),
+                is_public="公开" in flags,
                 remark=remark,
             )
         if directive == ".参数":
             return Parameter(
                 name=parts[0],
-                type=DataType(parts[1]),
-                is_by_ref="参考" in parts[2:],
-                is_nullable="可空" in parts[2:],
-                is_array="数组" in parts[2:],
+                type=DataType(type_name),
+                is_by_ref="参考" in flags,
+                is_nullable="可空" in flags,
+                is_array="数组" in flags,
                 remark=remark,
             )
         return Variable(
             name=parts[0],
-            type=DataType(parts[1]),
-            is_static="静态" in parts[2:],
-            is_array="数组" in parts[2:],
+            type=DataType(type_name),
+            is_static="静态" in flags,
+            is_array="数组" in flags,
             remark=remark,
+        )
+
+    def _parse_member_declaration(self, value: str, remark: str, line_number: int) -> Variable:
+        return self._parse_optional_typed_declaration(
+            ".成员", value, remark, line_number
+        )
+
+    def _parse_subroutine_declaration(self, value: str, remark: str, line_number: int) -> Subroutine:
+        return self._parse_optional_typed_declaration(
+            ".子程序", value, remark, line_number
+        )
+
+    def _parse_declaration(self, directive: str, value: str, remark: str, line_number: int):
+        return self._parse_optional_typed_declaration(
+            directive, value, remark, line_number
         )
 
     def _variable_flags(self, type_name: str, is_static: bool, is_array: bool) -> str:
@@ -1021,11 +1310,36 @@ class SourceSerializer:
     def _is_structural_separator(self, line: str) -> bool:
         return (
             line.startswith((".程序集 ", ".子程序 ", ".数据类型 ", ".全局变量 ", ".参数 ", ".局部变量 ", ".成员 ", ".嵌入C++文件 "))
+            or any(line.startswith(f".{name} ") for name in RESOURCE_DIRECTIVE_KINDS)
             or any(line.startswith(marker) for marker in self.CPP_BEGIN_MARKERS)
         )
 
     def _global_variable_line(self, variable: Variable) -> str:
-        return f".全局变量 {variable.name}, {self._variable_flags(type_label(variable.type), variable.is_static, variable.is_array)}" + self._remark(variable.remark)
+        variable_type = type_label(variable.type)
+        flags = ""
+        if variable_type and (
+            variable_type != "通用型" or variable.is_static or variable.is_array
+        ):
+            flags = ", " + self._variable_flags(variable_type, variable.is_static, variable.is_array)
+        elif variable.is_static or variable.is_array:
+            flags = ", " + ", ".join(
+                flag for flag, enabled in (
+                    ("静态", variable.is_static),
+                    ("数组", variable.is_array),
+                ) if enabled
+            )
+        return f".全局变量 {variable.name}{flags}" + self._remark(variable.remark)
+
+    def _variable_line(self, directive: str, variable: Variable) -> str:
+        """序列化允许暂时省略类型的变量或成员声明。"""
+        variable_type = type_label(variable.type)
+        flags = [variable_type] if variable_type else []
+        if variable.is_static:
+            flags.append("静态")
+        if variable.is_array:
+            flags.append("数组")
+        suffix = f", {', '.join(flags)}" if flags else ""
+        return f"{directive} {variable.name}{suffix}" + self._remark(variable.remark)
 
     def _parts(self, value: str) -> list[str]:
         return [item.strip() for item in value.split(",") if item.strip()]

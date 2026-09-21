@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from html import escape
+from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
@@ -32,6 +33,7 @@ from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.window_form import component_property_names
 from modules.core_syntax import CORE_SYNTAX, CORE_SYNTAX_CATEGORIES
+from storage.source_identity import visible_value
 from ui.breakpoint_panel import BreakpointPanel
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
@@ -205,6 +207,10 @@ class ProjectPanel(QWidget):
         """显示支持库选择页，供启动页和视图入口直接调用。"""
         self.tabs.setCurrentIndex(self.support_library_tab_index)
 
+    def show_solution(self) -> None:
+        """显示解决方案页，作为软件启动和项目工作的默认入口。"""
+        self.tabs.setCurrentIndex(self.solution_tab_index)
+
     def _build_core_syntax(self) -> None:
         category_icons = {
             "流程控制": "flow_control",
@@ -267,9 +273,11 @@ class ProjectPanel(QWidget):
     ) -> str:
         """返回组件接口的中文节点文字；稳定 key 仅保存在节点数据中。"""
         if interface_kind == "component_property" and component_definition is not None:
-            display_name = component_definition.property_display_name(interface_key)
+            interface = component_definition.property_interface(interface_key)
+            display_name = getattr(interface, "display_name", "")
         elif interface_kind == "component_method" and component_definition is not None:
-            display_name = component_definition.method_display_name(interface_key)
+            interface = component_definition.method_interface(interface_key)
+            display_name = getattr(interface, "display_name", "")
         else:
             definition = event_definitions.get(interface_key)
             display_name = getattr(definition, "display_name", "")
@@ -288,6 +296,7 @@ class ProjectPanel(QWidget):
                 definition
                 for definition in component_definitions
                 if definition.module_id == manifest.id
+                and str(definition.display_name).strip()
             ),
             key=lambda definition: (definition.display_name.casefold(), definition.key.casefold()),
         )
@@ -307,7 +316,7 @@ class ProjectPanel(QWidget):
             ("事件", "component_event", "syntax_command", "events"),
         )
         for definition in definitions:
-            component_item = QTreeWidgetItem([definition.display_name or "未设置中文名称"])
+            component_item = QTreeWidgetItem([definition.display_name])
             component_item.setIcon(0, self.icons.icon("component"))
             component_item.setToolTip(
                 0,
@@ -325,6 +334,16 @@ class ProjectPanel(QWidget):
                     component_property_names(definition.key, definition)
                     if node_kind == "component_property"
                     else tuple(getattr(definition, attribute_name, ()))
+                )
+                values = tuple(
+                    interface_key
+                    for interface_key in values
+                    if self._component_interface_label(
+                        node_kind,
+                        interface_key,
+                        event_definitions,
+                        definition,
+                    ) != "未设置中文名称"
                 )
                 group = QTreeWidgetItem([f"{title} ({len(values)})"])
                 group.setIcon(0, self.icons.icon(icon_name, muted=not values))
@@ -415,12 +434,18 @@ class ProjectPanel(QWidget):
                 item.setExpanded(True)
                 continue
             groups = (
-                ("函数", "library_function", getattr(symbols, "functions", ()),
-                 lambda value: value.display_name or "未设置中文名称"),
-                ("数据类型", "type_definition", getattr(symbols, "types", ()),
-                 lambda value: value.display_name or "未设置中文名称"),
-                ("常量", "library_constant", getattr(symbols, "constants", ()),
-                 lambda value: value.display_name or "未设置中文名称"),
+                ("函数", "library_function", tuple(
+                    value for value in getattr(symbols, "functions", ())
+                    if str(value.display_name).strip()
+                ), lambda value: value.display_name),
+                ("数据类型", "type_definition", tuple(
+                    value for value in getattr(symbols, "types", ())
+                    if str(value.display_name).strip()
+                ), lambda value: value.display_name),
+                ("常量", "library_constant", tuple(
+                    value for value in getattr(symbols, "constants", ())
+                    if str(value.display_name).strip()
+                ), lambda value: value.display_name),
             )
 
             def append_symbol(
@@ -452,7 +477,19 @@ class ProjectPanel(QWidget):
                 )
                 parent.addChild(child)
 
-            categories = tuple(getattr(symbols, "categories", ()))
+            # 离线符号索引可能只在符号上保存分类；合并两处分类信息，避免公开符号遗漏。
+            categories = tuple(dict.fromkeys(
+                str(category).strip()
+                for category in (
+                    *getattr(symbols, "categories", ()),
+                    *(
+                        getattr(value, "category", "")
+                        for _title, _icon_name, values, _label in groups
+                        for value in values
+                    ),
+                )
+                if str(category).strip()
+            ))
             if categories:
                 for category in categories:
                     category_values = [
@@ -461,6 +498,8 @@ class ProjectPanel(QWidget):
                         for value in values
                         if getattr(value, "category", "") == category
                     ]
+                    if not category_values:
+                        continue
                     category_item = QTreeWidgetItem([
                         f"{category} ({len(category_values)})"
                     ])
@@ -545,38 +584,124 @@ class ProjectPanel(QWidget):
             menu.exec(self.tree.viewport().mapToGlobal(position))
 
     def build_context_menu(self, item: QTreeWidgetItem) -> QMenu:
+        """按解决方案节点类型构建可执行的常用菜单。"""
         menu = QMenu(self.tree)
         data = item.data(0, NODE_ROLE)
         if not data:
             return menu
         kind, node_id = data
 
-        def request(command: str, label: str, icon: str = ""):
+        def request(
+            command: str,
+            label: str,
+            icon: str = "",
+            *,
+            enabled: bool = True,
+        ):
             action = menu.addAction(self.icons.icon(icon or kind), label)
             action.setData(command)
+            action.setEnabled(enabled)
             action.triggered.connect(lambda _checked=False, command=command: self.node_action_requested.emit(command, kind, node_id))
             return action
 
-        if kind in {"program", "sources_root", "source_folder"}:
+        def separator() -> None:
+            if menu.actions() and not menu.actions()[-1].isSeparator():
+                menu.addSeparator()
+
+        program = self._program
+        target_kind = str(program.metadata.get("target_kind", "executable")) if program else "executable"
+        is_mfc = bool(program and program.metadata.get("ui_framework") == "mfc")
+
+        if kind == "program":
             request("new_code_file", "新建代码文件", "code_file")
             request("new_source_folder", "新建文件夹", "source_folder")
-        if kind in {"program", "references_root", "reference_group"}:
-            request("add_module_reference", "添加模块引用", "references_root")
-        if kind == "code_file":
-            if menu.actions():
-                menu.addSeparator()
-            request("open_code_file", "打开代码文件", "code_file")
-            request("open_source", "打开源码视图", "code_file")
             request("new_subroutine", "新建子程序", "subroutine")
-            menu.addSeparator()
-            request("rename_code_file", "重命名…", "code_file")
-            request("move_code_file", "移动到文件夹…", "source_folder")
-            request("remove_code_file", "从项目移除", "code_file")
-        if kind in {"form", "form_component"}:
+            if is_mfc:
+                request("new_form", "新建窗口", "form")
+            request("add_module_reference", "添加模块引用", "references_root")
+            separator()
+            request("save_project", "保存项目\tCtrl+S", "save")
+            request("check_project", "检查项目\tCtrl+Alt+F7", "check")
+            request("build_cpp", "编译\tCtrl+Shift+B", "check")
+            request("rebuild_cpp", "重新构建", "restart")
+            request("clean_cpp", "清理构建", "clean")
+            if target_kind == "executable":
+                separator()
+                request("run_project", "启动调试\tF5", "run")
+                request("start_without_debug", "开始执行（不调试）\tCtrl+F5", "run")
+            separator()
+            request("configure_environment", "项目环境…\tAlt+Enter", "settings")
+            request("refresh_solution", "刷新解决方案", "restart")
+
+        if kind in {"sources_root", "source_folder"}:
+            request("new_code_file", "新建代码文件", "code_file")
+            request("new_source_folder", "新建文件夹", "source_folder")
+            if kind == "source_folder":
+                separator()
+                request("rename_source_folder", "重命名文件夹…", "source_folder")
+                request(
+                    "remove_source_folder",
+                    "移除空文件夹",
+                    "clear",
+                    enabled=item.childCount() == 0,
+                )
+
+        if kind in {"references_root", "reference_group", "modules_root", "module_group"}:
+            request("add_module_reference", "添加模块引用", "references_root")
+
+        if kind == "windows_root" and is_mfc:
+            request("new_form", "新建窗口", "form")
+
+        if kind == "global_variables_root":
+            request("open_declaration_file", "打开全局变量表", "global_variable")
+            request("add_global_variable", "新建全局变量", "global_variable")
+
+        if kind == "types_root":
+            request("open_declaration_file", "打开数据类型表", "type_definition")
+            request("add_type_definition", "新建数据类型", "type_definition")
+
+        if kind == "resources_root":
+            request("open_resource_editor", "打开资源编辑器", "resource")
+            request("add_resource", "添加资源…", "resource")
+
+        if kind == "code_file":
+            code_file = program.find_code_file(node_id) if program is not None else None
+            if code_file is not None and code_file.file_kind == "resources":
+                request("open_resource_editor", "打开资源表格", "resource")
+            elif code_file is not None and code_file.file_kind in {"globals", "types"}:
+                request("open_code_file", "打开声明表格", "code_file")
+            else:
+                request("open_code_file", "打开代码文件", "code_file")
+                request("open_source", "打开源码视图", "code_file")
+                request("new_subroutine", "新建子程序", "subroutine")
+                separator()
+                request("rename_code_file", "重命名…", "code_file")
+                request("move_code_file", "移动到文件夹…", "source_folder")
+                request("remove_code_file", "从项目移除", "code_file")
+
+        if kind == "form":
             request("open_form_designer", "打开窗体设计器", "form")
+            separator()
+            request("rename_node", "重命名窗口…", "form")
+            request(
+                "delete_node",
+                "删除窗口…",
+                "clear",
+                enabled=bool(program and len(program.forms) > 1),
+            )
+        elif kind == "form_component":
+            request("open_form_designer", "打开窗体设计器", "form")
+
+        if kind == "resource":
+            request("open_resource_editor", "在资源编辑器中打开", "resource")
+            separator()
+            request("rename_node", "重命名资源…", "resource")
+            request("delete_node", "移除资源…", "clear")
+        elif kind == "resource_editor":
+            request("open_resource_editor", "打开资源编辑器", "resource")
+            request("add_resource", "添加资源…", "resource")
+
         if kind in {"assembly", "subroutine"}:
-            if menu.actions():
-                menu.addSeparator()
             request("open_code_page", "打开代码页", "subroutine" if kind == "subroutine" else "assembly")
             if kind == "assembly":
                 request("new_subroutine", "新建子程序", "subroutine")
@@ -584,9 +709,13 @@ class ProjectPanel(QWidget):
             else:
                 request("add_parameter", "添加参数", "parameter")
                 request("add_variable", "添加局部变量", "variable")
+                separator()
+                request("rename_node", "重命名子程序…", "subroutine")
                 request("delete_subroutine", "删除子程序…", "subroutine")
+
         if kind == "subroutines":
             request("new_subroutine", "新建子程序", "subroutine")
+
         if kind in {"globals", "parameters", "variables"}:
             if kind == "globals":
                 request("add_global_variable", "添加全局变量", "global_variable")
@@ -594,10 +723,15 @@ class ProjectPanel(QWidget):
                 request("add_parameter" if kind == "parameters" else "add_variable",
                         "添加参数" if kind == "parameters" else "添加局部变量",
                         "parameter" if kind == "parameters" else "variable")
+
         if kind in {"global_variable", "type_definition", "type_member", "parameter", "variable"}:
-            if menu.actions():
-                menu.addSeparator()
             request("open_symbol", "定位到声明", kind)
+            if kind == "type_definition":
+                request("add_type_member", "新建成员", "type_member")
+            separator()
+            request("rename_node", "重命名…", kind)
+            request("delete_node", "删除…", "clear")
+
         if kind == "module_reference":
             request("configure_module_reference", "配置模块引用…", "references_root")
             reference = next((item for item in self._reference_items(node_id)), None)
@@ -605,13 +739,9 @@ class ProjectPanel(QWidget):
                 label = "禁用模块引用" if reference.enabled else "启用模块引用"
                 request("toggle_module_reference", label, "references_root")
             request("remove_module_reference", "移除模块引用…", "references_root")
-        if kind in {"build_root", "build_config"}:
-            request("build_cpp", "编译", "build_root")
-            request("configure_environment", "项目环境…", "settings")
 
         if item.childCount():
-            if menu.actions():
-                menu.addSeparator()
+            separator()
             expand_action = QAction(self.icons.icon("locate"), "展开", menu)
             menu.addAction(expand_action)
             expand_action.setEnabled(not item.isExpanded())
@@ -620,18 +750,48 @@ class ProjectPanel(QWidget):
             menu.addAction(collapse_action)
             collapse_action.setEnabled(item.isExpanded())
             collapse_action.triggered.connect(lambda: item.setExpanded(False))
+
         if menu.actions():
-            menu.addSeparator()
+            separator()
         properties_action = QAction("属性", menu)
+        properties_action.setData("show_properties")
         menu.addAction(properties_action)
         properties_action.triggered.connect(
             lambda: self.node_action_requested.emit("show_properties", kind, node_id)
         )
-        menu.addSeparator()
+        separator()
         copy_action = QAction("复制名称", menu)
+        copy_action.setData("copy_name")
         menu.addAction(copy_action)
         copy_action.triggered.connect(lambda: QApplication.clipboard().setText(item.text(0)))
+
+        path = self._node_path(kind, node_id)
+        if path:
+            copy_path_action = QAction("复制相对路径", menu)
+            copy_path_action.setData("copy_path")
+            menu.addAction(copy_path_action)
+            copy_path_action.triggered.connect(
+                lambda _checked=False, value=path: QApplication.clipboard().setText(value)
+            )
         return menu
+
+    def _node_path(self, kind: str, node_id: str) -> str:
+        """返回适合从右键菜单复制的项目相对路径。"""
+        program = self._program
+        if kind == "source_folder":
+            return node_id
+        if program is None:
+            return ""
+        if kind == "code_file":
+            code_file = program.find_code_file(node_id)
+            return code_file.relative_path if code_file is not None else ""
+        if kind == "resource":
+            resource = program.find_resource(node_id)
+            return resource.path if resource is not None else ""
+        if kind == "module_reference":
+            reference = next(self._reference_items(node_id), None)
+            return reference.path if reference is not None else ""
+        return ""
 
     def _reference_items(self, node_id: str):
         program = getattr(self, "_program", None)
@@ -647,7 +807,6 @@ class ProjectPanel(QWidget):
         self.toolbar.setEnabled(True)
         self.collapse_action.setEnabled(True)
         same_project = self._program_id == program.id
-        expanded = self._expanded_state() if same_project else {}
         if not same_project:
             with QSignalBlocker(self.search):
                 self.search.clear()
@@ -661,7 +820,7 @@ class ProjectPanel(QWidget):
             self.tree.clear()
             root = self._item(build_modern_solution_tree(program, self._configuration))
             self.tree.addTopLevelItem(root)
-            self._restore_expanded(expanded)
+            self._restore_expanded({})
             if selected_data in self._nodes:
                 self.tree.setCurrentItem(self._nodes[selected_data])
         self.filter_tree(self.search.text())
@@ -805,7 +964,6 @@ class PropertyPanel(QWidget):
         if kind == "fixed_file":
             category = node_id.rsplit(":", 1)[-1]
             labels: dict[str, tuple[str, str]] = {
-                "resources": ("资源.su", "项目固定资源文件入口"),
                 "global_variables": ("全局变量.su", "项目固定全局变量文件入口"),
                 "types": ("数据类型.su", "项目固定数据类型文件入口"),
             }
@@ -819,28 +977,19 @@ class PropertyPanel(QWidget):
                                   ("窗体", len(program.forms)),
                                   ("版本", program.schema_version)])
             return
-        if kind in {"sources_root", "references_root", "generated_root", "generated_cpp", "build_root", "build_config",
-                    "resources_root", "resource_files", "global_variables_root", "types_root", "modules_root"}:
-            configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+        if kind in {"sources_root", "references_root", "windows_root", "resources_root", "resource_editor",
+                    "global_variables_root", "types_root", "modules_root"}:
             root_details: dict[str, tuple[str, list[tuple[str, object]]]] = {
-                "sources_root": ("源文件", [("数量", len(program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
-                "references_root": ("模块引用", [("数量", len(program.module_references)), ("用途", "C++ include / link / project")]),
-                "generated_root": ("生成文件", [("目标目录", configuration.output_dir), ("生成器", "SuLang C++ Generator"), ("说明", "显示生成目标，不表示已生成")]),
-                "build_root": ("构建配置", [
-                    ("配置", configuration.name),
-                    ("平台", configuration.platform),
-                    ("编译器", configuration.compiler or "自动"),
-                    ("符号名称", "稳定 ID 哈希" if configuration.hash_build_symbols else "可读源码名称"),
-                ]),
-                "resources_root": ("资源", [("窗体", len(program.forms)), ("类型", "MFC 窗体和工程资源"), ("状态", "窗体设计器可用")]),
-                "resource_files": ("资源文件", [("数量", 0), ("状态", "当前项目暂无资源文件")]),
-                "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
-                "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "项目程序集声明")]),
+                "sources_root": ("代码", [("数量", sum(item.file_kind == "code" for item in program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
+                "references_root": ("项目引用", [("数量", sum(item.kind not in {"static_library", "dynamic_library", "module_library", "package"} for item in program.module_references)), ("用途", "包含目录 / 源码目录 / 项目引用")]),
+                "windows_root": ("窗口", [("数量", len(program.forms)), ("编辑方式", "窗口设计器")]),
+                "resources_root": ("资源", [("数量", len(program.resources)), ("类型", "图标 / 位图 / 光标 / 原始文件")]),
+                "resource_editor": ("资源编辑器", [("数量", len(program.resources)), ("用途", "管理项目资源文件和资源 ID")]),
+                "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "工程级声明文件")]),
+                "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "工程级声明文件")]),
                 "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "module_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
             }
-            title, rows = root_details[
-                {"generated_cpp": "generated_root", "build_config": "build_root"}.get(kind, kind)
-            ]
+            title, rows = root_details[kind]
             self.display(title, rows)
             return
         if kind == "source_folder":
@@ -848,7 +997,7 @@ class PropertyPanel(QWidget):
             files = [item for item in program.code_files if source_path(item.relative_path).is_relative_to(folder)]
             self.display("源码目录", [("相对路径", folder.as_posix()), ("代码文件", len(files)), ("说明", "按工程清单归类，不扫描磁盘")])
             return
-        if kind == "reference_group":
+        if kind in {"reference_group", "module_group"}:
             label = REFERENCE_CATEGORIES.get(node_id, (f"其他引用 · {node_id}", ""))[0]
             references = [item for item in program.module_references if item.kind == node_id]
             self.display(label, [("类型", node_id), ("数量", len(references)), ("已启用", sum(item.enabled for item in references))])
@@ -862,19 +1011,19 @@ class PropertyPanel(QWidget):
                     "types": len(assembly.type_definitions),
                     "subroutines": len(assembly.subroutines),
                 }[kind]
-                self.display(label, [("程序集", assembly.name), ("数量", count)])
+                self.display(label, [("程序集", visible_value(assembly.name)), ("数量", count)])
                 return
         if kind in {"parameters", "variables"}:
             found = program.find_subroutine(node_id)
             if found is not None:
                 _, routine = found
                 label, nodes = ("参数", routine.parameters) if kind == "parameters" else ("局部变量", routine.variables)
-                self.display(label, [("子程序", routine.name), ("数量", len(nodes))])
+                self.display(label, [("子程序", visible_value(routine.name)), ("数量", len(nodes))])
                 return
         if kind == "code_file":
             code_file = program.find_code_file(node_id)
             if code_file is not None:
-                assemblies = [assembly.name for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
+                assemblies = [visible_value(assembly.name) for assembly in program.assemblies if assembly.id in code_file.assembly_ids]
                 self.display("代码文件", [("名称", code_file.name), ("相对路径", code_file.relative_path),
                                            ("程序集", ", ".join(assemblies)), ("程序集数量", len(assemblies)),
                                            ("源码内嵌 C++", len(code_file.cpp_embeds)), ("源码权威", ".su 纯文本")])
@@ -894,6 +1043,12 @@ class PropertyPanel(QWidget):
                     self.content.setCurrentWidget(self.form_editor)
                     self.hint.setVisible(False)
                     return
+        if kind == "resource":
+            resource = program.find_resource(node_id)
+            if resource is not None:
+                self.display("资源", [("名称", resource.name), ("类型", resource.kind_name),
+                                      ("资源 ID", resource.resource_id), ("文件", resource.path)])
+                return
         if kind == "module_reference":
             reference = next((item for item in program.module_references if item.id == node_id), None)
             if reference is not None:
@@ -905,7 +1060,7 @@ class PropertyPanel(QWidget):
                 return
         for assembly in program.assemblies:
             if node_id == assembly.id:
-                self.display("程序集", [("名称", assembly.name), ("子程序", len(assembly.subroutines)),
+                self.display("程序集", [("名称", visible_value(assembly.name)), ("子程序", len(assembly.subroutines)),
                                        ("全局变量", len(assembly.global_variables)),
                                        ("数据类型", len(assembly.type_definitions)), ("备注", assembly.remark)])
                 return
@@ -915,7 +1070,7 @@ class PropertyPanel(QWidget):
                     return
             for definition in assembly.type_definitions:
                 if definition.id == node_id:
-                    self.display("数据类型", [("名称", definition.name), ("类别", definition.kind),
+                    self.display("数据类型", [("名称", visible_value(definition.name)), ("类别", definition.kind),
                                              ("成员", len(definition.members)), ("备注", definition.remark)])
                     return
                 for member in definition.members:
@@ -924,18 +1079,18 @@ class PropertyPanel(QWidget):
                         return
             for subroutine in assembly.subroutines:
                 if subroutine.id == node_id:
-                    self.display("子程序", [("名称", subroutine.name), ("返回类型", subroutine.return_type.name),
+                    self.display("子程序", [("名称", visible_value(subroutine.name)), ("返回类型", visible_value(subroutine.return_type.name)),
                                            ("公开", "是" if subroutine.is_public else "否"),
                                            ("参数", len(subroutine.parameters)), ("局部变量", len(subroutine.variables)),
-                                           ("程序集", assembly.name), ("备注", subroutine.remark)])
+                                           ("程序集", visible_value(assembly.name)), ("备注", subroutine.remark)])
                     return
                 for parameter in subroutine.parameters:
                     if parameter.id == node_id:
-                        self.display("参数", [("名称", parameter.name), ("类型", parameter.type.name),
+                        self.display("参数", [("名称", visible_value(parameter.name)), ("类型", visible_value(parameter.type.name)),
                                             ("参考", "是" if parameter.is_by_ref else "否"),
                                             ("可空", "是" if parameter.is_nullable else "否"),
                                             ("数组", "是" if parameter.is_array else "否"),
-                                            ("子程序", subroutine.name), ("备注", parameter.remark)])
+                                            ("子程序", visible_value(subroutine.name)), ("备注", parameter.remark)])
                         return
                 for variable in subroutine.variables:
                     if variable.id == node_id:
@@ -944,10 +1099,10 @@ class PropertyPanel(QWidget):
         self.selection = None
         self.display("未选择对象", [])
     def _show_variable(self, variable, kind: str, owner: str) -> None:
-        self.display(kind, [("名称", variable.name), ("类型", variable.type.name),
+        self.display(kind, [("名称", visible_value(variable.name)), ("类型", visible_value(variable.type.name)),
                             ("静态", "是" if variable.is_static else "否"),
                             ("数组", "是" if variable.is_array else "否"),
-                            ("所属", owner), ("备注", variable.remark)])
+                            ("所属", visible_value(owner)), ("备注", variable.remark)])
 
     def set_pending(self, pending: bool) -> None:
         self.notice.setText("当前代码有未同步编辑；此处显示文档属性。" if pending else "")
@@ -1053,6 +1208,34 @@ class SupportLibraryPage(QWidget):
             return manifest.parse_symbols(), None
         except (OSError, ValueError) as error:
             return None, error
+
+    @staticmethod
+    def _public_symbols(symbols, attribute: str) -> list:
+        """返回带中文公开名称的支持库符号。"""
+        return [
+            item
+            for item in getattr(symbols, attribute, ())
+            if str(getattr(item, "display_name", "")).strip()
+        ]
+
+    @staticmethod
+    def _category_source_headers(manifest, category: str) -> tuple[str, ...]:
+        """返回分类对应头文件，并兼容按文件名自动分类的支持库。"""
+        explicit_categories = {
+            Path(path).as_posix(): header_category
+            for path, header_category in manifest.header_categories
+        }
+        categorized = manifest.supports_capability("symbol_categories")
+        return tuple(
+            header
+            for header in manifest.headers
+            if explicit_categories.get(Path(header).as_posix()) == category
+            or (
+                categorized
+                and Path(header).as_posix() not in explicit_categories
+                and Path(header).stem == category
+            )
+        )
 
     def show_empty(self) -> None:
         self._current_module_id = ""
@@ -1165,14 +1348,19 @@ class SupportLibraryPage(QWidget):
             )
             return
 
-        functions = [item for item in symbols.functions if item.category == category]
-        types = [item for item in symbols.types if item.category == category]
-        constants = [item for item in symbols.constants if item.category == category]
-        source_headers = tuple(
-            path
-            for path, header_category in manifest.header_categories
-            if header_category == category
-        )
+        functions = [
+            item for item in self._public_symbols(symbols, "functions")
+            if item.category == category
+        ]
+        types = [
+            item for item in self._public_symbols(symbols, "types")
+            if item.category == category
+        ]
+        constants = [
+            item for item in self._public_symbols(symbols, "constants")
+            if item.category == category
+        ]
+        source_headers = self._category_source_headers(manifest, category)
         function_rows = "".join(
             f"<tr><td>{escape(item.display_name or item.name)}</td>"
             f"<td><code>{escape(item.name)}</code></td>"
@@ -1241,9 +1429,9 @@ class SupportLibraryPage(QWidget):
         self.action_bar.show()
         self._update_add_action()
         symbols, parse_error = self._parse_library_symbols(manifest)
-        functions = [] if parse_error else list(symbols.functions)
-        types = [] if parse_error else list(symbols.types)
-        constants = [] if parse_error else list(symbols.constants)
+        functions = [] if parse_error else self._public_symbols(symbols, "functions")
+        types = [] if parse_error else self._public_symbols(symbols, "types")
+        constants = [] if parse_error else self._public_symbols(symbols, "constants")
         function_rows = ""
         for item in functions:
             parameter_names = "、".join(
@@ -1251,7 +1439,7 @@ class SupportLibraryPage(QWidget):
                 for parameter in item.parameters
             )
             function_rows += (
-                f"<tr><td>{escape(item.display_name or '未设置中文名称')}</td>"
+                f"<tr><td>{escape(item.display_name)}</td>"
                 f"<td><code>{escape(item.name)}</code></td>"
                 f"<td><code>{escape(item.signature)}</code></td>"
                 f"<td>{self._value(parameter_names)}</td>"
@@ -1264,14 +1452,14 @@ class SupportLibraryPage(QWidget):
                 for member in item.members
             )
             type_rows += (
-                f"<tr><td>{escape(item.display_name or '未设置中文名称')}</td>"
+                f"<tr><td>{escape(item.display_name)}</td>"
                 f"<td><code>{escape(item.name)}</code></td>"
                 f"<td><code>{escape(item.kind)}</code></td>"
                 f"<td>{self._value(member_names)}</td>"
                 f"<td>{self._value(item.description)}</td></tr>"
             )
         constant_rows = "".join(
-            f"<tr><td>{escape(item.display_name or '未设置中文名称')}</td>"
+            f"<tr><td>{escape(item.display_name)}</td>"
             f"<td><code>{escape(item.name)}</code></td>"
             f"<td><code>{escape(item.value)}</code></td>"
             f"<td>{self._value(item.description)}</td></tr>"

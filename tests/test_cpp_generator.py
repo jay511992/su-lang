@@ -15,6 +15,7 @@ from model.ast import (
     Program,
     Statement,
     Subroutine,
+    TypeDefinition,
     Variable,
 )
 from model.flow_ast import FlowIf, build_flow_ast
@@ -967,6 +968,166 @@ def test_direct_cpp_library_symbol_also_selects_its_header(tmp_path):
     assert '#include "sample.h"' in source
 
 
+def test_support_library_type_maps_in_declarations_and_includes_header(tmp_path):
+    """支持库中文类型用于变量和成员时应转换为 C++ 类型并自动包含头文件。"""
+    header = tmp_path / "support" / "include" / "sample.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "// @name 测试点\nstruct SuTestPoint { int x; int y; };\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="示例库",
+        module_id="sample",
+        path="support",
+        headers=["include/sample.h"],
+        include_dirs=["include"],
+    )
+    definition = TypeDefinition(
+        name="轨迹",
+        members=[Variable(name="起点", type=DataType("测试点"))],
+    )
+    assembly = Assembly(
+        name="主程序集",
+        global_variables=[Variable(name="当前位置", type=DataType("测试点"))],
+        type_definitions=[definition],
+        subroutines=[Subroutine(name="执行")],
+    )
+    program = Program(assemblies=[assembly], module_references=[reference])
+    program.ensure_code_files()
+
+    project = CppGenerator().generate(program, tmp_path, tmp_path / "generated")
+    header_source = next(
+        item.content for item in project.files
+        if item.relative_path == "eide_generated_types.hpp"
+    )
+    cpp_source = next(item.content for item in project.files if item.source_id)
+
+    assert '#include "sample.h"' in header_source
+    assert '#include "sample.h"' not in cpp_source
+    assert "SuTestPoint 起点;" in header_source
+    assert "SuTestPoint 当前位置;" in cpp_source
+    assert "EideType_" not in header_source
+    assert "EideType_" not in cpp_source
+
+
+def test_global_declaration_preview_includes_generated_project_types_header():
+    """全局变量预览引用项目自定义类型时应包含公共类型头。"""
+    definition = TypeDefinition(name="用户信息")
+    assembly = Assembly(
+        name="主程序集",
+        global_variables=[Variable(
+            name="当前用户",
+            type=DataType("用户信息", "主程序集.用户信息", True),
+        )],
+        type_definitions=[definition],
+        subroutines=[Subroutine(name="执行")],
+    )
+    program = Program(
+        assemblies=[assembly],
+        metadata={"split_declaration_files": True},
+    )
+    program.ensure_code_files()
+    globals_file = next(item for item in program.code_files if item.file_kind == "globals")
+    types_file = next(item for item in program.code_files if item.file_kind == "types")
+
+    globals_source = CppGenerator().generate_declaration_file(
+        program,
+        globals_file.id,
+    ).content
+    types_source = CppGenerator().generate_declaration_file(
+        program,
+        types_file.id,
+    ).content
+
+    assert '#include "eide_generated_types.hpp"' in globals_source
+    assert "主程序集::用户信息 当前用户;" in globals_source
+    assert '#include "eide_generated_types.hpp"' not in types_source
+
+
+def test_project_type_takes_precedence_over_same_named_support_library_type(tmp_path):
+    """项目自定义类型与支持库显示名相同时，应解析为当前项目类型。"""
+    header = tmp_path / "support" / "include" / "sample.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "// @name 记录\nstruct LibraryRecord { int value; };\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="示例库",
+        path="support",
+        headers=["include/sample.h"],
+        include_dirs=["include"],
+    )
+    definition = TypeDefinition(name="记录")
+    assembly = Assembly(
+        name="主程序集",
+        global_variables=[Variable(name="当前记录", type=DataType("记录", "主程序集.记录", True))],
+        type_definitions=[definition],
+        subroutines=[Subroutine(name="执行")],
+    )
+    program = Program(assemblies=[assembly], module_references=[reference])
+    program.ensure_code_files()
+
+    source = next(
+        item.content
+        for item in CppGenerator().generate(program, tmp_path).files
+        if item.source_id
+    )
+
+    assert "主程序集::记录 当前记录;" in source
+    assert "LibraryRecord 当前记录;" not in source
+
+
+def test_generator_reuse_does_not_keep_previous_shared_header_includes(tmp_path):
+    """同一生成器连续生成项目时，公共头文件依赖不能串到下一个项目。"""
+    header = tmp_path / "support" / "include" / "sample.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "// @name 测试点\nstruct SuTestPoint { int x; };\n",
+        encoding="utf-8",
+    )
+    reference = ModuleReference(
+        name="示例库",
+        path="support",
+        headers=["include/sample.h"],
+        include_dirs=["include"],
+    )
+    first = Program(
+        assemblies=[Assembly(
+            name="第一程序集",
+            type_definitions=[TypeDefinition(
+                name="路径",
+                members=[Variable(name="点", type=DataType("测试点"))],
+            )],
+            subroutines=[Subroutine(name="执行")],
+        )],
+        module_references=[reference],
+    )
+    second = Program(
+        assemblies=[Assembly(
+            name="第二程序集",
+            type_definitions=[TypeDefinition(name="本地类型")],
+            subroutines=[Subroutine(name="执行")],
+        )],
+    )
+    first.ensure_code_files()
+    second.ensure_code_files()
+    generator = CppGenerator()
+
+    first_header = next(
+        item.content for item in generator.generate(first, tmp_path).files
+        if item.relative_path == "eide_generated_types.hpp"
+    )
+    second_header = next(
+        item.content for item in generator.generate(second, tmp_path).files
+        if item.relative_path == "eide_generated_types.hpp"
+    )
+
+    assert '#include "sample.h"' in first_header
+    assert '#include "sample.h"' not in second_header
+
+
 def test_message_box_without_support_library_stays_a_plain_call():
     """未引用支持库时不再为信息框注入内置 Windows 实现。"""
     plain = Program(assemblies=[Assembly(subroutines=[Subroutine(name="空函数")])])
@@ -1020,3 +1181,32 @@ def test_message_box_uses_support_library_export_and_header(tmp_path):
     assert 'SuMessageBox("提示");' in source
     assert "suLangMessageBox" not in source
     assert "MessageBoxW" not in source
+
+
+def test_empty_types_use_cpp_defaults_only_during_conversion():
+    """空参数、变量和成员类型转为 int，空返回类型转为 void。"""
+    routine = Subroutine(
+        name="处理",
+        return_type=DataType(""),
+        parameters=[Parameter(name="输入", type=DataType(""))],
+        variables=[Variable(name="结果", type=DataType(""))],
+    )
+    program = Program(assemblies=[Assembly(
+        name="主程序集",
+        global_variables=[Variable(name="总数", type=DataType(""))],
+        type_definitions=[TypeDefinition(
+            name="记录",
+            members=[Variable(name="编号", type=DataType(""))],
+        )],
+        subroutines=[routine],
+    )])
+    program.ensure_code_files()
+
+    project = CppGenerator().generate(program)
+    content = "\n".join(item.content for item in project.files)
+
+    assert "int 总数 = 0;" in content
+    assert "int 编号 = 0;" in content
+    assert "void 处理(int 输入)" in content
+    assert "int 结果 = 0;" in content
+    assert "return 0;" not in content

@@ -54,7 +54,7 @@ class BuildResult:
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
-    DIRECT_BUILD_RECIPE_VERSION = 2
+    DIRECT_BUILD_RECIPE_VERSION = 3
 
     def __init__(self, generator: CppGenerator | None = None):
         self.generator = generator or CppGenerator()
@@ -199,6 +199,18 @@ class BuildManager:
         # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
         # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
         program, reference_messages = refresh_references_from_paths(program, root)
+        resource_error = self._resource_input_error(program, root)
+        if resource_error:
+            return BuildResult(
+                False,
+                False,
+                [],
+                resource_error,
+                [],
+                [],
+                output_path=self.executable_path(program, root, config),
+                source_files=[],
+            )
         call_issues = validate_function_calls(program, root)
         if call_issues:
             diagnostics = "\n".join(item.message for item in call_issues)
@@ -290,7 +302,9 @@ class BuildManager:
                 source_files=sources,
                 generated_project=project,
             )
-        compile_root, compile_sources = self._prepare_compile_workspace(config, root, build_dir, generated, sources)
+        compile_root, compile_sources = self._prepare_compile_workspace(
+            program, config, root, build_dir, generated, sources,
+        )
         compile_output = compile_root / output_path.name
         commands = self._build_commands(
             program, root, config, source_dir, compiler, target_kind, compile_root,
@@ -318,6 +332,19 @@ class BuildManager:
             self._write_build_state(build_dir, fingerprint)
         result.generated_project = project
         return result
+
+    @staticmethod
+    def _resource_input_error(program: Program, root: Path) -> str:
+        """构建前阻止未完成的资源声明进入生成器。"""
+        issues: list[str] = []
+        for resource in program.resources:
+            if not resource.resource_id.strip():
+                issues.append(f"资源“{resource.name}”缺少资源 ID")
+            if not resource.path.strip():
+                issues.append(f"资源“{resource.name}”尚未选择文件")
+            elif not resource.source_path(root).is_file():
+                issues.append(f"找不到资源“{resource.name}”的文件：{resource.path}")
+        return "资源检查失败：\n" + "\n".join(issues) if issues else ""
 
     @staticmethod
     def _file_signature(path: Path) -> tuple[str, int, int] | None:
@@ -364,6 +391,10 @@ class BuildManager:
             for value in reference.headers:
                 header = Path(value) if Path(value).is_absolute() else base / value
                 header_inputs.append(cls._file_signature(header.resolve()))
+        resource_inputs = [
+            (resource.to_dict(), cls._file_signature(resource.source_path(root)))
+            for resource in program.resources
+        ]
         payload = {
             "build_recipe_version": cls.DIRECT_BUILD_RECIPE_VERSION,
             "program": program.id,
@@ -375,6 +406,7 @@ class BuildManager:
             "sources": file_inputs,
             "headers": header_inputs,
             "runtime": runtime_inputs,
+            "resources": resource_inputs,
         }
         return hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -450,8 +482,15 @@ class BuildManager:
             return build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
         return build_dir / f"{target_name}{suffix}"
 
-    def _prepare_compile_workspace(self, config: BuildConfiguration, root: Path, build_dir: Path,
-                                   generated: list[Path], sources: list[Path]) -> tuple[Path, list[Path]]:
+    def _prepare_compile_workspace(
+        self,
+        program: Program,
+        config: BuildConfiguration,
+        root: Path,
+        build_dir: Path,
+        generated: list[Path],
+        sources: list[Path],
+    ) -> tuple[Path, list[Path]]:
         """准备 ASCII 编译工作区，并保留生成源码的相对路径身份。
 
         MinGW 的链接器在最终输出路径包含非 ASCII 字符时会失败，因此先在
@@ -485,12 +524,31 @@ class BuildManager:
             used_targets.add(normalized)
             target = compile_root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            if not self._same_file_state(source, target):
+                shutil.copy2(source, target)
             compile_sources.append(target)
         for generated_file in generated:
             if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
-                shutil.copy2(generated_file, compile_root / generated_file.name)
+                generated_target = compile_root / generated_file.name
+                if not self._same_file_state(generated_file, generated_target):
+                    shutil.copy2(generated_file, generated_target)
+        for resource in getattr(program, "resources", []):
+            source = resource.source_path(root)
+            if not source.is_file():
+                continue
+            target = compile_root / Path(resource.path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not self._same_file_state(source, target):
+                shutil.copy2(source, target)
         return compile_root, compile_sources
+
+    @staticmethod
+    def _same_file_state(source: Path, target: Path) -> bool:
+        try:
+            source_stat, target_stat = source.stat(), target.stat()
+        except OSError:
+            return False
+        return source_stat.st_size == target_stat.st_size and source_stat.st_mtime_ns == target_stat.st_mtime_ns
 
     def _build_commands(self, program: Program, project_root: Path, config: BuildConfiguration, source_dir: Path,
                         compiler: str, target_kind: str, compile_root: Path, compile_sources: list[Path],
@@ -611,6 +669,8 @@ class BuildManager:
             "/std:c++20",
             "/EHsc",
             "/utf-8",
+            "/MP",
+            "/FS",
             # MFC 与 CRT 使用静态库，生成程序不依赖目标机器预装
             # mfc140u.dll、vcruntime140.dll 或调试版运行库。
             "/MT",

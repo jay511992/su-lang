@@ -3,14 +3,17 @@ from __future__ import annotations
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from project_formats import SOURCE_SUFFIX
 
 SCHEMA_VERSION = 5
+CODE_FILE_KINDS = {"code", "globals", "types", "resources"}
 
 if TYPE_CHECKING:
+    from model.resources import ProjectResource
     from model.window_form import WindowForm
 
 
@@ -402,13 +405,14 @@ class Assembly:
 
 @dataclass(slots=True)
 class CodeFile:
-    """A project source file and the assemblies declared in it."""
+    """项目源码文件；函数、全局变量和数据类型使用统一文件模型。"""
 
     id: str = field(default_factory=lambda: new_id("file"))
     name: str = "代码文件1"
     relative_path: str = f"代码文件1{SOURCE_SUFFIX}"
     assembly_ids: list[str] = field(default_factory=list)
     cpp_embeds: list[CppEmbed] = field(default_factory=list)
+    file_kind: str = "code"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -417,6 +421,7 @@ class CodeFile:
             "relative_path": self.relative_path,
             "assembly_ids": list(self.assembly_ids),
             "cpp_embeds": [item.to_dict() for item in self.cpp_embeds],
+            "file_kind": self.file_kind,
         }
 
     @classmethod
@@ -431,6 +436,7 @@ class CodeFile:
             relative_path=str(data.get("relative_path", data.get("path", f"代码文件1{SOURCE_SUFFIX}"))),
             assembly_ids=list(assembly_ids),
             cpp_embeds=[CppEmbed.from_dict(item) for item in _mapping_list(data, "cpp_embeds", "代码文件 C++ 嵌入")],
+            file_kind=str(data.get("file_kind", data.get("kind", "code"))) or "code",
         )
 
 
@@ -445,6 +451,7 @@ class Program:
     code_files: list[CodeFile] = field(default_factory=list)
     module_references: list[ModuleReference] = field(default_factory=list)
     forms: list[WindowForm] = field(default_factory=list)
+    resources: list[ProjectResource] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -457,10 +464,12 @@ class Program:
             "code_files": [item.to_dict() for item in self.code_files],
             "module_references": [item.to_dict() for item in self.module_references],
             "forms": [item.to_dict() for item in self.forms],
+            "resources": [item.to_dict() for item in self.resources],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Program:
+        from model.resources import ProjectResource
         from model.window_form import WindowForm
 
         data = _mapping(data, "项目")
@@ -484,6 +493,7 @@ class Program:
                 {"items": data.get("code_files", data.get("files", []))}, "items", "代码文件")],
             module_references=[ModuleReference.from_dict(item) for item in _mapping_list(data, "module_references", "模块引用")],
             forms=[WindowForm.from_dict(item) for item in _mapping_list(data, "forms", "窗体")],
+            resources=[ProjectResource.from_dict(item) for item in _mapping_list(data, "resources", "资源")],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:
@@ -500,18 +510,24 @@ class Program:
     def find_form(self, form_id: str) -> WindowForm | None:
         return next((item for item in self.forms if item.id == form_id), None)
 
+    def find_resource(self, resource_id: str) -> ProjectResource | None:
+        return next((item for item in self.resources if item.id == resource_id), None)
+
     def find_code_file(self, code_file_id: str) -> CodeFile | None:
         return next((item for item in self.code_files if item.id == code_file_id), None)
 
     def code_file_for_assembly(self, assembly_id: str) -> CodeFile | None:
-        return next((item for item in self.code_files if assembly_id in item.assembly_ids), None)
+        return next((
+            item for item in self.code_files
+            if item.file_kind == "code" and assembly_id in item.assembly_ids
+        ), None)
 
     def code_file_for_subroutine(self, subroutine_id: str) -> CodeFile | None:
         found = self.find_subroutine(subroutine_id)
         return self.code_file_for_assembly(found[0].id) if found else None
 
     def ensure_code_files(self) -> list[CodeFile]:
-        """Create and normalize one stable source file entry for every assembly."""
+        """创建程序集源码文件，并按项目设置补齐声明源码文件。"""
         if not self.code_files and self.assemblies:
             self.code_files = [
                 CodeFile(
@@ -521,7 +537,29 @@ class Program:
                 )
                 for assembly in self.assemblies
             ]
-        return self.normalize_code_files()
+        files = self.normalize_code_files()
+        if self.metadata.get("split_declaration_files"):
+            assembly_ids = [assembly.id for assembly in self.assemblies]
+            declarations = (
+                ("globals", "全局变量.su"),
+                ("types", "数据类型.su"),
+                ("resources", "资源.su"),
+            )
+            for file_kind, relative_path in declarations:
+                existing = next((item for item in files if item.file_kind == file_kind), None)
+                if existing is not None:
+                    existing.assembly_ids = [] if file_kind == "resources" else list(assembly_ids)
+                    continue
+                files.append(CodeFile(
+                    name=Path(relative_path).stem,
+                    relative_path=relative_path,
+                    assembly_ids=list(assembly_ids) if file_kind != "resources" else [],
+                    file_kind=file_kind,
+                ))
+            order = {"code": 0, "globals": 1, "types": 2, "resources": 3}
+            files.sort(key=lambda item: order.get(item.file_kind, 99))
+            self.code_files = files
+        return files
 
     def normalize_code_files(self) -> list[CodeFile]:
         """Keep file references valid and assign unowned assemblies to new files."""
@@ -529,12 +567,20 @@ class Program:
         normalized: list[CodeFile] = []
         owned: set[str] = set()
         for code_file in self.code_files:
+            if code_file.file_kind not in CODE_FILE_KINDS:
+                code_file.file_kind = "code"
             references = []
             for assembly_id in code_file.assembly_ids:
-                if assembly_id in assembly_ids and assembly_id not in owned:
+                if assembly_id in assembly_ids and (
+                    code_file.file_kind != "code" or assembly_id not in owned
+                ):
                     references.append(assembly_id)
-                    owned.add(assembly_id)
-            if references:
+                    if code_file.file_kind == "code":
+                        owned.add(assembly_id)
+            if references or (
+                self.metadata.get("split_declaration_files")
+                and code_file.file_kind in {"globals", "types", "resources"}
+            ):
                 code_file.assembly_ids = references
                 if not code_file.name.strip():
                     code_file.name = "代码文件"
@@ -543,10 +589,25 @@ class Program:
                 normalized.append(code_file)
         for assembly in self.assemblies:
             if assembly.id not in owned:
+                # 拆分声明模式下，只有声明而没有子程序的程序集可以暂时
+                # 不创建函数源码文件；用户首次创建子程序时再补齐函数文件。
+                # 这样空白项目录入全局变量或数据类型不会生成无意义的空代码页。
+                declaration_only = (
+                    self.metadata.get("split_declaration_files")
+                    and not assembly.subroutines
+                    and any(
+                        assembly.id in item.assembly_ids
+                        for item in normalized
+                        if item.file_kind in {"globals", "types"}
+                    )
+                )
+                if declaration_only:
+                    continue
                 normalized.append(CodeFile(
                     name=assembly.name,
                     relative_path=f"{assembly.name}{SOURCE_SUFFIX}",
                     assembly_ids=[assembly.id],
+                    file_kind="code",
                 ))
         self.code_files = normalized
         return self.code_files

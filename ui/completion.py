@@ -70,6 +70,20 @@ _COMPLETION_MODEL_CACHE: OrderedDict[
 _COMPLETION_MODEL_CACHE_LIMIT = 32
 
 
+def avoid_duplicate_call_parentheses(
+    insertion: str,
+    right_text: str,
+    cursor_offset: int = 0,
+) -> tuple[str, int]:
+    """右侧已有调用括号时，只补全调用名称，保留用户现有参数内容。"""
+    if not str(right_text).lstrip().startswith(("(", "（")):
+        return insertion, cursor_offset
+    match = re.fullmatch(r"(?P<name>.+?)\s*[（(][^\r\n（）()]*[）)]", str(insertion))
+    if match is None:
+        return insertion, cursor_offset
+    return match.group("name").rstrip(), 0
+
+
 def format_completion_detail(
     detail: str,
     *,
@@ -873,6 +887,7 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     if value is None:
         return
     text = editor.text()
+    position = editor.cursorPosition()
     category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
     constant_context = constant_completion_context(text, editor.cursorPosition())
     if category == SUPPORT_LIBRARY_CONSTANT_CATEGORY and constant_context is not None:
@@ -889,16 +904,21 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
             and not text[: start - 1].strip()
         ):
             start -= 1
-        editor.setText(text[:start] + str(value) + text[editor.cursorPosition() :])
-        editor.setCursorPosition(start + len(str(value)))
+        insertion, _cursor_offset = avoid_duplicate_call_parentheses(
+            str(value), text[position:], 0,
+        )
+        editor.setText(text[:start] + insertion + text[position:])
+        editor.setCursorPosition(start + len(insertion))
     else:
-        position = editor.cursorPosition()
+        insertion, _cursor_offset = avoid_duplicate_call_parentheses(
+            str(value), text[position:], 0,
+        )
         if (
             position > 0
             and text[position - 1] == "."
             and not text[: position - 1].strip()
         ):
-            editor.setText(text[: position - 1] + str(value) + text[position:])
-            editor.setCursorPosition(position - 1 + len(str(value)))
+            editor.setText(text[: position - 1] + insertion + text[position:])
+            editor.setCursorPosition(position - 1 + len(insertion))
         else:
-            editor.insert(str(value))
+            editor.insert(insertion)

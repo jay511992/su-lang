@@ -13,8 +13,8 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor, QTextFormat
-from PySide6.QtWidgets import QPlainTextEdit
+from PySide6.QtGui import QKeyEvent, QTextCursor, QTextFormat
+from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
 from modules.code_formatter import normalize_line_indent
 from modules.core_syntax import (
@@ -132,8 +132,11 @@ class TableCodeEditor(CodeEditor):
         self.delegate_history = True
         self.setObjectName("TableCodeEditor")
         self.setAccessibleName("表格代码编辑框")
+        # 右键菜单由组合代码页统一提供，避免显示 QPlainTextEdit 默认菜单。
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._fitting_embedded_content = False
         self._maintaining_terminal_exit_line = False
+        self._selection_controller = None
 
         if self.embedded:
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -154,6 +157,21 @@ class TableCodeEditor(CodeEditor):
         self.flow_layout_changed.connect(self.fit_embedded_content)
         self.textChanged.connect(self.draft_changed)
         self.cursorPositionChanged.connect(self._schedule_flow_head_validation)
+
+    def set_selection_controller(self, controller) -> None:
+        """接入组合代码页的跨控件选择协调器。"""
+        self._selection_controller = controller
+        register = getattr(controller, "register_context_menu_widget", None)
+        if callable(register):
+            register(self)
+            register(self.viewport())
+
+    def _selection_key_handled(self, event) -> bool:
+        controller = self._selection_controller
+        return bool(
+            controller is not None
+            and controller.handle_selection_key(self, event)
+        )
 
     @property
     def embedded(self) -> bool:
@@ -253,6 +271,100 @@ class TableCodeEditor(CodeEditor):
         if not self.embedded:
             return self.toPlainText()
         return self._document_source_text(omit_synthetic_exit=True)
+
+    def copy(self) -> None:
+        """嵌入表格正文复制时输出带缩进和流程点前缀的易源码。"""
+        controller = self._selection_controller
+        if controller is not None and controller.has_composite_selection():
+            controller.copy_composite_selection()
+            return
+        if not self.embedded or not self.textCursor().hasSelection():
+            super().copy()
+            return
+        source = self._selected_source_text()
+        if source:
+            QApplication.clipboard().setText(source)
+
+    def cut(self) -> None:
+        """剪切正文时复制易源码，并沿用结构删除保护。"""
+        controller = self._selection_controller
+        if controller is not None and controller.has_composite_selection():
+            controller.cut_composite_selection()
+            return
+        if not self.embedded or not self.textCursor().hasSelection():
+            super().cut()
+            return
+        if self.isReadOnly():
+            self.copy()
+            return
+        self.copy()
+        self.keyPressEvent(QKeyEvent(
+            QKeyEvent.Type.KeyPress,
+            Qt.Key.Key_Delete,
+            Qt.KeyboardModifier.NoModifier,
+        ))
+
+    def paste(self) -> None:
+        """组合选区粘贴交给页面协调器，其余情况沿用文本编辑器。"""
+        controller = self._selection_controller
+        if (
+            controller is not None
+            and controller.should_handle_composite_paste(
+                self,
+                QApplication.clipboard().text(),
+            )
+        ):
+            controller.paste_composite_selection(self)
+            return
+        super().paste()
+
+    def undo(self) -> None:
+        """撤销正文后同步重建流程结构显示。"""
+        super().undo()
+        self._flow_head_validation_timer.stop()
+        self._flow_head_edit = None
+        self._force_rebuild_flow_guides()
+
+    def redo(self) -> None:
+        """重做正文后同步重建流程结构显示。"""
+        super().redo()
+        self._flow_head_validation_timer.stop()
+        self._flow_head_edit = None
+        self._force_rebuild_flow_guides()
+
+    def _selected_source_text(self) -> str:
+        """把当前文本选区投影为可独立粘贴的易源码片段。"""
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            return ""
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        document = self.document()
+        first = document.findBlock(start)
+        last = document.findBlock(end)
+        if end > start and last.isValid() and end == last.position():
+            last = last.previous()
+        if not first.isValid() or not last.isValid():
+            return ""
+
+        lines: list[str] = []
+        block = first
+        while block.isValid() and block.blockNumber() <= last.blockNumber():
+            if not (
+                self._is_terminal_exit_block(block)
+                and bool(block.blockFormat().property(_SYNTHETIC_EXIT_LINE_PROPERTY))
+                and not block.text()
+            ):
+                local_start = max(0, start - block.position()) if block == first else 0
+                local_end = min(len(block.text()), end - block.position()) if block == last else len(block.text())
+                text = block.text()[local_start:max(local_start, local_end)]
+                if local_start == 0:
+                    text = normalize_flow_command_line(
+                        self._logical_indent_text(block) + text
+                    )
+                lines.append(text)
+            block = block.next()
+        return "\n".join(lines)
 
     def _document_source_text(self, *, omit_synthetic_exit: bool) -> str:
         """生成源码投影，可选择排除只用于界面输入的末尾占位行。"""
@@ -355,12 +467,48 @@ class TableCodeEditor(CodeEditor):
         super().focusInEvent(event)
         self.activated.emit()
 
+    def mousePressEvent(self, event) -> None:
+        controller = self._selection_controller
+        if controller is not None:
+            controller.selection_mouse_press(
+                self,
+                event.globalPosition().toPoint(),
+                event.modifiers(),
+            )
+        super().mousePressEvent(event)
+        if controller is not None:
+            controller.selection_mouse_pressed(
+                self,
+                event.globalPosition().toPoint(),
+                event.modifiers(),
+            )
+
+    def mouseMoveEvent(self, event) -> None:
+        super().mouseMoveEvent(event)
+        controller = self._selection_controller
+        if controller is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            controller.selection_mouse_move(
+                self,
+                event.globalPosition().toPoint(),
+            )
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        controller = self._selection_controller
+        if controller is not None:
+            controller.selection_mouse_release(
+                self,
+                event.globalPosition().toPoint(),
+            )
+
     def focusOutEvent(self, event) -> None:
         super().focusOutEvent(event)
         self._validate_pending_flow_head()
 
     def keyPressEvent(self, event) -> None:
         """把行首缩进按键写入行状态，避免重新产生可编辑空格。"""
+        if self._selection_key_handled(event):
+            return
         if self._protect_terminal_exit_line_from_delete(event):
             return
         self._expand_selected_flow_group_for_delete(event)
