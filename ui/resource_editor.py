@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -15,7 +16,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QTableWidget,
     QTableWidgetItem,
-    QToolBar,
     QVBoxLayout,
     QWidget,
 )
@@ -41,10 +41,10 @@ class ResourceEditorPage(QWidget):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.installEventFilter(self)
 
-        self.toolbar = QToolBar()
-        self.toolbar.setMovable(False)
-        self.add_action = self.toolbar.addAction("添加")
-        self.remove_action = self.toolbar.addAction("删除")
+        # 资源新增和删除统一通过右键菜单及主菜单执行，页面顶部不再显示
+        # 独立快捷工具栏；保留动作属性兼容外部扩展调用。
+        self.add_action = QAction("添加资源", self)
+        self.remove_action = QAction("删除资源", self)
         self.add_action.triggered.connect(self.add_resource)
         self.remove_action.triggered.connect(self.remove_selected)
 
@@ -65,7 +65,6 @@ class ResourceEditorPage(QWidget):
         hint.setObjectName("PanelHint")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        layout.addWidget(self.toolbar)
         layout.addWidget(self.table, 1)
         layout.addWidget(hint)
         self.refresh_from_document()

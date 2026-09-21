@@ -3,7 +3,7 @@
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.resources import ProjectResource
 from model.validator import ModelValidator
-from storage.source_identity import encode_index_value
+from storage.source_identity import encode_index_value, mask_index_values
 
 
 def _valid_program() -> Program:
@@ -94,6 +94,11 @@ def test_manifest_identity_placeholders_are_not_user_name_errors():
 
     assert not any(issue.code == "invalid_name" for issue in issues)
     assert not any(issue.code == "duplicate_name" for issue in issues)
+
+
+def test_mask_index_values_hides_embedded_manifest_tokens():
+    token = encode_index_value("a" * 64)
+    assert mask_index_values(f"前缀 {token} 后缀") == "前缀 待恢复 后缀"
 
 
 def test_reserved_windows_path_is_rejected():

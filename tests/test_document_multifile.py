@@ -99,6 +99,26 @@ def test_bulk_reload_replaces_diagnostics_and_restores_them_on_exception(tmp_pat
     assert document.load_diagnostics == first_diagnostics
 
 
+def test_load_diagnostics_are_deduplicated():
+    """同一载入批次内重复出现的诊断只在错误列表显示一次。"""
+    document = _multifile_document()
+    document._append_load_diagnostic("数据类型.su：类型成员名称无效")
+    document._append_load_diagnostic("数据类型.su：类型成员名称无效")
+
+    assert document.load_diagnostics == ["数据类型.su：类型成员名称无效"]
+
+
+def test_unresolved_manifest_identity_blocks_save_and_hides_preview(tmp_path):
+    """源码未恢复时预览不泄漏哈希，保存提示先修复载入问题。"""
+    document = _multifile_document()
+    placeholder = encode_index_value("a" * 64)
+    document.program.assemblies[0].name = placeholder
+
+    assert placeholder not in document.read_source()
+    with pytest.raises(ValueError, match="内部索引占位值"):
+        document.save(tmp_path / "未恢复.suproj")
+
+
 def test_cross_file_custom_type_resolves_after_later_definition(tmp_path):
     """先载入的引用可在后续文件声明类型后重新解析为稳定的自定义类型。"""
     document = _multifile_document()

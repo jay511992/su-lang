@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import re
 from hashlib import sha256
 
 INDEX_VALUE_PREFIX = "__sulang_source_identity__:"
+_INDEX_VALUE_PATTERN = re.compile(re.escape(INDEX_VALUE_PREFIX) + r"[0-9a-fA-F]+")
 
 
 def _digest(category: str, value: str) -> str:
@@ -35,6 +37,11 @@ def visible_value(value: object, fallback: str = "") -> str:
     """
     text = str(value)
     return fallback if decode_index_value(text) is not None else text
+
+
+def mask_index_values(text: object, replacement: str = "待恢复") -> str:
+    """隐藏源码预览中的内部指纹，不修改 AST 或稳定 ID。"""
+    return _INDEX_VALUE_PATTERN.sub(replacement, str(text))
 
 
 def name_fingerprint(name: str) -> str:
@@ -91,6 +98,7 @@ __all__ = [
     "cpp_embed_match_key",
     "decode_index_value",
     "encode_index_value",
+    "mask_index_values",
     "name_fingerprint",
     "name_match_key",
     "normalize_statement_text",

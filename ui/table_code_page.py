@@ -190,8 +190,25 @@ class TableCodePage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(header)
-        layout.addWidget(tools)
-        layout.addWidget(self.error_label)
+        # 顶部快捷新增按钮已经统一移到右键菜单和主菜单，保留 tools
+        # 参数是为了兼容扩展页面，但不再把快捷操作栏放进页面布局。
+        if tools is not None and tools.objectName() != "CodeActions":
+            layout.addWidget(tools)
+        elif tools is not None:
+            # 说明文字仍放在导航行，新增、删除和更多等快捷按钮不再占用
+            # 编辑区顶部空间；动作对象继续保留给右键菜单和扩展调用。
+            navigation = header.layout()
+            hint = tools.findChild(QLabel, "MutedLabel")
+            if hint is not None and navigation is not None:
+                tools.layout().removeWidget(hint)
+                hint.setParent(header)
+                navigation.addWidget(hint)
+            # 保留控件对象及其动作菜单，供右键/主菜单兼容代码调用，
+            # 但将其从可见布局中移除。
+            tools.setParent(self)
+            tools.hide()
+            self._hidden_tools = tools
+        # 错误统一显示在主窗口底部“错误列表”，页面顶部不再弹出错误条。
         layout.addWidget(self.stack, 1)
         self._register_context_menu_widget(self)
         self._register_context_menu_widget(self.stack)
@@ -390,8 +407,10 @@ class TableCodePage(QWidget):
         normalized = "\n".join(
             line if count == 1 else f"{line}（{count} 处）" for line, count in counts.items()
         ) or str(message)
+        # 保留隐藏标签作为旧扩展和自动化测试的兼容接口；用户可见错误
+        # 由主窗口通过 validation_failed 信号写入底部错误列表。
         self.error_label.setText(normalized)
-        self.error_label.show()
+        self.error_label.hide()
         self.validation_failed.emit(normalized)
 
     def clear_error(self) -> None:

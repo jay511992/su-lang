@@ -1046,7 +1046,7 @@ class PropertyPanel(QWidget):
         if kind == "resource":
             resource = program.find_resource(node_id)
             if resource is not None:
-                self.display("资源", [("名称", resource.name), ("类型", resource.kind_name),
+                self.display("资源", [("名称", visible_value(resource.name)), ("类型", resource.kind_name),
                                       ("资源 ID", resource.resource_id), ("文件", resource.path)])
                 return
         if kind == "module_reference":

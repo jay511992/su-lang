@@ -1731,6 +1731,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         """把代码页校验错误同步到统一的底部错误列表。"""
         text = f"[代码] {page.page_name}：{message}"
         self.output_panel.errors.appendPlainText(text)
+        # 校验错误默认进入错误列表，避免页面顶部错误条遮挡编辑区域。
+        self.show_output_tab("错误列表")
         self.statusBar().showMessage(message, 7000)
 
     def close_code_tab(self, index):
@@ -1933,7 +1935,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, TableCodePage):
-                changed = changed or page.has_pending
+                # 页面结构已经实时提交到文档时无需再次遍历所有表格和正文。
+                # 运行/编译前只提交确实存在编辑草稿的页面，避免大型项目
+                # 每次 F5 都触发完整编辑器同步。
+                pending = page.has_pending
+                changed = changed or pending
+                if not pending:
+                    continue
                 self.sync_page_to_document(page, validate=validate, refresh_ui=False)
         if changed:
             self.refresh_project_tree()

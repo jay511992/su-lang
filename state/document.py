@@ -38,6 +38,7 @@ from storage.source_file_store import SourceFileStore
 from storage.source_identity import (
     cpp_embed_match_key,
     decode_index_value,
+    mask_index_values,
     name_match_key,
     normalize_statement_text,
     resource_match_key,
@@ -292,7 +293,7 @@ class ProjectDocument:
         self.breakpoint_binding.migrate(self.program, self._serialization_program())
 
     def read_source(self) -> str:
-        return self.serializer.serialize(self._serialization_program())
+        return mask_index_values(self.serializer.serialize(self._serialization_program()))
 
     def get_build_configuration(self) -> BuildConfiguration:
         return BuildConfiguration.from_dict(self.program.metadata.get("build_configuration"))
@@ -408,6 +409,10 @@ class ProjectDocument:
         previous_dirty = self.dirty
         try:
             self.program.ensure_code_files()
+            if self._has_unresolved_source_identity():
+                raise ValueError(
+                    "项目源码尚未完整载入，不能保存内部索引占位值；请先检查错误列表中的源码载入诊断。"
+                )
             self._migrate_debug_breakpoints()
             self._apply_source_format(target, self.program)
             self._normalize_debug_breakpoints(self.program, source_program=self.program)
@@ -597,7 +602,9 @@ class ProjectDocument:
 
     def read_code_file_source(self, code_file_id: str) -> str:
         code_file = self.get_code_file(code_file_id)
-        return self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
+        return mask_index_values(
+            self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
+        )
 
     def _serialization_program(self) -> Program:
         """返回统一按易源码序列化的当前项目。"""
@@ -1061,6 +1068,36 @@ class ProjectDocument:
 
         self.commit_validated("重命名源码文件夹", operation)
         return target
+
+    def _has_unresolved_source_identity(self) -> bool:
+        """检查清单内部占位值，防止源码载入失败后被写回用户文件。"""
+        def is_placeholder(value: object) -> bool:
+            return decode_index_value(str(value)) is not None
+
+        for assembly in self.program.assemblies:
+            if is_placeholder(assembly.name):
+                return True
+            for variable in assembly.global_variables:
+                if is_placeholder(variable.name):
+                    return True
+            for definition in assembly.type_definitions:
+                if is_placeholder(definition.name):
+                    return True
+                if any(is_placeholder(member.name) for member in definition.members):
+                    return True
+            for routine in assembly.subroutines:
+                if is_placeholder(routine.name):
+                    return True
+                if any(is_placeholder(item.name) for item in routine.parameters):
+                    return True
+                if any(is_placeholder(item.name) for item in routine.variables):
+                    return True
+                if any(is_placeholder(statement.text) for statement in routine.statements):
+                    return True
+        return any(
+            is_placeholder(resource.name)
+            for resource in self.program.resources
+        )
 
     def remove_empty_source_folder(self, relative_path: str) -> bool:
         """从项目索引移除空源码文件夹，不删除磁盘目录。"""

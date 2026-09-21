@@ -173,7 +173,7 @@ class BuildMixin:
             self.sync_all_pages()
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors), tab="输出")
+                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors))
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
             if not directory:
@@ -185,7 +185,7 @@ class BuildMixin:
             self.output.appendPlainText(f"[完成] C++ 项目已导出：{result.output_dir}")
             self.statusBar().showMessage("C++ 项目导出完成", 5000)
         except (OSError, KeyError, ValueError) as error:
-            self._report_execution_error(f"导出 C++ 项目失败：{error}", tab="输出")
+            self._report_execution_error(f"导出 C++ 项目失败：{error}")
 
     def build_cpp_project(self: MainWindowProtocol, operation: str = "build") -> None:
         if not self.has_open_project or self._execution_active():
@@ -213,7 +213,7 @@ class BuildMixin:
             self._start_build_worker(self.document.program, root, configuration, operation,
                                      lambda result: self._finish_build(result, operation))
         except (OSError, KeyError, ValueError) as error:
-            self._report_execution_error(f"C++ 构建失败：{error}", tab="输出")
+            self._report_execution_error(f"C++ 构建失败：{error}")
 
     def _save_before_build(
         self: MainWindowProtocol,
@@ -231,7 +231,7 @@ class BuildMixin:
             validate=validate,
             sync_pages=False,
         ):
-            self._report_execution_error("项目存在未保存代码，保存失败，已取消编译。", tab="输出")
+            self._report_execution_error("项目存在未保存代码，保存失败，已取消编译。")
             return False
         return True
 
@@ -271,6 +271,7 @@ class BuildMixin:
             self.output.appendPlainText(result.output)
             if not result.success:
                 self.output_panel.errors.appendPlainText(result.output)
+                self.show_output_tab("错误列表")
         if result.output_path:
             self.output.appendPlainText(f"[输出] {result.output_path}")
         elapsed = monotonic() - getattr(self, "_build_started_at", monotonic())
@@ -279,7 +280,7 @@ class BuildMixin:
         self._update_debug_actions()
 
     def _finish_build_error(self: MainWindowProtocol, message: str, operation: str) -> None:
-        self._report_execution_error(f"C++ 构建失败：{message}", tab="输出")
+        self._report_execution_error(f"C++ 构建失败：{message}")
         self.output.appendPlainText(f"[构建] 任务异常 · {operation}")
         self._launch_after_build = False
         self._update_debug_actions()
@@ -299,7 +300,6 @@ class BuildMixin:
         if not available:
             self._report_execution_error(
                 message + "\n请打开项目环境安装或修复工具后重试。",
-                tab="输出" if require_debugger else "构建",
             )
         return available
 

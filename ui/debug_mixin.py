@@ -185,7 +185,7 @@ class DebugMixin:
             # 函数调用校验由构建线程执行一次，避免调试启动前重复扫描完整项目。
             errors = [issue.message for issue in self.document.validate(validate_calls=False) if issue.level == "error"]
             if errors:
-                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors), tab="输出")
+                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors))
                 return
             if self.current_file is None:
                 self.output.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
@@ -207,7 +207,7 @@ class DebugMixin:
             return
         except (OSError, KeyError, ValueError) as error:
             self._clear_pending_debug()
-            self._report_execution_error(f"调试启动失败：{error}", tab="输出")
+            self._report_execution_error(f"调试启动失败：{error}")
 
     def _finish_debug_build(self: MainWindowProtocol, result) -> None:
         self.output.appendPlainText(str(result.output or ""))
@@ -215,7 +215,7 @@ class DebugMixin:
         if not result.success:
             self._launch_after_build = False
             self._start_debug_after_build = False
-            self._report_execution_error("调试前自动编译失败。", tab="输出")
+            self._report_execution_error("调试前自动编译失败。")
             self._update_debug_actions()
             return
         configuration = self._pending_debug_configuration or self._effective_build_configuration()
@@ -553,7 +553,7 @@ class DebugMixin:
         self.bottom_dock.show()
         self.output_panel.show_tab(title)
 
-    def _report_execution_error(self: MainWindowProtocol, message: str, *, tab: str = "输出") -> None:
+    def _report_execution_error(self: MainWindowProtocol, message: str, *, tab: str = "错误列表") -> None:
         self.show_output_tab(tab)
         target = self.output
         text = f"[错误] {message}"
