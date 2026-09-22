@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent, QTextCursor, QTextFormat
-from PySide6.QtWidgets import QApplication, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QFrame, QPlainTextEdit
 
 from modules.code_formatter import normalize_line_indent
 from modules.core_syntax import (
@@ -139,6 +139,12 @@ class TableCodeEditor(CodeEditor):
         self._selection_controller = None
 
         if self.embedded:
+            # 结构化代码页的行号栏由父级统一绘制，正文必须从共享栏边缘
+            # 直接开始；QPlainTextEdit 默认的一像素 frame 会留下明显缝隙。
+            self.setFrameShape(QFrame.Shape.NoFrame)
+            # 主题中的通用 QPlainTextEdit padding 只适用于普通编辑器，
+            # 嵌入正文不能继承它，否则行号栏与代码块之间会留下空白带。
+            self.setStyleSheet(self.styleSheet() + "QPlainTextEdit { padding: 0; }")
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             # 嵌入组合页面时由 viewport 留出流程线位置，文档本身不再
@@ -217,7 +223,31 @@ class TableCodeEditor(CodeEditor):
         super().apply_editor_settings(settings)
         if self.embedded:
             self.document().setDocumentMargin(0)
+            self._apply_embedded_edge_spacing()
         self.fit_embedded_content()
+
+    def _embedded_edge_spacing(self) -> int:
+        """返回嵌入正文因行间距增加的上下边距。"""
+        if not self.embedded:
+            return 0
+        layout = self.document().documentLayout()
+        spacing = float(
+            getattr(layout, "line_spacing", self.editor_settings.line_spacing)
+        )
+        extra = max(0.0, spacing - 1.0)
+        return max(0, ceil(self.fontMetrics().lineSpacing() * extra))
+
+    def _apply_embedded_edge_spacing(self) -> None:
+        """让正文首尾与相邻表格保持和行距一致的视觉距离。"""
+        if not self.embedded:
+            return
+        edge = self._embedded_edge_spacing()
+        margins = self.viewportMargins()
+        if margins.top() == edge and margins.bottom() == edge:
+            return
+        self.setViewportMargins(
+            margins.left(), edge, margins.right(), edge,
+        )
 
     def _visible_document_height(self) -> float:
         """返回 Qt 实际排版后的可见文本块总高度。"""
@@ -236,10 +266,13 @@ class TableCodeEditor(CodeEditor):
         self._fitting_embedded_content = True
         try:
             margins = self.contentsMargins()
+            viewport_margins = self.viewportMargins()
             target_height = ceil(
                 self._visible_document_height()
                 + margins.top()
                 + margins.bottom()
+                + viewport_margins.top()
+                + viewport_margins.bottom()
                 + 2
             )
             if self.height() != target_height:

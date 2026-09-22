@@ -42,6 +42,7 @@ from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_so
 NODE_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = int(NODE_ROLE) + 1
 DEFAULT_EXPANDED_ROLE = int(NODE_ROLE) + 2
+SUPPORT_LIBRARY_TOOLTIP_ROLE = int(NODE_ROLE) + 3
 
 
 def configure_table(table: QTableWidget, headers: list[str]) -> None:
@@ -79,6 +80,7 @@ class ProjectPanel(QWidget):
     locate_current_requested = Signal()
     # module_id、节点类型、节点标识；组件接口使用 (component_key, interface_key)。
     support_library_selected = Signal(str, str, object)
+    support_library_enabled_changed = Signal(str, bool)
     core_syntax_selected = Signal(str)
 
     def __init__(self):
@@ -91,6 +93,8 @@ class ProjectPanel(QWidget):
         self._nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
         self._last_activation: tuple[str, str, float] | None = None
         self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
+        self._support_library_has_project = False
+        self._support_library_project_states: dict[str, bool] = {}
         self.tabs = QTabWidget()
         self.tabs.setObjectName("WorkspaceTabs")
         self.tabs.setTabPosition(QTabWidget.TabPosition.South)
@@ -100,7 +104,7 @@ class ProjectPanel(QWidget):
         self.tabs.tabBar().setExpanding(True)
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         self.tree = QTreeWidget()
-        self.tree.setObjectName("SolutionTree")
+        self.tree.setObjectName("ProjectTree")
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setIndentation(16)
@@ -110,20 +114,21 @@ class ProjectPanel(QWidget):
         self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.setAccessibleName("解决方案资源管理器")
+        self.tree.setAccessibleName("项目")
+        self.tree.setToolTip("右键空白处可保存、构建或配置当前项目")
         self.tree.currentItemChanged.connect(self._select_node)
         self.tree.itemActivated.connect(self._activate_node)
         self.tree.itemDoubleClicked.connect(self._activate_node)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.search = QLineEdit()
-        self.search.setObjectName("SolutionSearch")
+        self.search.setObjectName("ProjectSearch")
         self.search.setPlaceholderText("搜索文件、符号或路径…")
-        self.search.setAccessibleName("搜索解决方案")
+        self.search.setAccessibleName("搜索项目")
         self.search.addAction(self.icons.icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_tree)
         self.toolbar = QToolBar()
-        self.toolbar.setObjectName("SolutionToolbar")
+        self.toolbar.setObjectName("ProjectToolbar")
         self.toolbar.setMovable(False)
         self.toolbar.setIconSize(QSize(16, 16))
         self.locate_action = self.toolbar.addAction(self.icons.icon("locate"), "定位当前代码文件")
@@ -131,7 +136,7 @@ class ProjectPanel(QWidget):
         self.locate_action.setEnabled(False)
         self.locate_action.triggered.connect(lambda: self.locate_current_requested.emit())
         self.collapse_action = self.toolbar.addAction(self.icons.icon("collapse"), "全部折叠")
-        self.collapse_action.setToolTip("折叠所有分类，保留项目根节点（清除筛选）")
+        self.collapse_action.setToolTip("折叠所有分类（清除筛选）")
         self.collapse_action.triggered.connect(self.collapse_all)
         self.filter_hint = QLabel("没有匹配的文件或符号")
         self.filter_hint.setObjectName("PanelHint")
@@ -145,11 +150,14 @@ class ProjectPanel(QWidget):
         folder_layout.addWidget(self.search)
         folder_layout.addWidget(self.filter_hint)
         folder_layout.addWidget(self.tree, 1)
-        self.solution_tab_index = self.tabs.addTab(folder_page, "解决方案")
+        self.project_tab_index = self.tabs.addTab(folder_page, "项目")
         self.library_tree = QTreeWidget()
         self.library_tree.setHeaderHidden(True)
         self.library_tree.setUniformRowHeights(True)
         self.library_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.library_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.library_tree.setMouseTracking(True)
+        self.library_tree.itemChanged.connect(self._support_library_item_changed)
         self.library_tree.currentItemChanged.connect(self._select_library)
         self.library_tree.itemActivated.connect(lambda item, _column: self._select_library(item, None))
         self.syntax_tree = QTreeWidget()
@@ -192,6 +200,9 @@ class ProjectPanel(QWidget):
         self._configuration = BuildConfiguration()
         self._last_activation = None
         self._unfiltered_expanded = None
+        self._support_library_has_project = False
+        self._support_library_project_states = {}
+        self._sync_support_library_items()
         with QSignalBlocker(self.tree), QSignalBlocker(self.search):
             self._nodes.clear()
             self.tree.clear()
@@ -207,9 +218,9 @@ class ProjectPanel(QWidget):
         """显示支持库选择页，供启动页和视图入口直接调用。"""
         self.tabs.setCurrentIndex(self.support_library_tab_index)
 
-    def show_solution(self) -> None:
-        """显示解决方案页，作为软件启动和项目工作的默认入口。"""
-        self.tabs.setCurrentIndex(self.solution_tab_index)
+    def show_project(self) -> None:
+        """显示项目页，作为软件启动和项目工作的默认入口。"""
+        self.tabs.setCurrentIndex(self.project_tab_index)
 
     def _build_core_syntax(self) -> None:
         category_icons = {
@@ -242,7 +253,7 @@ class ProjectPanel(QWidget):
             item.setData(0, NODE_ROLE, syntax.name)
             category.addChild(item)
         for category in categories.values():
-            category.setExpanded(True)
+            category.setExpanded(False)
 
     def _select_syntax(self, item: QTreeWidgetItem | None, _previous) -> None:
         item = item or self.syntax_tree.currentItem()
@@ -386,7 +397,7 @@ class ProjectPanel(QWidget):
                         ),
                     )
                     group.addChild(child)
-        components_group.setExpanded(True)
+        components_group.setExpanded(False)
 
     def set_support_libraries(
         self,
@@ -414,12 +425,16 @@ class ProjectPanel(QWidget):
         for manifest in sorted(manifests, key=lambda item: item.id.casefold()):
             item = QTreeWidgetItem([manifest.name])
             item.setIcon(0, self.icons.icon("support_library"))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Unchecked)
             item.setToolTip(
                 0,
                 f"作者：{manifest.author or '未填写'}\n"
                 f"说明：{manifest.documentation or '未填写'}",
             )
+            item.setData(0, SUPPORT_LIBRARY_TOOLTIP_ROLE, item.toolTip(0))
             item.setData(0, NODE_ROLE, ("support_library", manifest.id))
+            item.setData(0, DEFAULT_EXPANDED_ROLE, False)
             self.library_tree.addTopLevelItem(item)
             self._append_component_nodes(
                 item,
@@ -432,7 +447,7 @@ class ProjectPanel(QWidget):
                 error_item = QTreeWidgetItem([f"符号解析失败：{parse_error}"])
                 error_item.setData(0, NODE_ROLE, ("support_library_error", manifest.id))
                 item.addChild(error_item)
-                item.setExpanded(True)
+                item.setExpanded(False)
                 continue
             groups = (
                 ("函数", "library_function", tuple(
@@ -514,7 +529,7 @@ class ProjectPanel(QWidget):
                     item.addChild(category_item)
                     for icon_name, value, label in category_values:
                         append_symbol(category_item, icon_name, value, label)
-                    category_item.setExpanded(True)
+                    category_item.setExpanded(False)
 
                 # 没有分类信息的兼容符号仍直接显示，避免旧支持库接口丢失。
                 for _title, icon_name, values, label in groups:
@@ -525,7 +540,59 @@ class ProjectPanel(QWidget):
                 for _title, icon_name, values, label in groups:
                     for value in values:
                         append_symbol(item, icon_name, value, label)
-            item.setExpanded(True)
+            item.setExpanded(False)
+            self._set_support_library_check_state(item, manifest.id)
+
+    def set_support_library_project_state(
+        self,
+        has_open_project: bool,
+        module_states: dict[str, bool] | set[str],
+    ) -> None:
+        """更新支持库树的当前项目勾选状态，不保存树形展开状态。"""
+        self._support_library_has_project = has_open_project
+        self._support_library_project_states = (
+            {str(module_id): True for module_id in module_states}
+            if isinstance(module_states, set)
+            else {str(module_id): bool(enabled) for module_id, enabled in module_states.items()}
+        )
+        self._sync_support_library_items()
+
+    def _sync_support_library_items(self) -> None:
+        for index in range(self.library_tree.topLevelItemCount()):
+            item = self.library_tree.topLevelItem(index)
+            if item is None:
+                continue
+            data = item.data(0, NODE_ROLE)
+            if isinstance(data, tuple) and data[0] == "support_library":
+                self._set_support_library_check_state(item, str(data[1]))
+
+    def _set_support_library_check_state(self, item: QTreeWidgetItem, module_id: str) -> None:
+        """按当前项目引用同步支持库勾选状态；未打开项目时仅供浏览。"""
+        states = getattr(self, "_support_library_project_states", {})
+        enabled = bool(states.get(module_id, False))
+        has_project = bool(getattr(self, "_support_library_has_project", False))
+        with QSignalBlocker(self.library_tree):
+            item.setCheckState(0, Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked)
+            base_tooltip = item.data(0, SUPPORT_LIBRARY_TOOLTIP_ROLE) or item.toolTip(0)
+            item.setToolTip(
+                0,
+                f"{base_tooltip}\n"
+                + ("勾选以启用当前项目支持库" if has_project else "打开项目后可勾选启用支持库"),
+            )
+
+    def _support_library_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        """把支持库树勾选变化交给主窗口，写入当前项目的 ModuleReference.enabled。"""
+        if column != 0:
+            return
+        data = item.data(0, NODE_ROLE)
+        if not isinstance(data, tuple) or not data or data[0] != "support_library":
+            return
+        module_id = str(data[1])
+        enabled = item.checkState(0) == Qt.CheckState.Checked
+        if not self._support_library_has_project:
+            self._set_support_library_check_state(item, module_id)
+            return
+        self.support_library_enabled_changed.emit(module_id, enabled)
 
     def _select_library(self, item: QTreeWidgetItem | None, _previous) -> None:
         if item is None:
@@ -572,9 +639,7 @@ class ProjectPanel(QWidget):
 
     def _show_context_menu(self, position) -> None:
         item = self.tree.itemAt(position)
-        if item is None:
-            return
-        data = item.data(0, NODE_ROLE)
+        data = self._context_node_key(item)
         if not data:
             return
         with QSignalBlocker(self.tree):
@@ -584,10 +649,16 @@ class ProjectPanel(QWidget):
         if menu.actions():
             menu.exec(self.tree.viewport().mapToGlobal(position))
 
-    def build_context_menu(self, item: QTreeWidgetItem) -> QMenu:
-        """按解决方案节点类型构建可执行的常用菜单。"""
+    def _context_node_key(self, item: QTreeWidgetItem | None) -> tuple[str, str] | None:
+        """空白区域对应当前项目，未打开项目时不提供项目操作。"""
+        if item is not None:
+            return item.data(0, NODE_ROLE)
+        return ("program", self._program.id) if self._program is not None else None
+
+    def build_context_menu(self, item: QTreeWidgetItem | None = None) -> QMenu:
+        """按项目节点类型构建菜单；省略节点时提供空白区域的项目操作。"""
         menu = QMenu(self.tree)
-        data = item.data(0, NODE_ROLE)
+        data = self._context_node_key(item)
         if not data:
             return menu
         kind, node_id = data
@@ -632,7 +703,7 @@ class ProjectPanel(QWidget):
                 request("start_without_debug", "开始执行（不调试）\tCtrl+F5", "run")
             separator()
             request("configure_environment", "项目环境…\tAlt+Enter", "settings")
-            request("refresh_solution", "刷新解决方案", "restart")
+            request("refresh_project", "刷新项目", "restart")
 
         if kind in {"sources_root", "source_folder"}:
             request("new_code_file", "新建代码文件", "code_file")
@@ -644,7 +715,7 @@ class ProjectPanel(QWidget):
                     "remove_source_folder",
                     "移除空文件夹",
                     "clear",
-                    enabled=item.childCount() == 0,
+                    enabled=item is not None and item.childCount() == 0,
                 )
 
         if kind in {"references_root", "reference_group", "modules_root", "module_group"}:
@@ -708,6 +779,7 @@ class ProjectPanel(QWidget):
                 request("new_subroutine", "新建子程序", "subroutine")
                 request("add_global_variable", "添加全局变量", "global_variable")
             else:
+                request("new_subroutine", "在此后新建子程序", "subroutine")
                 request("add_parameter", "添加参数", "parameter")
                 request("add_variable", "添加局部变量", "variable")
                 separator()
@@ -741,7 +813,7 @@ class ProjectPanel(QWidget):
                 request("toggle_module_reference", label, "references_root")
             request("remove_module_reference", "移除模块引用…", "references_root")
 
-        if item.childCount():
+        if item is not None and item.childCount():
             separator()
             expand_action = QAction(self.icons.icon("locate"), "展开", menu)
             menu.addAction(expand_action)
@@ -764,7 +836,8 @@ class ProjectPanel(QWidget):
         copy_action = QAction("复制名称", menu)
         copy_action.setData("copy_name")
         menu.addAction(copy_action)
-        copy_action.triggered.connect(lambda: QApplication.clipboard().setText(item.text(0)))
+        name = item.text(0) if item is not None else program.name if program else ""
+        copy_action.triggered.connect(lambda: QApplication.clipboard().setText(name))
 
         path = self._node_path(kind, node_id)
         if path:
@@ -819,8 +892,10 @@ class ProjectPanel(QWidget):
         with QSignalBlocker(self.tree):
             self._nodes.clear()
             self.tree.clear()
-            root = self._item(build_modern_solution_tree(program, self._configuration))
-            self.tree.addTopLevelItem(root)
+            # 投影根只承载项目元数据；单项目界面直接展示各分类。
+            root = build_modern_solution_tree(program, self._configuration)
+            for category in root.children:
+                self.tree.addTopLevelItem(self._item(category))
             self._restore_expanded({})
             if selected_data in self._nodes:
                 self.tree.setCurrentItem(self._nodes[selected_data])
@@ -834,10 +909,6 @@ class ProjectPanel(QWidget):
         item.setData(0, DEFAULT_EXPANDED_ROLE, node.expanded)
         item.setToolTip(0, node.tooltip or node.label)
         item.setIcon(0, self.icons.icon(node.icon or node.kind, node.muted))
-        if node.kind == "program":
-            font = item.font(0)
-            font.setBold(True)
-            item.setFont(0, font)
         if node.muted:
             item.setForeground(0, QColor("#929298"))
         self._nodes[node.key] = item
@@ -858,7 +929,7 @@ class ProjectPanel(QWidget):
             return
         if reveal:
             self.search.clear()
-            self.tabs.setCurrentIndex(0)
+            self.show_project()
         with QSignalBlocker(self.tree):
             visible = not item.isHidden()
             ancestor = item.parent()
@@ -875,10 +946,6 @@ class ProjectPanel(QWidget):
         self.search.clear()
         with QSignalBlocker(self.tree):
             self.tree.collapseAll()
-            for index in range(self.tree.topLevelItemCount()):
-                item = self.tree.topLevelItem(index)
-                if item is not None:
-                    item.setExpanded(True)
 
     def filter_tree(self, text: str) -> None:
         if self._program is None:

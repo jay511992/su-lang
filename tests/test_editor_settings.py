@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from model.ast import DataType, Parameter, Subroutine, TypeDefinition, Variable
 from model.editor_settings import EditorSettings
+from model.editor_styles import builtin_editor_styles, load_editor_style
 from model.editor_symbols import EditorSymbolSet, collect_editor_symbols
 from state.document import ProjectDocument
 from storage.editor_settings import EditorSettingsStore
@@ -59,6 +60,46 @@ def test_editor_settings_validate_persisted_values():
     assert settings.cursor_width == 1
     assert settings.user_function_color == "#4fc1ff"
     assert settings.comment_color == "#abcdef"
+
+
+def test_user_and_library_type_colors_are_unified():
+    settings = EditorSettings.from_mapping({
+        "user_type_color": "#123456",
+        "library_type_color": "#abcdef",
+    })
+    assert settings.user_type_color == "#123456"
+    assert settings.library_type_color == "#123456"
+
+
+def test_editor_styles_include_two_presets_and_validate_custom_json(tmp_path):
+    styles = builtin_editor_styles()
+    assert [style.style_id for style in styles] == ["dark", "light"]
+    style_file = tmp_path / "custom.json"
+    style_file.write_text(
+        '{"id":"custom-blue","name":"蓝色","editor_background":"#123456",'
+        '"table_grid":"bad-color"}',
+        encoding="utf-8",
+    )
+    style = load_editor_style(style_file)
+    assert style.style_id == "custom-blue"
+    assert style.name == "蓝色"
+    assert style.editor_background == "#123456"
+    assert style.table_grid == styles[0].table_grid
+    settings = style.to_settings(EditorSettings(line_spacing=1.25))
+    assert settings.style_id == "custom-blue"
+    assert settings.line_spacing == 1.25
+    assert settings.editor_background == "#123456"
+
+
+def test_editor_settings_normalizes_style_colors_and_line_spacing():
+    settings = EditorSettings.from_mapping({
+        "line_spacing": 99,
+        "editor_background": "invalid",
+        "table_grid": "#ABCDEF",
+    })
+    assert settings.line_spacing == 2.0
+    assert settings.editor_background == "#1e1e1e"
+    assert settings.table_grid == "#abcdef"
 
 
 def test_editor_settings_store_round_trip(tmp_path):
@@ -118,6 +159,14 @@ def test_options_dialog_applies_all_editor_groups(qapp):
     assert applied[0].flow_line_style == "dash"
     assert applied[0].flow_line_color == "#336699"
     assert applied[0].user_function_color == "#123abc"
+    assert "支持库数据类型" not in [
+        dialog.syntax_color_items.item(index).text()
+        for index in range(dialog.syntax_color_items.count())
+    ]
+    assert "数据类型" in [
+        dialog.syntax_color_items.item(index).text()
+        for index in range(dialog.syntax_color_items.count())
+    ]
     dialog.close()
 
 
@@ -188,6 +237,56 @@ def test_code_editor_applies_display_completion_and_flow_settings(qapp):
     assert editor.toPlainText() == "代码 "
     editor.stop_deferred_updates()
     editor.close()
+
+
+def test_line_spacing_changes_real_layout_and_survives_text_reload(qapp):
+    """行间距必须改变纯文本实际几何，批量载入后也要继续生效。"""
+    editor = CodeEditor()
+    editor.resize(480, 260)
+    editor.show()
+    editor.setPlainText("第一行\n第二行\n第三行")
+    qapp.processEvents()
+    default_height = editor.blockBoundingGeometry(
+        editor.document().firstBlock()
+    ).height()
+
+    editor.apply_editor_settings(EditorSettings(line_spacing=1.5))
+    qapp.processEvents()
+    spaced_height = editor.blockBoundingGeometry(
+        editor.document().firstBlock()
+    ).height()
+    assert spaced_height == pytest.approx(default_height * 1.5)
+
+    editor.setPlainText("新第一行\n新第二行")
+    qapp.processEvents()
+    reloaded_height = editor.blockBoundingGeometry(
+        editor.document().firstBlock()
+    ).height()
+    assert reloaded_height == pytest.approx(spaced_height)
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_color_items_reflow_with_dialog_width(qapp):
+    """颜色项列数按可用宽度计算，不能固定为三列或固定行数。"""
+    dialog = EditorOptionsDialog(EditorSettings.defaults())
+    dialog.show()
+    dialog.categories.setCurrentRow(1)
+    dialog.resize(760, 680)
+    qapp.processEvents()
+    narrow_rows = {
+        button.parentWidget().geometry().y()
+        for button in dialog.syntax_color_buttons.values()
+    }
+
+    dialog.resize(1200, 680)
+    qapp.processEvents()
+    wide_rows = {
+        button.parentWidget().geometry().y()
+        for button in dialog.syntax_color_buttons.values()
+    }
+    assert len(wide_rows) < len(narrow_rows)
+    dialog.close()
 
 
 def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
@@ -288,6 +387,84 @@ def test_structured_tables_and_line_numbers_apply_system_font_settings(qapp):
     assert body.font().pointSize() == 18
     assert editor.shared_line_number_area.font().family() == font_family
     assert editor.shared_line_number_area.font().pointSize() == 18
+    editor.stop_timers()
+    editor.close()
+
+
+def test_current_line_background_covers_flow_margin(qapp):
+    """流程线编辑框的当前行背景要覆盖左侧留白，与正文颜色连续。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor.resize(620, 180)
+    editor.setPlainText(".如果（）\n    内容\n如果结束（）")
+    editor.show()
+    editor.setFocus()
+    qapp.processEvents()
+
+    image = editor.viewport().grab().toImage()
+    block = editor.textCursor().block()
+    top = round(editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top())
+    assert image.pixelColor(0, top + 2) == QColor("#2a2d2e")
+    assert image.pixelColor(image.width() - 3, top + 2) == QColor("#2a2d2e")
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_current_line_background_and_gutter_share_fractional_spacing_geometry(qapp):
+    """小数行距下正文和行号栏按同一块坐标绘制，空白行距不染色。"""
+    editor = CodeEditor(show_flow_guides=True)
+    editor.resize(620, 220)
+    editor.setPlainText("第一行\n第二行\n第三行\n第四行\n第五行")
+    editor.apply_editor_settings(EditorSettings(line_spacing=1.5))
+    editor.show()
+    block = editor.document().findBlockByNumber(2)
+    cursor = editor.textCursor()
+    cursor.setPosition(block.position())
+    editor.setTextCursor(cursor)
+    editor.setFocus()
+    qapp.processEvents()
+
+    body_image = editor.viewport().grab().toImage()
+    gutter_image = editor.line_number_area.grab().toImage()
+    top = round(editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top())
+    text_height = editor._block_text_height(block)
+    next_top = round(
+        editor.blockBoundingGeometry(block.next()).translated(editor.contentOffset()).top()
+    )
+    current = QColor(editor._current_line_background)
+    base = editor.viewport().palette().base().color()
+
+    for y in range(top, top + text_height):
+        assert body_image.pixelColor(2, y) == current
+        assert gutter_image.pixelColor(2, y) == current
+    assert next_top > top + text_height
+    assert body_image.pixelColor(2, top + text_height) == base
+    assert gutter_image.pixelColor(2, top + text_height) == base
+
+    editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_table_columns_keep_minimum_width_and_expand_to_text(qapp):
+    """表格普通列保留最小宽度，长文本变化后自动扩展或收回。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.name = "超长程序集名称测试文本一二三四五六七八九十"
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(1000, 600)
+    editor.show()
+    qapp.processEvents()
+
+    table = editor.tables["assembly"]
+    name_column = table.model().columns[0]
+    long_width = table.columnWidth(0)
+    assert long_width > name_column.width
+    assert table.horizontalHeader().sectionResizeMode(0).name == "Fixed"
+
+    index = table.model().index(0, 0)
+    assert table.model().setData(index, "短")
+    qapp.processEvents()
+    assert table.columnWidth(0) == name_column.width
+
     editor.stop_timers()
     editor.close()
 

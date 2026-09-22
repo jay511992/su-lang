@@ -1,6 +1,7 @@
 """模块引用对话框与主窗口用例的回归测试。"""
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from model.ast import Assembly, ModuleReference, Program
@@ -88,6 +89,16 @@ class _SupportLibraryHost(_ReferenceHost):
 
     def output_message(self, message: str) -> None:
         self.messages.append(message)
+
+
+class _SupportLibraryProjectPanel:
+    def __init__(self):
+        self.has_project = False
+        self.states: dict[str, bool] = {}
+
+    def set_support_library_project_state(self, has_project, states) -> None:
+        self.has_project = bool(has_project)
+        self.states = dict(states)
 
 
 def test_module_reference_mixin_adds_all_dialog_values_atomically(monkeypatch):
@@ -200,6 +211,66 @@ def test_add_support_library_reenables_existing_disabled_reference_atomically(tm
     assert host.messages == ["已加入支持库：组件库"]
 
 
+def test_support_library_checkbox_updates_current_project_reference(tmp_path):
+    """支持库勾选状态通过文档事务写入当前项目，并刷新项目级候选状态。"""
+    manifest = ModuleManifest(
+        id="widgets",
+        name="组件库",
+        systems=("native",),
+        platforms=("native",),
+        root=tmp_path,
+    )
+    registry = ModuleRegistry()
+    registry.register(manifest)
+    host = _SupportLibraryHost(registry)
+    host.project_panel = _SupportLibraryProjectPanel()
+    host.document.program.module_references.append(manifest.to_reference())
+
+    host.set_support_library_enabled("widgets", False)
+
+    assert host.document.program.module_references[0].enabled is False
+    assert host.document.dirty is True
+    assert host.project_panel.states == {"widgets": False}
+
+    host.set_support_library_enabled("widgets", True)
+
+    assert host.document.program.module_references[0].enabled is True
+    assert host.project_panel.states == {"widgets": True}
+
+
+def test_support_library_checkbox_adds_missing_library_with_dependencies(tmp_path):
+    """勾选尚未加入项目的支持库时，复用加入支持库及依赖的完整流程。"""
+    manifest = ModuleManifest(
+        id="widgets",
+        name="组件库",
+        systems=("native",),
+        platforms=("native",),
+        root=tmp_path,
+    )
+    registry = ModuleRegistry()
+    registry.register(manifest)
+    host = _SupportLibraryHost(registry)
+
+    host.set_support_library_enabled("widgets", True)
+
+    assert [item.module_id for item in host.document.program.module_references] == ["widgets"]
+    assert host.document.program.module_references[0].enabled is True
+
+
+def test_support_library_enabled_state_roundtrips_through_project_file(tmp_path):
+    """支持库勾选状态写入项目配置，重开项目后仍按项目恢复。"""
+    reference = ModuleReference(name="示例库", module_id="sample", enabled=False)
+    document = ProjectDocument(Program.create_default())
+    document.program.module_references.append(reference)
+    project_path = tmp_path / "勾选状态.suproj"
+
+    document.save(project_path)
+    restored = ProjectDocument.load(project_path)
+
+    assert restored.program.module_references[0].module_id == "sample"
+    assert restored.program.module_references[0].enabled is False
+
+
 @pytest.mark.ui
 def test_support_library_page_distinguishes_disabled_project_reference(qtbot, tmp_path):
     manifest = ModuleManifest(
@@ -247,6 +318,37 @@ def test_project_panel_keeps_support_library_tab_visible_when_narrow(qtbot, tmp_
 
     panel.show_support_libraries()
     assert panel.tabs.currentIndex() == panel.support_library_tab_index
+
+
+@pytest.mark.ui
+def test_support_library_tree_checkbox_tracks_current_project_and_starts_collapsed(qtbot, tmp_path):
+    """支持库顶层勾选框只表示当前项目启用状态，树形重建后保持默认收缩。"""
+    manifest = ModuleManifest(
+        id="sample",
+        name="示例支持库",
+        systems=("native",),
+        root=tmp_path,
+    )
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    panel.set_support_libraries([manifest])
+    item = panel.library_tree.topLevelItem(0)
+    assert item.checkState(0) == Qt.CheckState.Unchecked
+    assert item.isExpanded() is False
+
+    states = []
+    panel.support_library_enabled_changed.connect(
+        lambda module_id, enabled: states.append((module_id, enabled))
+    )
+    panel.set_support_library_project_state(True, {manifest.id: True})
+    assert item.checkState(0) == Qt.CheckState.Checked
+    assert states == []
+
+    item.setCheckState(0, Qt.CheckState.Unchecked)
+    assert states == [(manifest.id, False)]
+    item.setExpanded(True)
+    panel.set_support_libraries([manifest])
+    assert panel.library_tree.topLevelItem(0).isExpanded() is False
 
 
 @pytest.mark.ui

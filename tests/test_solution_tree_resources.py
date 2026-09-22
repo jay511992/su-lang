@@ -7,12 +7,12 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from compiler.build_manager import BuildManager
 from compiler.mfc_generator import MfcProjectGenerator
-from model.ast import ModuleReference, TypeDefinition, Variable
+from model.ast import ModuleReference, Parameter, Subroutine, TypeDefinition, Variable
 from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from model.resources import ProjectResource
 from state.document import ProjectDocument
-from ui.solution_tree import build_modern_solution_tree
+from ui.solution_tree import build_modern_solution_tree, build_solution_tree
 
 
 def test_modern_solution_tree_shows_windows_resources_and_functions_only():
@@ -57,14 +57,79 @@ def test_modern_solution_tree_shows_windows_resources_and_functions_only():
     assert tree.children[6].label == "模块 (1)"
 
 
+def test_solution_trees_hide_blank_declaration_names_without_changing_ast():
+    """空名称声明保留在表格数据中，但不投影到左侧树形。"""
+    program = create_project("window", "空名称树形项目")
+    assembly = program.assemblies[0]
+    routine = next(program.all_subroutines())
+    assembly.global_variables.extend([
+        Variable(name=""),
+        Variable(name="   "),
+        Variable(name="有效全局变量"),
+    ])
+    definition = TypeDefinition(name="有效数据类型", members=[
+        Variable(name=""),
+        Variable(name="有效成员"),
+    ])
+    assembly.type_definitions.extend([
+        TypeDefinition(name=""),
+        TypeDefinition(name="   "),
+        definition,
+    ])
+    routine.parameters.extend([Parameter(name=""), Parameter(name="有效参数")])
+    routine.variables.extend([Variable(name=""), Variable(name="有效局部变量")])
+    assembly.subroutines.extend([
+        Subroutine(name=""),
+        Subroutine(name="   "),
+    ])
+    program.resources.extend([
+        ProjectResource(name=""),
+        ProjectResource(name="有效资源"),
+    ])
+    program.module_references.extend([
+        ModuleReference(name="", kind="static_library"),
+        ModuleReference(name="有效模块", kind="static_library"),
+    ])
+
+    modern = build_modern_solution_tree(program)
+    roots = {node.kind: node for node in modern.children}
+    assert roots["global_variables_root"].label == "全局变量 (1)"
+    assert [node.label for node in roots["global_variables_root"].children] == ["有效全局变量"]
+    assert roots["types_root"].label == "数据类型 (1)"
+    assert [node.label for node in roots["types_root"].children] == ["有效数据类型"]
+    assert [node.label for node in roots["resources_root"].children] == ["有效资源"]
+    assert [node.label for node in roots["modules_root"].children[0].children] == ["有效模块"]
+    code_file = next(node for node in _walk_solution_nodes(roots["sources_root"])
+                     if node.kind == "code_file")
+    assert [node.label for node in code_file.children] == [routine.name]
+
+    classic = build_solution_tree(program)
+    classic_routine = next(node for node in _walk_solution_nodes(classic)
+                           if node.kind == "subroutine" and node.node_id == routine.id)
+    assert [node.label for node in classic_routine.children] == ["参数 (1)", "局部变量 (1)"]
+    type_node = next(node for node in _walk_solution_nodes(classic)
+                     if node.kind == "type_definition" and node.node_id == definition.id)
+    assert [node.label for node in type_node.children] == ["有效成员"]
+    assert len(assembly.global_variables) == 3
+    assert len(assembly.type_definitions) == 3
+    assert len(assembly.subroutines) == 3
+
+
+def _walk_solution_nodes(root):
+    for child in root.children:
+        yield child
+        yield from _walk_solution_nodes(child)
+
+
 @pytest.mark.ui
-def test_declaration_files_open_as_table_pages(qtbot):
+def test_declaration_files_open_as_table_pages(qtbot, monkeypatch):
     from ui.declaration_file_page import DeclarationFilePage
     from ui.main_window import MainWindow
     from ui.resource_editor import ResourceEditorPage
 
     window = MainWindow()
     qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_save_on_close", lambda: True)
     document = window.project_service.create(create_project("console", "声明表格项目"))
     window._activate_project_document(document)
 
@@ -79,7 +144,7 @@ def test_declaration_files_open_as_table_pages(qtbot):
     globals_table = globals_page.tables[0]
     assert globals_table.model().section == "global_variables"
     assert globals_table.model().rowCount() == 0
-    assert "全局变量声明" in [item.text() for item in globals_page.findChildren(QLabel)]
+    assert globals_table.accessibleName() == "全局变量表"
     assert document.program.assemblies[0].name not in [
         item.text() for item in globals_page.findChildren(QLabel)
     ]
@@ -100,11 +165,11 @@ def test_declaration_files_open_as_table_pages(qtbot):
     assert isinstance(window.code_tabs.currentWidget(), DeclarationFilePage)
     type_page = window.code_tabs.currentWidget()
     assert any(table.model().section == "type_definitions" for table in type_page.tables)
-    assert "数据类型声明" in [item.text() for item in type_page.findChildren(QLabel)]
     assert document.program.assemblies[0].name not in [
         item.text() for item in type_page.findChildren(QLabel)
     ]
     type_table = next(table for table in type_page.tables if table.model().section == "type_definitions")
+    assert type_table.accessibleName() == "数据类型声明表"
     assert type_table.model().rowCount() == 0
 
     type_table.setFocus()
@@ -285,7 +350,7 @@ def test_resource_context_menu_hides_code_only_commands(qtbot):
 
 @pytest.mark.ui
 def test_solution_tree_opens_tables_parsed_from_minimal_source_files(qtbot, tmp_path):
-    """解决方案树应显示从三个独立源码文件解析出的表格数据。"""
+    """项目树应显示从三个独立源码文件解析出的表格数据。"""
     from ui.declaration_file_page import DeclarationFilePage
     from ui.main_window import MainWindow
     from ui.resource_editor import ResourceEditorPage
@@ -550,4 +615,4 @@ def test_project_panel_refresh_restores_default_expansion_instead_of_previous_st
 
     panel.refresh(program)
 
-    assert panel._nodes[("sources_root", program.id)].isExpanded() is True
+    assert panel._nodes[("sources_root", program.id)].isExpanded() is False

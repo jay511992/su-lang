@@ -208,13 +208,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.module_registry.component_event_definitions,
         )
         self.project_panel.support_library_selected.connect(self._show_support_library)
+        self.project_panel.support_library_enabled_changed.connect(
+            self.set_support_library_enabled
+        )
         self.project_panel.core_syntax_selected.connect(self._show_core_syntax)
         self.project_panel.node_selected.connect(self._on_node_selected)
         self.project_panel.node_activated.connect(self._on_node_activated)
         self.project_panel.context_node_selected.connect(self._on_context_node_selected)
         self.project_panel.node_action_requested.connect(self._on_project_node_action)
         self.project_panel.locate_current_requested.connect(self.locate_current_code_file)
-        self.project_dock = self._make_dock("解决方案资源管理器", "ProjectDock", self.project_panel)
+        self.project_dock = self._make_dock("项目", "ProjectDock", self.project_panel)
 
         self.property_panel = PropertyPanel()
         self.property_panel.form_property_changed.connect(self._on_form_property_changed)
@@ -305,7 +308,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 dock: not dock.isHidden()
                 for dock in (self.project_dock, self.property_dock, self.bottom_dock)
             }
-        self.project_panel.show_solution()
+        self.project_panel.show_project()
         self.project_dock.show()
         self.property_dock.hide()
         self.bottom_dock.hide()
@@ -963,13 +966,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.start_without_debug()
             elif command == "configure_environment":
                 self.configure_build_environment()
-            elif command == "refresh_solution":
+            elif command == "refresh_project":
                 self.refresh_project_tree()
         except (KeyError, ValueError, OSError) as error:
-            QMessageBox.critical(self, "解决方案操作失败", str(error))
+            QMessageBox.critical(self, "项目操作失败", str(error))
 
     def open_declaration_file_for_node(self, kind: str) -> None:
-        """打开现代解决方案树中的工程级声明文件。"""
+        """打开项目树中的项目级声明文件。"""
         file_kind = "globals" if kind == "global_variables_root" else "types"
         code_file = self.document.code_file_for_kind(file_kind)
         if code_file is None:
@@ -1007,12 +1010,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_declaration_page()
         if page is None:
             raise KeyError("无法打开数据类型声明表格")
-        TypeDefinitionEditor(self.document, definition_id).insert_row("members")
-        page.refresh_from_document()
-        definition = TypeDefinitionEditor(self.document, definition_id).snapshot()
-        if definition.members:
-            page.select_node(definition.members[-1].id, edit_name_at_end=True)
-        page.document_changed.emit()
+        page.add_member_for_type(definition_id)
 
     def new_form(self) -> None:
         """创建一个空白 MFC 窗口并立即打开设计器。"""
@@ -1032,7 +1030,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._update_window_title()
 
     def rename_solution_node(self, kind: str, node_id: str) -> None:
-        """重命名解决方案树中的可编辑声明、函数、窗口或资源。"""
+        """重命名项目树中的可编辑声明、函数、窗口或资源。"""
         current = self._solution_node_name(kind, node_id)
         name, accepted = QInputDialog.getText(
             self,
@@ -1181,6 +1179,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def new_subroutine_for_node(self, kind: str, node_id: str) -> None:
         assembly_id = node_id if kind in {"assembly", "subroutines"} else None
+        anchor_id = ""
+        if kind == "subroutine":
+            found = self.document.program.find_subroutine(node_id)
+            if found is None:
+                raise KeyError(f"找不到子程序：{node_id}")
+            assembly_id = found[0].id
+            anchor_id = node_id
         if assembly_id is None and kind == "code_file":
             code_file = self.document.get_code_file(node_id)
             if code_file.file_kind != "code":
@@ -1190,7 +1195,25 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.new_subroutine()
             return
         self.sync_all_pages()
-        node_id = AssemblyEditor(self.document, assembly_id).add_subroutine()
+        assembly = next(
+            item for item in self.document.program.assemblies
+            if item.id == assembly_id
+        )
+        page = self.current_page()
+        if (
+            not anchor_id
+            and page is not None
+            and page.assembly_id == assembly_id
+        ):
+            anchor_id = page.structured.active_id
+        position = next((
+            index + 1
+            for index, routine in enumerate(assembly.subroutines)
+            if routine.id == anchor_id
+        ), len(assembly.subroutines))
+        node_id = AssemblyEditor(self.document, assembly_id).add_subroutine(
+            position=position
+        )
         self._open_new_subroutine_for_edit(node_id)
 
     def _open_new_subroutine_for_edit(self, node_id: str) -> None:
@@ -1230,6 +1253,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 raise KeyError(f"找不到程序集所属代码文件：{assembly_id}")
             self.open_code_file(code_file.id)
         else:
+            current_page = self.current_page()
+            insertion = (
+                current_page.insertion_position(section, node_id)
+                if current_page is not None
+                else None
+            )
             routine = self.document.program.find_subroutine(node_id)
             if routine is None:
                 raise KeyError(f"找不到子程序：{node_id}")
@@ -1237,7 +1266,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_page()
         if page is None:
             raise KeyError("无法打开目标代码页")
-        page.add_row(section)
+        page.add_row(section, insertion if kind not in {"assembly", "globals"} else None)
         self._update_window_title()
 
     def new_code_file_for_node(self, kind: str, node_id: str) -> None:
@@ -1721,6 +1750,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         """保存并应用跨项目编辑器设置。"""
         self.editor_settings = settings.normalized()
         self.editor_settings_store.save(self.editor_settings)
+        self._apply_style()
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, TableCodePage):
@@ -2229,5 +2259,22 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.setPalette(palette)
         theme_path = Path(__file__).with_name("theme.qss")
         stylesheet = theme_path.read_text(encoding="utf-8-sig")
-        self.setStyleSheet(stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix()))
+        stylesheet = stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix())
+        style = self.editor_settings
+        # 动态颜色放在主题文件之后，既保留布局规则，又让用户样式覆盖旧版硬编码颜色。
+        stylesheet += (
+            "\n/* 编辑器样式运行时覆盖；字段来自 EditorSettings。 */\n"
+            f"QPlainTextEdit, QPlainTextEdit#CodeEditor {{ background: {style.editor_background}; color: {style.editor_foreground};"
+            f" selection-background-color: {style.selection_background}; selection-color: {style.selection_foreground}; }}\n"
+            f"QTableWidget {{ background: {style.table_background}; color: {style.table_foreground}; gridline-color: {style.table_grid};"
+            f" selection-background-color: {style.table_selection_background}; selection-color: {style.table_selection_foreground}; }}\n"
+            f"QHeaderView::section {{ background: {style.table_header_background}; color: {style.table_header_foreground};"
+            f" border-right: 1px solid {style.table_grid}; border-bottom: 1px solid {style.table_grid}; }}\n"
+            f"QTableView#StructureTable {{ background: {style.table_background}; color: {style.table_foreground};"
+            f" gridline-color: {style.table_grid}; selection-background-color: {style.table_selection_background};"
+            f" selection-color: {style.table_selection_foreground}; }}\n"
+            f"QTableView#StructureTable QHeaderView::section {{ background: {style.table_header_background};"
+            f" color: {style.table_header_foreground}; border-right-color: {style.table_grid}; border-bottom-color: {style.table_grid}; }}"
+        )
+        self.setStyleSheet(stylesheet)
 

@@ -31,6 +31,26 @@ def test_insert_move_delete_rows_and_undo_keep_stable_ids():
     assert [item.id for item in editor.snapshot().parameters] == [second, first]
 
 
+def test_subroutine_and_type_creation_support_explicit_insertion_positions():
+    """结构新增命令应能把子程序和数据类型插入到当前项之后。"""
+    document, assembly_editor, _editor = _editors()
+    original_routine = assembly_editor.snapshot().subroutines[0]
+    tail_routine = assembly_editor.add_subroutine("末尾函数")
+    inserted_routine = assembly_editor.add_subroutine("中间函数", position=1)
+    first_type = assembly_editor.add_type_definition("类型一")
+    tail_type = assembly_editor.add_type_definition("类型三")
+    inserted_type = assembly_editor.add_type_definition("类型二", position=1)
+
+    snapshot = assembly_editor.snapshot()
+    assert [item.id for item in snapshot.subroutines] == [
+        original_routine.id, inserted_routine, tail_routine,
+    ]
+    assert [item.id for item in snapshot.type_definitions] == [
+        first_type, inserted_type, tail_type,
+    ]
+    assert document.history.can_undo
+
+
 @pytest.mark.parametrize("section", ["parameters", "variables", "global_variables", "members", "type_definitions"])
 def test_multiple_blank_declarations_can_be_edited_and_deleted(section):
     """多条空声明不阻塞提交、改名、删除与撤销，真实重名仍原子回滚。"""

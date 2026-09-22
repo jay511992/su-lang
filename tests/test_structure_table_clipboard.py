@@ -413,12 +413,16 @@ def test_member_table_paste_full_type_source_adds_members_to_current_type(qapp):
 
 
 def test_resource_add_name_editor_uses_end_cursor(monkeypatch, qapp, tmp_path):
-    """资源新增后名称单元格同样从默认名称末尾开始编辑。"""
+    """资源新增到当前行之后，并从默认名称末尾开始编辑。"""
+    from model.resources import ProjectResource
     from ui.resource_editor import ResourceEditorPage
 
     source = tmp_path / "app.ico"
     source.write_bytes(b"icon")
     document = ProjectDocument(create_project("window", "新建资源"))
+    first = ProjectResource(name="资源一", path="resources/first.ico", resource_id="2001")
+    last = ProjectResource(name="资源三", path="resources/last.ico", resource_id="2003")
+    document.program.resources = [first, last]
     document.path = tmp_path / "项目.suproject"
     document.path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(
@@ -428,10 +432,14 @@ def test_resource_add_name_editor_uses_end_cursor(monkeypatch, qapp, tmp_path):
     page = ResourceEditorPage(document)
     page.show()
     qapp.processEvents()
+    page.select_resource(first.id)
 
     page.add_resource()
     qapp.processEvents()
 
+    assert document.program.resources[0].id == first.id
+    assert document.program.resources[2].id == last.id
+    assert document.program.resources[1].name == "app"
     editor = next(
         child for child in page.table.findChildren(QLineEdit)
         if child.isVisible()
@@ -556,6 +564,58 @@ def test_declaration_context_menu_new_action_uses_current_section(qapp):
     member_menu.deleteLater()
     page.shutdown()
     page.close()
+
+
+def test_declaration_context_menu_inserts_after_current_row(qapp):
+    """声明页右键新建应插入当前全局变量和成员的下一行。"""
+    program = create_project("console", "声明插入测试")
+    assembly = program.assemblies[0]
+    first_global = Variable(name="全局一")
+    last_global = Variable(name="全局三")
+    definition = TypeDefinition(
+        name="记录",
+        members=[Variable(name="成员一"), Variable(name="成员三")],
+    )
+    assembly.global_variables = [first_global, last_global]
+    assembly.type_definitions = [definition]
+    document = ProjectDocument(program)
+
+    globals_file = document.code_file_for_kind("globals")
+    assert globals_file is not None
+    globals_page = DeclarationFilePage(document, globals_file.id)
+    globals_table = globals_page.tables[0]
+    globals_table.setCurrentIndex(globals_table.model().index(0, 0))
+    globals_menu = globals_table.build_context_menu(
+        globals_table.visualRect(globals_table.model().index(0, 0)).center()
+    )
+    globals_menu.actions()[0].trigger()
+    qapp.processEvents()
+    assert document.program.assemblies[0].global_variables[0].id == first_global.id
+    assert document.program.assemblies[0].global_variables[2].id == last_global.id
+
+    types_file = document.code_file_for_kind("types")
+    assert types_file is not None
+    types_page = DeclarationFilePage(document, types_file.id)
+    member_table = next(
+        table for table in types_page.tables
+        if table.model().section == "members"
+    )
+    member_table.setCurrentIndex(member_table.model().index(0, 0))
+    member_menu = member_table.build_context_menu(
+        member_table.visualRect(member_table.model().index(0, 0)).center()
+    )
+    member_menu.actions()[0].trigger()
+    qapp.processEvents()
+    members = document.program.assemblies[0].type_definitions[0].members
+    assert members[0].name == "成员一"
+    assert members[2].name == "成员三"
+
+    globals_menu.deleteLater()
+    member_menu.deleteLater()
+    globals_page.shutdown()
+    types_page.shutdown()
+    globals_page.close()
+    types_page.close()
 
 
 def test_table_multi_row_cut_and_paste_each_use_one_history_entry(qapp):

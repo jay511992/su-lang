@@ -401,12 +401,20 @@ class AssemblyEditor(StructureEditor):
             raise KeyError(f"找不到程序集：{self.node_id}")
         return assembly
 
-    def add_subroutine(self, name: str | None = None) -> str:
+    def add_subroutine(
+        self,
+        name: str | None = None,
+        *,
+        position: int | None = None,
+    ) -> str:
         routine = Subroutine()
 
         def operation(program: Program) -> None:
             assembly = self._scope(program)
             used = {node.name for node in assembly.subroutines}
+            offset = len(assembly.subroutines) if position is None else position
+            if not 0 <= offset <= len(assembly.subroutines):
+                raise ValueError("子程序插入位置超出范围")
             requested_name = name.strip() if name is not None else ""
             if (
                 name is None
@@ -421,23 +429,31 @@ class AssemblyEditor(StructureEditor):
                 if requested_name in used:
                     raise ValueError(f"子程序名称重复：{requested_name}")
                 routine.name = requested_name
-                assembly.subroutines.append(routine)
+                assembly.subroutines.insert(offset, routine)
                 return
             suffix = 1
             while f"子程序{suffix}" in used:
                 suffix += 1
             routine.name = f"子程序{suffix}"
-            assembly.subroutines.append(routine)
+            assembly.subroutines.insert(offset, routine)
 
         self._commit("新建子程序", operation)
         return routine.id
 
-    def add_type_definition(self, name: str | None = None) -> str:
+    def add_type_definition(
+        self,
+        name: str | None = None,
+        *,
+        position: int | None = None,
+    ) -> str:
         definition = TypeDefinition()
 
         def operation(program: Program) -> None:
             assembly = self._scope(program)
             used = {item.name for item in assembly.type_definitions}
+            offset = len(assembly.type_definitions) if position is None else position
+            if not 0 <= offset <= len(assembly.type_definitions):
+                raise ValueError("数据类型插入位置超出范围")
             if name is not None:
                 requested = name.strip()
                 if not requested:
@@ -450,7 +466,7 @@ class AssemblyEditor(StructureEditor):
                 while f"数据类型{suffix}" in used:
                     suffix += 1
                 definition.name = f"数据类型{suffix}"
-            assembly.type_definitions.append(definition)
+            assembly.type_definitions.insert(offset, definition)
 
         self._commit("新建数据类型", operation)
         return definition.id

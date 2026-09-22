@@ -36,6 +36,7 @@ from ui.editor_geometry import (
     FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
+    LINE_NUMBER_TRAILING_PADDING,
 )
 from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_code_editor import TableCodeEditor
@@ -128,7 +129,8 @@ def test_line_number_gutter_uses_even_font_scaled_columns(editor):
         assert text_left - editor.breakpoint_gutter_width() == metrics.item_padding
         assert text_width >= editor.fontMetrics().horizontalAdvance("120")
         assert marker_left - (text_left + text_width) == metrics.item_padding
-        assert abs(left_padding - right_padding) <= 1
+        assert abs(left_padding - metrics.item_padding) <= 1
+        assert right_padding >= LINE_NUMBER_TRAILING_PADDING
         assert left_padding >= metrics.item_padding
         dimensions.append((area_width, metrics.breakpoint_diameter, metrics.fold_marker_size))
 
@@ -157,7 +159,9 @@ def test_line_number_gutter_has_no_document_margin_at_top_or_tail(qapp):
     assert first_top > 0
     assert last_bottom < editor.line_number_area.height()
     assert image.pixelColor(2, 0) == editor_background
-    assert image.pixelColor(2, first_top) == editor_background
+    # 编辑器初始光标位于首行，行号栏应与正文一起显示当前行高亮。
+    assert image.pixelColor(2, first_top) == QColor("#2a2d2e")
+    assert image.pixelColor(2, first_top - 1) == editor_background
     assert image.pixelColor(2, last_bottom) == editor_background
     editor.stop_deferred_updates()
     editor.close()

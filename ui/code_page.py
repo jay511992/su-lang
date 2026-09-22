@@ -1060,10 +1060,22 @@ class CodePage(TableCodePage):
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
 
-    def add_row(self, section: str) -> None:
+    def insertion_position(self, section: str, subroutine_id: str) -> int | None:
+        """返回指定函数表格当前光标的下一行位置。"""
+        block = self.structured.blocks.get(subroutine_id)
+        table = block.tables.get(section) if block is not None else None
+        if (
+            table is None
+            or self.structured.last_table is not table
+            or not table.currentIndex().isValid()
+        ):
+            return None
+        return table.currentIndex().row() + 1
+
+    def add_row(self, section: str, position: int | None = None) -> None:
         try:
             if self.set_mode("table"):
-                self.structured.add_row(section)
+                self.structured.add_row(section, position)
         except (ValueError, KeyError) as error:
             self.show_error(str(error))
 

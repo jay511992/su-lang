@@ -119,6 +119,42 @@ def test_add_subroutine_edits_name_at_end_without_row_selection(qapp):
     editor.close()
 
 
+def test_context_menu_new_subroutine_inserts_after_clicked_routine(qapp):
+    """代码区右键新建子程序应紧跟右键所在函数，而不是追加到文件末尾。"""
+    first = Subroutine(name="函数一")
+    second = Subroutine(name="函数二")
+    program = Program.create_default()
+    program.assemblies[0].subroutines = [first, second]
+    document = ProjectDocument(program)
+    editor = StructuredCodeEditor(document, program.assemblies[0].id)
+    editor.show_all_subroutines()
+    editor.show()
+    qapp.processEvents()
+    target = editor.blocks[first.id].body
+    position = target.mapToGlobal(target.rect().center())
+    menu = editor.build_context_menu_for_widget(target, position)
+    assert menu is not None
+
+    new_action = next(
+        action for action in menu.actions()
+        if action.text() == "N.新子程序\tCtrl+N"
+    )
+    new_action.trigger()
+    qapp.processEvents()
+
+    routines = document.program.assemblies[0].subroutines
+    assert [item.id for item in routines if item.id in {first.id, second.id}] == [
+        first.id, second.id,
+    ]
+    assert len(routines) == 3
+    assert routines[0].id == first.id
+    assert routines[2].id == second.id
+    assert routines[1].name.startswith("子程序")
+    menu.deleteLater()
+    editor.stop_timers()
+    editor.close()
+
+
 def test_routine_name_enter_adds_blank_parameter(qapp):
     """函数名称按回车后新增空名称参数并进入参数编辑。"""
     document = ProjectDocument(Program.create_default())
@@ -175,6 +211,56 @@ def test_plain_body_expands_to_show_all_code_without_internal_scroll(qapp):
     qapp.processEvents()
     assert body.verticalScrollBar().value() == 0
     assert body.height() == body_height
+    editor.stop_timers()
+    editor.close()
+
+
+def test_line_spacing_updates_body_edges_against_surrounding_tables(qapp):
+    """行距变化后正文首尾与前后表格保持相同的额外留白。"""
+    document = ProjectDocument(Program.create_default())
+    assembly = document.program.assemblies[0]
+    assembly.subroutines[0].statements = [
+        Statement(text="第一行"),
+        Statement(text="第二行"),
+    ]
+    assembly.subroutines.append(
+        Subroutine(name="第二个子程序", statements=[Statement(text="第三行")])
+    )
+    editor = StructuredCodeEditor(document, assembly.id)
+    editor.resize(700, 600)
+    editor.show()
+    qapp.processEvents()
+
+    blocks = editor._ordered_routine_blocks()
+    first, second = blocks[0], blocks[1]
+    first_table = first.tables["declaration"]
+    second_table = second.tables["declaration"]
+
+    def content_y(widget, y):
+        return widget.mapTo(editor.content, QPoint(0, y)).y()
+
+    def distances():
+        head_gap = content_y(first.body.viewport(), 0) - content_y(
+            first_table, first_table.height()
+        )
+        tail_gap = content_y(second_table, 0) - content_y(
+            first.body.viewport(), first.body.viewport().height()
+        )
+        return head_gap, tail_gap
+
+    default_head, default_tail = distances()
+    editor.apply_editor_settings(EditorSettings(line_spacing=1.5))
+    qapp.processEvents()
+    spaced_head, spaced_tail = distances()
+
+    expected_edge = first.body._embedded_edge_spacing()
+    assert expected_edge > 0
+    assert first.body.viewportMargins().top() == expected_edge
+    assert first.body.viewportMargins().bottom() == expected_edge
+    assert spaced_head == default_head + expected_edge
+    assert spaced_tail == default_tail + expected_edge
+    assert first.body.height() > first.body.viewport().height()
+
     editor.stop_timers()
     editor.close()
 
@@ -878,12 +964,12 @@ def test_structured_page_only_highlights_focused_body_and_gutter_matches_backgro
 
     gutter = editor.shared_line_number_area
     gutter_image = gutter.grab().toImage()
-    body_background = first_body.viewport().palette().base().color()
     for body in (first_body, second_body):
         origin = gutter.body_viewport_origin(body)
         block = body.document().firstBlock()
         top = round(body.blockBoundingGeometry(block).translated(body.contentOffset()).top())
-        assert gutter_image.pixelColor(2, origin.y() + top) == body_background
+        expected = focus_color if body.hasFocus() else body.viewport().palette().base().color()
+        assert gutter_image.pixelColor(2, origin.y() + top) == expected
 
     editor.stop_timers()
     editor.close()
@@ -1113,6 +1199,92 @@ def test_plain_body_sync_cleans_unused_line_end_space(qapp):
     assert editor.toPlainText() == "代码"
     assert SubroutineEditor(document, routine.id).read_body() == "代码"
     editor.stop_deferred_updates()
+    editor.close()
+
+
+def test_structured_editor_current_line_background_crosses_gutter(qapp):
+    """当前行背景应从行号栏连续绘制到代码正文。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text="第一行"), Statement(text="第二行")]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(640, 360)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    gutter = editor.shared_line_number_area
+    body.setFocus()
+    qapp.processEvents()
+    origin = gutter.body_viewport_origin(body)
+    block = body.textCursor().block()
+    top = round(body.blockBoundingGeometry(block).translated(body.contentOffset()).top())
+    row_y = origin.y() + top + body.fontMetrics().height() // 2
+    gutter_image = gutter.grab().toImage()
+    body_image = body.viewport().grab().toImage()
+
+    assert gutter_image.pixelColor(2, row_y) == QColor("#2a2d2e")
+    assert gutter_image.pixelColor(gutter.width() - 2, row_y) == QColor("#2a2d2e")
+    assert body_image.pixelColor(2, body.fontMetrics().height() // 2) == QColor("#2a2d2e")
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_structured_editor_content_fills_narrow_viewport(qapp):
+    """结构化代码页变窄时正文仍铺满视口，不产生横向滚动条。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text="第一行")]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(360, 300)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    assert editor.content.width() == editor.viewport().width()
+    # 内容页左侧保留 8px 页面边距，正文右侧应贴住同一块内容的内边界。
+    assert body.geometry().right() == editor.content.width() - 9
+    assert body.frameWidth() == 0
+    assert body.viewport().geometry().left() == 0
+    assert body.mapTo(editor.content, body.rect().topLeft()).x() == (
+        editor.shared_line_number_area.geometry().right() + 1
+    )
+    assert body.viewport().mapTo(editor.content, body.viewport().rect().topLeft()).x() == (
+        editor.shared_line_number_area.geometry().right() + 1
+    )
+    assert editor.horizontalScrollBar().maximum() == 0
+
+    editor.stop_timers()
+    editor.close()
+
+
+def test_shared_line_number_width_does_not_grow_after_repeated_clicks(qapp):
+    """连续点击共享行号栏后，行号栏宽度不能重复累加缓冲。"""
+    document = ProjectDocument(Program.create_default())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text="第一行"), Statement(text="第二行")]
+    editor = StructuredCodeEditor(document, document.program.assemblies[0].id)
+    editor.resize(640, 360)
+    editor.show()
+    qapp.processEvents()
+
+    body = editor.blocks[routine.id].body
+    gutter = editor.shared_line_number_area
+    initial_width = gutter.width()
+    click_y = gutter.body_viewport_origin(body).y() + body.fontMetrics().height() // 2
+    for _ in range(5):
+        QTest.mouseClick(
+            gutter,
+            Qt.MouseButton.LeftButton,
+            pos=QPoint(8, click_y),
+        )
+        qapp.processEvents()
+
+    assert gutter.width() == initial_width
+    assert editor._gutter_width == initial_width
+
+    editor.stop_timers()
     editor.close()
 
 

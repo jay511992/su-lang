@@ -29,6 +29,9 @@ FLOW_END_STEM_X_OFFSET = 10
 # 结束纵向线从“否则”行中心向上回溯的像素距离。
 FLOW_END_STEM_START_BACKTRACK = 20
 LINE_NUMBER_EXTRA_PADDING = 3
+# 行号栏与代码正文之间的缓冲宽度。共享行号栏和普通编辑器统一使用，
+# 避免数字/折叠标记贴近正文，也为当前行整行背景保留清晰分界。
+LINE_NUMBER_TRAILING_PADDING = 8
 _GUTTER_REFERENCE_FONT_HEIGHT = 13
 
 

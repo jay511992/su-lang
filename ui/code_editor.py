@@ -9,6 +9,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QRect,
+    QRectF,
     QRegularExpression,
     QSize,
     Qt,
@@ -32,6 +33,7 @@ from PySide6.QtGui import (
     QTextOption,
 )
 from PySide6.QtWidgets import (
+    QPlainTextDocumentLayout,
     QPlainTextEdit,
     QTextEdit,
     QToolTip,
@@ -66,6 +68,7 @@ from ui.editor_geometry import (
     FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
+    LINE_NUMBER_TRAILING_PADDING,
     connector_geometry,
     flow_lane_x_for_level,
     fold_marker_segments,
@@ -128,6 +131,48 @@ _EDITOR_CURSOR_COLOR = "#00e5ff"
 __all__ = ["CodeEditor", "CodeHighlighter", "SmartCompleter", "configure_line_edit_completion"]
 
 
+class _SpacedPlainTextDocumentLayout(QPlainTextDocumentLayout):
+    """让纯文本编辑器真正支持行间距倍率。
+
+    Qt 的块级比例行高对 ``QPlainTextDocumentLayout`` 不参与排版，单独
+    写入块格式只能改变文档属性，屏幕上的行距仍保持不变。
+    这里在布局层调整每个文本块的几何高度，正文、行号栏和嵌入表格会共享
+    同一套 Qt 坐标，因此不需要分别维护多套行高计算。
+    """
+
+    def __init__(self, document=None):
+        super().__init__(document)
+        self._line_spacing = 1.0
+
+    def set_line_spacing(self, spacing: float) -> None:
+        spacing = max(0.8, min(2.0, float(spacing)))
+        if abs(self._line_spacing - spacing) < 0.001:
+            return
+        self._line_spacing = spacing
+        document = self.document()
+        if document is not None:
+            document.markContentsDirty(0, max(1, document.characterCount()))
+            self.documentChanged(0, max(1, document.characterCount()), 0)
+
+    @property
+    def line_spacing(self) -> float:
+        """返回当前布局使用的行间距倍率。"""
+        return self._line_spacing
+
+    def blockBoundingRect(self, block: QTextBlock) -> QRectF:
+        rect = super().blockBoundingRect(block)
+        if self._line_spacing == 1.0 or rect.height() <= 0:
+            return rect
+        # QPlainTextDocumentLayout 会给最后一个块额外留出文档底部空间，
+        # 只放大实际文字高度，避免行距设置改变编辑器底部留白比例。
+        text_height = block.layout().boundingRect().height()
+        if text_height <= 0:
+            text_height = rect.height()
+        bottom_padding = max(0.0, rect.height() - text_height)
+        rect.setHeight(text_height * self._line_spacing + bottom_padding)
+        return rect
+
+
 class CodeHighlighter(QSyntaxHighlighter):
     """按语言模式高亮源码；SuLang 符号来自 IDE 统一注册表。"""
 
@@ -153,6 +198,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.keyword_format = QTextCharFormat()
         self.flow_command_format = QTextCharFormat()
         self.system_function_format = QTextCharFormat()
+        self.operator_format = QTextCharFormat()
         self.builtin_type_format = QTextCharFormat()
         self.user_function_format = QTextCharFormat()
         self.user_type_format = QTextCharFormat()
@@ -180,15 +226,30 @@ class CodeHighlighter(QSyntaxHighlighter):
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """应用全部语法颜色并立即重绘现有文档。"""
         settings = settings.normalized()
+        function_color = settings.function_color
+        if function_color == EditorSettings.defaults().function_color:
+            function_color = next(
+                (
+                    color for color in (
+                        settings.user_function_color,
+                        settings.library_function_color,
+                        settings.system_function_color,
+                    )
+                    if color != EditorSettings.defaults().function_color
+                ),
+                function_color,
+            )
         formats = (
             (self.keyword_format, settings.keyword_color),
             (self.flow_command_format, settings.flow_command_color),
-            (self.system_function_format, settings.system_function_color),
-            (self.user_function_format, settings.user_function_color),
+            (self.system_function_format, function_color),
+            (self.operator_format, settings.operator_color),
+            (self.user_function_format, function_color),
             (self.builtin_type_format, settings.builtin_type_color),
             (self.user_type_format, settings.user_type_color),
-            (self.library_function_format, settings.library_function_color),
-            (self.library_type_format, settings.library_type_color),
+            (self.library_function_format, function_color),
+            # 用户类型和支持库类型统一使用“数据类型”颜色。
+            (self.library_type_format, settings.user_type_color),
             (self.constant_format, settings.constant_color),
             (self.parameter_format, settings.parameter_color),
             (self.local_variable_format, settings.local_variable_color),
@@ -240,6 +301,7 @@ class CodeHighlighter(QSyntaxHighlighter):
                 (self.syntax_registry.names("library_function"), self.library_function_format),
                 (self.syntax_registry.names("library_type"), self.library_type_format),
             )
+            categories += (((), self.operator_format),)
         self._patterns.clear()
         for names, text_format in categories:
             unique_names = sorted({str(name) for name in names if name}, key=len, reverse=True)
@@ -251,6 +313,11 @@ class CodeHighlighter(QSyntaxHighlighter):
                 rf"(?![\p{{L}}\p{{N}}_])"
             )
             self._patterns.append((expression, {name: text_format for name in unique_names}))
+        if self.language == "sulang":
+            operator_expression = QRegularExpression(
+                r"(?<![A-Za-z0-9_\u4e00-\u9fff])([+*/%=<>!&|^~?:-]+)(?![A-Za-z0-9_\u4e00-\u9fff])"
+            )
+            self._patterns.append((operator_expression, {"__operator__": self.operator_format}))
         constant_names = sorted(
             {
                 str(name)
@@ -300,7 +367,11 @@ class CodeHighlighter(QSyntaxHighlighter):
             match = expression.match(text)
             while match.hasMatch():
                 name = match.captured(1)
-                self.setFormat(match.capturedStart(1), match.capturedLength(1), formats[name])
+                self.setFormat(
+                    match.capturedStart(1),
+                    match.capturedLength(1),
+                    formats.get(name, formats.get("__operator__")),
+                )
                 match = expression.match(text, match.capturedEnd())
         match = self._number_pattern.match(text)
         while match.hasMatch():
@@ -353,6 +424,9 @@ class CodeEditor(QPlainTextEdit):
     def __init__(self, syntax_registry: SyntaxRegistry | None = None, *, show_flow_guides: bool = False,
                  parent=None, create_line_number_area: bool = True, language: str = "sulang"):
         super().__init__(parent)
+        # QPlainTextDocumentLayout 原生忽略块的比例行高；使用可调布局后，
+        # 普通正文和表格嵌入正文都会按同一个设置计算实际行高。
+        self.document().setDocumentLayout(_SpacedPlainTextDocumentLayout(self.document()))
         self._language = language
         self._supports_flow_guides = bool(show_flow_guides)
         self._show_flow_guides = bool(show_flow_guides)
@@ -371,6 +445,13 @@ class CodeEditor(QPlainTextEdit):
         self._flow_show_arrows = True
         self._cursor_color = _EDITOR_CURSOR_COLOR
         self._cursor_paint_width = 2
+        self._editor_background = "#1e1e1e"
+        self._editor_foreground = "#d4d4d4"
+        self._line_number_background = "#252526"
+        self._line_number_foreground = "#858585"
+        self._current_line_background = "#2a2d2e"
+        self._selection_background = "#094771"
+        self._selection_foreground = "#ffffff"
         self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         self.delegate_history = False
@@ -430,7 +511,7 @@ class CodeEditor(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
-        self.setPlaceholderText("C++ 源码预览" if language == "cpp" else "在此输入 SuLang 源码…")
+        #self.setPlaceholderText("C++ 源码预览" if language == "cpp" else "在此输入 SuLang 源码…")
         self.highlighter = CodeHighlighter(
             self.document(),
             syntax_registry,
@@ -479,14 +560,36 @@ class CodeEditor(QPlainTextEdit):
         self._flow_show_arrows = settings.flow_show_arrows
         self._cursor_color = settings.cursor_color
         self._cursor_paint_width = settings.cursor_width
+        self._editor_background = settings.editor_background
+        self._editor_foreground = settings.editor_foreground
+        self._line_number_background = settings.line_number_background
+        self._line_number_foreground = settings.line_number_foreground
+        self._current_line_background = settings.current_line_background
+        self._selection_background = settings.selection_background
+        self._selection_foreground = settings.selection_foreground
         self._show_flow_guides = self._supports_flow_guides and settings.show_flow_guides
 
         self.setFont(QFont(settings.font_family, settings.font_size))
         self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         palette = self.palette()
-        palette.setColor(QPalette.ColorRole.Text, QColor(settings.text_color))
+        palette.setColor(QPalette.ColorRole.Base, QColor(settings.editor_background))
+        palette.setColor(QPalette.ColorRole.Text, QColor(settings.editor_foreground))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(settings.selection_background))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(settings.selection_foreground))
         self.setPalette(palette)
+        self.viewport().setPalette(palette)
+        self.viewport().setAutoFillBackground(True)
+        # 样式表会覆盖 QPalette.Base；用控件级规则保证自定义编辑器背景
+        # 在普通源码、表格正文和嵌入正文中都能实际显示。
+        self.setStyleSheet(
+            self.styleSheet()
+            + f" QPlainTextEdit {{ background-color: {settings.editor_background};"
+            f" color: {settings.editor_foreground};"
+            f" selection-background-color: {settings.selection_background};"
+            f" selection-color: {settings.selection_foreground}; }}"
+        )
+        self._apply_line_spacing(settings.line_spacing)
         self.highlighter.apply_editor_settings(settings)
         self.setTabStopDistance(settings.tab_width * QFontMetricsF(self.font()).horizontalAdvance(" "))
         wrap_mode = (
@@ -526,6 +629,14 @@ class CodeEditor(QPlainTextEdit):
             self.line_number_area.update()
         self.viewport().update()
 
+    def _apply_line_spacing(self, spacing: float) -> None:
+        """按比例设置文档行高，保持共享行号栏与正文使用同一基线。"""
+        layout = self.document().documentLayout()
+        set_line_spacing = getattr(layout, "set_line_spacing", None)
+        if callable(set_line_spacing):
+            set_line_spacing(spacing)
+        self.document().markContentsDirty(0, max(1, self.document().characterCount()))
+
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
         self.highlighter.set_syntax_registry(registry)
 
@@ -544,6 +655,9 @@ class CodeEditor(QPlainTextEdit):
         self._hidden_flow_rows.clear()
         with self._line_formatter.suspended():
             super().setPlainText(trim_nonblank_line_ends(text))
+        # setPlainText 会重建全部 QTextBlock；重新通知自定义布局，否则新块
+        # 会回到默认行高，表现为切换设置后只有旧内容有效。
+        self._apply_line_spacing(self._editor_settings.line_spacing)
         if self._readonly_preview_without_flow_guides():
             self._flow_text = self.toPlainText()
             self._pending_flow_text = None
@@ -1351,6 +1465,8 @@ class CodeEditor(QPlainTextEdit):
         """返回给定最终显示行号所需的边栏宽度。"""
         if not self._show_line_numbers and not self._show_breakpoint_gutter and not self.flow_folding_enabled():
             return 0
+        if not self._show_line_numbers and not self._show_breakpoint_gutter and self.flow_folding_enabled():
+            return self.fold_marker_gutter_width()
         last_line = str(max(1, int(last_line_number)))
         fold_width = self.fold_marker_gutter_width() if self.flow_folding_enabled() else 0
         # 流程线绘制在正文缩进空白中，行号栏只容纳断点、数字和折叠标记。
@@ -1362,8 +1478,17 @@ class CodeEditor(QPlainTextEdit):
         )
         # 断点、行号和折叠标记分别占独立横向槽位，每个项目两侧保留
         # 相同间距；图标和槽宽随字号同步缩放。
-        content_width = breakpoint_width + number_width + fold_width
-        minimum_width = self._minimum_line_number_width if self._show_line_numbers else breakpoint_width + fold_width
+        content_width = (
+            breakpoint_width
+            + number_width
+            + fold_width
+            + LINE_NUMBER_TRAILING_PADDING
+        )
+        minimum_width = (
+            self._minimum_line_number_width + LINE_NUMBER_TRAILING_PADDING
+            if self._show_line_numbers
+            else breakpoint_width + fold_width + LINE_NUMBER_TRAILING_PADDING
+        )
         return max(minimum_width, content_width)
 
     def flow_guide_width(self) -> int:
@@ -1389,13 +1514,22 @@ class CodeEditor(QPlainTextEdit):
     def fold_marker_right(self, area_width: int) -> int:
         """返回折叠箭头右端坐标，使其在独立槽位内水平居中。"""
         metrics = self.gutter_metrics()
-        marker_left = int(area_width) - self.fold_marker_gutter_width()
+        marker_left = (
+            int(area_width)
+            - LINE_NUMBER_TRAILING_PADDING
+            - self.fold_marker_gutter_width()
+        )
         marker_x = marker_left + (self.fold_marker_gutter_width() - metrics.fold_marker_size) // 2
         return max(0, marker_x + metrics.fold_marker_size)
 
     def fold_marker_hit_start(self, area_width: int) -> int:
         """返回折叠标记独立点击槽的左边界。"""
-        return max(0, int(area_width) - self.fold_marker_gutter_width())
+        return max(
+            0,
+            int(area_width)
+            - LINE_NUMBER_TRAILING_PADDING
+            - self.fold_marker_gutter_width(),
+        )
 
     @staticmethod
     def flow_guide_gutter_width() -> int:
@@ -1415,7 +1549,11 @@ class CodeEditor(QPlainTextEdit):
         """按指定行号栏宽度返回数字区域，供结构化编辑器共享栏复用。"""
         padding = self.gutter_item_padding()
         left = self.breakpoint_gutter_width() + padding
-        right = self.fold_marker_gutter_width() + padding
+        right = (
+            self.fold_marker_gutter_width()
+            + padding
+            + LINE_NUMBER_TRAILING_PADDING
+        )
         width = max(1, int(area_width) - right - left)
         return left, width
 
@@ -1632,8 +1770,16 @@ class CodeEditor(QPlainTextEdit):
             desired_margin = 0
         else:
             desired_margin = line_width
-        if self.viewportMargins().left() != desired_margin:
-            self.setViewportMargins(desired_margin, 0, 0, 0)
+        margins = self.viewportMargins()
+        if margins.left() != desired_margin:
+            # 嵌入式正文会用上下 viewport 边距匹配行距；更新共享行号栏
+            # 时只改变左侧栏位，不能把正文首尾边距重置为零。
+            self.setViewportMargins(
+                desired_margin,
+                margins.top(),
+                margins.right(),
+                margins.bottom(),
+            )
         self._position_gutters()
 
     def _position_gutters(self):
@@ -1662,6 +1808,10 @@ class CodeEditor(QPlainTextEdit):
     def paintEvent(self, event):
         """先绘制原生文本，再补绘视觉正文、光标和流程线。"""
         self._apply_visible_flow_text_layout_positions(event.rect())
+        painter = QPainter(self.viewport())
+        painter.setClipRect(event.rect())
+        self._paint_current_line_background(painter, event.rect())
+        painter.end()
         super().paintEvent(event)
         painter = QPainter(self.viewport())
         painter.setClipRect(event.rect())
@@ -1669,6 +1819,34 @@ class CodeEditor(QPlainTextEdit):
             self._paint_flow_guides(painter, event.rect())
         self._paint_visual_cursor(painter, event.rect())
         painter.end()
+
+    def _paint_current_line_background(self, painter: QPainter, rect: QRect) -> None:
+        """在正文绘制前铺满当前行，让文档留白与文字区域颜色连续。"""
+        if (
+            not self._highlight_current_line
+            or not self.hasFocus()
+        ):
+            return
+        block = self.textCursor().block()
+        if not block.isValid() or not block.isVisible():
+            return
+        if self._is_hidden_embedded_flow_row(block.blockNumber()):
+            return
+        block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
+        top = round(block_rect.top())
+        bottom = top + self._block_text_height(block)
+        if bottom <= rect.top() or top >= rect.bottom():
+            return
+        painter.fillRect(
+            QRect(0, top, self.viewport().width(), max(1, bottom - top)).intersected(rect),
+            QColor(self._current_line_background),
+        )
+
+    def _block_text_height(self, block: QTextBlock) -> int:
+        """返回文本实际占用高度，不包含行间距和文档底部留白。"""
+        layout = block.layout()
+        height = layout.boundingRect().height() if layout is not None else 0.0
+        return max(1, round(height or self.fontMetrics().lineSpacing()))
 
     def _paint_visual_cursor(self, painter: QPainter, rect: QRect) -> None:
         """在正文视觉坐标中绘制高对比度插入光标。"""
@@ -1706,7 +1884,7 @@ class CodeEditor(QPlainTextEdit):
             and block == self.textCursor().block()
             and not self._is_hidden_embedded_flow_row(block.blockNumber())
         ):
-            return QColor("#2a2d2e")
+            return QColor(self._current_line_background)
         return palette.base().color()
 
     def _is_hidden_embedded_flow_row(self, block_number: int) -> bool:
@@ -1725,7 +1903,9 @@ class CodeEditor(QPlainTextEdit):
         if self.line_number_area is None:
             return
         painter = QPainter(self.line_number_area)
-        painter.fillRect(event.rect(), self.viewport().palette().base())
+        # 文档首尾留白应与正文底色一致；实际代码行再由
+        # ``paint_line_numbers_at`` 覆盖为行号栏配置色。
+        painter.fillRect(event.rect(), self.viewport().palette().base().color())
         self.paint_line_numbers_at(painter, event.rect(), self.line_number_area.width())
         painter.end()
 
@@ -1750,7 +1930,8 @@ class CodeEditor(QPlainTextEdit):
         return block
 
     def paint_line_numbers_at(self, painter: QPainter, clip_rect: QRect,
-                              area_width: int, y_offset: int = 0) -> None:
+                              area_width: int, y_offset: int = 0,
+                              background_color: QColor | None = None) -> None:
         """在指定画布中绘制当前编辑器的可见行号区域。
 
         ``StructuredCodeEditor`` 使用该接口把多个正文映射到同一个行号栏，
@@ -1791,14 +1972,37 @@ class CodeEditor(QPlainTextEdit):
                 # 叠加独立深色背景，多个函数排列时保持为一个连续代码页。
                 painter.fillRect(
                     QRect(0, content_top, area_width, content_bottom - content_top),
-                    self.viewport().palette().base(),
+                    background_color or QColor(self._line_number_background),
                 )
         block = self._first_painted_block(clip_rect.top() - y_offset)
         block_number = block.blockNumber()
-        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top()) + y_offset
-        bottom = top + round(self.blockBoundingRect(block).height())
-        while block.isValid() and top <= clip_rect.bottom():
+        while block.isValid():
+            # 正文当前行背景使用块几何的实际顶部。行距倍率可能产生半像素
+            # 高度，不能用上一行的整数 bottom 累加，否则行号栏会逐行漂移。
+            # 每次都从同一个 QTextBlock 几何读取顶部，保证两块画布坐标一致。
+            block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
+            top = round(block_rect.top()) + y_offset
+            bottom = top + round(self.blockBoundingRect(block).height())
+            if top > clip_rect.bottom():
+                break
             if block.isVisible() and bottom >= clip_rect.top():
+                # 当前行背景与正文的 FullWidthSelection 使用同一颜色，
+                # 这样普通编辑器和结构化页面共享行号栏时能连成一整条横带。
+                if (
+                    self._highlight_current_line
+                    and self.hasFocus()
+                    and block == self.textCursor().block()
+                    and not self._is_hidden_embedded_flow_row(block_number)
+                ):
+                    current_row = QRect(
+                        0,
+                        top,
+                        area_width,
+                        self._block_text_height(block),
+                    )
+                    painter.fillRect(
+                        current_row.intersected(clip_rect), QColor(self._current_line_background)
+                    )
                 if (self._show_breakpoint_gutter
                         and self.source_line_number(block_number) in self._breakpoint_lines):
                     diameter = metrics.breakpoint_diameter
@@ -1808,7 +2012,7 @@ class CodeEditor(QPlainTextEdit):
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.drawEllipse(left, middle - diameter // 2, diameter, diameter)
                 if self._show_line_numbers:
-                    painter.setPen(QColor("#858585"))
+                    painter.setPen(QColor(self._line_number_foreground))
                     painter.drawText(
                         text_left,
                         top,
@@ -1825,8 +2029,6 @@ class CodeEditor(QPlainTextEdit):
                         block_number in self._collapsed_flow_starts,
                     )
             block = block.next()
-            top = bottom
-            bottom = top + round(self.blockBoundingRect(block).height())
             block_number += 1
         painter.restore()
 
@@ -2253,7 +2455,7 @@ class CodeEditor(QPlainTextEdit):
             and not self._is_hidden_embedded_flow_row(current_block.blockNumber())
         ):
             selection = QTextEdit.ExtraSelection()
-            selection.format.setBackground(QColor("#2a2d2e"))
+            selection.format.setBackground(QColor(self._current_line_background))
             selection.format.setProperty(QTextCharFormat.Property.FullWidthSelection, True)
             selection.cursor = self.textCursor()
             selection.cursor.clearSelection()

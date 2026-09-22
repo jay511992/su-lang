@@ -39,6 +39,15 @@ def _color(value: Any, default: str) -> str:
     return text.lower() if _COLOR_PATTERN.fullmatch(text) else default
 
 
+def _bounded_float(value: Any, default: float, minimum: float, maximum: float) -> float:
+    """读取小数设置并限制在可用范围。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = default
+    return round(min(maximum, max(minimum, number)), 2)
+
+
 @dataclass(frozen=True, slots=True)
 class EditorSettings:
     """跨项目共享的代码编辑器设置。"""
@@ -48,7 +57,27 @@ class EditorSettings:
     # 字号单位为点（8～36）；缩进宽度为字符数（2～8），表格正文保留逻辑缩进。
     font_family: str = "Consolas"
     font_size: int = 10
+    # 行间距倍率：1.0 表示默认高度，范围由 from_mapping 统一限制。
+    line_spacing: float = 1.0
     tab_width: int = 4
+    # 样式来源只保存用户选择，不把样式文件内容写入项目源码。
+    style_id: str = "dark"
+    style_name: str = "深色（默认）"
+    style_file: str = ""
+    editor_background: str = "#1e1e1e"
+    editor_foreground: str = "#d4d4d4"
+    line_number_background: str = "#1e1e1e"
+    line_number_foreground: str = "#858585"
+    current_line_background: str = "#2a2d2e"
+    selection_background: str = "#094771"
+    selection_foreground: str = "#ffffff"
+    table_background: str = "#1e1e1e"
+    table_foreground: str = "#d4d4d4"
+    table_grid: str = "#515154"
+    table_header_background: str = "#252526"
+    table_header_foreground: str = "#9e9ea2"
+    table_selection_background: str = "#263847"
+    table_selection_foreground: str = "#ffffff"
     # 显示开关只影响编辑器投影，不修改 AST、源码行或断点身份。
     word_wrap: bool = False
     show_line_numbers: bool = True
@@ -81,6 +110,9 @@ class EditorSettings:
     user_type_color: str = "#4ec9b0"
     library_function_color: str = "#4fc1ff"
     library_type_color: str = "#4ec9b0"
+    # 函数统一颜色；旧版三类函数颜色字段仍保留用于兼容配置。
+    function_color: str = "#4fc1ff"
+    operator_color: str = "#d4d4d4"
     constant_color: str = "#d7ba7d"
     parameter_color: str = "#9cdcfe"
     local_variable_color: str = "#9cdcfe"
@@ -104,10 +136,54 @@ class EditorSettings:
         if style not in cls.FLOW_LINE_STYLES:
             style = defaults.flow_line_style
         family = str(values.get("font_family", defaults.font_family) or "").strip() or defaults.font_family
+        # 用户类型和支持库类型统一使用同一颜色，兼容旧版本两个字段。
+        user_type_color = _color(values.get("user_type_color"), defaults.user_type_color)
+        library_type_color = _color(values.get("library_type_color"), defaults.library_type_color)
+        if "data_type_color" in values:
+            data_type_color = _color(values.get("data_type_color"), defaults.user_type_color)
+        elif user_type_color != defaults.user_type_color:
+            data_type_color = user_type_color
+        elif library_type_color != defaults.library_type_color:
+            data_type_color = library_type_color
+        else:
+            data_type_color = defaults.user_type_color
+        configured_function_color = _color(values.get("function_color"), defaults.function_color)
+        if "function_color" not in values:
+            configured_function_color = next(
+                (
+                    color for color, default in (
+                        (_color(values.get("user_function_color"), defaults.user_function_color), defaults.user_function_color),
+                        (_color(values.get("library_function_color"), defaults.library_function_color), defaults.library_function_color),
+                        (_color(values.get("system_function_color"), defaults.system_function_color), defaults.system_function_color),
+                    ) if color != default
+                ),
+                defaults.function_color,
+            )
+        style_id = str(values.get("style_id", defaults.style_id) or defaults.style_id).strip() or defaults.style_id
+        style_name = str(values.get("style_name", defaults.style_name) or defaults.style_name).strip() or defaults.style_name
+        style_file = str(values.get("style_file", defaults.style_file) or "").strip()
         return cls(
             font_family=family,
             font_size=_bounded_int(values.get("font_size"), defaults.font_size, 8, 36),
+            line_spacing=_bounded_float(values.get("line_spacing"), defaults.line_spacing, 0.8, 2.0),
             tab_width=_bounded_int(values.get("tab_width"), defaults.tab_width, 2, 8),
+            style_id=style_id,
+            style_name=style_name,
+            style_file=style_file,
+            editor_background=_color(values.get("editor_background"), defaults.editor_background),
+            editor_foreground=_color(values.get("editor_foreground"), defaults.editor_foreground),
+            line_number_background=_color(values.get("line_number_background"), defaults.line_number_background),
+            line_number_foreground=_color(values.get("line_number_foreground"), defaults.line_number_foreground),
+            current_line_background=_color(values.get("current_line_background"), defaults.current_line_background),
+            selection_background=_color(values.get("selection_background"), defaults.selection_background),
+            selection_foreground=_color(values.get("selection_foreground"), defaults.selection_foreground),
+            table_background=_color(values.get("table_background"), defaults.table_background),
+            table_foreground=_color(values.get("table_foreground"), defaults.table_foreground),
+            table_grid=_color(values.get("table_grid"), defaults.table_grid),
+            table_header_background=_color(values.get("table_header_background"), defaults.table_header_background),
+            table_header_foreground=_color(values.get("table_header_foreground"), defaults.table_header_foreground),
+            table_selection_background=_color(values.get("table_selection_background"), defaults.table_selection_background),
+            table_selection_foreground=_color(values.get("table_selection_foreground"), defaults.table_selection_foreground),
             word_wrap=_as_bool(values.get("word_wrap"), defaults.word_wrap),
             show_line_numbers=_as_bool(values.get("show_line_numbers"), defaults.show_line_numbers),
             show_breakpoint_gutter=_as_bool(
@@ -146,11 +222,13 @@ class EditorSettings:
                 values.get("user_function_color"), defaults.user_function_color
             ),
             builtin_type_color=_color(values.get("builtin_type_color"), defaults.builtin_type_color),
-            user_type_color=_color(values.get("user_type_color"), defaults.user_type_color),
+            user_type_color=data_type_color,
             library_function_color=_color(
                 values.get("library_function_color"), defaults.library_function_color
             ),
-            library_type_color=_color(values.get("library_type_color"), defaults.library_type_color),
+            library_type_color=data_type_color,
+            function_color=configured_function_color,
+            operator_color=_color(values.get("operator_color"), defaults.operator_color),
             constant_color=_color(values.get("constant_color"), defaults.constant_color),
             parameter_color=_color(values.get("parameter_color"), defaults.parameter_color),
             local_variable_color=_color(

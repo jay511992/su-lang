@@ -249,6 +249,11 @@ class ResourceEditorPage(QWidget):
         if self.document.path is None:
             QMessageBox.information(self, "添加资源", "请先保存项目，再添加资源文件。")
             return
+        insertion = (
+            self.table.currentRow() + 1
+            if self.table.currentRow() >= 0
+            else len(self.document.program.resources)
+        )
         selected, _filter = QFileDialog.getOpenFileName(
             self,
             "添加资源文件",
@@ -278,7 +283,10 @@ class ResourceEditorPage(QWidget):
             path=target.relative_to(self.document.path.parent).as_posix(),
             resource_id=str(numeric_id),
         )
-        self.document.commit("添加资源", lambda program: program.resources.append(resource))
+        self.document.commit(
+            "添加资源",
+            lambda program: program.resources.insert(insertion, resource),
+        )
         self.refresh_from_document()
         self.edit_resource_name_at_end(resource.id)
         self.document_changed.emit()

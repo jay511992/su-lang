@@ -187,7 +187,7 @@ def test_main_window_save_reports_failure_and_keeps_dirty_document(qtbot, tmp_pa
 
 @pytest.mark.ui
 def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
-    """启动页默认显示解决方案，进入项目后恢复其他侧栏并按需打开输出区。"""
+    """启动页默认显示项目，进入项目后恢复其他侧栏并按需打开输出区。"""
     from ui.main_window import MainWindow
 
     window = MainWindow()
@@ -195,7 +195,11 @@ def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
     window.show()
 
     assert window.project_dock.isVisible()
-    assert window.left_tabs.currentIndex() == window.project_panel.solution_tab_index
+    assert window.left_tabs.currentIndex() == window.project_panel.project_tab_index
+    assert window.left_tabs.tabText(window.project_panel.project_tab_index) == "项目"
+    assert window.project_dock.windowTitle() == "项目"
+    assert window.project_panel.tree.accessibleName() == "项目"
+    assert window.project_panel.search.accessibleName() == "搜索项目"
     assert window.property_dock.isHidden()
     assert window.bottom_dock.isHidden()
 
@@ -210,6 +214,61 @@ def test_main_window_layout_prioritizes_startup_and_editor_space(qtbot):
     assert window.bottom_dock.isVisible()
 
     document.dirty = False
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("cancel", [False, True])
+def test_opening_another_project_replaces_current_project_unless_cancelled(
+    qtbot, tmp_path, monkeypatch, cancel,
+):
+    """真实打开入口只保留一个项目；取消切换时保留旧文档、标签及筛选。"""
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_save_on_close", lambda: True)
+    monkeypatch.setattr(window.recent_projects, "add", lambda _path: None)
+    for name in ("旧项目", "新项目"):
+        program = Program.create_default()
+        program.name = name
+        document = window.project_service.create(program)
+        window.project_service.save(document, tmp_path / name / f"{name}.suproj")
+    first_path = tmp_path / "旧项目" / "旧项目.suproj"
+    second_path = tmp_path / "新项目" / "新项目.suproj"
+    assert window.open_project_path(str(first_path))
+    first_document = window.document
+    first_file = first_document.program.code_files[0]
+    first_page = window.code_tabs.currentWidget()
+    window.project_panel.search.setText("不存在的旧项目筛选")
+    first_document.dirty = True
+    confirmations = []
+
+    def confirm(_parent, title, _text, _buttons):
+        confirmations.append(title)
+        return QMessageBox.StandardButton.Cancel if cancel else QMessageBox.StandardButton.Discard
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+
+    assert window.open_project_path(str(second_path)) is (not cancel)
+    assert confirmations == ["未保存修改"]
+    assert window.code_tabs.count() == 1
+    assert window.project_panel.tree.topLevelItemCount() == 7
+    if cancel:
+        assert window.document is first_document
+        assert window.document.dirty
+        assert window.current_file == first_path
+        assert window.code_tabs.currentWidget() is first_page
+        assert window.project_panel.search.text() == "不存在的旧项目筛选"
+        assert ("code_file", first_file.id) in window.project_panel._nodes
+    else:
+        assert window.document is not first_document
+        assert window.document.program.name == "新项目"
+        assert window.current_file == second_path
+        assert window.code_tabs.currentWidget() is not first_page
+        assert window.code_tabs.currentWidget().document is window.document
+        assert window.project_panel.search.text() == ""
+        assert ("sources_root", first_document.program.id) not in window.project_panel._nodes
+        assert ("code_file", first_file.id) not in window.project_panel._nodes
 
 
 @pytest.mark.ui
@@ -272,7 +331,7 @@ def test_workspace_session_restores_declaration_view_mode(qtbot):
 
 @pytest.mark.ui
 def test_clicking_code_file_shows_all_routines(qtbot):
-    """解决方案树选择代码文件必须打开完整文件范围。"""
+    """项目树选择代码文件必须打开完整文件范围。"""
     from model.ast import Statement, Subroutine
     from model.project_templates import create_project
     from ui.main_window import MainWindow
@@ -323,7 +382,7 @@ def test_open_project_defaults_to_complete_code_file(qtbot):
 
 @pytest.mark.ui
 def test_clicking_subroutine_focuses_target_without_hiding_other_routines(qtbot):
-    """解决方案树选择函数时只定位目标，完整代码仍保持可见。"""
+    """项目树选择函数时只定位目标，完整代码仍保持可见。"""
     from model.ast import Statement, Subroutine
     from model.project_templates import create_project
     from ui.main_window import MainWindow
@@ -347,6 +406,47 @@ def test_clicking_subroutine_focuses_target_without_hiding_other_routines(qtbot)
     assert page.structured.active_id == second.id
     assert set(page.structured.blocks) == {first.id, second.id}
     assert all(not block.isHidden() for block in page.structured.blocks.values())
+    document.dirty = False
+
+
+@pytest.mark.ui
+def test_project_tree_new_commands_insert_after_editor_cursor(qtbot, monkeypatch):
+    """项目树新增函数和参数时应沿用编辑器当前函数及当前行位置。"""
+    from model.ast import Parameter, Subroutine
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_save_on_close", lambda: True)
+    program = create_project("console", "树形插入测试")
+    assembly = program.assemblies[0]
+    first = assembly.subroutines[0]
+    first_parameter = Parameter(name="参数一")
+    last_parameter = Parameter(name="参数三")
+    first.parameters = [first_parameter, last_parameter]
+    second = Subroutine(name="第二个函数")
+    assembly.subroutines.append(second)
+    document = window.project_service.create(program)
+    window._activate_project_document(document)
+    page = window.current_page()
+    assert page is not None
+    page.structured.show_all_subroutines()
+    parameter_table = page.structured.blocks[first.id].tables["parameters"]
+    parameter_table.setCurrentIndex(parameter_table.model().index(0, 0))
+    parameter_table.setFocus()
+    qtbot.wait(0)
+
+    window.add_declaration_for_node("subroutine", first.id, "parameters")
+    window.new_subroutine_for_node("subroutine", first.id)
+
+    assert document.program.assemblies[0].subroutines[0].id == first.id
+    assert document.program.assemblies[0].subroutines[2].id == second.id
+    assert len(document.program.assemblies[0].subroutines) == 3
+    parameters = document.get_subroutine(first.id).parameters
+    assert parameters[0].id == first_parameter.id
+    assert parameters[2].id == last_parameter.id
+    assert len(parameters) == 3
     document.dirty = False
 
 

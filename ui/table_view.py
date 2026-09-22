@@ -497,9 +497,10 @@ class StructureTableView(QTableView):
         self.customContextMenuRequested.connect(self._context_menu)
         self.clicked.connect(self._edit_clicked_cell)
         self.selectionModel().currentChanged.connect(lambda *_: self.position_changed.emit())
-        model.modelReset.connect(self.fit_height)
+        model.modelReset.connect(self._refresh_dimensions)
+        model.dataChanged.connect(lambda *_: self._refresh_dimensions())
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
-        self.fit_height()
+        self._refresh_dimensions()
 
     def set_selection_controller(self, controller) -> None:
         """接入组合代码页的跨控件选择协调器。"""
@@ -556,6 +557,29 @@ class StructureTableView(QTableView):
         """把系统字体同步到表格、表头和正在编辑的单元格。"""
         settings = settings.normalized()
         font = QFont(settings.font_family, settings.font_size)
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor(settings.table_background))
+        palette.setColor(QPalette.ColorRole.Text, QColor(settings.table_foreground))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(settings.table_selection_background))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(settings.table_selection_foreground))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(settings.table_background))
+        self.setPalette(palette)
+        self.setShowGrid(True)
+        self.setGridStyle(Qt.PenStyle.SolidLine)
+        self.setStyleSheet(
+            "QTableView#StructureTable {"
+            f" background: {settings.table_background}; color: {settings.table_foreground};"
+            f" gridline-color: {settings.table_grid};"
+            f" selection-background-color: {settings.table_selection_background};"
+            f" selection-color: {settings.table_selection_foreground};"
+            " border: 1px solid " + settings.table_grid + "; outline: none; }"
+            " QTableView#StructureTable::item {"
+            f" padding: {TABLE_CELL_VERTICAL_PADDING}px {TABLE_CELL_HORIZONTAL_PADDING}px; }}"
+            " QTableView#StructureTable QHeaderView::section {"
+            f" background: {settings.table_header_background}; color: {settings.table_header_foreground};"
+            f" border-right: 1px solid {settings.table_grid}; border-bottom: 1px solid {settings.table_grid};"
+            " font-weight: normal; padding: 3px 6px; }"
+        )
         self.setFont(font)
         self.viewport().setFont(font)
         for header in (self.horizontalHeader(), self.verticalHeader()):
@@ -572,7 +596,7 @@ class StructureTableView(QTableView):
                 " }"
             )
         self.cell_delegate.apply_editor_font(font)
-        self.fit_height()
+        self._refresh_dimensions()
         # 活动编辑框的字体变化后需要重算基线和边距，否则文字仍会按旧
         # 字号定位，在单元格内出现上移、下沉或裁切。
         if self.cell_delegate.active_editor is not None:
@@ -600,6 +624,29 @@ class StructureTableView(QTableView):
             + 2 * self.frameWidth()
         )
         self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
+
+    def fit_columns_to_contents(self) -> None:
+        """按内容调整普通列宽，并保留模型定义的最小宽度。"""
+        header = self.horizontalHeader()
+        for position, column in enumerate(self.model().columns):
+            minimum_width = max(header.minimumSectionSize(), int(column.width))
+            if column.kind in {"bool", "flow", "reserved"}:
+                header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
+                header.resizeSection(position, minimum_width)
+                continue
+
+            # ResizeToContents 会同时测量表头和所有可见单元格；随后切回
+            # Fixed，避免用户滚动或刷新时 Qt 再次把最小宽度压缩掉。
+            header.setSectionResizeMode(position, QHeaderView.ResizeMode.ResizeToContents)
+            self.resizeColumnToContents(position)
+            content_width = max(minimum_width, header.sectionSize(position))
+            header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(position, content_width)
+
+    def _refresh_dimensions(self) -> None:
+        """模型或字体变化后同步列宽和表格整体尺寸。"""
+        self.fit_columns_to_contents()
+        self.fit_height()
 
     def set_line_number_origin(self, first_line: int) -> None:
         """设置表格首行在共享行号栏中的起始编号。"""
@@ -1151,7 +1198,11 @@ class StructureTableView(QTableView):
             new_action = add_menu_action(menu, "N.新子程序\tCtrl+N")
             add_subroutine = getattr(controller, "add_subroutine", None)
             if callable(add_subroutine):
-                new_action.triggered.connect(add_subroutine)
+                block = self._selection_routine_block()
+                anchor_id = block.subroutine_id if block is not None else ""
+                new_action.triggered.connect(
+                    lambda _checked=False, anchor=anchor_id: add_subroutine(anchor)
+                )
             else:
                 new_action.setEnabled(False)
         menu.addAction("U.撤销\tCtrl+Z", lambda: self._trigger_history(False))

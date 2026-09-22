@@ -152,7 +152,7 @@ class ProjectLifecycleMixin:
         recent_path: Path | None = None,
         discover_root: Path | None = None,
     ) -> None:
-        """统一替换活动文档、刷新项目模块和首个代码页。"""
+        """每个 IDE 窗口只保留一个项目，替换文档并重建标签页及项目树。"""
         self._launch_debug_after_config = False
         self._clear_pending_debug()
         self.document = document
@@ -385,7 +385,7 @@ class ProjectLifecycleMixin:
             return False
 
     def _capture_workspace_session(self: MainWindowProtocol) -> None:
-        """只保存内容区标签顺序和当前页，不保存解决方案树展开状态。"""
+        """只保存内容区标签顺序和当前页，不保存项目树展开状态。"""
         if not self.has_open_project:
             return
         tabs: list[dict[str, str]] = []

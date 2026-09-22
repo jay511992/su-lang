@@ -100,7 +100,7 @@ class TableCodePage(QWidget):
             editor.history_requested.connect(self.history_requested)
             editor.cursorPositionChanged.connect(self.cursor_changed)
         # 布局子类此时尚未创建，初始化只读取文档，不能调用子类的序列化钩子。
-        self.source_baseline = document.read_code_file_source(code_file_id)
+        self.source_baseline: str = document.read_code_file_source(code_file_id)
         self._load_source(self.source_baseline)
 
     @classmethod

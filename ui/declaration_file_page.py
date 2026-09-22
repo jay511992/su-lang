@@ -307,7 +307,7 @@ class DeclarationFilePage(TableCodePage):
     def _add_from_context_menu(
         self, table: StructureTableView, section: str
     ) -> None:
-        """按右键所在表格新增声明，避免沿用其他表格的活动状态。"""
+        """按右键所在行的下一项新增，避免沿用其他表格的活动状态。"""
         self._set_active_table(table)
         if section == "members":
             self.add_member()
@@ -352,6 +352,12 @@ class DeclarationFilePage(TableCodePage):
     def _set_active_table(self, table: StructureTableView) -> None:
         self._active_table = table
 
+    @staticmethod
+    def _next_table_row(table: StructureTableView | None) -> int | None:
+        if table is None or not table.currentIndex().isValid():
+            return None
+        return table.currentIndex().row() + 1
+
     def add_row(self) -> None:
         assembly_id = self._target_assembly_id()
         if not assembly_id:
@@ -360,9 +366,34 @@ class DeclarationFilePage(TableCodePage):
                 table.add_row()
             return
         if self.code_file.file_kind == "globals":
-            node_id = AssemblyEditor(self.document, assembly_id).insert_row("global_variables")
+            position = self._next_table_row(self.active_table())
+            node_id = AssemblyEditor(self.document, assembly_id).insert_row(
+                "global_variables",
+                position,
+            )
         else:
-            node_id = AssemblyEditor(self.document, assembly_id).add_type_definition()
+            table = self.active_table()
+            position = None
+            if table is not None and table.model().section in {"type_definitions", "members"}:
+                current = table.currentIndex()
+                current_id = (
+                    table.model().node_id(current.row())
+                    if table.model().section == "type_definitions" and current.isValid()
+                    else table.model().commands.node_id
+                )
+                definitions = next(
+                    assembly.type_definitions
+                    for assembly in self.document.program.assemblies
+                    if assembly.id == assembly_id
+                )
+                position = next((
+                    index + 1
+                    for index, definition in enumerate(definitions)
+                    if definition.id == current_id
+                ), None)
+            node_id = AssemblyEditor(self.document, assembly_id).add_type_definition(
+                position=position
+            )
         self.refresh_from_document()
         self.select_node(node_id, edit_name_at_end=True)
         self.document_changed.emit()
@@ -387,15 +418,27 @@ class DeclarationFilePage(TableCodePage):
             definition_id = table.model().commands.node_id
         self._add_member_for_type(definition_id)
 
+    def add_member_for_type(self, definition_id: str) -> None:
+        """在指定类型的当前成员光标之后新增成员。"""
+        self._add_member_for_type(definition_id)
+
     def _add_member_for_type(
         self,
         definition_id: str,
         *,
         blank_name: bool = False,
     ) -> None:
-        """向指定数据类型新增成员并进入名称编辑。"""
+        """向指定类型的当前成员下一行新增，并进入名称编辑。"""
+        table = self.active_table()
+        position = None
+        if table is not None and table.model().commands.node_id == definition_id:
+            if table.model().section == "members":
+                position = self._next_table_row(table)
+            elif table.model().section == "type_definitions":
+                position = 0
         TypeDefinitionEditor(self.document, definition_id).insert_row(
             "members",
+            position,
             blank_name=blank_name,
         )
         self.refresh_from_document()
@@ -404,7 +447,12 @@ class DeclarationFilePage(TableCodePage):
             if item.model().section == "members" and item.model().commands.node_id == definition_id
         ), None)
         if member_table is not None and member_table.model().rowCount():
-            index = member_table.model().index(member_table.model().rowCount() - 1, 0)
+            inserted_row = (
+                member_table.model().rowCount() - 1
+                if position is None
+                else min(position, member_table.model().rowCount() - 1)
+            )
+            index = member_table.model().index(inserted_row, 0)
             self._set_active_table(member_table)
             member_table.edit_from_end(index)
         self.document_changed.emit()

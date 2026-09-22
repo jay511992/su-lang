@@ -2,21 +2,34 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTextEdit,
@@ -25,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from model.editor_settings import EditorSettings
+from model.editor_styles import builtin_editor_styles, load_editor_style
 from ui.font_controls import LimitedFontComboBox
 
 _FLOW_STYLE_LABELS = {
@@ -35,24 +49,39 @@ _FLOW_STYLE_LABELS = {
 }
 
 _SYNTAX_COLOR_ITEMS = (
-    ("纯文本", "text_color"),
-    ("关键字和声明", "keyword_color"),
-    ("流程控制命令", "flow_command_color"),
-    ("系统函数和运算", "system_function_color"),
-    ("用户函数 / 子程序", "user_function_color"),
-    ("内置数据类型", "builtin_type_color"),
-    ("用户数据类型", "user_type_color"),
-    ("支持库函数", "library_function_color"),
-    ("支持库数据类型", "library_type_color"),
-    ("支持库常量", "constant_color"),
+    ("文本", "text_color"),
+    ("关键字", "keyword_color"),
+    ("流程", "flow_command_color"),
+    ("函数", "user_function_color"),
+    ("运算符", "operator_color"),
+    ("内置类型", "builtin_type_color"),
+    ("数据类型", "user_type_color"),
+    ("常量", "constant_color"),
     ("参数", "parameter_color"),
-    ("局部变量", "local_variable_color"),
-    ("全局变量", "global_variable_color"),
-    ("数据类型成员", "member_variable_color"),
-    ("程序集名称", "assembly_color"),
+    ("局部量", "local_variable_color"),
+    ("全局量", "global_variable_color"),
+    ("成员", "member_variable_color"),
+    ("程序集", "assembly_color"),
     ("字符串", "string_color"),
     ("数字", "number_color"),
     ("注释", "comment_color"),
+)
+
+_STYLE_COLOR_ITEMS = (
+    ("背景", "editor_background"),
+    ("文字", "editor_foreground"),
+    ("行号底", "line_number_background"),
+    ("行号", "line_number_foreground"),
+    ("当前行", "current_line_background"),
+    ("选区", "selection_background"),
+    ("选区字", "selection_foreground"),
+    ("表格背景", "table_background"),
+    ("表格文字", "table_foreground"),
+    ("网格线", "table_grid"),
+    ("表头背景", "table_header_background"),
+    ("表头文字", "table_header_foreground"),
+    ("表格选区", "table_selection_background"),
+    ("表格选字", "table_selection_foreground"),
 )
 
 
@@ -66,7 +95,7 @@ class _ColorButton(QPushButton):
         self._color = QColor(color)
         self._title = title
         self.clicked.connect(self._choose_color)
-        self.setMinimumWidth(115)
+        self.setFixedSize(24, 24)
         self.set_color(color)
 
     def color(self) -> str:
@@ -77,12 +106,11 @@ class _ColorButton(QPushButton):
         if not value.isValid():
             return
         self._color = value
-        light_text = value.lightness() < 140
-        text_color = "#ffffff" if light_text else "#111111"
-        self.setText(value.name().upper())
+        self.setText("")
+        self.setToolTip(f"{self._title}：{value.name().upper()}")
         self.setStyleSheet(
-            f"QPushButton {{ background: {value.name()}; color: {text_color}; "
-            "border: 1px solid #747474; padding: 5px 10px; }}"
+            f"QPushButton {{ background: {value.name()}; border: 1px solid #747474; "
+            "border-radius: 2px; padding: 0; }}"
         )
         self.color_changed.emit(value.name())
 
@@ -90,6 +118,90 @@ class _ColorButton(QPushButton):
         selected = QColorDialog.getColor(self._color, self, self._title)
         if selected.isValid():
             self.set_color(selected.name())
+
+
+class _NumericComboBox(QComboBox):
+    """数字下拉框，同时兼容旧版 QSpinBox 的 value/setValue 调用。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 限制弹出列表高度，避免字号和行间距选项遮挡整个设置窗口。
+        self.setMaxVisibleItems(8)
+
+    def value(self):
+        return self.currentData()
+
+    def setValue(self, value) -> None:
+        index = self.findData(value)
+        if index < 0:
+            index = min(
+                range(self.count()),
+                key=lambda row: abs(float(self.itemData(row)) - float(value)),
+            )
+        self.setCurrentIndex(index)
+
+
+class _FlowLayout(QLayout):
+    """横向排列颜色项，宽度不足时自动换行。"""
+
+    def __init__(self, parent=None, *, h_spacing: int = 12, v_spacing: int = 5):
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x, y, line_height = area.x(), area.y(), 0
+        for item in self._items:
+            size = item.sizeHint()
+            next_x = x + size.width() if line_height == 0 else x + self._h_spacing + size.width()
+            if line_height > 0 and next_x > area.right() + 1:
+                x = area.x()
+                y += line_height + self._v_spacing
+                next_x = x + size.width()
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(x, y, size.width(), size.height()))
+            x = next_x
+            line_height = max(line_height, size.height())
+        return y + line_height - rect.y() + margins.bottom()
 
 
 class _FlowPreview(QWidget):
@@ -151,8 +263,8 @@ class EditorOptionsDialog(QDialog):
     def _build_ui(self) -> None:
         self.setWindowTitle("选项")
         self.setObjectName("EditorOptionsDialog")
-        self.resize(900, 720)
-        self.setMinimumSize(780, 650)
+        self.resize(900, 680)
+        self.setMinimumSize(760, 540)
 
         heading = QLabel("环境和编辑器设置")
         heading.setObjectName("OptionsHeading")
@@ -161,7 +273,7 @@ class EditorOptionsDialog(QDialog):
 
         self.categories = QListWidget()
         self.categories.setObjectName("OptionsCategories")
-        self.categories.setFixedWidth(185)
+        self.categories.setFixedWidth(150)
         for label in ("常规", "字体和颜色", "智能编辑", "代码块连接线"):
             QListWidgetItem(label, self.categories)
 
@@ -173,10 +285,17 @@ class EditorOptionsDialog(QDialog):
         self.categories.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.categories.setCurrentRow(0)
 
+        # 设置项较多时允许页面内部滚动，并按当前屏幕限制对话框高度，
+        # 避免字体和颜色页在小屏幕上超出可视区域。
+        self.pages_scroll = QScrollArea()
+        self.pages_scroll.setWidgetResizable(True)
+        self.pages_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.pages_scroll.setWidget(self.pages)
+
         body = QHBoxLayout()
         body.setSpacing(12)
         body.addWidget(self.categories)
-        body.addWidget(self.pages, 1)
+        body.addWidget(self.pages_scroll, 1)
 
         self.restore_button = QPushButton("恢复默认值")
         self.restore_button.clicked.connect(lambda: self.set_settings(EditorSettings.defaults()))
@@ -200,11 +319,15 @@ class EditorOptionsDialog(QDialog):
         layout.addSpacing(4)
         layout.addLayout(body, 1)
         layout.addLayout(footer)
+        available = self.screen().availableGeometry() if self.screen() is not None else None
+        if available is not None:
+            self.resize(min(self.width(), available.width() - 40), min(self.height(), available.height() - 40))
+            self.setMaximumHeight(max(480, available.height() - 20))
 
     def _page(self, title: str, hint: str) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setContentsMargins(8, 4, 8, 4)
         label = QLabel(title)
         label.setObjectName("OptionsPageTitle")
         help_label = QLabel(hint)
@@ -212,7 +335,7 @@ class EditorOptionsDialog(QDialog):
         help_label.setWordWrap(True)
         layout.addWidget(label)
         layout.addWidget(help_label)
-        layout.addSpacing(8)
+        layout.addSpacing(4)
         return page, layout
 
     @staticmethod
@@ -249,11 +372,80 @@ class EditorOptionsDialog(QDialog):
             "字体和颜色",
             "代码字体和每类语法颜色同时用于源码模式与表格模式中的代码正文。",
         )
-        group, form = self._group("文本编辑器字体")
+        style_group = QGroupBox("编辑器样式")
+        style_form = QHBoxLayout(style_group)
+        style_form.setContentsMargins(10, 7, 10, 7)
+        style_form.setSpacing(10)
+        self.style_combo = QComboBox()
+        self._styles = {style.style_id: style for style in builtin_editor_styles()}
+        for style in builtin_editor_styles():
+            self.style_combo.addItem(style.name, style.style_id)
+        self.style_file = ""
+        self.style_file_button = QPushButton("选择 JSON 样式文件…")
+        self.style_file_button.clicked.connect(self._load_style_file)
+        style_label = QLabel("预设样式：")
+        style_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        style_form.addWidget(style_label)
+        style_form.addWidget(self.style_combo, 1)
+        style_file_label = QLabel("样式文件：")
+        style_file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        style_form.addWidget(style_file_label)
+        style_form.addWidget(self.style_file_button)
+        self.font_restore_button = QPushButton("恢复默认")
+        self.font_restore_button.setToolTip("恢复编辑器样式、字体和颜色默认值")
+        self.font_restore_button.clicked.connect(self._restore_font_defaults)
+        style_form.addWidget(self.font_restore_button)
+        self.style_combo.currentIndexChanged.connect(self._select_style)
+        layout.addWidget(style_group)
+
+        colors_group = QGroupBox("编辑器颜色")
+        colors_layout = QVBoxLayout(colors_group)
+        colors_hint = QLabel("点击色块修改颜色，窗口变宽时自动排列。")
+        colors_hint.setObjectName("PanelHint")
+        colors_layout.addWidget(colors_hint)
+
+        style_grid = _FlowLayout()
+        self._style_colors = {}
+        self.style_color_buttons = {}
+        for label, field_name in _STYLE_COLOR_ITEMS:
+            item_widget = QWidget()
+            item_layout = QHBoxLayout(item_widget)
+            item_layout.setContentsMargins(0, 0, 0, 0)
+            item_layout.setSpacing(6)
+            item_label = QLabel(f"{label}：")
+            item_label.setMinimumWidth(0)
+            item_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            button = _ColorButton(
+                getattr(EditorSettings.defaults(), field_name),
+                f"选择{label}颜色",
+            )
+            self._style_colors[field_name] = button
+            self.style_color_buttons[field_name] = button
+            button.color_changed.connect(
+                lambda color, name=field_name: self._style_color_changed(name, color)
+            )
+            item_layout.addWidget(item_label)
+            item_layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+            item_layout.addStretch(1)
+            style_grid.addWidget(item_widget)
+        colors_layout.addLayout(style_grid)
+        layout.addWidget(colors_group)
+
+        group = QGroupBox("文本编辑器字体")
+        form = QGridLayout(group)
+        form.setContentsMargins(10, 8, 10, 8)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(7)
         self.font_family = LimitedFontComboBox()
-        self.font_size = QSpinBox()
-        self.font_size.setRange(8, 36)
-        self.font_size.setSuffix(" pt")
+        # 字体列表自身的长名称不能抬高整页最小宽度，窄窗口下允许压缩。
+        self.font_family.setMinimumWidth(130)
+        self.font_family.setMaximumWidth(260)
+        self.font_size = _NumericComboBox()
+        for size in range(9, 26):
+            self.font_size.addItem(f"{size} pt", size)
+        self.line_spacing = _NumericComboBox()
+        for spacing in (0.80, 0.90, 1.00, 1.10, 1.15, 1.20, 1.30, 1.40, 1.50, 1.75, 2.00):
+            self.line_spacing.addItem(f"{spacing:.2f} 倍", spacing)
         self.tab_width = QSpinBox()
         self.tab_width.setRange(2, 8)
         self.tab_width.setSuffix(" 个空格")
@@ -262,15 +454,56 @@ class EditorOptionsDialog(QDialog):
         self.cursor_width = QSpinBox()
         self.cursor_width.setRange(1, 4)
         self.cursor_width.setSuffix(" px")
-        form.addRow("字体", self.font_family)
-        form.addRow("字号", self.font_size)
-        form.addRow("Tab 宽度", self.tab_width)
-        form.addRow("光标颜色", self.cursor_color)
-        form.addRow("光标宽度", self.cursor_width)
+        # Tab 宽度和光标外观属于编辑器内部行为，不在此页暴露，避免
+        # 字体设置区域过度拥挤；属性仍保留以兼容旧版调用和配置读取。
+        # 字体、字号、行间距固定放在第一排，避免与颜色阵列交叉占用高度。
+        font_items = (("字体", self.font_family), ("字号", self.font_size), ("行间距", self.line_spacing))
+        for index, (label, widget) in enumerate(font_items):
+            row, column = divmod(index, 3)
+            label_widget = QLabel(f"{label}：")
+            label_widget.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            form.addWidget(label_widget, row, column * 2)
+            form.addWidget(widget, row, column * 2 + 1)
+            form.setColumnStretch(column * 2 + 1, 1)
         layout.addWidget(group)
 
         color_group = QGroupBox("语法颜色")
-        color_layout = QHBoxLayout(color_group)
+        color_layout = QVBoxLayout(color_group)
+        color_hint = QLabel("点击色块修改语法颜色，窗口变宽时自动排列。")
+        color_hint.setObjectName("PanelHint")
+        color_layout.addWidget(color_hint)
+
+        # 语法项使用流式布局，按当前可用宽度自动换行，避免固定列数。
+        syntax_grid = _FlowLayout()
+        self.syntax_color_buttons = {}
+        for label, field_name in _SYNTAX_COLOR_ITEMS:
+            item_widget = QWidget()
+            item_layout = QHBoxLayout(item_widget)
+            item_layout.setContentsMargins(0, 0, 0, 0)
+            item_layout.setSpacing(6)
+            item_label = QLabel(f"{label}：")
+            item_label.setMinimumWidth(0)
+            item_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            item_button = _ColorButton(
+                getattr(EditorSettings.defaults(), field_name),
+                f"选择{label}颜色",
+            )
+            item_button.color_changed.connect(
+                lambda color, name=field_name: self._change_named_syntax_color(name, color)
+            )
+            self.syntax_color_buttons[field_name] = item_button
+            item_layout.addWidget(item_label)
+            item_layout.addWidget(item_button, 0, Qt.AlignmentFlag.AlignLeft)
+            item_layout.addStretch(1)
+            syntax_grid.addWidget(item_widget)
+        color_layout.addLayout(syntax_grid)
+
+        # 保留旧的列表和单项按钮作为兼容接口，测试及外部扩展仍可按字段操作；
+        # 实际界面隐藏它们，用户直接使用上面的三列阵列。
+        legacy_controls = QWidget()
+        legacy_controls.hide()
+        legacy_layout = QHBoxLayout(legacy_controls)
+        legacy_layout.setContentsMargins(0, 0, 0, 0)
         self.syntax_color_items = QListWidget()
         self.syntax_color_items.setObjectName("SyntaxColorItems")
         self.syntax_color_items.setMinimumHeight(150)
@@ -282,9 +515,9 @@ class EditorOptionsDialog(QDialog):
         color_controls.addWidget(QLabel("项前景色"))
         self.syntax_color = _ColorButton("#d4d4d4", "选择语法项颜色")
         color_controls.addWidget(self.syntax_color)
-        color_controls.addStretch(1)
-        color_layout.addWidget(self.syntax_color_items, 1)
-        color_layout.addLayout(color_controls)
+        legacy_layout.addWidget(self.syntax_color_items)
+        legacy_layout.addLayout(color_controls)
+        color_layout.addWidget(legacy_controls)
         layout.addWidget(color_group)
 
         self._syntax_colors = {
@@ -294,9 +527,10 @@ class EditorOptionsDialog(QDialog):
         self.font_preview = QTextEdit()
         self.font_preview.setObjectName("EditorFontPreview")
         self.font_preview.setReadOnly(True)
-        self.font_preview.setMinimumHeight(132)
+        self.font_preview.setMinimumHeight(90)
+        self.font_preview.setMaximumHeight(110)
         self.font_family.currentFontChanged.connect(lambda _font: self._update_font_preview())
-        self.font_size.valueChanged.connect(lambda _size: self._update_font_preview())
+        self.font_size.currentIndexChanged.connect(lambda _index: self._update_font_preview())
         self.syntax_color_items.currentItemChanged.connect(
             lambda current, _previous: self._select_syntax_color(current)
         )
@@ -305,6 +539,55 @@ class EditorOptionsDialog(QDialog):
         layout.addWidget(QLabel("预览"))
         layout.addWidget(self.font_preview)
         return page
+
+    def _restore_font_defaults(self) -> None:
+        """恢复编辑器样式、字体和颜色默认值。"""
+        current = self.settings()
+        defaults = EditorSettings.defaults()
+        values = current.to_dict()
+        for field_name in (
+            "font_family", "font_size", "line_spacing", "style_id", "style_name", "style_file",
+            "editor_background", "editor_foreground", "line_number_background",
+            "line_number_foreground", "current_line_background", "selection_background",
+            "selection_foreground", "table_background", "table_foreground", "table_grid",
+            "table_header_background", "table_header_foreground", "table_selection_background",
+            "table_selection_foreground", "text_color", "keyword_color", "flow_command_color",
+            "system_function_color", "user_function_color", "builtin_type_color", "user_type_color",
+            "library_function_color", "library_type_color", "operator_color", "constant_color",
+            "parameter_color", "local_variable_color", "global_variable_color", "member_variable_color",
+            "assembly_color", "string_color", "number_color", "comment_color",
+        ):
+            values[field_name] = getattr(defaults, field_name)
+        self.set_settings(EditorSettings.from_mapping(values))
+
+    def _select_style(self, _index: int) -> None:
+        style = self._styles.get(str(self.style_combo.currentData()))
+        if style is None:
+            return
+        self.style_file = ""
+        for _label, field_name in _STYLE_COLOR_ITEMS:
+            self._style_colors[field_name].set_color(getattr(style, field_name))
+
+    def _load_style_file(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "选择编辑器样式", "", "JSON 样式 (*.json);;所有文件 (*.*)"
+        )
+        if not path:
+            return
+        try:
+            style = load_editor_style(path)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "样式文件无效", str(error))
+            return
+        self._styles[style.style_id] = style
+        index = self.style_combo.findData(style.style_id)
+        if index < 0:
+            self.style_combo.addItem(style.name, style.style_id)
+            index = self.style_combo.count() - 1
+        self.style_file = path
+        self.style_combo.setCurrentIndex(index)
+        for _label, field_name in _STYLE_COLOR_ITEMS:
+            self._style_colors[field_name].set_color(getattr(style, field_name))
 
     def _select_syntax_color(self, item: QListWidgetItem | None) -> None:
         if item is None:
@@ -318,12 +601,29 @@ class EditorOptionsDialog(QDialog):
             return
         field_name = str(item.data(Qt.ItemDataRole.UserRole))
         self._syntax_colors[field_name] = color
+        button = self.syntax_color_buttons.get(field_name)
+        if button is not None and button.color() != color:
+            button.set_color(color)
         self._update_font_preview()
 
+    def _change_named_syntax_color(self, field_name: str, color: str) -> None:
+        """更新阵列中的语法颜色，并同步旧版字段映射。"""
+        self._syntax_colors[field_name] = color
+        self._update_font_preview()
+
+    def _style_color_changed(self, field_name: str, color: str) -> None:
+        """样式颜色改变时同步编辑器预览背景。"""
+        if field_name == "editor_background":
+            self._update_font_preview()
+
     def _update_font_preview(self) -> None:
-        self.font_preview.setFont(QFont(self.font_family.currentFont().family(), self.font_size.value()))
+        preview_font = QFont(
+            self.font_family.currentFont().family(), int(self.font_size.currentData())
+        )
+        self.font_preview.setFont(preview_font)
         self.font_preview.setStyleSheet(
-            f"QTextEdit {{ background: #1e1e1e; color: {self._syntax_colors['text_color']}; "
+            f"QTextEdit {{ background: {self._style_colors['editor_background'].color()}; "
+            f"color: {self._syntax_colors['text_color']}; "
             "border: 1px solid #454549; padding: 6px; }}"
         )
         preview_parts = (
@@ -353,6 +653,14 @@ class EditorOptionsDialog(QDialog):
             text_format = QTextCharFormat()
             text_format.setForeground(QColor(self._syntax_colors[field_name]))
             cursor.insertText(text, text_format)
+        # 预览使用与正文相同的块布局参数，让行间距修改可以即时确认。
+        spacing = float(self.line_spacing.currentData() or 1.0)
+        block_format = cursor.blockFormat()
+        proportional = getattr(QTextBlockFormat.LineHeightTypes, "ProportionalHeight", 1)
+        proportional = getattr(proportional, "value", proportional)
+        block_format.setLineHeight(spacing * 100.0, proportional)
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.mergeBlockFormat(block_format)
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         self.font_preview.setTextCursor(cursor)
 
@@ -432,7 +740,8 @@ class EditorOptionsDialog(QDialog):
     def settings(self) -> EditorSettings:
         values = {
             "font_family": self.font_family.currentFont().family(),
-            "font_size": self.font_size.value(),
+            "font_size": int(self.font_size.currentData()),
+            "line_spacing": float(self.line_spacing.currentData()),
             "tab_width": self.tab_width.value(),
             "word_wrap": self.word_wrap.isChecked(),
             "show_line_numbers": self.show_line_numbers.isChecked(),
@@ -451,14 +760,43 @@ class EditorOptionsDialog(QDialog):
             "flow_show_arrows": self.flow_show_arrows.isChecked(),
             "cursor_color": self.cursor_color.color(),
             "cursor_width": self.cursor_width.value(),
+            "style_id": str(self.style_combo.currentData() or "custom"),
+            "style_name": self.style_combo.currentText(),
+            "style_file": self.style_file,
         }
+        values.update({name: button.color() for name, button in self._style_colors.items()})
         values.update(self._syntax_colors)
+        # 三类函数在界面上使用同一个配置项，旧字段由模型继续保留兼容。
+        values["function_color"] = values["user_function_color"]
+        values["system_function_color"] = values["function_color"]
+        values["library_function_color"] = values["function_color"]
         return EditorSettings(**values).normalized()
 
     def set_settings(self, settings: EditorSettings) -> None:
         settings = settings.normalized()
+        function_color = settings.function_color
+        if function_color == EditorSettings.defaults().function_color:
+            function_color = next(
+                (
+                    color for color in (
+                        settings.user_function_color,
+                        settings.library_function_color,
+                        settings.system_function_color,
+                    )
+                    if color != EditorSettings.defaults().function_color
+                ),
+                function_color,
+            )
         self.font_family.setCurrentFont(QFont(settings.font_family))
-        self.font_size.setValue(settings.font_size)
+        font_index = self.font_size.findData(settings.font_size)
+        self.font_size.setCurrentIndex(max(0, font_index))
+        spacing_index = self.line_spacing.findData(settings.line_spacing)
+        if spacing_index < 0:
+            spacing_index = min(
+                range(self.line_spacing.count()),
+                key=lambda index: abs(float(self.line_spacing.itemData(index)) - settings.line_spacing),
+            )
+        self.line_spacing.setCurrentIndex(spacing_index)
         self.tab_width.setValue(settings.tab_width)
         self.word_wrap.setChecked(settings.word_wrap)
         self.show_line_numbers.setChecked(settings.show_line_numbers)
@@ -477,8 +815,20 @@ class EditorOptionsDialog(QDialog):
         self.flow_color.set_color(settings.flow_line_color)
         self.cursor_color.set_color(settings.cursor_color)
         self.cursor_width.setValue(settings.cursor_width)
+        for _label, field_name in _STYLE_COLOR_ITEMS:
+            self._style_colors[field_name].set_color(getattr(settings, field_name))
+        style_index = self.style_combo.findData(settings.style_id)
+        if style_index < 0:
+            self.style_combo.addItem(settings.style_name or "自定义", settings.style_id or "custom")
+            style_index = self.style_combo.count() - 1
+        self.style_combo.setCurrentIndex(style_index)
+        # 设置下拉项可能触发预设样式同步；最后恢复自定义文件路径，避免
+        # 打开选项窗口后路径被预设项回调清空。
+        self.style_file = settings.style_file
         for _label, field_name in _SYNTAX_COLOR_ITEMS:
-            self._syntax_colors[field_name] = getattr(settings, field_name)
+            value = function_color if field_name == "user_function_color" else getattr(settings, field_name)
+            self._syntax_colors[field_name] = value
+            self.syntax_color_buttons[field_name].set_color(value)
         self._select_syntax_color(self.syntax_color_items.currentItem())
         self._update_font_preview()
         self._update_flow_preview()

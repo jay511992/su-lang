@@ -6,7 +6,15 @@ from difflib import SequenceMatcher
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QTextCursor
-from PySide6.QtWidgets import QApplication, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QLayout,
+    QMenu,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from model.ast import Assembly, Subroutine
 from model.editor_settings import EditorSettings
@@ -15,6 +23,7 @@ from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, SubroutineEditor
 from ui.code_editor import CodeEditor
+from ui.editor_geometry import LINE_NUMBER_TRAILING_PADDING
 from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
@@ -79,7 +88,17 @@ class StructuredLineNumberArea(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(event.rect(), self.owner.content.palette().base())
+        # 共享栏和正文使用同一套调色板；不能直接读取外层内容页的颜色，
+        # 否则用户切换编辑器配色后，行号栏会出现一条独立的背景色带。
+        body_palette = next(
+            (
+                widget.viewport().palette()
+                for _kind, widget, _first_line, _count in self.owner._line_number_segments
+                if isinstance(widget, CodeEditor) and widget.isVisible()
+            ),
+            self.owner.content.palette(),
+        )
+        painter.fillRect(event.rect(), body_palette.base())
         width = self.owner._gutter_width
         if width <= 0:
             painter.end()
@@ -100,7 +119,13 @@ class StructuredLineNumberArea(QWidget):
                     # 共享 painter 也必须切换到同一个字体。
                     painter.save()
                     painter.setFont(widget.font())
-                    widget.paint_line_numbers_at(painter, clip, width, y_offset)
+                    widget.paint_line_numbers_at(
+                        painter,
+                        clip,
+                        width,
+                        y_offset,
+                        widget.viewport().palette().base().color(),
+                    )
                     painter.restore()
             else:
                 self._paint_table_numbers(painter, event.rect(), widget, first_line, width)
@@ -121,7 +146,7 @@ class StructuredLineNumberArea(QWidget):
             if body is not None
             else (0, max(1, width))
         )
-        painter.setPen(QColor("#858585"))
+        painter.setPen(QColor(self.owner.editor_settings.line_number_foreground))
         first_row = max(0, (clip.top() - origin.y()) // row_height)
         last_row = min(table.model().rowCount(), (clip.bottom() - origin.y()) // row_height + 1)
         for row in range(first_row, last_row):
@@ -208,6 +233,7 @@ class RoutineBlock(QWidget):
         self.subroutine_id = subroutine_id
         self.commands = SubroutineEditor(owner.document, subroutine_id)
         self.setObjectName("RoutineBlock")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         owner.register_context_menu_widget(self)
         self._collapsed = False
         self.tables: dict[str, StructureTableView] = {}
@@ -251,6 +277,7 @@ class RoutineBlock(QWidget):
             embedded=True,
             source_file_id=owner.source_file_id,
         )
+        self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.body.set_selection_controller(owner)
         self.body.apply_editor_settings(owner.editor_settings)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
@@ -374,15 +401,23 @@ class StructuredCodeEditor(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.content = QWidget()
         self.content.setObjectName("StructuredCodeContent")
+        # 内容页必须随滚动视口伸展；最小宽度仍由表格列宽决定，避免窄窗口下
+        # 正文被压缩到表格最小宽度之外而出现横向裁切。
+        self.content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.content.setMinimumWidth(0)
+        self.content.setMinimumHeight(0)
+        self.content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._background_selection_widgets: set[QWidget] = set()
         self._context_menu_widgets: set[QWidget] = set()
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._background_selection_widgets.add(self)
         self.installEventFilter(self)
         self.content_layout = QVBoxLayout(self.content)
-        self.content_layout.setContentsMargins(8, 10, 24, 30)
+        self.content_layout.setContentsMargins(8, 10, 0, 30)
         self.content_layout.setSpacing(0)
-        self.content_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        # 允许内容页在窗口变窄时收缩到视口宽度；子控件仍通过各自的
+        # minimumSizeHint 保留必要的表格列宽，外层只负责纵向滚动。
+        self.content_layout.setSizeConstraint(QLayout.SizeConstraint.SetDefaultConstraint)
         self._gutter_width = 0
         self.shared_line_number_area = StructuredLineNumberArea(self)
         self._register_background_selection_widget(self.content)
@@ -1278,6 +1313,7 @@ class StructuredCodeEditor(QScrollArea):
             table.apply_editor_settings(self.editor_settings)
         for block in self.blocks.values():
             block.body.apply_editor_settings(self.editor_settings)
+        self._activate_content_layout()
         self.refresh_line_numbers()
 
     def _assembly_selected(self, table: StructureTableView) -> None:
@@ -1293,11 +1329,13 @@ class StructuredCodeEditor(QScrollArea):
         self.last_table = table
         if subroutine_id:
             self.activate(subroutine_id)
+        self.shared_line_number_area.update()
         self.cursor_changed.emit()
 
     def body_focused(self, subroutine_id: str) -> None:
         self.last_table = None
         self.activate(subroutine_id)
+        self.shared_line_number_area.update()
         self.cursor_changed.emit()
 
     def set_routine_collapsed(self, subroutine_id: str, collapsed: bool) -> bool:
@@ -1459,15 +1497,7 @@ class StructuredCodeEditor(QScrollArea):
             # 暂停绘制直到这些几何信息全部稳定，避免中间空白帧闪现。
             self.setUpdatesEnabled(False)
         try:
-            block.block_layout.invalidate()
-            block.block_layout.activate()
-            block.updateGeometry()
-            self.content_layout.invalidate()
-            self.content_layout.activate()
-            self.content.updateGeometry()
-            # QScrollArea 通过布局请求重算内容尺寸和滚动条；在当前点击
-            # 调用内处理该请求，避免把最终状态推迟到下一次界面刷新。
-            QCoreApplication.sendPostedEvents(self, QEvent.Type.LayoutRequest)
+            self._activate_content_layout()
             self._update_line_number_layout(refresh_breakpoints=False)
         finally:
             if updates_enabled:
@@ -1475,6 +1505,18 @@ class StructuredCodeEditor(QScrollArea):
             self._committing_body_layout = False
         self.viewport().update()
         self.content.update()
+
+    def _activate_content_layout(self) -> None:
+        """立即提交正文高度和表格间距变化，避免首尾出现旧空白。"""
+        for block in self.blocks.values():
+            block.block_layout.invalidate()
+            block.updateGeometry()
+        self.content_layout.invalidate()
+        self.content_layout.activate()
+        self.content.updateGeometry()
+        # QScrollArea 通过布局请求重算内容尺寸和滚动条；在当前设置或
+        # 编辑操作内处理该请求，保证表格、正文和共享行号栏同步更新。
+        QCoreApplication.sendPostedEvents(self, QEvent.Type.LayoutRequest)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1543,7 +1585,10 @@ class StructuredCodeEditor(QScrollArea):
             else:
                 widget.set_line_number_origin(
                     first_source_line,
-                    gutter_width,
+                    # ``required_line_number_width_for_line`` 会统一加入
+                    # 正文侧缓冲；这里传入不含缓冲的基准值，避免每次刷新
+                    # 行号或点击断点后重复累加栏宽。
+                    max(0, gutter_width - LINE_NUMBER_TRAILING_PADDING),
                     display_first_line_number=first_display_line,
                 )
                 widget.set_external_line_number_area(True, gutter_width)
@@ -1699,7 +1744,7 @@ class StructuredCodeEditor(QScrollArea):
             table.refresh_from_document()
         self.refresh_line_numbers()
 
-    def add_row(self, section: str) -> None:
+    def add_row(self, section: str, position: int | None = None) -> None:
         self.submit()
         table = self.tables.get(section)
         if table is None and self.active_id:
@@ -1708,7 +1753,9 @@ class StructuredCodeEditor(QScrollArea):
             table = block.tables.get(section) if block is not None else None
         if table is None:
             raise ValueError("请先选择或新建一个子程序")
-        table.add_row()
+        if position is None and table.currentIndex().isValid():
+            position = table.currentIndex().row() + 1
+        table.add_row(position)
         self.ensureWidgetVisible(table, 20, 30)
 
     def add_row_for_routine(
@@ -1730,9 +1777,17 @@ class StructuredCodeEditor(QScrollArea):
         table.add_row(blank_name=blank_name)
         self.ensureWidgetVisible(table, 20, 30)
 
-    def add_subroutine(self) -> str:
+    def add_subroutine(self, after_subroutine_id: str = "") -> str:
+        """在当前函数之后插入；没有函数光标时追加到程序集末尾。"""
         self.submit()
-        node_id = self.commands.add_subroutine()
+        assembly = self.commands.snapshot()
+        anchor_id = after_subroutine_id or self.active_id
+        position = next((
+            index + 1
+            for index, routine in enumerate(assembly.subroutines)
+            if routine.id == anchor_id
+        ), len(assembly.subroutines))
+        node_id = self.commands.add_subroutine(position=position)
         self.refresh()
         self.document_changed.emit()
         self.focus_subroutine(node_id, cursor_at_name_end=True)

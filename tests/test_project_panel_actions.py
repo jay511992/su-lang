@@ -1,13 +1,15 @@
-"""解决方案树代码文件操作入口测试。"""
+"""项目树代码文件操作与项目菜单入口测试。"""
 
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
 
 from model.ast import ModuleReference, Program, TypeDefinition, Variable
 from model.project_templates import create_project
 from model.resources import ProjectResource
-from ui.panels import ProjectPanel
+from ui.panels import NODE_ROLE, ProjectPanel
 from ui.solution_tree import build_modern_solution_tree
 
 
@@ -49,7 +51,7 @@ def test_source_folder_context_menu_contains_maintenance_commands(qtbot):
 
 
 def test_modern_solution_tree_keeps_explicit_empty_source_folder():
-    """现代解决方案树应保留显式创建但尚未放入文件的源码目录。"""
+    """项目树应保留显式创建但尚未放入文件的源码目录。"""
     program = Program.create_default()
     program.metadata["source_folders"] = ["空目录"]
 
@@ -67,13 +69,13 @@ def _commands(menu):
 
 @pytest.mark.ui
 def test_program_context_menu_contains_project_build_and_run_commands(qtbot):
-    """项目根节点应集中提供创建、保存、构建、运行和环境命令。"""
+    """树空白区域应集中提供创建、保存、构建、运行和环境命令。"""
     panel = ProjectPanel()
     qtbot.addWidget(panel)
     program = create_project("window", "右键菜单项目")
     panel.refresh(program)
 
-    menu = panel.build_context_menu(panel._nodes[("program", program.id)])
+    menu = panel.build_context_menu()
     commands = _commands(menu)
 
     assert {
@@ -90,10 +92,107 @@ def test_program_context_menu_contains_project_build_and_run_commands(qtbot):
         "run_project",
         "start_without_debug",
         "configure_environment",
-        "refresh_solution",
+        "refresh_project",
         "show_properties",
         "copy_name",
     } <= set(commands)
+
+    actions = {action.data(): action for action in menu.actions() if action.data()}
+    with qtbot.waitSignal(panel.node_action_requested) as signal:
+        actions["save_project"].trigger()
+    assert signal.args == ["save_project", "program", program.id]
+    actions["copy_name"].trigger()
+    assert QApplication.clipboard().text() == program.name
+
+
+@pytest.mark.ui
+def test_blank_area_context_menu_selects_current_project(qtbot, monkeypatch):
+    """已有文件选中时，空白处右键仍以项目为上下文且不触发文件导航。"""
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    program = Program.create_default()
+    panel.refresh(program)
+    panel.resize(360, 600)
+    panel.show()
+    panel.collapse_all()
+    panel.select_node("sources_root", program.id)
+    selected = []
+    panel.node_selected.connect(lambda *args: selected.append(args))
+    menu = panel.build_context_menu()
+    position = panel.tree.viewport().rect().bottomRight()
+    assert panel.tree.itemAt(position) is None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(panel, "build_context_menu", lambda _item: menu)
+        # 使用真实菜单事件循环，避免 Qt 对 exec 的绑定绕过类方法替身。
+        QTimer.singleShot(0, menu.close)
+        with qtbot.waitSignal(panel.context_node_selected) as signal:
+            panel._show_context_menu(position)
+
+    assert signal.args == ["program", program.id]
+    assert panel.tree.currentItem() is None
+    assert selected == []
+    assert "save_project" in _commands(menu)
+    panel.clear_project()
+    assert not panel.build_context_menu().actions()
+
+
+@pytest.mark.ui
+def test_project_categories_are_top_level_and_support_filter_collapse_and_reveal(qtbot):
+    """去掉项目父节点后，分类筛选、全部折叠和定位仍作用于正确的层级。"""
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    program = Program.create_default()
+    code_file = program.code_files[0]
+    code_file.relative_path = "业务/入口.su"
+    panel.refresh(program)
+    roots = [panel.tree.topLevelItem(index) for index in range(panel.tree.topLevelItemCount())]
+    assert [item.data(0, NODE_ROLE)[0] for item in roots] == [
+        "windows_root", "sources_root", "resources_root", "references_root",
+        "global_variables_root", "types_root", "modules_root",
+    ]
+    assert all(item.parent() is None for item in roots)
+    assert ("program", program.id) not in panel._nodes
+
+    panel.search.setText("业务/入口.su")
+    assert [item.data(0, NODE_ROLE)[0] for item in roots if not item.isHidden()] == ["sources_root"]
+    panel.collapse_action.trigger()
+    assert panel.search.text() == ""
+    assert all(not item.isExpanded() and not item.isHidden() for item in roots)
+
+    panel.search.setText("没有匹配的文件")
+    assert not panel.filter_hint.isHidden()
+    panel.show_support_libraries()
+    panel.select_node("code_file", code_file.id, reveal=True)
+    assert panel.search.text() == ""
+    assert panel.filter_hint.isHidden()
+    assert panel.tabs.currentIndex() == panel.project_tab_index
+    assert panel.tree.currentItem().data(0, NODE_ROLE) == ("code_file", code_file.id)
+    assert panel._nodes[("source_folder", "业务")].isExpanded()
+    assert panel._nodes[("sources_root", program.id)].isExpanded()
+
+
+@pytest.mark.ui
+def test_switching_project_replaces_categories_and_clears_filter(qtbot):
+    """切换项目后仅保留新项目分类、文件和默认筛选状态。"""
+    panel = ProjectPanel()
+    qtbot.addWidget(panel)
+    first = Program.create_default()
+    second = Program.create_default()
+    panel.refresh(first)
+    panel.search.setText("不存在的文件")
+    panel.refresh(second)
+
+    assert panel.tree.topLevelItemCount() == 7
+    assert panel.search.text() == ""
+    assert panel.filter_hint.isHidden()
+    assert ("sources_root", first.id) not in panel._nodes
+    assert ("code_file", first.code_files[0].id) not in panel._nodes
+    assert ("code_file", second.code_files[0].id) in panel._nodes
+    assert not panel._nodes[("sources_root", second.id)].isExpanded()
+    panel.clear_project()
+    assert panel.tree.topLevelItemCount() == 0
+    assert not panel._nodes
 
 
 @pytest.mark.ui
@@ -110,7 +209,7 @@ def test_program_context_menu_contains_project_build_and_run_commands(qtbot):
 def test_modern_solution_root_context_menus_expose_matching_commands(
     qtbot, kind, expected
 ):
-    """现代解决方案各分类根节点应显示自身常用操作。"""
+    """项目各分类根节点应显示自身常用操作。"""
     panel = ProjectPanel()
     qtbot.addWidget(panel)
     program = create_project("window", "分类菜单项目")
@@ -140,7 +239,9 @@ def test_solution_leaf_context_menus_support_open_rename_delete_and_copy_path(qt
     panel.refresh(program)
 
     expected = {
-        ("subroutine", routine.id): {"open_code_page", "rename_node", "delete_subroutine"},
+        ("subroutine", routine.id): {
+            "open_code_page", "new_subroutine", "rename_node", "delete_subroutine",
+        },
         ("global_variable", global_variable.id): {"open_symbol", "rename_node", "delete_node"},
         ("type_definition", definition.id): {"open_symbol", "add_type_member", "rename_node", "delete_node"},
         ("form", program.forms[0].id): {"open_form_designer", "rename_node", "delete_node"},
