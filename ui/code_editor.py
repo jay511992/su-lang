@@ -1199,6 +1199,25 @@ class CodeEditor(QPlainTextEdit):
         # 同一结构化代码页包含多个函数正文，只有真正获得焦点的编辑框
         # 才能显示当前行背景；获得焦点时立即重建高亮状态。
         self._refresh_extra_selections()
+
+    def set_selection_colors(self, background: str, foreground: str) -> None:
+        """单独同步选区颜色，供结构化页面统一表格和正文高亮。"""
+        self._selection_background = str(background)
+        self._selection_foreground = str(foreground)
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(self._selection_background))
+        palette.setColor(
+            QPalette.ColorRole.HighlightedText,
+            QColor(self._selection_foreground),
+        )
+        self.setPalette(palette)
+        self.viewport().setPalette(palette)
+        self.setStyleSheet(
+            self.styleSheet()
+            + f" QPlainTextEdit {{ selection-background-color: {self._selection_background};"
+            f" selection-color: {self._selection_foreground}; }}"
+        )
+        self.viewport().update()
         if not self.isReadOnly():
             self._normalize_line_at_cursor()
             self._trim_current_line_end()

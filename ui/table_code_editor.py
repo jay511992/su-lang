@@ -267,13 +267,15 @@ class TableCodeEditor(CodeEditor):
         try:
             margins = self.contentsMargins()
             viewport_margins = self.viewportMargins()
+            # 整数高度取整时给 Qt 保留一个最小安全像素，避免视口少一像素
+            # 而重新出现内部滚动条；额外空白不能再扩大到两个像素。
             target_height = ceil(
                 self._visible_document_height()
                 + margins.top()
                 + margins.bottom()
                 + viewport_margins.top()
                 + viewport_margins.bottom()
-                + 2
+                + 1
             )
             if self.height() != target_height:
                 self.setFixedHeight(target_height)

@@ -41,6 +41,10 @@ class StructuredLineNumberArea(QWidget):
         self.setObjectName("StructuredLineNumberArea")
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._mouse_press_position = QPoint()
+        self._mouse_press_global_position = QPoint()
+        self._mouse_dragged = False
+        self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
         self.hide()
 
     def refresh(self) -> None:
@@ -171,11 +175,8 @@ class StructuredLineNumberArea(QWidget):
                     routine.collapsed,
                 )
 
-    def mousePressEvent(self, event) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            super().mousePressEvent(event)
-            return
-        point = event.position().toPoint()
+    def _route_click(self, point: QPoint) -> None:
+        """处理未形成拖动的行号栏单击。"""
         for block in self.owner._ordered_routine_blocks():
             declaration = block.tables["declaration"]
             declaration_origin = self.table_viewport_origin(declaration)
@@ -186,7 +187,6 @@ class StructuredLineNumberArea(QWidget):
                 and point.x() >= block.body.fold_marker_hit_start(self.width())
             ):
                 self.owner.set_routine_collapsed(block.subroutine_id, not block.collapsed)
-                event.accept()
                 return
             body = block.body
             if not body.isVisible():
@@ -202,9 +202,47 @@ class StructuredLineNumberArea(QWidget):
                 body.toggle_flow_fold(row)
             elif body._show_breakpoint_gutter:
                 body.breakpoint_requested.emit(body.source_line_number(row))
-            event.accept()
             return
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._mouse_press_position = event.position().toPoint()
+        self._mouse_press_global_position = event.globalPosition().toPoint()
+        self._mouse_dragged = False
+        self._mouse_press_modifiers = event.modifiers()
         event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            was_dragged = self._mouse_dragged
+            self._mouse_dragged = self._mouse_dragged or (
+                event.position().toPoint() - self._mouse_press_position
+            ).manhattanLength() >= QApplication.startDragDistance()
+            if self._mouse_dragged and not was_dragged:
+                self.owner._begin_background_mouse_selection_at(
+                    self,
+                    self._mouse_press_global_position,
+                    self._mouse_press_modifiers,
+                )
+            if self._mouse_dragged:
+                self.owner._move_background_mouse_selection(
+                    event.globalPosition().toPoint()
+                )
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._mouse_dragged:
+                self.owner._finish_background_mouse_selection(event)
+            else:
+                self._route_click(self._mouse_press_position)
+        self._mouse_press_position = QPoint()
+        self._mouse_press_global_position = QPoint()
+        self._mouse_dragged = False
+        self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+        super().mouseReleaseEvent(event)
 
 
 def remap_line_numbers(original: str, current: str, lines: set[int]) -> set[int]:
@@ -280,6 +318,10 @@ class RoutineBlock(QWidget):
         self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.body.set_selection_controller(owner)
         self.body.apply_editor_settings(owner.editor_settings)
+        self.body.set_selection_colors(
+            owner.editor_settings.table_selection_background,
+            owner.editor_settings.table_selection_foreground,
+        )
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
         self.body.history_requested.connect(owner.history_requested)
         self.body.breakpoint_requested.connect(
@@ -408,6 +450,8 @@ class StructuredCodeEditor(QScrollArea):
         self.content.setMinimumHeight(0)
         self.content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._background_selection_widgets: set[QWidget] = set()
+        self._background_mouse_selection_source: QWidget | None = None
+        self._background_mouse_selection_dragged = False
         self._context_menu_widgets: set[QWidget] = set()
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._background_selection_widgets.add(self)
@@ -562,13 +606,155 @@ class StructuredCodeEditor(QScrollArea):
         self._selection_anchor = None
         self._mouse_selection_anchor = None
 
+    def _selection_segment_for_global(self, global_position: QPoint):
+        """返回距离鼠标位置最近的可选表格或正文段。"""
+        segments = self._selection_segments()
+        if not segments:
+            return None
+        y = global_position.y()
+        return min(
+            segments,
+            key=lambda candidate: (
+                0
+                if candidate.mapToGlobal(QPoint(0, 0)).y()
+                <= y
+                < candidate.mapToGlobal(QPoint(0, candidate.height())).y()
+                else min(
+                    abs(y - candidate.mapToGlobal(QPoint(0, 0)).y()),
+                    abs(y - candidate.mapToGlobal(QPoint(0, candidate.height())).y()),
+                )
+            ),
+        )
+
+    def _mouse_selection_grab_widget(self, widget: QWidget) -> QWidget:
+        """返回负责持续接收本次拖动事件的窗口级控件。"""
+        del widget
+        # 统一由结构化编辑器接收拖动过程中的移动和释放事件，鼠标从
+        # 表格空白、行号栏或正文间隙移入其他子控件时不会丢失选区。
+        return self
+
+    def _begin_background_mouse_selection(self, watched, event) -> bool:
+        """从编辑器任意空白控件开始一次页面级鼠标选择。"""
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        return self._begin_background_mouse_selection_at(
+            watched,
+            self._event_global_position(event),
+            event.modifiers(),
+        )
+
+    def _begin_background_mouse_selection_at(
+        self,
+        watched: QWidget,
+        global_position: QPoint,
+        modifiers: Qt.KeyboardModifier,
+    ) -> bool:
+        """按全局坐标开始一次页面级鼠标选择。"""
+        segment = self._selection_segment_for_global(global_position)
+        if segment is None:
+            return False
+        self._clear_selection_from_background()
+        # 清掉正文焦点，避免开始表格/行号栏选择后正文继续显示当前行背景。
+        for block in self.blocks.values():
+            block.body.clearFocus()
+        self._background_mouse_selection_source = watched
+        self._background_mouse_selection_dragged = False
+        # Qt offscreen 插件不支持抓取鼠标；桌面平台依靠编辑器自身和
+        # 子控件的事件过滤持续接收拖动，不能让抓取失败影响普通点击。
+        grab_widget = self._mouse_selection_grab_widget(watched)
+        if grab_widget is not None:
+            grab_widget.grabMouse()
+        point = self._selection_point_from_global(segment, global_position)
+        self.selection_mouse_press(segment, global_position, modifiers)
+        self.selection_mouse_pressed(segment, global_position, modifiers)
+        # 空白区域按下时立即反馈锚点选中状态，避免用户必须先拖动才看到
+        # 选区。表格锚点会同步高亮表头，正文锚点则选中当前代码行。
+        if not modifiers & Qt.KeyboardModifier.ShiftModifier:
+            self._apply_composite_selection(point, point)
+        return True
+
+    def _move_background_mouse_selection(self, global_position: QPoint) -> None:
+        """更新从编辑器空白区域开始的页面级选择。"""
+        if self._background_mouse_selection_source is None:
+            return
+        segment = self._selection_segment_for_global(global_position)
+        if segment is not None:
+            self._background_mouse_selection_dragged = True
+            self.selection_mouse_move(segment, global_position)
+
+    def _finish_background_mouse_selection(self, event) -> bool:
+        """完成从编辑器空白区域开始的鼠标选择。"""
+        source = self._background_mouse_selection_source
+        if source is None or event.button() != Qt.MouseButton.LeftButton:
+            return False
+        segment = self._selection_segment_for_global(self._event_global_position(event))
+        if segment is not None:
+            if self._background_mouse_selection_dragged:
+                self.selection_mouse_release(
+                    segment,
+                    self._event_global_position(event),
+                )
+            else:
+                # 空白区单击只负责清除旧选区；按下期间的锚点反馈不应
+                # 改变原有单击语义，真正拖动后才保留组合选区。
+                self._clear_selection_from_background()
+        grab_widget = self._mouse_selection_grab_widget(source)
+        if QWidget.mouseGrabber() is grab_widget:
+            grab_widget.releaseMouse()
+        self._background_mouse_selection_source = None
+        self._background_mouse_selection_dragged = False
+        return True
+
+    def mouseMoveEvent(self, event) -> None:
+        if (
+            self._background_mouse_selection_source is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            global_position = self._event_global_position(event)
+            segment = self._selection_segment_for_global(global_position)
+            if segment is not None:
+                self._background_mouse_selection_dragged = True
+                self.selection_mouse_move(segment, global_position)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._finish_background_mouse_selection(event):
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def eventFilter(self, watched, event) -> bool:
         if (
             watched in getattr(self, "_background_selection_widgets", ())
-            and event.type() == QEvent.Type.MouseButtonPress
-            and event.button() == Qt.MouseButton.LeftButton
+            and watched is not self.shared_line_number_area
         ):
-            self._clear_selection_from_background()
+            if (
+                event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                if self._begin_background_mouse_selection(watched, event):
+                    event.accept()
+                    return True
+            elif (
+                event.type() == QEvent.Type.MouseMove
+                and self._background_mouse_selection_source is watched
+                and event.buttons() & Qt.MouseButton.LeftButton
+            ):
+                global_position = self._event_global_position(event)
+                segment = self._selection_segment_for_global(global_position)
+                if segment is not None:
+                    self._background_mouse_selection_dragged = True
+                    self.selection_mouse_move(segment, global_position)
+                event.accept()
+                return True
+            elif (
+                event.type() == QEvent.Type.MouseButtonRelease
+                and self._finish_background_mouse_selection(event)
+            ):
+                event.accept()
+                return True
         if (
             watched in getattr(self, "_context_menu_widgets", ())
             and event.type() == QEvent.Type.ContextMenu
@@ -583,8 +769,6 @@ class StructuredCodeEditor(QScrollArea):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._clear_selection_from_background()
         super().mousePressEvent(event)
 
     @property
@@ -636,22 +820,9 @@ class StructuredCodeEditor(QScrollArea):
         widget: StructureTableView | PlainBodyEditor,
         global_position: QPoint,
     ) -> tuple[StructureTableView | PlainBodyEditor, int]:
-        segments = self._selection_segments()
-        if segments:
-            y = global_position.y()
-            widget = min(
-                segments,
-                key=lambda candidate: (
-                    0
-                    if candidate.mapToGlobal(QPoint(0, 0)).y()
-                    <= y
-                    < candidate.mapToGlobal(QPoint(0, candidate.height())).y()
-                    else min(
-                        abs(y - candidate.mapToGlobal(QPoint(0, 0)).y()),
-                        abs(y - candidate.mapToGlobal(QPoint(0, candidate.height())).y()),
-                    )
-                ),
-            )
+        nearest = self._selection_segment_for_global(global_position)
+        if nearest is not None:
+            widget = nearest
         count = self._segment_count(widget)
         if not count:
             return widget, 0
@@ -1313,6 +1484,10 @@ class StructuredCodeEditor(QScrollArea):
             table.apply_editor_settings(self.editor_settings)
         for block in self.blocks.values():
             block.body.apply_editor_settings(self.editor_settings)
+            block.body.set_selection_colors(
+                self.editor_settings.table_selection_background,
+                self.editor_settings.table_selection_foreground,
+            )
         self._activate_content_layout()
         self.refresh_line_numbers()
 
@@ -1509,6 +1684,8 @@ class StructuredCodeEditor(QScrollArea):
     def _activate_content_layout(self) -> None:
         """立即提交正文高度和表格间距变化，避免首尾出现旧空白。"""
         for block in self.blocks.values():
+            block.declarations_layout.invalidate()
+            block.declarations_layout.activate()
             block.block_layout.invalidate()
             block.updateGeometry()
         self.content_layout.invalidate()

@@ -57,6 +57,46 @@ DECLARATION_CONTEXT_LABELS = {
 }
 
 
+class StructureHeaderView(QHeaderView):
+    """支持结构表选区高亮的水平表头。"""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._selection_active = False
+
+    def set_selection_active(self, active: bool) -> None:
+        """同步表头是否属于当前结构行选区。"""
+        active = bool(active)
+        if self._selection_active == active:
+            return
+        self._selection_active = active
+        self.viewport().update()
+
+    def paintSection(self, painter, rect, logical_index) -> None:
+        super().paintSection(painter, rect, logical_index)
+        if not self._selection_active or not rect.isValid() or self.model() is None:
+            return
+        title = self.model().headerData(
+            logical_index,
+            Qt.Orientation.Horizontal,
+            Qt.ItemDataRole.DisplayRole,
+        )
+        painter.save()
+        selected_rect = rect.adjusted(0, 0, -1, -1)
+        painter.fillRect(
+            selected_rect,
+            self.palette().color(QPalette.ColorRole.Highlight),
+        )
+        painter.setPen(self.palette().color(QPalette.ColorRole.HighlightedText))
+        painter.setFont(self.font())
+        painter.drawText(
+            selected_rect.adjusted(6, 0, -6, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "" if title is None else str(title),
+        )
+        painter.restore()
+
+
 class CellLineEdit(QLineEdit):
     """支持在程序化进入编辑时固定文本光标位置。"""
 
@@ -225,6 +265,15 @@ class CellDelegate(QStyledItemDelegate):
             editor.currentTextChanged.connect(self.draft_changed)
         else:
             editor.textChanged.connect(self.draft_changed)
+        if isinstance(table, StructureTableView):
+            # 编辑草稿尚未提交到模型，单靠 dataChanged 无法及时撑开列宽。
+            # 监听实际输入框，确保用户键入或删除文字时都能即时重算当前列。
+            cell_index = QPersistentModelIndex(index)
+            line_editor = self._line_editor(editor)
+            line_editor.textChanged.connect(
+                lambda value, table=table, cell_index=cell_index:
+                table.fit_column_to_editor(cell_index, value)
+            )
         return editor
 
     @staticmethod
@@ -442,11 +491,15 @@ class StructureTableView(QTableView):
         self._mouse_press_row = -1
         self._mouse_dragged = False
         self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+        self._header_mouse_press_position = QPoint()
+        self._header_mouse_dragged = False
+        self._header_mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
         self._context_add_callback = None
         self._context_add_handles_rows = False
         self._context_delete_callback = None
         self._enter_add_callback = None
         self.setModel(model)
+        self.setHorizontalHeader(StructureHeaderView(self))
         self.setObjectName("StructureTable")
         self.setAccessibleName({
             "assembly": "程序集声明表",
@@ -487,6 +540,12 @@ class StructureTableView(QTableView):
             header.setHighlightSections(False)
             header.setSectionsClickable(False)
             header.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # 表头默认不参与 QTableView 的选择模型；通过事件过滤把它接入
+        # 结构行选择，避免单击或拖动到表头时选区突然中断。
+        self.horizontalHeader().installEventFilter(self)
+        # 鼠标事件通常由表头的 viewport 接收，必须同时过滤 viewport，
+        # 否则按下表头时不会进入整页选择协调逻辑。
+        self.horizontalHeader().viewport().installEventFilter(self)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for position, column in enumerate(model.columns):
@@ -496,11 +555,20 @@ class StructureTableView(QTableView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
         self.clicked.connect(self._edit_clicked_cell)
+        self.selectionModel().selectionChanged.connect(
+            lambda *_args: self._update_header_selection()
+        )
         self.selectionModel().currentChanged.connect(lambda *_: self.position_changed.emit())
         model.modelReset.connect(self._refresh_dimensions)
         model.dataChanged.connect(lambda *_: self._refresh_dimensions())
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self._refresh_dimensions()
+
+    def _update_header_selection(self) -> None:
+        """让表头选区状态与当前表格行选区保持同步。"""
+        header = self.horizontalHeader()
+        if isinstance(header, StructureHeaderView):
+            header.set_selection_active(bool(self.selectedIndexes()))
 
     def set_selection_controller(self, controller) -> None:
         """接入组合代码页的跨控件选择协调器。"""
@@ -564,6 +632,7 @@ class StructureTableView(QTableView):
         palette.setColor(QPalette.ColorRole.HighlightedText, QColor(settings.table_selection_foreground))
         palette.setColor(QPalette.ColorRole.AlternateBase, QColor(settings.table_background))
         self.setPalette(palette)
+        self.horizontalHeader().setPalette(palette)
         self.setShowGrid(True)
         self.setGridStyle(Qt.PenStyle.SolidLine)
         self.setStyleSheet(
@@ -603,6 +672,7 @@ class StructureTableView(QTableView):
             self.updateEditorGeometries()
         self.horizontalHeader().update()
         self.viewport().update()
+        self._update_header_selection()
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """更新后续单元格编辑器持有的语法注册表。"""
@@ -627,21 +697,96 @@ class StructureTableView(QTableView):
 
     def fit_columns_to_contents(self) -> None:
         """按内容调整普通列宽，并保留模型定义的最小宽度。"""
-        header = self.horizontalHeader()
-        for position, column in enumerate(self.model().columns):
-            minimum_width = max(header.minimumSectionSize(), int(column.width))
-            if column.kind in {"bool", "flow", "reserved"}:
-                header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
-                header.resizeSection(position, minimum_width)
-                continue
+        # 编辑态和失焦后的提交态必须共用同一套测量逻辑，否则 Qt 的
+        # ResizeToContents 可能比活动编辑框少几个像素，最终显示省略号。
+        for position in range(self.model().columnCount()):
+            self._fit_column_values(position)
 
-            # ResizeToContents 会同时测量表头和所有可见单元格；随后切回
-            # Fixed，避免用户滚动或刷新时 Qt 再次把最小宽度压缩掉。
-            header.setSectionResizeMode(position, QHeaderView.ResizeMode.ResizeToContents)
-            self.resizeColumnToContents(position)
-            content_width = max(minimum_width, header.sectionSize(position))
+    def _text_content_width(self, value: object) -> int:
+        """按当前表格字体估算文字宽度，并同时保留显示和编辑内边距。"""
+        text = "" if value is None else str(value)
+        focus_margin = self.style().pixelMetric(
+            QStyle.PixelMetric.PM_FocusFrameHMargin,
+            None,
+            self,
+        )
+        # 编辑框会在单元格文字区域之外再加入自身的左右边距；如果只按
+        # 普通绘制区域测量，鼠标点入编辑后可用宽度会少几个像素并出现省略号。
+        edit_margin = self.cell_delegate.LINE_EDIT_HORIZONTAL_MARGIN
+        # 光标位于末尾时，QLineEdit 还需要保留光标矩形本身的空间；否则
+        # 即使文字刚好放下，Qt 也会把整段文字向左滚动来显示光标。
+        cursor_reserve = max(1, self.fontMetrics().height() // 2 + 2)
+        return (
+            self.fontMetrics().horizontalAdvance(text)
+            + 2 * TABLE_CELL_HORIZONTAL_PADDING
+            + 2 * max(1, focus_margin)
+            + 2 * edit_margin
+            + cursor_reserve
+            + 2
+        )
+
+    def _header_content_width(self, value: object) -> int:
+        """按表头字体和左右内边距计算标题所需的最小宽度。"""
+        text = "" if value is None else str(value)
+        focus_margin = self.style().pixelMetric(
+            QStyle.PixelMetric.PM_FocusFrameHMargin,
+            None,
+            self,
+        )
+        return (
+            self.fontMetrics().horizontalAdvance(text)
+            + 2 * TABLE_CELL_HORIZONTAL_PADDING
+            + 2 * max(1, focus_margin)
+            + 2
+        )
+
+    def _fit_column_values(
+        self,
+        position: int,
+        draft_row: int | None = None,
+        draft_text: object = None,
+    ) -> None:
+        """按模型内容和当前编辑草稿重算单列宽度。"""
+        model = self.model()
+        if model is None or not 0 <= position < model.columnCount():
+            return
+        column = model.columns[position]
+        header = self.horizontalHeader()
+        minimum_width = max(header.minimumSectionSize(), int(column.width))
+        header_text = model.headerData(
+            position,
+            Qt.Orientation.Horizontal,
+            Qt.ItemDataRole.DisplayRole,
+        )
+        if column.kind in {"bool", "flow", "reserved"}:
+            # 固定列的数据区保持紧凑，但表头标题仍需完整显示，尤其是
+            # 较大字号下“公开”“静态”“数组”等双字标题不能互相覆盖。
+            minimum_width = max(minimum_width, self._header_content_width(header_text))
             header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
-            header.resizeSection(position, content_width)
+            header.resizeSection(position, minimum_width)
+            return
+
+        width = self._text_content_width(header_text)
+        for row in range(model.rowCount()):
+            if row == draft_row:
+                value = draft_text
+            else:
+                value = model.data(
+                    model.index(row, position),
+                    Qt.ItemDataRole.DisplayRole,
+                )
+            width = max(width, self._text_content_width(value))
+
+        header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(position, max(minimum_width, width))
+
+    def fit_column_to_editor(self, index: QPersistentModelIndex, value: object) -> None:
+        """编辑单元格时即时适配列宽，删除文字也能恢复到最小宽度。"""
+        if not index.isValid():
+            return
+        self._fit_column_values(index.column(), index.row(), value)
+        self.fit_height()
+        self.updateEditorGeometries()
 
     def _refresh_dimensions(self) -> None:
         """模型或字体变化后同步列宽和表格整体尺寸。"""
@@ -685,7 +830,126 @@ class StructureTableView(QTableView):
         super().focusInEvent(event)
         self.focused.emit(self)
 
+    @staticmethod
+    def _event_global_position(event) -> QPoint:
+        """兼容 Qt 鼠标事件的全局坐标接口。"""
+        position = event.globalPosition()
+        to_point = getattr(position, "toPoint", None)
+        return to_point() if callable(to_point) else QPoint(position)
+
+    def _row_at_global_position(self, global_position: QPoint) -> int:
+        """把表格或表头位置转换为可用于拖动选择的行号。"""
+        count = self.model().rowCount()
+        if not count:
+            return -1
+        local = self.viewport().mapFromGlobal(global_position)
+        if local.y() < 0:
+            return 0
+        if local.y() >= self.viewport().height():
+            return count - 1
+        index = self.indexAt(local)
+        if index.isValid():
+            return index.row()
+        section_height = max(1, self.verticalHeader().defaultSectionSize())
+        return max(0, min(count - 1, local.y() // section_height))
+
+    def _select_mouse_drag_range(self, target_row: int) -> None:
+        """按当前鼠标起点和目标行更新连续整行选区。"""
+        if self._mouse_press_row < 0 or target_row < 0:
+            return
+        first, last = sorted((self._mouse_press_row, target_row))
+        current = self.currentIndex()
+        column = current.column() if current.isValid() else self.first_editable_column()
+        self.select_rows(list(range(first, last + 1)), column)
+
+    def _select_header_drag_range(self, target_row: int) -> None:
+        """从表头拖向正文时，把表头视为首行之前的全表锚点。"""
+        if target_row < 0:
+            return
+        current = self.currentIndex()
+        column = current.column() if current.isValid() else self.first_editable_column()
+        self.select_rows(list(range(target_row + 1)), column)
+
+    def eventFilter(self, watched, event) -> bool:
+        """让水平表头参与整行选择和跨控件组合选择。"""
+        header = self.horizontalHeader()
+        if watched not in {header, header.viewport()}:
+            return super().eventFilter(watched, event)
+        event_type = event.type()
+        if event_type == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return super().eventFilter(watched, event)
+            self._header_mouse_press_position = event.position().toPoint()
+            self._header_mouse_dragged = False
+            self._header_mouse_press_modifiers = event.modifiers()
+            if not self.submit():
+                event.accept()
+                return True
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            controller = self._selection_controller
+            global_position = self._event_global_position(event)
+            if controller is not None:
+                controller.selection_mouse_press(
+                    self,
+                    global_position,
+                    event.modifiers(),
+                )
+                controller.selection_mouse_pressed(
+                    self,
+                    global_position,
+                    event.modifiers(),
+                )
+            # 表头按下即显示整表选区，释放时再根据是否拖动收窄范围。
+            # Shift 由组合选择控制器处理，保留已有锚点以支持连续扩展。
+            if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.select_all_rows()
+            event.accept()
+            return True
+        if event_type == QEvent.Type.MouseMove:
+            if not event.buttons() & Qt.MouseButton.LeftButton:
+                return super().eventFilter(watched, event)
+            if (
+                not self._header_mouse_dragged
+                and (
+                    event.position().toPoint() - self._header_mouse_press_position
+                ).manhattanLength() >= QApplication.startDragDistance()
+            ):
+                self._header_mouse_dragged = True
+            if self._header_mouse_dragged:
+                global_position = self._event_global_position(event)
+                self._select_header_drag_range(
+                    self._row_at_global_position(global_position)
+                )
+                controller = self._selection_controller
+                if controller is not None:
+                    controller.selection_mouse_move(self, global_position)
+            event.accept()
+            return True
+        if event_type == QEvent.Type.MouseButtonRelease:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return super().eventFilter(watched, event)
+            global_position = self._event_global_position(event)
+            if self._header_mouse_dragged:
+                self._select_header_drag_range(
+                    self._row_at_global_position(global_position)
+                )
+            else:
+                self.select_all_rows()
+            controller = self._selection_controller
+            if controller is not None:
+                controller.selection_mouse_release(self, global_position)
+            self._header_mouse_press_position = QPoint()
+            self._header_mouse_dragged = False
+            self._header_mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            # 表格行选择时把焦点从正文移到表格，避免正文仍绘制当前行背景，
+            # 让选区颜色成为唯一的选择反馈。
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
         self._mouse_press_position = event.position().toPoint()
         pressed_index = self.indexAt(self._mouse_press_position)
         self._mouse_press_row = pressed_index.row() if pressed_index.isValid() else -1
@@ -732,10 +996,9 @@ class StructureTableView(QTableView):
             and self._mouse_press_row >= 0
             and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
         ):
-            target = self.indexAt(event.position().toPoint())
-            if target.isValid():
-                first, last = sorted((self._mouse_press_row, target.row()))
-                self.select_rows(list(range(first, last + 1)), target.column())
+            self._select_mouse_drag_range(
+                self._row_at_global_position(self._event_global_position(event))
+            )
         controller = self._selection_controller
         if controller is not None and event.buttons() & Qt.MouseButton.LeftButton:
             controller.selection_mouse_move(
@@ -762,6 +1025,14 @@ class StructureTableView(QTableView):
     def mouseReleaseEvent(self, event):
         self._edit_click_position = event.position().toPoint()
         super().mouseReleaseEvent(event)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._mouse_dragged
+            and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
+        ):
+            self._select_mouse_drag_range(
+                self._row_at_global_position(self._event_global_position(event))
+            )
         if (
             event.button() == Qt.MouseButton.LeftButton
             and not self._mouse_dragged
