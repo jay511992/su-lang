@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import CORE_SYNTAX
+from modules.flow_commands import flow_command_spec
 
 _COMMAND_HEAD = re.compile(r"^(?P<indent>\s*)(?P<dot>\.?\s*)(?P<name>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)(?=\s|[（(]|$)")
 _CPP_MARKERS = ("#嵌入C开始", "#嵌入C结束", ".嵌入C++ 开始", ".嵌入C++ 结束")
@@ -36,8 +37,13 @@ class FormatOptions:
 
 def is_sulang_source(source: str) -> bool:
     """判断文本是否为 SuLang 结构源码，而不是 C++ 源码。"""
-    return any(line.lstrip().startswith((".程序集", ".子程序", ".参数", ".局部变量", ".如果", ".判断"))
-               for line in source.splitlines())
+    for line in source.splitlines():
+        match = _COMMAND_HEAD.match(line)
+        if match and "." in match.group("dot"):
+            name = match.group("name")
+            if name in {"程序集", "子程序", "参数", "局部变量"} or flow_command_spec(name):
+                return True
+    return False
 
 
 def format_code(source: str, options: FormatOptions | None = None) -> str:

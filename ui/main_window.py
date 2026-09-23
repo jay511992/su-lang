@@ -2228,7 +2228,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             worker = getattr(self, "_build_worker", None)
             if worker is not None and worker.isRunning():
                 worker.requestInterruption()
-                worker.wait(1500)
+                # 构建线程中的外部编译器不能被 QThread 强制安全终止。
+                # 等待超时后拒绝本次关闭，避免窗口销毁时仍有运行中的线程。
+                if not worker.wait(1500):
+                    self.statusBar().showMessage("构建仍在执行，已取消关闭；任务结束后可再次退出", 5000)
+                    event.ignore()
+                    return
         if not self._save_on_close():
             event.ignore()
             return

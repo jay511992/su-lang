@@ -17,6 +17,7 @@ from modules.flow_commands import (
     flow_command_key,
     flow_command_spec,
     flow_pair_tail,
+    flow_pair_tails,
 )
 
 
@@ -65,6 +66,9 @@ class FlowSwitch(FlowNode):
     body: list[FlowNode] = field(default_factory=list)
     # 同层后续“判断”属于同一个判断块，生成 C++ 时展开为 else if 链。
     branches: list[FlowSwitch] = field(default_factory=list)
+    else_body: list[FlowNode] = field(default_factory=list)
+    has_default: bool = False
+    requires_end: bool = False
 
 
 @dataclass(slots=True)
@@ -175,7 +179,7 @@ class FlowAstBuilder:
                 stack[-1].indented_body = True
             # 无显式“如果结束”时，条件块由缩进结束。必须在处理分支
             # 之前判断，这样同级“否则”仍能接到当前条件块上。
-            if command_key not in {"else", "else_if", "if_end"}:
+            if command_key not in {"else", "else_if", "if_end", "if_true_end"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end
                        and (stack[-1].indented_body or stack[-1].node.legacy_arrow)
@@ -188,9 +192,9 @@ class FlowAstBuilder:
             while (stack and isinstance(stack[-1].node, FlowSwitch)
                    and indent <= stack[-1].indent):
                 frame = stack[-1]
-                same_level_branch = command_key == "switch" and indent == frame.indent
-                explicit_tail = command_key == "judge_end" and indent == frame.indent
-                if same_level_branch or explicit_tail:
+                same_level_branch = command_key in {"switch", "judge_default"} and indent == frame.indent
+                explicit_tail = command_key in {"judge_end", "judge_finish"}
+                if same_level_branch or explicit_tail or frame.node.requires_end:
                     break
                 stack.pop()
                 current = self._parent_body(stack) if stack else result.nodes
@@ -198,7 +202,7 @@ class FlowAstBuilder:
             # this guard for callers that construct a non-required FlowIf
             # directly, but never hide a missing standard ``如果结束`` in modern code.
             tail_spec = flow_command_spec(command_key)
-            if tail_spec and tail_spec.closes_block and command_key != "if_end":
+            if tail_spec and tail_spec.closes_block and command_key not in {"if_end", "if_true_end"}:
                 while (stack and isinstance(stack[-1].node, FlowIf)
                        and not stack[-1].node.requires_end):
                     stack.pop()
@@ -265,24 +269,41 @@ class FlowAstBuilder:
                 stack.append(_Frame(
                     conditional,
                     conditional.then_body,
-                    frozenset({flow_pair_tail(command_key)}),
+                    flow_pair_tails(command_key),
                     indent=indent,
                     condition_chain=conditional,
                 ))
                 current = conditional.then_body
                 continue
-            if command_key == "switch":
+            if command_key == "judge_default":
+                if (not stack or not isinstance(stack[-1].node, FlowSwitch)
+                        or indent != stack[-1].indent):
+                    result.diagnostics.append(self._error("unexpected_branch", "默认分支没有对应的判断块", statement))
+                    continue
+                frame = stack[-1]
+                if frame.node.has_default:
+                    result.diagnostics.append(self._error("duplicate_branch", "判断块不能重复添加默认分支", statement))
+                    continue
+                frame.node.has_default = True
+                frame.body = frame.node.else_body
+                current = frame.body
+                continue
+            if command_key in {"switch", "judge_start"}:
                 if (
-                    stack
+                    command_key == "switch" and stack
                     and isinstance(stack[-1].node, FlowSwitch)
                     and indent == stack[-1].indent
                 ):
+                    if stack[-1].node.has_default:
+                        result.diagnostics.append(self._error("duplicate_branch", "默认之后不能再次添加判断分支", statement))
+                        continue
                     branch = FlowSwitch(statement.id, statement.source_position, args)
                     stack[-1].node.branches.append(branch)
                     stack[-1].body = branch.body
                     current = branch.body
                     continue
                 switch = FlowSwitch(statement.id, statement.source_position, args)
+                switch.requires_end = command_key == "judge_start"
                 current.append(switch)
                 stack.append(_Frame(
                     switch,
@@ -303,7 +324,7 @@ class FlowAstBuilder:
                     continue
                 if isinstance(frame.node, FlowDoWhile):
                     frame.node.condition = args
-                if isinstance(frame.node, FlowIf) and command_key == "if_end":
+                if isinstance(frame.node, FlowIf) and command_key in {"if_end", "if_true_end"}:
                     chain = frame.condition_chain
                     while stack and isinstance(stack[-1].node, FlowIf) and stack[-1].condition_chain is chain:
                         stack.pop()
@@ -325,7 +346,7 @@ class FlowAstBuilder:
         for frame in reversed(stack):
             # 条件块和判断块可按缩进或子程序结尾隐式结束，同时保留显式尾部支持。
             if ((isinstance(frame.node, FlowIf) and not frame.node.requires_end)
-                    or isinstance(frame.node, FlowSwitch)):
+                    or isinstance(frame.node, FlowSwitch) and not frame.node.requires_end):
                 continue
             result.diagnostics.append(FlowDiagnostic(
                 "error", "unclosed_flow", f"流程命令未找到对应尾部：{self._node_label(frame.node)}", frame.node.statement_id,

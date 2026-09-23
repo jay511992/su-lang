@@ -14,6 +14,7 @@ from modules.flow_commands import (
     flow_command_spec,
     flow_paint_type,
     flow_pair_tail,
+    flow_pair_tails,
     is_flow_branch,
     is_flow_start,
 )
@@ -103,6 +104,9 @@ def visual_indent_columns(source_indent: float) -> float:
 
 @dataclass(slots=True)
 class FlowGuideRow:
+    # 无分支“如果真”使用同一条主纵线向下收口，不复用普通条件的偏移出口。
+    true_flow_lanes: tuple[int, ...] = ()
+    true_flow_ends: tuple[int, ...] = ()
     depth: int = 0
     role: str = "body"
     lane: int = -1
@@ -140,12 +144,15 @@ class FlowGuideRow:
     # 进入当前行前已经经过“否则”且尚未到达“如果结束”的条件轨道。
     # 绘制器直接读取该缓存，滚动到假分支中部时无需回扫视口上方源码。
     closing_lanes_before: tuple[int, ...] = ()
+    # 只有无条件“否则”才终止假条件主轨道；否则如果/判断仍需连接后续分支。
+    final_branch_lanes_before: tuple[int, ...] = ()
     # 编辑器热路径直接读取本行是否属于嵌入 C/C++ 段，避免每次按键
     # 都从文档首行扫描到当前行。
     in_embedded_code: bool = False
     # 增量刷新用的轻量源码特征；只有这些特征不变时，普通字符编辑才
     # 能安全复用已有流程结构。
     is_meaningful: bool = False
+    is_blank: bool = False
     source_indent: int = 0
     is_embedded_boundary: bool = False
     has_block_comment_marker: bool = False
@@ -160,6 +167,9 @@ class FlowGuideLayout:
     conditionals: dict[int, ConditionalGuide] = field(default_factory=dict)
     conditional_jumps: tuple[ConditionalJump, ...] = ()
     visual_depth: int = 0
+    # (分支头, 插入前一行)，仅为空分支或嵌套流程结束后补输入行。
+    body_blank_insertions: tuple[tuple[int, int], ...] = ()
+    required_body_blank_rows: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -255,6 +265,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             is_continuation = (
                 _is_tail(next_command)
                 or _is_branch_command(next_command)
+                or any(_is_branch(next_command, item, next_indent) for item in stack)
                 or next_indent > frame.indent
             )
             if next_command and not is_continuation:
@@ -269,6 +280,24 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
                 stack.clear()
         if meaningful:
             last_meaningful = len(layout.rows)
+            # 判断尾可以省略，内层如果也可能在外层循环尾前隐式结束。
+            # 先处理这类缩进退栈，再把外层分支或尾部交回所属流程。
+            while stack and _is_conditional(stack[-1].command):
+                frame = stack[-1]
+                if flow_command_key(frame.command) != "switch" and not (
+                    _is_tail(command) and not _matches_tail(command, frame)
+                ):
+                    break
+                if indent > frame.source_indent or (
+                    indent == frame.source_indent
+                    and (_is_branch(command, frame, indent) or _matches_tail(command, frame))
+                ):
+                    break
+                stack.pop()
+                auto_closed.append(frame.lane)
+                if layout.rows and frame.lane not in layout.rows[-1].ends:
+                    layout.rows[-1].ends.append(frame.lane)
+                _register_fold_range(layout, frame, len(layout.rows) - 1)
             # 第一个缩进正文（也可能是嵌套流程头）是条件分支的入口，
             # 入口线应在本行从左侧轨道横向指向代码。
             if stack and not stack[-1].indented_body:
@@ -319,6 +348,7 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             paint_type=flow_paint_type(command),
             in_embedded_code=in_embed,
             is_meaningful=meaningful,
+            is_blank=not stripped,
             source_indent=indent,
             is_embedded_boundary=is_embedded_boundary,
             has_block_comment_marker="/*" in text or "*/" in text,
@@ -333,11 +363,14 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
         elif _is_start(command):
             # 有实际缩进时优先使用缩进层级，使流程线与代码的嵌套视觉
             # 对齐；未缩进或缩进不完整的编辑中仍使用打开块数量兜底。
-            row.role, row.lane = "start", _visual_lane(indent, len(stack))
+            row.role, row.lane = "start", max(
+                _visual_lane(indent, len(stack)),
+                stack[-1].lane + 1 if stack else 0,
+            )
             level = len(stack)
-            # 没有父流程的顶层判断统一归零；表格编辑器可能把整段内容
-            # 带上前导空格，不能让这些空格把首个流程头和命令一起右移。
-            frame_indent = 0 if not stack else indent
+            # 源码缩进用于配对同层分支；顶层视觉归零由 lane/level 负责，
+            # 不能同时抹掉语义缩进，否则整体缩进的判断会被拆成嵌套块。
+            frame_indent = indent
             stack.append(
                 _Frame(
                     command,
@@ -351,8 +384,6 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
             if _is_conditional(command):
                 layout.conditionals[line_index] = ConditionalGuide(line_index, level, line_index)
             layout.visual_depth = max(layout.visual_depth, len(stack))
-        elif stack and _is_branch_command(command) and _is_conditional(stack[-1].command):
-            row.role, row.lane = "branch", stack[-1].lane
         elif stack and _matches_tail(command, stack[-1]):
             frame = stack.pop()
             row.role, row.lane = "tail", frame.lane
@@ -411,11 +442,85 @@ def build_flow_guides(lines: Iterable[str]) -> FlowGuideLayout:
     if last_meaningful >= 0:
         for row in layout.rows[last_meaningful + 1:]:
             row.active_lanes = ()
+    _cache_true_flow_routes(layout)
     _apply_visual_indents(layout.rows)
     strokes, layout.conditional_jumps = build_conditional_strokes(layout.conditionals, len(layout.rows))
     for row, row_strokes in zip(layout.rows, strokes):
         row.conditional_strokes = tuple(row_strokes)
+    _cache_body_blank_lines(layout)
     return layout
+
+
+def _cache_true_flow_routes(layout: FlowGuideLayout) -> None:
+    """缓存无分支如果真的独立轨道，兼容显式尾部及按缩进收束。"""
+    for head, guide in layout.conditionals.items():
+        if layout.rows[head].command_key != "if_true" or guide.branches or guide.end <= head:
+            continue
+        lane = layout.rows[head].lane
+        for row in layout.rows[head:guide.end + 1]:
+            row.true_flow_lanes += (lane,)
+        layout.rows[guide.end].true_flow_ends += (lane,)
+        # 空行隐式收束时旧布局还在块外空行标记 ends；出口已归块内末行。
+        if guide.end + 1 < len(layout.rows):
+            following = layout.rows[guide.end + 1]
+            if following.is_blank and lane in following.ends:
+                following.ends.remove(lane)
+
+
+def _cache_body_blank_lines(layout: FlowGuideLayout) -> None:
+    """仅为空分支或嵌套流程结束后的正文缓存必要输入行。"""
+    rows = layout.rows
+    heads: dict[int, int] = {}
+    insertions: list[tuple[int, int]] = []
+    required: set[int] = set()
+
+    def finish(head: int, end: int) -> None:
+        indent = rows[head].next_indent
+        last = end - 1
+        # 草稿末尾可能有多层输入行，较浅缩进的空行属于外层。
+        while last > head and end == len(rows) and rows[last].is_blank and rows[last].source_indent < indent:
+            last -= 1
+
+        def is_body_blank(number: int) -> bool:
+            return (
+                number > head and rows[number].role == "body" and rows[number].is_blank
+                and not rows[number].in_embedded_code and not rows[number].in_block_comment
+                and (
+                    rows[number].source_indent == indent
+                    or (end != len(rows) and rows[number].minimum_indent == indent)
+                )
+            )
+
+        def needs_input_after(number: int) -> bool:
+            # 普通正文已可继续回车输入，无需自动补尾部空行；空分支与
+            # 已配对的嵌套流程尾才需要保留属于当前层级的输入位置。
+            previous = rows[number]
+            return number == head or (
+                number > head and previous.role == "tail" and previous.lane >= 0
+                and previous.paint_type in {FlowPaintType.LOOP_TAIL, FlowPaintType.CONDITIONAL_TAIL}
+            )
+
+        if is_body_blank(last):
+            if needs_input_after(last - 1):
+                required.add(last)
+        elif needs_input_after(last):
+            insertions.append((head, last))
+
+    for number, row in enumerate(rows):
+        levels = dict(row.lane_levels)
+        for lane, head in tuple(heads.items()):
+            if lane not in levels or (row.lane == lane and row.role in {"start", "branch", "tail"}):
+                finish(head, number)
+                del heads[lane]
+        if (
+            row.role in {"start", "branch"} and row.lane >= 0
+            and row.paint_type in {FlowPaintType.START, FlowPaintType.BRANCH}
+        ):
+            heads[row.lane] = number
+    for head in heads.values():
+        finish(head, len(rows))
+    layout.body_blank_insertions = tuple(insertions)
+    layout.required_body_blank_rows = frozenset(required)
 
 
 def refresh_flow_guide_rows(
@@ -453,9 +558,11 @@ def refresh_flow_guide_rows(
             text.expandtabs(SOURCE_INDENT_COLUMNS).lstrip()
         )
         meaningful = bool(code.strip()) and not previous.in_embedded_code
-        if meaningful != previous.is_meaningful:
+        if meaningful != previous.is_meaningful or (not text.strip()) != previous.is_blank:
             return False
         if previous.role in {"start", "branch", "tail"} and indent != previous.source_indent:
+            return False
+        if previous.is_blank and indent != previous.source_indent:
             return False
         expected_minimum = previous.minimum_indent
         # 普通正文允许增加额外缩进，但减少到结构边界以下会触发流程收束。
@@ -482,8 +589,17 @@ def _apply_visual_indents(rows: list[FlowGuideRow]) -> None:
     """按流程语义层级缓存文字位置，正文与所属流程头保持同列。"""
     known_levels: dict[int, int] = {}
     closing_lanes: set[int] = set()
+    final_branch_lanes: set[int] = set()
     for row in rows:
+        visible_lanes = set(row.active_lanes) | set(row.ends)
+        # 轨道编号允许复用，显式尾部、隐式收束和子程序边界都必须清理状态。
+        closing_lanes.intersection_update(visible_lanes)
+        final_branch_lanes.intersection_update(visible_lanes)
+        if row.role == "start":
+            closing_lanes.discard(row.lane)
+            final_branch_lanes.discard(row.lane)
         row.closing_lanes_before = tuple(sorted(closing_lanes))
+        row.final_branch_lanes_before = tuple(sorted(final_branch_lanes))
         known_levels.update(row.lane_levels)
         row.lane_visual_levels = tuple(
             sorted(
@@ -501,14 +617,20 @@ def _apply_visual_indents(rows: list[FlowGuideRow]) -> None:
             lane = -1
         row.visual_level = flow_lane_visual_level(row, lane) if lane >= 0 else 0
         row.visual_indent = row.visual_level * VISUAL_INDENT_COLUMNS
-        if row.paint_type == FlowPaintType.CONDITIONAL_TAIL:
-            closing_lanes.discard(row.lane)
         if row.role == "branch" and row.lane >= 0:
-            closing_lanes.add(row.lane)
+            # 判断条件分支只给现有主轨道增加横向入口，不能提前激活
+            # 偏移出口轨道；该轨道在默认分支处才开始，避免正文出现双线。
+            # 这里只影响当前分支，外层已经激活的出口轨道仍须保留。
+            if row.command_key != "switch":
+                closing_lanes.add(row.lane)
+            if row.command_key in {"else", "judge_default"}:
+                final_branch_lanes.add(row.lane)
+        closing_lanes.difference_update(row.ends)
+        final_branch_lanes.difference_update(row.ends)
 
 
 def _matches_tail(command: str, frame: _Frame) -> bool:
-    return command == flow_pair_tail(frame.command)
+    return command in flow_pair_tails(frame.command)
 
 
 def _visual_lane(indent: int, stack_depth: int) -> int:
@@ -523,11 +645,12 @@ def _visual_lane(indent: int, stack_depth: int) -> int:
 
 def _is_branch(command: str, frame: _Frame, indent: int) -> bool:
     return (
-        _is_branch_command(command) and _is_conditional(frame.command)
+        flow_command_key(command) in {"else", "else_if"}
+        and flow_command_key(frame.command) in {"if_start", "if_true"}
         or (
-            flow_command_key(command) == "switch"
-            and flow_command_key(frame.command) == "switch"
-            and indent == frame.indent
+            flow_command_key(command) in {"switch", "judge_default"}
+            and flow_command_key(frame.command) in {"switch", "judge_start"}
+            and indent == frame.source_indent
         )
     )
 

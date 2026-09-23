@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,6 +9,7 @@ from PySide6.QtGui import QColor
 
 from model.ast import Assembly, DataType, TypeDefinition
 from model.data_types import type_choices, type_label
+from modules.flow_commands import is_flow_tail
 from modules.syntax_registry import SyntaxRegistry
 from state.structure_editor import SECTION_FIELDS, StructureEditor
 from storage.source_identity import visible_value
@@ -118,8 +120,9 @@ class StructureTableModel(QAbstractTableModel):
             return node.id
         if column.kind == "flow":
             if role == Qt.ItemDataRole.DisplayRole:
-                text = node.text.strip()
-                if text.startswith((".如果结束", ".计次循环尾", ".循环尾", ".判断结束")):
+                # 提取完整标识符再查询语义，避免把“判断结束1”等变量当作尾节点。
+                match = re.match(r"^\s*\.?\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)", node.text)
+                if match and is_flow_tail(match.group(1)):
                     return "└"
                 return {"if": "┌", "loop": "┌", "return": "↩", "break": "↪"}.get(node.kind, "│")
             if role == Qt.ItemDataRole.TextAlignmentRole:

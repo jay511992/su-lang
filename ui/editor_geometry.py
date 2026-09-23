@@ -11,10 +11,10 @@ PointF = tuple[float, float]
 # 流程绘制关键参数（单位：px）。修改连接线或留白时，必须同步理解下面的
 # 层级步进：每深入一层，文字向右移动 FLOW_LANE_OFFSET，轨道则对齐上一层文字。
 # 横向连接线长度：从竖向轨道延伸到箭头/文字方向的基础距离。
-FLOW_CONNECTOR_LENGTH = 18
+FLOW_CONNECTOR_LENGTH = 17
 # 连接线末端到判断文字首字符之间的安全留白，避免线头贴字。
 FLOW_TEXT_GAP = 5
-# 单层视觉缩进：连接线长度 + 文字留白，当前为 18 + 5 = 23px。
+# 单层视觉缩进：连接线长度 + 文字留白，当前为 17 + 5 = 22px。
 FLOW_LANE_OFFSET = FLOW_CONNECTOR_LENGTH + FLOW_TEXT_GAP
 # 实心箭头三条边的统一长度；否则和结束箭头共用同一个正三角形。
 FLOW_ARROW_LENGTH = 6

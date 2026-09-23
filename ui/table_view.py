@@ -494,6 +494,7 @@ class StructureTableView(QTableView):
         self._header_mouse_press_position = QPoint()
         self._header_mouse_dragged = False
         self._header_mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+        self._header_selection_requested = False
         self._context_add_callback = None
         self._context_add_handles_rows = False
         self._context_delete_callback = None
@@ -566,9 +567,14 @@ class StructureTableView(QTableView):
 
     def _update_header_selection(self) -> None:
         """让表头选区状态与当前表格行选区保持同步。"""
+        has_selection = bool(self.selectedIndexes())
+        if not has_selection:
+            self._header_selection_requested = False
         header = self.horizontalHeader()
         if isinstance(header, StructureHeaderView):
-            header.set_selection_active(bool(self.selectedIndexes()))
+            header.set_selection_active(
+                self._header_selection_requested and has_selection
+            )
 
     def set_selection_controller(self, controller) -> None:
         """接入组合代码页的跨控件选择协调器。"""
@@ -868,7 +874,7 @@ class StructureTableView(QTableView):
             return
         current = self.currentIndex()
         column = current.column() if current.isValid() else self.first_editable_column()
-        self.select_rows(list(range(target_row + 1)), column)
+        self.select_rows(list(range(target_row + 1)), column, header_selection=True)
 
     def eventFilter(self, watched, event) -> bool:
         """让水平表头参与整行选择和跨控件组合选择。"""
@@ -1209,9 +1215,18 @@ class StructureTableView(QTableView):
     def select_all_rows(self) -> None:
         """选择当前表格的全部结构行。"""
         if self.submit() and self.model().rowCount():
+            self._header_selection_requested = True
             self.selectAll()
+            # 已经选中全部数据行时 Qt 不再发 selectionChanged，仍须同步表头。
+            self._update_header_selection()
 
-    def select_rows(self, rows: list[int], column: int | None = None) -> None:
+    def select_rows(
+        self,
+        rows: list[int],
+        column: int | None = None,
+        *,
+        header_selection: bool = False,
+    ) -> None:
         """由组合页面选中指定整行，不修改文档。"""
         valid_rows = sorted({
             row for row in rows if 0 <= row < self.model().rowCount()
@@ -1219,7 +1234,11 @@ class StructureTableView(QTableView):
         selection = self.selectionModel()
         selection.clearSelection()
         if not valid_rows:
+            self._header_selection_requested = False
+            self._update_header_selection()
             return
+        # 表头高亮由视觉范围决定，不能仅根据是否选中数据行推断。
+        self._header_selection_requested = bool(header_selection)
         target_column = self.first_editable_column() if column is None else column
         selection.setCurrentIndex(
             self.model().index(valid_rows[0], target_column),

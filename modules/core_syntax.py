@@ -30,10 +30,15 @@ CORE_SYNTAX_CATEGORIES = ("流程控制", "数据类型", "核心函数")
 _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("如果", "ife", "〈无返回值〉 如果（逻辑型 条件）", "条件为真时顺序执行，否则转移到对应分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... } else { ... }") ,
     CoreSyntax("如果真", "if", "〈无返回值〉 如果真（逻辑型 条件）", "条件为真时执行后续命令，为假时跳过当前分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... }") ,
-    CoreSyntax("否则", "else", "〈无返回值〉 否则（）", "当前面的条件不成立时执行此分支。必须位于如果块内部。", (), "else { ... }"),
-    CoreSyntax("否则如果", "elseif", "〈无返回值〉 否则如果（逻辑型 条件）", "前面的条件不成立且本条件成立时执行此分支。", (("条件", "逻辑型（bool）", "决定是否执行此分支"),), "else if (condition) { ... }"),
+    # 内部结构节点保留解析和参数元数据，不作为面板或候选入口。
+    CoreSyntax("否则", "else", "〈无返回值〉 否则（）", "当前面的条件不成立时执行此分支。必须位于如果块内部。", (), "else { ... }", hidden=True),
+    CoreSyntax("否则如果", "elseif", "〈无返回值〉 否则如果（逻辑型 条件）", "前面的条件不成立且本条件成立时执行此分支。", (("条件", "逻辑型（bool）", "决定是否执行此分支"),), "else if (condition) { ... }", hidden=True),
     CoreSyntax("如果结束", "endif", "〈无返回值〉 如果结束（）", "结束当前如果条件块，继续执行块后的代码。", (), "}" , True, "如果"),
+    CoreSyntax("如果真结束", "", "〈无返回值〉 如果真结束", "结束当前如果真条件块，继续执行块外代码。", (), "}", True, "如果真"),
     CoreSyntax("判断", "switch", "〈无返回值〉 判断（逻辑型 条件）", "按顺序匹配条件，只执行第一个成立的判断分支。", (("条件", "逻辑型（bool）", "决定是否执行当前分支"),), "if (condition) { ... } else if (nextCondition) { ... }") ,
+    CoreSyntax("判断开始", "", "〈无返回值〉 判断开始（逻辑型 条件）", "开始条件分支链，可追加任意多个判断分支。", (("条件", "逻辑型（bool）", "首分支条件"),), "if (condition) { ... }", hidden=True),
+    CoreSyntax("默认", "", "〈无返回值〉 默认", "前面的判断均不成立时执行，必须是最后一个分支。", (), "else { ... }", hidden=True),
+    CoreSyntax("判断结束", "", "〈无返回值〉 判断结束", "结束判断开始建立的分支链。", (), "}", True, "判断开始"),
     CoreSyntax("判断循环首", "while", "〈无返回值〉 判断循环首（逻辑型 条件）", "条件为真时进入循环，否则跳到对应循环尾之后。", (("条件", "逻辑型（bool）", "决定是否进入循环"),), "while (condition) { ... }") ,
     CoreSyntax("判断循环尾", "wend", "〈无返回值〉 判断循环尾（）", "返回对应的判断循环首继续判断。", (), "}", True, "判断循环首"),
     CoreSyntax("循环判断首", "DoWhile", "〈无返回值〉 循环判断首（）", "先执行循环体，再由循环判断尾决定是否继续。", (), "do { ... } while (condition);"),
@@ -108,7 +113,7 @@ def normalize_flow_command_line(line: str) -> str:
     # 易语言常用的无点写法。
     prefix = "." if spec and spec.role.value in {"start", "branch", "tail"} else ""
     rest = _normalize_command_arguments(match.group("rest"))
-    if spec and spec.key in {"else", "if_end"} and _empty_arguments(rest):
+    if spec and spec.key in {"else", "if_end", "if_true_end", "judge_default", "judge_finish"} and _empty_arguments(rest):
         rest = ""
     return match.group("indent") + prefix + command + rest
 
@@ -123,7 +128,7 @@ def normalize_table_flow_command_line(line: str) -> str:
         return str(line)
     spec = FLOW_COMMAND_REGISTRY.spec(command)
     rest = _normalize_command_arguments(match.group("rest"))
-    if spec and spec.key in {"else", "if_end"} and _empty_arguments(rest):
+    if spec and spec.key in {"else", "if_end", "if_true_end", "judge_default", "judge_finish"} and _empty_arguments(rest):
         rest = ""
     return match.group("indent") + command + rest
 

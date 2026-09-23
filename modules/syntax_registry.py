@@ -175,9 +175,8 @@ class SyntaxRegistry:
         for category, entries in self.entries.items():
             category_label = labels.get(category, category)
             for entry in entries:
-                # Paired tails remain registered for highlighting and parsing,
-                # but users select the visible flow head; the editor inserts
-                # the matching tail automatically.
+                # 内部头、分支和尾节点仍用于高亮及解析，不开放独立候选。
+                # 用户选择公开命令后，由编辑器根据上下文补全配套结构。
                 flow_spec = flow_command_spec(entry.name)
                 if category == "system_command" and (
                     entry.name in _HIDDEN_CORE_COMMANDS

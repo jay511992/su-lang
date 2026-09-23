@@ -3,13 +3,14 @@ from __future__ import annotations
 import codecs
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 
 class ProcessRunner(QObject):
-    """Execute an argument-vector command queue without blocking the UI or invoking a shell."""
+    """通过 Qt 进程顺序执行参数向量队列，不经过 shell。"""
 
     output = Signal(str)
     command_started = Signal(str)
@@ -30,15 +31,14 @@ class ProcessRunner(QObject):
         self.stop_timer.timeout.connect(self.process.kill)
         self.active = False
         self._cancelled = False
-        self._commands: list[list[str]] = []
+        self._commands: deque[list[str]] = deque()
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.last_error = ""
 
     def start(self, commands: list[list[str]], working_directory: str | Path, environment: dict[str, str]) -> None:
         if self.active:
             raise ValueError("已有正在执行的构建或程序")
-        if not commands or any(not command or not command[0] for command in commands):
-            raise ValueError("运行命令不能为空")
+        self._validate_commands(commands)
         directory = Path(working_directory).resolve()
         if not directory.is_dir():
             raise ValueError(f"工作目录不存在：{directory}")
@@ -47,15 +47,33 @@ class ProcessRunner(QObject):
             process_environment.insert(name, value)
         self.process.setProcessEnvironment(process_environment)
         self.process.setWorkingDirectory(str(directory))
-        self._commands = [list(command) for command in commands]
+        self._commands = deque(list(command) for command in commands)
         self.last_error = ""
         self._cancelled = False
         self.active = True
         self.active_changed.emit(True)
-        self._start_next()
+        try:
+            self._start_next()
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            self.last_error = str(error)
+            self._finish(False)
+            raise ValueError(f"无法启动进程：{error}") from error
+
+    @staticmethod
+    def _validate_commands(commands: object) -> None:
+        """先校验整组参数，避免改变运行状态后才触发 Qt 参数类型错误。"""
+        if not isinstance(commands, list) or not commands:
+            raise ValueError("运行命令不能为空")
+        for command in commands:
+            if not isinstance(command, list) or not command:
+                raise ValueError("运行命令必须是非空字符串列表")
+            if any(not isinstance(argument, str) or "\0" in argument for argument in command):
+                raise ValueError("运行命令参数必须是不含空字符的字符串")
+            if not command[0].strip():
+                raise ValueError("运行命令的可执行文件不能为空")
 
     def _start_next(self) -> None:
-        command = self._commands.pop(0)
+        command = self._commands.popleft()
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.command_started.emit(subprocess.list2cmdline(command))
         self.process.start(command[0], command[1:])
@@ -103,11 +121,17 @@ class ProcessRunner(QObject):
         self._cancelled = True
         self._commands.clear()
         if sys.platform == "win32" and self.process.processId():
-            subprocess.run(
-                ["taskkill", "/PID", str(self.process.processId()), "/T", "/F"],
-                capture_output=True,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.process.processId()), "/T", "/F"],
+                    capture_output=True,
+                    timeout=0.5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                # 终止进程树失败后仍保留 QProcess 的计时器兜底，
+                # 不让 taskkill 异常或无限等待阻断停止操作。
+                pass
         else:
             self.process.terminate()
         self.stop_timer.start()

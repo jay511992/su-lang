@@ -845,7 +845,7 @@ class SourceSerializer:
         """按顶层逗号拆分参数，保留模板、函数类型和字符串内的逗号。"""
         result: list[str] = []
         start = 0
-        stack: list[str] = []
+        stack: list[tuple[str, int]] = []
         pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
         quote: str | None = None
         escaped = False
@@ -1213,11 +1213,11 @@ class SourceSerializer:
         )
         command = canonical_flow_command(match.group(1)) if match else ""
         command_key = flow_command_key(command)
-        if command_key == "if_end":
+        if command_key in {"if_end", "if_true_end", "judge_finish"}:
             return "if_end"
-        if command_key in {"if_start", "if_true", "switch"}:
+        if command_key in {"if_start", "if_true", "switch", "judge_start"}:
             return "if"
-        if command_key in {"else", "else_if"}:
+        if command_key in {"else", "else_if", "judge_default"}:
             return "if_branch"
         if command_key in {
             "while_start", "while_end", "do_start", "do_end",
@@ -1283,17 +1283,26 @@ class SourceSerializer:
             )
             command = canonical_flow_command(match.group(1)) if match else ""
             spec = flow_command_spec(command) if command else None
+            source_indent = len(line) - len(line.lstrip())
+            # 判断在新判断链中是分支，不是又一个流程头；否则每追加一次
+            # 都会多压一层，默认、结束和块外代码的缩进也随之漂移。
+            # 旧判断/判断尾仍按同层分支、更深缩进嵌套的规则兼容。
+            judge_branch = bool(
+                spec and spec.key == "switch" and stack
+                and (stack[-1][0] == "judge_start"
+                     or stack[-1] == ("switch", source_indent))
+            )
             if spec and spec.closes_block:
                 if stack:
                     stack.pop()
                 depth = len(stack)
-            elif spec and spec.is_branch:
+            elif spec and (spec.is_branch or judge_branch):
                 depth = max(0, len(stack) - 1)
             else:
                 depth = len(stack)
             lines.append("    " * depth + line.lstrip())
-            if spec and spec.starts_block:
-                stack.append(spec.key)
+            if spec and spec.starts_block and not judge_branch:
+                stack.append((spec.key, source_indent))
         return lines
 
     @staticmethod

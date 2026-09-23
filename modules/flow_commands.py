@@ -94,16 +94,25 @@ DEFAULT_FLOW_COMMANDS: tuple[FlowCommandSpec, ...] = (
     _spec("if_start", "如果", "ife", role=FlowRole.START, paint=FlowPaintType.START,
           pair_key="if_end", starts=True, conditional=True),
     _spec("if_true", "如果真", "if", role=FlowRole.START, paint=FlowPaintType.START,
-          pair_key="if_end", starts=True, conditional=True),
+          pair_key="if_true_end", starts=True, conditional=True),
     _spec("else", "否则", "else", role=FlowRole.BRANCH, paint=FlowPaintType.BRANCH,
           hidden=True, branch=True, conditional=True),
     _spec("else_if", "否则如果", "elseif", "else if", role=FlowRole.BRANCH,
-          paint=FlowPaintType.BRANCH, hidden=True, branch=True, conditional=True),
-    _spec("if_end", "如果结束", "endif", "如果尾", "如果真尾",
+          paint=FlowPaintType.BRANCH, branch=True, conditional=True),
+    _spec("if_end", "如果结束", "endif", "如果尾",
           role=FlowRole.TAIL, paint=FlowPaintType.CONDITIONAL_TAIL,
           pair_key="if_start", hidden=True, closes=True, conditional=True),
+    _spec("if_true_end", "如果真结束", "如果真尾",
+          role=FlowRole.TAIL, paint=FlowPaintType.CONDITIONAL_TAIL,
+          pair_key="if_true", hidden=True, closes=True, conditional=True),
     _spec("switch", "判断", "switch", role=FlowRole.START, paint=FlowPaintType.START,
           pair_key="judge_end", starts=True, conditional=True),
+    _spec("judge_start", "判断开始", role=FlowRole.START, paint=FlowPaintType.START,
+          pair_key="judge_finish", starts=True, conditional=True),
+    _spec("judge_default", "默认", role=FlowRole.BRANCH, paint=FlowPaintType.BRANCH,
+          hidden=True, branch=True, conditional=True),
+    _spec("judge_finish", "判断结束", role=FlowRole.TAIL, paint=FlowPaintType.CONDITIONAL_TAIL,
+          pair_key="judge_start", hidden=True, closes=True, conditional=True),
     _spec("judge_end", "判断尾", role=FlowRole.TAIL, paint=FlowPaintType.LOOP_TAIL,
           pair_key="switch", closes=True),
     _spec("while_start", "判断循环首", "while", role=FlowRole.START,
@@ -286,6 +295,15 @@ def flow_pair_tail(name: str) -> str:
 
 def flow_pair_head(name: str) -> str:
     return FLOW_COMMAND_REGISTRY.pair_head(name)
+
+
+def flow_pair_tails(name: str) -> frozenset[str]:
+    """返回可接受的尾命令，旧如果真源码仍可用如果结束闭合。"""
+    tail = flow_pair_tail(name)
+    tails = {tail} if tail else set()
+    if flow_command_key(name) == "if_true":
+        tails.add(flow_pair_tail("if_start"))
+    return frozenset(tails)
 
 
 def flow_role(name: str) -> FlowRole:

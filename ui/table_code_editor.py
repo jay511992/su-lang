@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING
@@ -44,6 +46,7 @@ _FLOW_HEAD_TOKEN = re.compile(
 _LOGICAL_INDENT_PROPERTY = int(QTextFormat.Property.UserProperty) + 1
 _TERMINAL_EXIT_LINE_PROPERTY = int(QTextFormat.Property.UserProperty) + 2
 _SYNTHETIC_EXIT_LINE_PROPERTY = int(QTextFormat.Property.UserProperty) + 3
+_JUDGE_START_PROPERTY = int(QTextFormat.Property.UserProperty) + 4
 
 
 @dataclass(slots=True)
@@ -122,6 +125,7 @@ class TableCodeEditor(CodeEditor):
         self._embedded = bool(embedded)
         super().__init__(syntax_registry, show_flow_guides=True, parent=parent)
         self._flow_head_edit: _FlowHeadEdit | None = None
+        self._flow_body_transaction_depth = 0
         self._validating_flow_head = False
         self._flow_head_validation_timer = QTimer(self)
         self._flow_head_validation_timer.setSingleShot(True)
@@ -293,12 +297,14 @@ class TableCodeEditor(CodeEditor):
             self._set_logical_indents(logical_indents)
             self._force_rebuild_flow_guides()
             self._ensure_terminal_exit_line(merge_previous=False)
-            # 逻辑缩进写入 QTextBlockFormat 时 Qt 会生成格式撤销记录。
-            # 批量载入属于基线初始化，不能让第一次撤销只清空行状态。
-            self.document().clearUndoRedoStacks()
-            self.document().setModified(False)
         else:
             super().setPlainText(text)
+        self._ensure_flow_body_lines(merge_previous=False)
+        if self.embedded:
+            self._project_judge_head_labels()
+        # 逻辑缩进和正文占位都属于载入基线，不产生独立撤销记录。
+        self.document().clearUndoRedoStacks()
+        self.document().setModified(False)
         self.fit_embedded_content()
 
     def to_source_text(self) -> str:
@@ -306,6 +312,41 @@ class TableCodeEditor(CodeEditor):
         if not self.embedded:
             return self.toPlainText()
         return self._document_source_text(omit_synthetic_exit=True)
+
+    def source_after_deleting_rows(self, first_row: int, last_row: int) -> str:
+        """预览整行删除结果，供组合选区在文档事务内提交，不修改控件。"""
+        self._flush_pending_flow_layout()
+        lines = self.to_source_text().split("\n")
+        if first_row >= len(lines):
+            return "\n".join(lines)
+        first_row = max(0, first_row)
+        last_row = max(first_row, min(last_row, len(lines) - 1))
+        if self.embedded:
+            # 选中命令头的整行等同选中该流程块，包含隐藏分支及配对尾部。
+            last_row = max([
+                last_row,
+                *(tail for head, tail in self._flow_layout.fold_ranges.items()
+                  if first_row <= head <= last_row),
+            ])
+            document = self.document()
+            first = document.findBlockByNumber(first_row)
+            last = document.findBlockByNumber(last_row)
+            protected = self._protected_flow_structure_rows(
+                first.position(), last.position() + last.length() - 1,
+            )
+        else:
+            protected = set()
+        remaining = [
+            line for number, line in enumerate(lines)
+            if number < first_row or number > last_row or number in protected
+        ]
+        if self.embedded:
+            # 空分支及以嵌套流程收尾的分支仍需输入行；与控件载入规则一致。
+            layout = build_flow_guides(remaining)
+            for head, after in sorted(layout.body_blank_insertions,
+                                      key=lambda item: (item[1], -item[0]), reverse=True):
+                remaining.insert(after + 1, " " * layout.rows[head].next_indent)
+        return "\n".join(remaining)
 
     def copy(self) -> None:
         """嵌入表格正文复制时输出带缩进和流程点前缀的易源码。"""
@@ -326,7 +367,7 @@ class TableCodeEditor(CodeEditor):
         if controller is not None and controller.has_composite_selection():
             controller.cut_composite_selection()
             return
-        if not self.embedded or not self.textCursor().hasSelection():
+        if not self.textCursor().hasSelection():
             super().cut()
             return
         if self.isReadOnly():
@@ -395,7 +436,7 @@ class TableCodeEditor(CodeEditor):
                 text = block.text()[local_start:max(local_start, local_end)]
                 if local_start == 0:
                     text = normalize_flow_command_line(
-                        self._logical_indent_text(block) + text
+                        self._logical_indent_text(block) + self._judge_source_label(block, text)
                     )
                 lines.append(text)
             block = block.next()
@@ -417,7 +458,7 @@ class TableCodeEditor(CodeEditor):
                 block = block.next()
                 continue
             lines.append(normalize_flow_command_line(
-                self._logical_indent_text(block) + block.text()
+                self._logical_indent_text(block) + self._judge_source_label(block, block.text())
             ))
             block = block.next()
         return "\n".join(lines)
@@ -544,26 +585,131 @@ class TableCodeEditor(CodeEditor):
         """把行首缩进按键写入行状态，避免重新产生可编辑空格。"""
         if self._selection_key_handled(event):
             return
+        if not self.isReadOnly() and event.key() in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}:
+            self._flush_pending_flow_layout()
         if self._protect_terminal_exit_line_from_delete(event):
             return
         self._expand_selected_flow_group_for_delete(event)
+        if self._delete_selection_preserving_flow_structure(event):
+            return
         if self._enter_flow_head_body(event):
             return
         if self._edit_logical_indent(event):
             return
+        if (
+            not self.isReadOnly() and event.text()
+            and event.key() not in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}
+            and self._needs_flow_body_edit_transaction()
+            and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+        ):
+            # 填入流程占位行时，把用户输入和占位维护放进同一事务；
+            # Qt 原生逐字插入无法仅靠 joinPreviousEditBlock 可靠合并。
+            with self._flow_body_edit_transaction():
+                super().keyPressEvent(event)
+            return
         super().keyPressEvent(event)
+
+    def _input_body_indent(self, block) -> str | None:
+        """输入前补齐表格正文缺失的逻辑缩进，避免后续行被解析到分支外。"""
+        if not self.embedded or not block.isValid() or self._is_embedded_or_comment(block):
+            return None
+        row = self._flow_row_for_block(block.blockNumber())
+        if row.role != "body" or row.minimum_indent <= 0:
+            return None
+        leading = block.text()[:len(block.text()) - len(block.text().lstrip())]
+        indent = self._logical_indent_text(block)
+        if len((indent + leading).expandtabs(4)) >= row.minimum_indent:
+            return None
+        # 实际前导空格随后仍由规范化吸收，不能在这里重复计入逻辑缩进。
+        return " " * max(0, row.minimum_indent - len(leading.expandtabs(4)))
+
+    def _needs_flow_body_edit_transaction(self) -> bool:
+        """缩进修复及流程占位维护与触发它们的用户输入共用撤销事务。"""
+        block = self.document().findBlock(self.textCursor().selectionStart())
+        return (
+            self._is_required_flow_blank_line(block) or self._is_terminal_exit_block(block)
+            or self._input_body_indent(block) is not None
+        )
+
+    @contextmanager
+    def _flow_body_edit_transaction(self) -> Iterator[None]:
+        """把输入和流程占位维护合并为一次撤销，并标记布局需立即同步。"""
+        transaction = QTextCursor(self.document())
+        transaction.beginEditBlock()
+        self._flow_body_transaction_depth += 1
+        try:
+            # 使用输入前仍有效的分支边界；先写回缩进，让粘贴、输入法和
+            # 补全生成的新行继承正确层级，选区替换也按选区起点归属。
+            if not self.isReadOnly():
+                block = self.document().findBlock(self.textCursor().selectionStart())
+                indent = self._input_body_indent(block)
+                if indent is not None:
+                    self._set_block_logical_indent(block, indent)
+            yield
+        finally:
+            self._flow_body_transaction_depth -= 1
+            transaction.endEditBlock()
+
+    def inputMethodEvent(self, event) -> None:
+        if event.commitString() and self._needs_flow_body_edit_transaction():
+            with self._flow_body_edit_transaction():
+                super().inputMethodEvent(event)
+            return
+        super().inputMethodEvent(event)
+
+    def _insert_completion(self, text: str, cursor_offset: int = 0, category: str = "") -> None:
+        with self._flow_body_edit_transaction():
+            super()._insert_completion(text, cursor_offset, category)
+            if self.embedded:
+                self._project_judge_head_labels()
+
+    @staticmethod
+    def _judge_source_label(block, text: str) -> str:
+        """表格的判断头显示为判断，源码仍保留独立判断开始语义。"""
+        if block.blockFormat().property(_JUDGE_START_PROPERTY):
+            return re.sub(r"^判断(?=\s|[（(]|$)", "判断开始", text, count=1)
+        return text
+
+    def _project_judge_head_labels(self) -> None:
+        """将源码判断头投影为表格标签，语义标记随块格式参与撤销。"""
+        block = self.document().firstBlock()
+        changed = False
+        while block.isValid():
+            match = re.match(r"^判断开始(?=\s|[（(]|$)", block.text())
+            if (block.blockFormat().property(_JUDGE_START_PROPERTY)
+                    and not re.match(r"^判断(?:开始)?(?=\s|[（(]|$)", block.text())):
+                # 新段落会继承块格式，普通正文不能继承判断头的源码身份。
+                edit = QTextCursor(block)
+                fmt = edit.blockFormat()
+                fmt.clearProperty(_JUDGE_START_PROPERTY)
+                edit.setBlockFormat(fmt)
+            if match:
+                edit = QTextCursor(block)
+                fmt = edit.blockFormat()
+                fmt.setProperty(_JUDGE_START_PROPERTY, True)
+                edit.setBlockFormat(fmt)
+                edit.setPosition(block.position() + 2)
+                edit.setPosition(block.position() + 4, QTextCursor.MoveMode.KeepAnchor)
+                edit.removeSelectedText()
+                changed = True
+            block = block.next()
+        if changed:
+            self._force_rebuild_flow_guides()
+
+    def insertPlainText(self, text: str) -> None:
+        if text and self._needs_flow_body_edit_transaction():
+            with self._flow_body_edit_transaction():
+                super().insertPlainText(text)
+            return
+        super().insertPlainText(text)
 
     def insertFromMimeData(self, source) -> None:
         """把粘贴文本和逻辑缩进吸收合并为一次撤销操作。"""
-        if not self.embedded or not source.hasText():
+        if not source.hasText():
             super().insertFromMimeData(source)
             return
-        transaction = QTextCursor(self.document())
-        transaction.beginEditBlock()
-        try:
+        with self._flow_body_edit_transaction():
             super().insertFromMimeData(source)
-        finally:
-            transaction.endEditBlock()
 
     def stop_deferred_updates(self) -> None:
         self._flow_head_validation_timer.stop()
@@ -586,6 +732,10 @@ class TableCodeEditor(CodeEditor):
         normalize_range: bool = False,
     ) -> None:
         """同步编辑结果，并保证末尾流程始终保留可输入的外层行。"""
+        # 粘贴或补行事务尚未结束时 textChanged 可能被 Qt 延迟，先读取
+        # 当前文档，避免使用旧分支边界规范化正文或漏补外层输入行。
+        if self._flow_body_transaction_depth:
+            self._refresh_flow_guides(immediate=True)
         super()._post_edit_cursor_sync(
             event,
             first_row=first_row,
@@ -593,7 +743,65 @@ class TableCodeEditor(CodeEditor):
             preserve_whitespace=preserve_whitespace,
             normalize_range=normalize_range,
         )
+        if self._flow_body_transaction_depth:
+            self._refresh_flow_guides(immediate=True)
+        self._ensure_flow_body_lines(merge_previous=True)
         self._ensure_terminal_exit_line(merge_previous=True)
+
+    def _ensure_flow_body_lines(self, *, merge_previous: bool) -> None:
+        """仅为空分支或末行是嵌套流程尾的分支补充输入行。"""
+        if self.isReadOnly() or self._flow_head_edit is not None:
+            return
+        document = self.document()
+        # 未输入完整的孤立流程头仍是草稿，不提前补行或重复重建布局。
+        missing = tuple(
+            (number, after) for number, after in self._flow_layout.body_blank_insertions
+            if (
+                self._flow_row_for_block(number).role != "start"
+                or number in self._flow_layout.fold_ranges
+                or _complete_flow_head_command(document.findBlockByNumber(number).text())
+            )
+        )
+        if not missing:
+            return
+        current = self.textCursor()
+        if not current.hasSelection():
+            current.setKeepPositionOnInsert(True)
+        replacement = None
+        edit = QTextCursor(document)
+        if merge_previous and document.isUndoAvailable():
+            edit.joinPreviousEditBlock()
+        else:
+            edit.beginEditBlock()
+        try:
+            # 从下往上插入；同一位置先插外层，再插内层，保持正确缩进顺序。
+            for number, after in sorted(missing, key=lambda item: (item[1], -item[0]), reverse=True):
+                preceding = document.findBlockByNumber(after)
+                row = self._flow_row_for_block(number)
+                next_block = preceding.next()
+                move_into_body = (
+                    merge_previous and next_block.isValid() and current.block() == next_block
+                    and not current.hasSelection()
+                    and current.position() <= self._line_indent_boundary(next_block)
+                )
+                edit.setPosition(preceding.position())
+                edit.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+                edit.insertBlock()
+                if self.embedded:
+                    block_format = edit.blockFormat()
+                    block_format.setProperty(_LOGICAL_INDENT_PROPERTY, " " * row.next_indent)
+                    block_format.clearProperty(_TERMINAL_EXIT_LINE_PROPERTY)
+                    block_format.clearProperty(_SYNTHETIC_EXIT_LINE_PROPERTY)
+                    edit.setBlockFormat(block_format)
+                else:
+                    edit.insertText(" " * row.next_indent)
+                if move_into_body:
+                    replacement = QTextCursor(edit)
+        finally:
+            edit.endEditBlock()
+        current.setKeepPositionOnInsert(False)
+        self.setTextCursor(replacement if replacement is not None else current)
+        self._force_rebuild_flow_guides()
 
     def _refresh_flow_guides(self, immediate: bool = False) -> None:
         if not self.embedded:
@@ -780,11 +988,11 @@ class TableCodeEditor(CodeEditor):
         cursor.setBlockFormat(block_format)
 
     def _ensure_terminal_exit_line(self, *, merge_previous: bool) -> bool:
-        """末尾为已配对流程尾时增加一条外层输入占位行。"""
+        """仅隐藏流程尾后保留输入行，普通代码不继承占位保护。"""
         if (
             not self.embedded
+            or self.isReadOnly()
             or self._maintaining_terminal_exit_line
-            or not self._flow_layout.rows
         ):
             return False
         document = self.document()
@@ -796,126 +1004,54 @@ class TableCodeEditor(CodeEditor):
                 marked_blocks.append(probe)
             probe = probe.next()
 
-        if marked_blocks:
-            # 占位行输入内容后会成为普通源码行，并立即在其后续建一个
-            # 空占位行；按回车时 Qt 会复制块格式，此处只保留最末一条
-            # 标记，前一条空行因此转为真实源码空行。
-            if self._is_terminal_exit_block(last_block) and not last_block.text():
-                stale_blocks = [block for block in marked_blocks if block != last_block]
-                if not stale_blocks:
-                    return True
-                self._maintaining_terminal_exit_line = True
-                try:
-                    edit = QTextCursor(document)
-                    if merge_previous and document.isUndoAvailable():
-                        edit.joinPreviousEditBlock()
-                    else:
-                        edit.beginEditBlock()
-                    for stale in stale_blocks:
-                        edit.setPosition(stale.position())
-                        block_format = edit.blockFormat()
-                        block_format.clearProperty(_TERMINAL_EXIT_LINE_PROPERTY)
-                        block_format.clearProperty(_SYNTHETIC_EXIT_LINE_PROPERTY)
-                        edit.setBlockFormat(block_format)
-                    edit.endEditBlock()
-                    self._force_rebuild_flow_guides()
-                    return True
-                finally:
-                    self._maintaining_terminal_exit_line = False
-
-            terminal = marked_blocks[-1]
-            next_indent = self._logical_indent(terminal)
-            self._maintaining_terminal_exit_line = True
-            current = self.textCursor()
-            current_position = current.position()
-            current_anchor = current.anchor()
-            try:
-                edit = QTextCursor(document)
-                if merge_previous and document.isUndoAvailable():
-                    edit.joinPreviousEditBlock()
-                else:
-                    edit.beginEditBlock()
-                for marked in marked_blocks:
-                    edit.setPosition(marked.position())
-                    block_format = edit.blockFormat()
-                    block_format.clearProperty(_TERMINAL_EXIT_LINE_PROPERTY)
-                    block_format.clearProperty(_SYNTHETIC_EXIT_LINE_PROPERTY)
-                    edit.setBlockFormat(block_format)
-                edit.movePosition(QTextCursor.MoveOperation.End)
-                edit.insertText("\n")
-                block_format = edit.blockFormat()
-                block_format.setProperty(_LOGICAL_INDENT_PROPERTY, " " * next_indent)
-                block_format.setProperty(_TERMINAL_EXIT_LINE_PROPERTY, True)
-                block_format.setProperty(_SYNTHETIC_EXIT_LINE_PROPERTY, True)
-                edit.setBlockFormat(block_format)
-                edit.endEditBlock()
-
-                restored = QTextCursor(document)
-                maximum = max(0, document.characterCount() - 1)
-                restored.setPosition(min(current_anchor, maximum))
-                restored.setPosition(
-                    min(current_position, maximum), QTextCursor.MoveMode.KeepAnchor
-                )
-                self.setTextCursor(restored)
-                self._force_rebuild_flow_guides()
-                self.fit_embedded_content()
-                return True
-            finally:
-                self._maintaining_terminal_exit_line = False
-
-        last_meaningful = last_block
-        while last_meaningful.isValid() and not last_meaningful.text().strip():
-            last_meaningful = last_meaningful.previous()
-        if (
-            not last_meaningful.isValid()
-            or last_meaningful.blockNumber() >= len(self._flow_layout.rows)
+        # 只检查空行的直接上一行，多余空行不因更早的流程尾继承保护。
+        preceding = last_block if last_block.text().strip() else last_block.previous()
+        tail_row = self._flow_row_for_block(preceding.blockNumber())
+        needs_exit = (
+            preceding.isValid()
+            and tail_row.role == "tail"
+            and tail_row.lane >= 0
+            and preceding.blockNumber() in self._structural_hidden_flow_rows
+        )
+        existing_exit = needs_exit and last_block != preceding
+        stale_blocks = [block for block in marked_blocks if not existing_exit or block != last_block]
+        if not stale_blocks and (
+            not needs_exit or (existing_exit and self._is_terminal_exit_block(last_block))
         ):
-            return False
-        tail_row = self._flow_layout.rows[last_meaningful.blockNumber()]
-        if (
-            tail_row.role != "tail"
-            or tail_row.lane < 0
-            or last_meaningful.blockNumber() not in self._structural_hidden_flow_rows
-        ):
-            return False
+            return needs_exit
 
         self._maintaining_terminal_exit_line = True
         current = self.textCursor()
-        current_position = current.position()
-        current_anchor = current.anchor()
+        current.setKeepPositionOnInsert(True)
+        edit = QTextCursor(document)
+        if merge_previous and document.isUndoAvailable():
+            edit.joinPreviousEditBlock()
+        else:
+            edit.beginEditBlock()
         try:
-            if last_block != last_meaningful:
+            # 占位行输入普通语句、回车复制格式或流程被整体删除后，
+            # 旧标记都必须清除，不能据此继续生成受保护空行。
+            for stale in stale_blocks:
+                self._clear_terminal_exit_block(stale)
+            if existing_exit:
                 if not self._is_terminal_exit_block(last_block):
                     self._set_terminal_exit_block(last_block, synthetic=False)
-                return True
-
-            edit = QTextCursor(document)
-            edit.movePosition(QTextCursor.MoveOperation.End)
-            if merge_previous and document.isUndoAvailable():
-                edit.joinPreviousEditBlock()
-            else:
-                edit.beginEditBlock()
-            edit.insertText("\n")
-            exit_block = edit.block()
-            block_format = edit.blockFormat()
-            block_format.setProperty(_LOGICAL_INDENT_PROPERTY, " " * tail_row.next_indent)
-            block_format.setProperty(_TERMINAL_EXIT_LINE_PROPERTY, True)
-            block_format.setProperty(_SYNTHETIC_EXIT_LINE_PROPERTY, True)
-            edit.setBlockFormat(block_format)
-            edit.endEditBlock()
-
-            restored = QTextCursor(document)
-            maximum = max(0, document.characterCount() - 1)
-            restored.setPosition(min(current_anchor, maximum))
-            restored.setPosition(
-                min(current_position, maximum), QTextCursor.MoveMode.KeepAnchor
-            )
-            self.setTextCursor(restored)
-            self._force_rebuild_flow_guides()
-            self.fit_embedded_content()
-            return exit_block.isValid()
+            elif needs_exit:
+                edit.movePosition(QTextCursor.MoveOperation.End)
+                edit.insertBlock()
+                block_format = edit.blockFormat()
+                block_format.setProperty(_LOGICAL_INDENT_PROPERTY, " " * tail_row.next_indent)
+                block_format.setProperty(_TERMINAL_EXIT_LINE_PROPERTY, True)
+                block_format.setProperty(_SYNTHETIC_EXIT_LINE_PROPERTY, True)
+                edit.setBlockFormat(block_format)
         finally:
+            edit.endEditBlock()
             self._maintaining_terminal_exit_line = False
+        current.setKeepPositionOnInsert(False)
+        self.setTextCursor(current)
+        self._force_rebuild_flow_guides()
+        self.fit_embedded_content()
+        return needs_exit
 
     def _terminal_exit_block(self):
         """返回当前受保护的末尾输入行；不存在时返回无效文本块。"""
@@ -932,6 +1068,8 @@ class TableCodeEditor(CodeEditor):
         cursor = self.textCursor()
         if not cursor.hasSelection():
             if cursor.block() == protected:
+                if event.key() == Qt.Key.Key_Backspace and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                    self._move_to_previous_visible_line_end()
                 event.accept()
                 return True
             return False
@@ -975,19 +1113,19 @@ class TableCodeEditor(CodeEditor):
             end_block = document.findBlockByNumber(end_row)
             if not start_block.isValid() or not end_block.isValid():
                 continue
-            # 只有选区完整包含流程头并跨入正文时，才按“当前代码块”
+            # 只有选区完整包含流程头及其换行时，才按“当前代码块”
             # 删除。单独选中流程头仍沿用原有语义：移除外壳并保留正文。
             head_end = (
                 start_block.next().position()
                 if start_block.next().isValid()
-                else start_block.position() + len(start_block.text())
+                else start_block.position() + start_block.length() - 1
             )
-            if selection_start > start_block.position() or selection_end <= head_end:
+            if selection_start > start_block.position() or selection_end < head_end:
                 continue
             group_end = (
                 end_block.next().position()
                 if end_block.next().isValid()
-                else end_block.position() + len(end_block.text())
+                else end_block.position() + end_block.length() - 1
             )
             expanded_end = max(expanded_end, group_end)
         if expanded_end == selection_end:
@@ -1000,6 +1138,81 @@ class TableCodeEditor(CodeEditor):
             QTextCursor.MoveMode.KeepAnchor,
         )
         self.setTextCursor(cursor)
+        return True
+
+    def _protected_flow_structure_rows(self, start: int, end: int) -> set[int]:
+        """找出选区内仍需保留的流程外壳，字符删除和整行删除共用。"""
+        document = self.document()
+        rows = self._flow_layout.rows
+        protected: set[int] = set()
+        first_row = document.findBlock(start).blockNumber()
+        last_row = document.findBlock(end).blockNumber()
+        for head_number, tail_number in self._flow_layout.fold_ranges.items():
+            if tail_number < first_row or head_number > last_row:
+                continue
+            head = document.findBlockByNumber(head_number)
+            tail = document.findBlockByNumber(tail_number)
+            if start <= head.position() and end >= tail.position() + tail.length() - 1:
+                continue
+            lane = rows[head_number].lane
+            # 两侧紧邻结构行的换行同样受保护，防止正文拼到结构命令上。
+            for number in range(max(head_number, first_row - 1),
+                                min(tail_number, last_row + 1) + 1):
+                row = rows[number]
+                if row.lane == lane and row.role in {"start", "branch", "tail"}:
+                    protected.add(number)
+        return protected
+
+    def _delete_selection_preserving_flow_structure(self, event) -> bool:
+        """跨行删除保留未整体选中流程的结构命令及两侧段落边界。"""
+        if (not self.embedded or self.isReadOnly()
+                or event.key() not in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}):
+            return False
+        selection = self.textCursor()
+        start, end = selection.selectionStart(), selection.selectionEnd()
+        document = self.document()
+        if not selection.hasSelection() or document.findBlock(start) == document.findBlock(end):
+            return False
+
+        # 整组选中已经在上一步扩展到配对尾部；其余流程保留外壳。
+        # 结构行前后的换行也必须保留，防止命令与正文合并后失去语义。
+        protected = []
+        for number in self._protected_flow_structure_rows(start, end):
+            block = document.findBlockByNumber(number)
+            left = max(start, block.position() - 1)
+            right = min(end, block.position() + block.length())
+            if left < right:
+                protected.append((left, right))
+        if not protected:
+            return False
+
+        # 求选区减去受保护区间，倒序删除以保持原始坐标有效。
+        deletions = []
+        position = start
+        for left, right in sorted(protected):
+            if left > position:
+                deletions.append((position, left))
+            position = max(position, right)
+        if position < end:
+            deletions.append((position, end))
+        anchor = QTextCursor(document)
+        anchor.setPosition(start)
+        anchor.setKeepPositionOnInsert(True)
+        edit = QTextCursor(document)
+        edit.beginEditBlock()
+        self._completion_input = True
+        try:
+            for left, right in reversed(deletions):
+                edit.setPosition(left)
+                edit.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
+                edit.removeSelectedText()
+            self.setTextCursor(anchor)
+            self._force_rebuild_flow_guides()
+            self._post_edit_cursor_sync(event)
+        finally:
+            self._completion_input = False
+            edit.endEditBlock()
+        event.accept()
         return True
 
     def _edit_logical_indent(self, event) -> bool:
@@ -1035,7 +1248,11 @@ class TableCodeEditor(CodeEditor):
             return True
 
         current_columns = self._logical_indent(block)
-        target_columns = max(0, current_columns + delta)
+        # 正文可增加额外缩进，但反向 Tab 不能越过所属分支边界。
+        minimum_columns = (
+            row.minimum_indent if row.role == "body" and not self._is_embedded_or_comment(block) else 0
+        )
+        target_columns = max(minimum_columns, current_columns + delta)
         if target_columns != current_columns:
             cursor.beginEditBlock()
             block_format = cursor.blockFormat()
@@ -1073,12 +1290,19 @@ class TableCodeEditor(CodeEditor):
         trimmed = body if keep_trailing_whitespace or not body.strip() else body.rstrip()
         # 表格正文始终保留无点显示；无论来自键入、粘贴还是源码载入，
         # 流程命令的点前缀都只存在于源码投影中。
-        trimmed = normalize_table_flow_command_line(trimmed)
+        # 未输入分隔符的标识符可能只是流程别名前缀（if_value、while2）。
+        # 逐键把裸 if/while 改成中文会直接改坏变量名，等命令带参数再规范化。
+        pending_identifier = re.fullmatch(r"\w+", body) is not None
+        if not pending_identifier:
+            trimmed = normalize_table_flow_command_line(trimmed)
         if trimmed == text and not leading:
             return
         old_column = cursor.positionInBlock()
         body_column = max(0, old_column - leading_length)
-        normalized_prefix = normalize_table_flow_command_line(body[:body_column])
+        normalized_prefix = (
+            body[:body_column] if pending_identifier
+            else normalize_table_flow_command_line(body[:body_column])
+        )
         edit = QTextCursor(block)
         edit.beginEditBlock()
         if leading:
@@ -1178,6 +1402,22 @@ class TableCodeEditor(CodeEditor):
         self.ensureCursorVisible()
         event.accept()
 
+    def _flow_pair_source_indent(self, block) -> int:
+        """表格补全配对同时计入逻辑缩进和尚未吸收的前导空白。"""
+        if not self.embedded:
+            return super()._flow_pair_source_indent(block)
+        text = block.text()
+        leading = text[:len(text) - len(text.lstrip())]
+        return len((self._logical_indent_text(block) + leading).expandtabs(4))
+
+    def _align_judge_branch_completion(self, indent: int) -> None:
+        if not self.embedded:
+            super()._align_judge_branch_completion(indent)
+            return
+        # 嵌入正文的缩进存于块格式；物理前导空格由父实现清除。
+        self._set_block_logical_indent(self.textCursor().block(), " " * indent)
+        super()._align_judge_branch_completion(0)
+
     def _insert_flow_pair(self, text: str, *, cursor_offset: int = 0) -> None:
         """表格模式生成无空格骨架，并用行状态记录各层逻辑缩进。"""
         if not self.embedded:
@@ -1188,6 +1428,9 @@ class TableCodeEditor(CodeEditor):
         text = canonical_flow_command(
             command_match.group("name") if command_match else completion_text
         ) or completion_text
+        if flow_command_key(text) == "switch":
+            # 与源码模式一致，判断候选不再生成旧判断尾骨架。
+            return
         tail = flow_pair_tail(text)
         if tail is None:
             return
@@ -1201,23 +1444,22 @@ class TableCodeEditor(CodeEditor):
         match = re.match(r"^\.?([^\s（(]+)", line)
         if match is None or match.group(1) != text:
             return
-        next_block = block.next()
-        if next_block.isValid() and next_block.text().strip().lstrip(".").startswith(tail):
+        if self._has_following_flow_pair_tail(block, tail):
             return
 
         parent_indent = self._logical_indent(block)
         head_suffix = "" if "(" in line or "（" in line else " ()"
         tail_name = flow_command_table_name(tail)
-        tail_suffix = tail_name if flow_command_key(tail) == "if_end" else tail_name + " ()"
+        tail_suffix = tail_name if flow_command_key(tail) in {"if_end", "if_true_end", "judge_finish"} else tail_name + " ()"
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.beginEditBlock()
         body_rows: tuple[int, ...]
         structure_rows: tuple[int, ...]
-        if flow_command_key(text) in {"if_start", "if_true"}:
+        if flow_command_key(text) in {"if_start", "judge_start"}:
             cursor.insertText(
                 head_suffix
                 + "\n\n"
-                + flow_command_table_name("否则")
+                + flow_command_table_name("judge_default" if flow_command_key(text) == "judge_start" else "else")
                 + "\n\n"
                 + tail_suffix
             )
@@ -1247,6 +1489,8 @@ class TableCodeEditor(CodeEditor):
 
     def _flow_completion_text(self, command: str) -> str:
         """表格候选插入无点命令，源码投影阶段再统一补点。"""
+        if not self.embedded:
+            return super()._flow_completion_text(command)
         return flow_command_table_name(command)
 
     def _hold_flow_layout_during_edit(
@@ -1309,6 +1553,11 @@ class TableCodeEditor(CodeEditor):
             return False
         row = self._flow_layout.rows[number]
         end_number = self._flow_layout.fold_ranges.get(number, number)
+        if end_number == number or not _complete_flow_head_command(first.text()):
+            # 尚无正文或配对结构的命令前缀只是输入草稿。允许编辑，但
+            # 不冻结布局；否则“如果”追加数字成为“如果1”后仍被当作流程头，
+            # 离行校验还会把用户的变量名当作失效命令删除。
+            return True
         command_rows = [
             index
             for index in range(number, min(end_number + 1, len(self._flow_layout.rows)))
@@ -1465,7 +1714,10 @@ class TableCodeEditor(CodeEditor):
         self._flow_head_edit = None
         self._validating_flow_head = True
         try:
-            command = _complete_flow_head_command(start_block.text()) if start_block.isValid() else ""
+            command = (
+                _complete_flow_head_command(self._judge_source_label(start_block, start_block.text()))
+                if start_block.isValid() else ""
+            )
             if command and flow_pair_tail(command) == edit.tail_command:
                 self._force_rebuild_flow_guides()
                 return

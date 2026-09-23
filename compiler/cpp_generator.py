@@ -1002,7 +1002,7 @@ class CppGenerator:
         return result
 
     def _render_switch_chain(self, node: FlowSwitch, indent: int) -> list[str]:
-        """将“判断 → 判断 → 判断尾”转换为互斥的 C++ 条件分支链。"""
+        """将判断链及可选默认分支转换为互斥的 C++ 条件分支。"""
         result: list[str] = []
         pad = "    " * indent
         branches = (node, *node.branches)
@@ -1015,6 +1015,10 @@ class CppGenerator:
             keyword = "if" if index == 0 else "else if"
             result.append(f"{pad}{keyword} ({condition}) {{")
             result.extend(self._render_flow_nodes(branch.body, indent + 1))
+            result.append(f"{pad}}}")
+        if node.has_default:
+            result.append(f"{pad}else {{")
+            result.extend(self._render_flow_nodes(node.else_body, indent + 1))
             result.append(f"{pad}}}")
         return result
 

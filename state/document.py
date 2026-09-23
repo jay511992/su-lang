@@ -34,6 +34,7 @@ from project_formats import (
 )
 from state.breakpoint_binding import BreakpointBinding
 from state.history import History
+from storage.atomic_file import atomic_write_text
 from storage.project_store import ProjectStore
 from storage.source_file_store import SourceFileStore
 from storage.source_identity import (
@@ -414,8 +415,9 @@ class ProjectDocument:
                     details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
                     raise ValueError(f"项目校验失败：\n{details}")
             self._save_project_transaction(target, write_source_sidecar)
-        except Exception:
-            # 格式迁移和断点规范化也属于保存事务；磁盘写入失败时恢复内存状态。
+        except BaseException:
+            # 格式迁移和断点规范化也属于保存事务；失败或中断都要恢复内存状态，
+            # 然后原样抛出异常，不把用户中断转换成保存成功。
             self.program = before
             self.path = previous_path
             self.dirty = previous_dirty
@@ -441,7 +443,7 @@ class ProjectDocument:
         # 稳定 ID 来自项目数据，不能直接进入临时目录名；随机后缀同时避免并发保存冲突。
         temporary_root = root / f".{target.stem}.sulang-save-{uuid4().hex}"
         temporary_root.mkdir(parents=True)
-        transaction_error: Exception | None = None
+        transaction_error: BaseException | None = None
         preserve_transaction = False
         try:
             temporary_project = temporary_root / target.name
@@ -481,7 +483,7 @@ class ProjectDocument:
                         backup.parent.mkdir(parents=True, exist_ok=True)
                         try:
                             destination.replace(backup)
-                        except Exception:
+                        except BaseException:
                             # 极少数文件系统可能在操作完成后仍报告错误；只要备份
                             # 已出现，就纳入同一轮回滚，避免清理时误删旧内容。
                             if backup.exists() or backup.is_symlink():
@@ -500,26 +502,33 @@ class ProjectDocument:
                         relative = aggregate.relative_to(root)
                         backup = backup_root / relative
                         backup.parent.mkdir(parents=True, exist_ok=True)
-                        aggregate.replace(backup)
-                        published.append((aggregate, backup))
-            except Exception as error:
+                        try:
+                            aggregate.replace(backup)
+                        finally:
+                            if backup.exists() or backup.is_symlink():
+                                published.append((aggregate, backup))
+            except BaseException as error:
+                # 开始恢复前先保留材料；回滚本身再次被中断，也不能让 finally
+                # 删除尚未恢复的唯一备份。只有全部恢复成功才允许清理。
+                preserve_transaction = True
                 rollback_errors = self._rollback_saved_files(published, created_directories)
                 if rollback_errors:
-                    preserve_transaction = True
                     details = "；".join(rollback_errors)
                     self._add_exception_note(
                         error,
                         f"磁盘回滚未完全成功，恢复材料保留在 {temporary_root}：{details}",
                     )
+                else:
+                    preserve_transaction = False
                 raise
-        except Exception as error:
+        except BaseException as error:
             transaction_error = error
             raise
         finally:
             if temporary_root.exists() and not preserve_transaction:
                 try:
                     self._remove_tree(temporary_root)
-                except OSError as cleanup_error:
+                except BaseException as cleanup_error:
                     # 发布或暂存已有主异常时，清理错误只能作为补充信息，不能
                     # 覆盖真正的保存失败；发布已成功时也不能把磁盘成功误报为失败。
                     if transaction_error is not None:
@@ -527,6 +536,8 @@ class ProjectDocument:
                             transaction_error,
                             f"保存暂存目录清理失败，残留目录为 {temporary_root}：{cleanup_error}",
                         )
+                    elif not isinstance(cleanup_error, OSError):
+                        raise
 
     @staticmethod
     def _missing_parent_directories(root: Path, parent: Path) -> set[Path]:
@@ -546,12 +557,14 @@ class ProjectDocument:
         created_directories: set[Path],
     ) -> list[str]:
         """逆序恢复已进入发布阶段的文件，并继续尝试所有目标。"""
+        # 这里已处于失败恢复阶段；二次中断也作为恢复失败记录，交给调用方
+        # 保留暂存材料并抛出原始异常，避免清理覆盖最初的失败原因。
         errors: list[str] = []
         for destination, backup in reversed(published):
             try:
                 if destination.exists() or destination.is_symlink():
                     destination.unlink()
-            except OSError as error:
+            except (OSError, KeyboardInterrupt, SystemExit) as error:
                 errors.append(f"无法移除新文件 {destination}（{error}）")
                 continue
             if backup is None or not (backup.exists() or backup.is_symlink()):
@@ -559,19 +572,19 @@ class ProjectDocument:
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 backup.replace(destination)
-            except OSError as error:
+            except (OSError, KeyboardInterrupt, SystemExit) as error:
                 errors.append(f"无法恢复旧文件 {destination}（{error}）")
         for directory in sorted(created_directories, key=lambda path: len(path.parts), reverse=True):
             try:
                 directory.rmdir()
             except FileNotFoundError:
                 continue
-            except OSError as error:
+            except (OSError, KeyboardInterrupt, SystemExit) as error:
                 errors.append(f"无法清理新目录 {directory}（{error}）")
         return errors
 
     @staticmethod
-    def _add_exception_note(error: Exception, message: str) -> None:
+    def _add_exception_note(error: BaseException, message: str) -> None:
         """在支持异常备注的 Python 中附加恢复信息，同时保持原始异常为主因。"""
         add_note = getattr(error, "add_note", None)
         if callable(add_note):
@@ -1477,14 +1490,8 @@ class ProjectDocument:
 
     @staticmethod
     def _atomic_write(target: Path, content: str) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f"{target.name}.tmp-{uuid4().hex}")
-        try:
-            temporary.write_text(content, encoding="utf-8")
-            temporary.replace(target)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        """复用存储层原子写入，避免临时文件清理错误遮蔽写入异常。"""
+        atomic_write_text(target, content)
 
     def validate(
         self,

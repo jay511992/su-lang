@@ -242,7 +242,7 @@ class ProjectPanel(QWidget):
                 category.setIcon(0, self.icons.icon("syntax_command"))
                 self.syntax_tree.addTopLevelItem(category)
                 categories[syntax.category] = category
-            # 循环尾、判断尾等是流程命令的内部配对节点，用户只需选择循环首命令。
+            # 内部头、分支和尾节点不开放入口，由公开命令补全配套结构。
             if syntax.hidden:
                 continue
             item = QTreeWidgetItem([syntax.name])

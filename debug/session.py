@@ -101,6 +101,9 @@ class MiDebuggerSession(DebugSession):
             raise ValueError("调试会话已经启动")
         self.state = DebugState.STARTING
         self.working_directory = Path(working_directory).resolve()
+        # 断点来源可能是生成器；后续需要扫描目录并逐项下发，必须先物化，
+        # 避免前一次遍历耗尽迭代器后实际没有安装任何断点。
+        breakpoint_list = list(breakpoints)
         try:
             self.process = subprocess.Popen([self.debugger, "--interpreter=mi2"], cwd=Path(working_directory), env=environment,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -126,7 +129,7 @@ class MiDebuggerSession(DebugSession):
         # 绝对源码路径由外部调用方直接传入时，补充其目录供 GDB 查找。IDE
         # 自身传入的是 DWARF 中登记的 ASCII 相对路径，无需按进程目录展开。
         source_directories: list[str] = []
-        for source_file, _line in breakpoints:
+        for source_file, _line in breakpoint_list:
             source_path = Path(source_file)
             if source_path.is_absolute():
                 parent = str(source_path.parent)
@@ -137,7 +140,7 @@ class MiDebuggerSession(DebugSession):
                 self._command(f"-environment-directory {self._quote(os.pathsep.join(source_directories))}")
             except (ValueError, TimeoutError):
                 pass
-        for source_file, line in breakpoints:
+        for source_file, line in breakpoint_list:
             try:
                 path = self._breakpoint_location(source_file, self.working_directory)
                 response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
@@ -362,7 +365,7 @@ class MiDebuggerSession(DebugSession):
                                capture_output=True, check=False, timeout=0.5)
             else:
                 process.terminate()
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
         try:
             process.wait(timeout=0.5)
