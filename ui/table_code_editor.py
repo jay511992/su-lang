@@ -15,7 +15,7 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QTextCursor, QTextFormat
+from PySide6.QtGui import QKeyEvent, QTextBlock, QTextCursor, QTextFormat
 from PySide6.QtWidgets import QApplication, QFrame, QPlainTextEdit
 
 from modules.code_formatter import normalize_line_indent
@@ -140,7 +140,17 @@ class TableCodeEditor(CodeEditor):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._fitting_embedded_content = False
         self._maintaining_terminal_exit_line = False
+        # 末尾占位行通常不会因普通字符输入改变；缓存上次检查结果，
+        # 避免每个按键都从首块扫描整篇文档。
+        self._terminal_exit_check_key = None
+        self._terminal_exit_marked_blocks: tuple[QTextBlock, ...] | None = None
         self._selection_controller = None
+        # 同一版本的重复尺寸通知共用高度；文字、字体和换行宽度变化均失效。
+        self._visible_height_cache_key = None
+        self._visible_height_cache = 0.0
+        # 流程布局源码按编辑器行缓存；普通单字符输入只更新当前块。
+        self._source_lines_cache: list[str] | None = None
+        self._source_lines_cache_dirty: set[int] = set()
 
         if self.embedded:
             # 结构化代码页的行号栏由父级统一绘制，正文必须从共享栏边缘
@@ -255,13 +265,29 @@ class TableCodeEditor(CodeEditor):
 
     def _visible_document_height(self) -> float:
         """返回 Qt 实际排版后的可见文本块总高度。"""
+        layout = self.document().documentLayout()
+        spacing = float(getattr(layout, "line_spacing", self.editor_settings.line_spacing))
+        key = (
+            self.viewport().width(), self.font().toString(),
+            self.lineWrapMode(), self.document().documentMargin(),
+            layout.documentSize().height(),
+            self.document().blockCount(),
+            frozenset(self._hidden_flow_rows),
+            round(spacing, 3),
+            self.fontMetrics().lineSpacing(),
+        )
+        if key == self._visible_height_cache_key:
+            return self._visible_height_cache
         height = 0.0
         block = self.document().firstBlock()
         while block.isValid():
             if block.isVisible():
                 height += self.blockBoundingRect(block).height()
             block = block.next()
-        return max(float(self.fontMetrics().lineSpacing()), height)
+        value = max(float(self.fontMetrics().lineSpacing()), height)
+        self._visible_height_cache_key = key
+        self._visible_height_cache = value
+        return value
 
     def fit_embedded_content(self, *_args) -> None:
         """让嵌入编辑框完整容纳可见代码行，不保留内部滚动范围。"""
@@ -291,6 +317,11 @@ class TableCodeEditor(CodeEditor):
     def setPlainText(self, text: str) -> None:
         self._flow_head_validation_timer.stop()
         self._flow_head_edit = None
+        self._terminal_exit_check_key = None
+        self._terminal_exit_marked_blocks = None
+        self._visible_height_cache_key = None
+        self._source_lines_cache = None
+        self._source_lines_cache_dirty.clear()
         if self.embedded:
             visible_text, logical_indents = self._split_logical_indents(text)
             super().setPlainText(visible_text)
@@ -519,11 +550,48 @@ class TableCodeEditor(CodeEditor):
 
     def _layout_source_text(self) -> str:
         """按行状态生成流程布局输入，文档显示仍不包含缩进空格。"""
-        return (
-            self._document_source_text(omit_synthetic_exit=False)
-            if self.embedded
-            else self.toPlainText()
-        )
+        if not self.embedded:
+            return self.toPlainText()
+        return "\n".join(self._layout_source_lines())
+
+    def _document_contents_changed(self, position: int, removed: int, added: int) -> None:
+        """记录源码投影受影响的块；跨行修改时放弃旧缓存。"""
+        self._visible_height_cache_key = None
+        if getattr(self, "_source_lines_cache", None) is None:
+            return
+        document = self.document()
+        if len(self._source_lines_cache) != document.blockCount():
+            self._source_lines_cache = None
+            return
+        first = document.findBlock(position)
+        last = document.findBlock(min(position + added, document.characterCount() - 1))
+        if first.isValid() and last.isValid():
+            self._source_lines_cache_dirty.update(range(first.blockNumber(), last.blockNumber() + 1))
+
+    def _layout_source_lines(self) -> list[str]:
+        """返回流程布局源码行，并复用未变化行的投影结果。"""
+        document = self.document()
+        # 编辑事务内 Qt 会推迟 contentsChange；此时按真实块状态读取，
+        # 不以当前光标猜测修改范围，确保跨行替换和块格式修改正确。
+        if self._flow_body_transaction_depth:
+            self._source_lines_cache = None
+        if self._source_lines_cache is None or len(self._source_lines_cache) != document.blockCount():
+            self._source_lines_cache = self._document_source_text(
+                omit_synthetic_exit=False,
+            ).split("\n")
+            self._source_lines_cache_dirty.clear()
+            return self._source_lines_cache
+        for number in tuple(self._source_lines_cache_dirty):
+            block = document.findBlockByNumber(number)
+            if not block.isValid():
+                self._source_lines_cache = None
+                return self._layout_source_lines()
+            self._source_lines_cache[number] = normalize_flow_command_line(
+                self._logical_indent_text(block)
+                + self._judge_source_label(block, block.text())
+            )
+        self._source_lines_cache_dirty.clear()
+        return self._source_lines_cache
 
     def resizeEvent(self, event) -> None:
         width_changed = event.oldSize().width() != event.size().width()
@@ -997,14 +1065,6 @@ class TableCodeEditor(CodeEditor):
             return False
         document = self.document()
         last_block = document.lastBlock()
-        marked_blocks = []
-        probe = document.firstBlock()
-        while probe.isValid():
-            if self._is_terminal_exit_block(probe):
-                marked_blocks.append(probe)
-            probe = probe.next()
-
-        # 只检查空行的直接上一行，多余空行不因更早的流程尾继承保护。
         preceding = last_block if last_block.text().strip() else last_block.previous()
         tail_row = self._flow_row_for_block(preceding.blockNumber())
         needs_exit = (
@@ -1013,11 +1073,39 @@ class TableCodeEditor(CodeEditor):
             and tail_row.lane >= 0
             and preceding.blockNumber() in self._structural_hidden_flow_rows
         )
+        cache_key = (
+            last_block,
+            last_block.text(),
+            preceding,
+            preceding.text() if preceding.isValid() else "",
+            needs_exit,
+            self._is_terminal_exit_block(last_block),
+        )
+        if cache_key == self._terminal_exit_check_key:
+            return needs_exit
+        if self._terminal_exit_marked_blocks is None:
+            marked_blocks = []
+            probe = document.firstBlock()
+            while probe.isValid():
+                if self._is_terminal_exit_block(probe):
+                    marked_blocks.append(probe)
+                probe = probe.next()
+        else:
+            # QTextBlock 是轻量句柄；编辑后只需过滤已失效或已清除的标记，
+            # 无需再次遍历整个文档。
+            marked_blocks = [
+                block for block in self._terminal_exit_marked_blocks
+                if block.isValid() and self._is_terminal_exit_block(block)
+            ]
+
+        # 只检查空行的直接上一行，多余空行不因更早的流程尾继承保护。
         existing_exit = needs_exit and last_block != preceding
         stale_blocks = [block for block in marked_blocks if not existing_exit or block != last_block]
         if not stale_blocks and (
             not needs_exit or (existing_exit and self._is_terminal_exit_block(last_block))
         ):
+            self._terminal_exit_check_key = cache_key
+            self._terminal_exit_marked_blocks = tuple(marked_blocks)
             return needs_exit
 
         self._maintaining_terminal_exit_line = True
@@ -1049,6 +1137,10 @@ class TableCodeEditor(CodeEditor):
             self._maintaining_terminal_exit_line = False
         current.setKeepPositionOnInsert(False)
         self.setTextCursor(current)
+        self._terminal_exit_check_key = None
+        self._terminal_exit_marked_blocks = tuple(
+            block for block in (last_block,) if block.isValid() and self._is_terminal_exit_block(block)
+        )
         self._force_rebuild_flow_guides()
         self.fit_embedded_content()
         return needs_exit
@@ -1661,6 +1753,10 @@ class TableCodeEditor(CodeEditor):
             self._flow_head_validation_timer.start()
 
     def _force_rebuild_flow_guides(self) -> None:
+        self._terminal_exit_check_key = None
+        self._terminal_exit_marked_blocks = None
+        self._source_lines_cache = None
+        self._source_lines_cache_dirty.clear()
         self._pending_flow_text = self._layout_source_text()
         self._pending_flow_rows = None
         self._force_full_flow_refresh = True

@@ -3,8 +3,8 @@
 from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QTextCursor
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QTextCursor
 from PySide6.QtWidgets import QApplication
 
 from ui.table_code_editor import TableCodeEditor
@@ -104,3 +104,127 @@ def test_selection_background_follows_centered_chinese_text(editor):
     assert abs(min(selected_rows) - (top + line.y())) <= 1
     assert abs(max(selected_rows) + 1 - (top + line.y() + line.height())) <= 1
     assert min(selected_rows) > top
+
+
+def test_current_line_uses_low_alpha_two_pixel_horizontal_borders(editor):
+    """当前行四边完整，行号栏与正文交界处不重复绘制竖线。"""
+    editor.apply_editor_settings(replace(
+        editor.editor_settings,
+        current_line_background="#147bc3",
+        highlight_current_line=True,
+    ))
+    editor.setPlainText("第一行\n当前行\n第三行")
+    editor.setFocus()
+    cursor = QTextCursor(editor.document().findBlockByNumber(1))
+    editor.setTextCursor(cursor)
+    QApplication.processEvents()
+
+    image = QImage(editor.viewport().size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor(editor.editor_settings.editor_background))
+    painter = QPainter(image)
+    editor._paint_current_line_background(painter, image.rect())
+    painter.end()
+
+    block = editor.document().findBlockByNumber(1)
+    block_top = round(editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top())
+    line = block.layout().lineAt(0)
+    top = block_top + round(line.y())
+    height = round(line.height())
+    bottom = top + height - 1
+    border = QColor("#147bc3")
+    background = QColor(editor.editor_settings.editor_background)
+    assert image.pixelColor(image.width() // 2, top) != background
+    assert image.pixelColor(image.width() // 2, top) != border
+    top_color = image.pixelColor(image.width() // 2, top + 1)
+    bottom_color = image.pixelColor(image.width() // 2, bottom)
+    assert top_color == bottom_color
+    assert top_color != background
+    assert top_color != border
+    assert top_color.getRgb()[3] == 255
+    middle_y = (top + bottom) // 2
+    # 正文不绘制左侧竖线，左边由独立行号栏负责；右侧边框由正文绘制。
+    assert image.pixelColor(1, middle_y) == background
+    assert image.pixelColor(image.width() - 1, middle_y) != background
+    assert image.pixelColor(image.width() - 1, middle_y) != border
+    if bottom - top > 6:
+        assert image.pixelColor(image.width() // 2, middle_y) == background
+
+    # 行号栏只绘制左侧竖线，右侧保持底色，避免和正文交界处出现双线。
+    gutter = QImage(80, image.height(), QImage.Format.Format_ARGB32)
+    gutter.fill(background)
+    gutter_painter = QPainter(gutter)
+    editor._draw_current_line_border(
+        gutter_painter,
+        QRect(0, top, 40, height),
+        gutter.rect(),
+        draw_left=True,
+        draw_right=False,
+    )
+    gutter_painter.end()
+    assert gutter.pixelColor(0, middle_y) != background
+    assert gutter.pixelColor(39, middle_y) == background
+
+
+def test_cursor_move_does_not_rebuild_breakpoint_extra_selections(editor, monkeypatch):
+    """光标移动只刷新绘制区域，不重建与光标无关的断点选区。"""
+    editor.setPlainText("第一行\n第二行\n第三行")
+    editor.set_breakpoint_lines({1})
+    calls = 0
+    original = editor.setExtraSelections
+
+    def counted(selections):
+        nonlocal calls
+        calls += 1
+        return original(selections)
+
+    monkeypatch.setattr(editor, "setExtraSelections", counted)
+    cursor = QTextCursor(editor.document().findBlockByNumber(1))
+    editor.setTextCursor(cursor)
+    QApplication.processEvents()
+    assert calls == 0
+    editor.set_breakpoint_lines({2})
+    assert calls == 1
+
+
+@pytest.mark.parametrize("editor", [True], indirect=True, ids=["embedded"])
+def test_embedded_typing_keeps_incremental_flow_layout(editor, monkeypatch):
+    """嵌入正文普通字符输入不应退回整篇流程布局重建。"""
+    editor.setPlainText("\n".join(["    普通正文"] * 120))
+    QApplication.processEvents()
+    import ui.code_editor as code_editor_module
+    import ui.flow_guides as flow_guides_module
+
+    calls = 0
+    original = flow_guides_module.build_flow_guides
+
+    def counted(lines):
+        nonlocal calls
+        calls += 1
+        return original(lines)
+
+    monkeypatch.setattr(flow_guides_module, "build_flow_guides", counted)
+    monkeypatch.setattr(code_editor_module, "build_flow_guides", counted)
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    for _ in range(8):
+        editor.insertPlainText("x")
+    QApplication.processEvents()
+    assert calls == 0
+
+
+@pytest.mark.parametrize("editor", [True], indirect=True, ids=["embedded"])
+def test_embedded_height_reuses_unchanged_layout(editor, monkeypatch):
+    """相同排版状态的重复通知不应重新遍历全部文本块。"""
+    editor.setPlainText("\n".join(["普通正文"] * 120))
+    QApplication.processEvents()
+    original = editor.blockBoundingRect
+    calls = 0
+
+    def counted(block):
+        nonlocal calls
+        calls += 1
+        return original(block)
+
+    monkeypatch.setattr(editor, "blockBoundingRect", counted)
+    editor.fit_embedded_content()
+    editor.fit_embedded_content()
+    assert calls == 0

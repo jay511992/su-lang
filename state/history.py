@@ -15,6 +15,8 @@ class HistoryEntry:
 
 class History:
     def __init__(self, limit: int = 50):
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("撤销记录上限必须是正整数")
         self.limit = limit
         self.past: list[HistoryEntry] = []
         self.future: list[HistoryEntry] = []

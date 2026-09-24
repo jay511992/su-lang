@@ -111,7 +111,8 @@ def _table_point(table, row, *, right=False):
     return table.viewport().mapToGlobal(QPoint(x, table.rowViewportPosition(row) + table.rowHeight(row) // 2))
 
 
-def test_header_click_after_selecting_all_data_rows(selection_page):
+def test_header_click_clears_row_selection_and_keeps_cursor_feedback(selection_page):
+    """普通点击表头只定位列，不把整个表格误判为整行选区。"""
     _editor, block = selection_page
     table = block.tables["parameters"]
     table.select_rows([0, 1, 2])
@@ -121,8 +122,23 @@ def test_header_click_after_selecting_all_data_rows(selection_page):
     for _ in range(2):
         _mouse(table.horizontalHeader().viewport(), QEvent.Type.MouseButtonPress, _table_point(table, -1))
         _mouse(table.horizontalHeader().viewport(), QEvent.Type.MouseButtonRelease, _table_point(table, -1))
-        assert table.selected_rows() == [0, 1, 2]
-        assert table.horizontalHeader()._selection_active
+        assert table.selected_rows() == []
+        assert not table.horizontalHeader()._selection_active
+        assert not table._header_selection_requested
+        assert table.currentIndex().isValid()
+
+
+def test_header_click_positions_current_column_without_selecting_rows(selection_page):
+    """点击任意表头列后保留当前单元格位置，编辑焦点仍在表格。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    point = table.horizontalHeader().viewport().mapToGlobal(QPoint(table.columnViewportPosition(1) + 5, 10))
+    _mouse(table.horizontalHeader().viewport(), QEvent.Type.MouseButtonPress, point)
+    _mouse(table.horizontalHeader().viewport(), QEvent.Type.MouseButtonRelease, point)
+    assert table.selected_rows() == []
+    assert table.currentIndex().isValid()
+    assert table.currentIndex().column() == 1
+    assert table.hasFocus()
 
 
 @pytest.mark.parametrize("first,last", [(-1, 1), (2, -1), (2, 0)])
@@ -154,6 +170,50 @@ def test_right_blank_drag_selects_rows_and_header(selection_page, first, last, r
     assert table.horizontalHeader()._selection_active == (min(first, last) == -1)
     assert editor._background_mouse_selection_source is None
     assert QWidget.mouseGrabber() is not editor
+
+
+@pytest.mark.parametrize("row", [0, 1, 2])
+@pytest.mark.parametrize("jitter", [False, True])
+def test_right_blank_click_positions_cursor_at_first_column_end(selection_page, row, jitter):
+    """点击表格右侧空白时，定位到该行首列文本末尾。"""
+    page, block = selection_page
+    table = block.tables["parameters"]
+    page.select_all_content()
+    point = _table_point(table, row, right=True)
+    _mouse(table.parentWidget(), QEvent.Type.MouseButtonPress, point)
+    assert not table.selected_rows()
+    if jitter:
+        point += QPoint(1, 0)
+        _mouse(page, QEvent.Type.MouseMove, point)
+    _mouse(page, QEvent.Type.MouseButtonRelease, point)
+    assert table.currentIndex().row() == row
+    assert table.currentIndex().column() == table.first_editable_column()
+    editor = table.cell_delegate.active_editor
+    assert editor is not None
+    line_editor = table.cell_delegate._line_editor(editor)
+    assert line_editor.cursorPosition() == len(line_editor.text())
+    assert line_editor.hasFocus()
+    assert not line_editor.hasSelectedText()
+    assert not table.selected_rows()
+    assert not page.has_composite_selection()
+    assert page._background_mouse_selection_source is None
+    assert QWidget.mouseGrabber() is not page
+
+
+@pytest.mark.parametrize("position", ["header", "below", "left"])
+def test_blank_click_outside_data_rows_does_not_open_cell(selection_page, position):
+    """表头、表格下方与左侧空白不能截断命中到某个数据行。"""
+    page, block = selection_page
+    table = block.tables["parameters"]
+    if position == "header":
+        point = _table_point(table, -1, right=True)
+    elif position == "below":
+        point = table.mapToGlobal(QPoint(table.width() + 30, table.height() + 2))
+    else:
+        point = table.viewport().mapToGlobal(QPoint(-5, table.rowHeight(0) // 2))
+    _mouse(table.parentWidget(), QEvent.Type.MouseButtonPress, point)
+    _mouse(page, QEvent.Type.MouseButtonRelease, point)
+    assert table.cell_delegate.active_editor is None
 
 
 def test_reverse_drag_only_selects_header_when_pointer_reaches_it(selection_page):
@@ -193,6 +253,29 @@ def test_blank_drag_can_cross_body_and_return_to_same_table(selection_page):
     assert table.selected_rows() == [1, 2]
     assert not body.textCursor().hasSelection()
     assert not editor.has_composite_selection()
+
+
+def test_repeated_composite_selection_endpoint_is_noop(selection_page, monkeypatch):
+    """鼠标停留在同一行时重复事件不应重建所有控件的选区。"""
+    editor, block = selection_page
+    table, body = block.tables["parameters"], block.body
+    calls = 0
+    original = table.select_rows
+
+    def counted_select_rows(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(table, "select_rows", counted_select_rows)
+    anchor = (table, 0)
+    target = (body, 2)
+    editor._apply_composite_selection(anchor, target)
+    first_calls = calls
+    assert first_calls == 1
+    for _ in range(20):
+        editor._apply_composite_selection(anchor, target)
+    assert calls == first_calls
 
 
 def test_header_drag_into_body_keeps_header_selected(selection_page):
@@ -282,3 +365,23 @@ def test_header_paste_inserts_before_first_parameter(selection_page):
     assert [item.name for item in editor.document.get_subroutine(block.subroutine_id).parameters] == [
         "新参数", "参数0", "参数1", "参数2",
     ]
+
+
+def test_context_new_row_does_not_submit_entire_structured_page(selection_page, monkeypatch):
+    """表格右键新建只提交目标表格，避免页面级正文同步重复执行。"""
+    editor, block = selection_page
+    table = block.tables["parameters"]
+    calls = 0
+    original = editor.submit
+
+    def counted_submit():
+        nonlocal calls
+        calls += 1
+        return original()
+
+    monkeypatch.setattr(editor, "submit", counted_submit)
+    before = table.model().rowCount()
+    editor.add_row_for_routine(block.subroutine_id, "parameters", blank_name=True)
+    assert table.model().rowCount() == before + 1
+    assert calls == 0
+    assert table.cell_delegate.active_editor is not None

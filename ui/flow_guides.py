@@ -568,7 +568,11 @@ def refresh_flow_guide_rows(
         # 普通正文允许增加额外缩进，但减少到结构边界以下会触发流程收束。
         if previous.role == "body" and previous.depth and indent < expected_minimum:
             return False
-        if previous.role == "body" and not previous.depth and indent != 0:
+        # 嵌入式表格正文把逻辑缩进存放在块格式中，投影到流程布局时
+        # 顶层正文也可能带有非零 source_indent。只要缩进没有变化，
+        # 普通字符编辑不会改变流程结构，可以继续走行级增量路径；
+        # 真正改变缩进时仍回退到完整布局重建。
+        if previous.role == "body" and not previous.depth and indent != previous.source_indent:
             return False
         previous.command = command
         previous.command_key = flow_command_key(command)

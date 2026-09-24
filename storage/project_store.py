@@ -67,7 +67,13 @@ class ProjectStore:
     def _backup(target: Path) -> Path | None:
         if not target.exists():
             return None
-        backup = target.with_name(f"{target.name}.bak-{datetime.now().astimezone():%Y%m%d-%H%M%S}")
+        # 同一秒内连续保存不能覆盖上一份可恢复备份；微秒仍冲突时再追加序号。
+        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+        backup = target.with_name(f"{target.name}.bak-{stamp}")
+        index = 1
+        while backup.exists():
+            backup = target.with_name(f"{target.name}.bak-{stamp}-{index}")
+            index += 1
         shutil.copy2(target, backup)
         return backup
 

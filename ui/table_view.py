@@ -5,6 +5,7 @@ import io
 
 from PySide6.QtCore import (
     QEvent,
+    QItemSelection,
     QItemSelectionModel,
     QPersistentModelIndex,
     QPoint,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionFrame,
+    QStyleOptionHeader,
     QStyleOptionViewItem,
     QTableView,
 )
@@ -73,28 +75,44 @@ class StructureHeaderView(QHeaderView):
         self.viewport().update()
 
     def paintSection(self, painter, rect, logical_index) -> None:
-        super().paintSection(painter, rect, logical_index)
-        if not self._selection_active or not rect.isValid() or self.model() is None:
+        if not rect.isValid() or self.model() is None:
             return
-        title = self.model().headerData(
-            logical_index,
-            Qt.Orientation.Horizontal,
-            Qt.ItemDataRole.DisplayRole,
-        )
-        painter.save()
-        selected_rect = rect.adjusted(0, 0, -1, -1)
-        painter.fillRect(
-            selected_rect,
-            self.palette().color(QPalette.ColorRole.Highlight),
-        )
-        painter.setPen(self.palette().color(QPalette.ColorRole.HighlightedText))
-        painter.setFont(self.font())
-        painter.drawText(
-            selected_rect.adjusted(6, 0, -6, 0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "" if title is None else str(title),
-        )
-        painter.restore()
+        option = QStyleOptionHeader()
+        self.initStyleOption(option)
+        self.initStyleOptionForIndex(option, logical_index)
+        option.rect = rect
+        style = self.style() if self.style() is not None else QApplication.style()
+        # 通过原生 paintSection 进入 Qt 的表头样式表绘制路径，避免直接
+        # 调用 CE_Header 退回平台立体边框，产生颜色和线宽不一致。
+        super().paintSection(painter, rect, logical_index)
+        if self._selection_active:
+            # 样式表会覆盖 QHeaderView 的 Button 调色板角色，直接改 palette
+            # 无法显示选中背景。先复用原生布局完成普通标题绘制，再覆盖
+            # 选中背景，并使用同一个 SE_HeaderLabel 矩形重画文字，保证位置
+            # 与未选中状态完全一致。
+            selected_rect = rect.adjusted(0, 0, -1, -1)
+            painter.save()
+            painter.fillRect(
+                selected_rect,
+                self.palette().color(QPalette.ColorRole.Highlight),
+            )
+            label_rect = style.subElementRect(
+                QStyle.SubElement.SE_HeaderLabel,
+                option,
+                self,
+            )
+            if not label_rect.isValid():
+                label_rect = selected_rect.adjusted(6, 0, -6, 0)
+            style.drawItemText(
+                painter,
+                label_rect,
+                option.textAlignment,
+                self.palette(),
+                True,
+                option.text,
+                QPalette.ColorRole.HighlightedText,
+            )
+            painter.restore()
 
 
 class CellLineEdit(QLineEdit):
@@ -175,10 +193,15 @@ class CellDelegate(QStyledItemDelegate):
             painter.restore()
         grid_color = QColor.fromRgba(style.styleHint(QStyle.StyleHint.SH_Table_GridLineColor,
                                                     None, cell_option.widget) & 0xffffffff)
+        # 单元格和表头统一使用一像素网格线；选中、点击只改变颜色，
+        # 不再额外叠加焦点框或改变几何尺寸。
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
         if index.column() < index.model().columnCount() - 1:
             painter.fillRect(option.rect.right(), option.rect.top(), 1, option.rect.height(), grid_color)
         if index.row() < index.model().rowCount() - 1:
             painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, grid_color)
+        painter.restore()
 
     @staticmethod
     def _content_rect(rect, index):
@@ -559,15 +582,19 @@ class StructureTableView(QTableView):
         self.selectionModel().selectionChanged.connect(
             lambda *_args: self._update_header_selection()
         )
-        self.selectionModel().currentChanged.connect(lambda *_: self.position_changed.emit())
+        self.selectionModel().currentChanged.connect(self._current_index_changed)
         model.modelReset.connect(self._refresh_dimensions)
         model.dataChanged.connect(lambda *_: self._refresh_dimensions())
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self._refresh_dimensions()
 
+    def _current_index_changed(self, current, _previous) -> None:
+        """同步表格当前单元格和外层光标状态。"""
+        self.position_changed.emit()
+
     def _update_header_selection(self) -> None:
         """让表头选区状态与当前表格行选区保持同步。"""
-        has_selection = bool(self.selectedIndexes())
+        has_selection = self.selectionModel().hasSelection()
         if not has_selection:
             self._header_selection_requested = False
         header = self.horizontalHeader()
@@ -575,6 +602,13 @@ class StructureTableView(QTableView):
             header.set_selection_active(
                 self._header_selection_requested and has_selection
             )
+
+    def _has_edit_focus(self) -> bool:
+        """判断表格或其活动单元格编辑器是否仍是当前编辑区域。"""
+        focus = QApplication.focusWidget()
+        if focus is None:
+            return self.hasFocus()
+        return focus is self or self.isAncestorOf(focus)
 
     def set_selection_controller(self, controller) -> None:
         """接入组合代码页的跨控件选择协调器。"""
@@ -639,7 +673,9 @@ class StructureTableView(QTableView):
         palette.setColor(QPalette.ColorRole.AlternateBase, QColor(settings.table_background))
         self.setPalette(palette)
         self.horizontalHeader().setPalette(palette)
-        self.setShowGrid(True)
+        # 网格由 CellDelegate 在单元格边缘绘制一次；Qt 原生网格会先缩小
+        # 委托区域，再在相邻像素补线，叠加后内部线宽变成两像素。
+        self.setShowGrid(False)
         self.setGridStyle(Qt.PenStyle.SolidLine)
         self.setStyleSheet(
             "QTableView#StructureTable {"
@@ -668,6 +704,12 @@ class StructureTableView(QTableView):
                 "QHeaderView::section {"
                 f' font-family: "{escaped_family}";'
                 f" font-size: {font.pointSize()}pt;"
+                f" background: {settings.table_header_background};"
+                f" color: {settings.table_header_foreground};"
+                " border: none;"
+                f" border-right: 1px solid {settings.table_grid};"
+                f" border-bottom: 1px solid {settings.table_grid};"
+                " font-weight: normal; padding: 3px 6px;"
                 " }"
             )
         self.cell_delegate.apply_editor_font(font)
@@ -905,10 +947,21 @@ class StructureTableView(QTableView):
                     global_position,
                     event.modifiers(),
                 )
-            # 表头按下即显示整表选区，释放时再根据是否拖动收窄范围。
-            # Shift 由组合选择控制器处理，保留已有锚点以支持连续扩展。
+            # 普通表头点击只定位到当前表格并保留单元格光标；整行选区
+            # 必须等鼠标真正移动超过拖动阈值后才建立。Shift 点击仍由
+            # 组合选择控制器立即扩展已有选区。
             if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                self.select_all_rows()
+                self.selectionModel().clearSelection()
+                current = self.currentIndex()
+                section = header.logicalIndexAt(int(event.position().x()))
+                if self.model().rowCount() and section >= 0:
+                    row = current.row() if current.isValid() else 0
+                    self.selectionModel().setCurrentIndex(
+                        self.model().index(row, section),
+                        QItemSelectionModel.SelectionFlag.NoUpdate,
+                    )
+                self._header_selection_requested = False
+                self._update_header_selection()
             event.accept()
             return True
         if event_type == QEvent.Type.MouseMove:
@@ -939,8 +992,6 @@ class StructureTableView(QTableView):
                 self._select_header_drag_range(
                     self._row_at_global_position(global_position)
                 )
-            else:
-                self.select_all_rows()
             controller = self._selection_controller
             if controller is not None:
                 controller.selection_mouse_release(self, global_position)
@@ -1066,6 +1117,13 @@ class StructureTableView(QTableView):
         """打开指定文本单元格，并把输入光标放在现有内容末尾。"""
         return self._edit_with_cursor(index, at_end=True)
 
+    def focus_row_at_end(self, row: int) -> bool:
+        """将右侧空白点击定位到指定行第一列文本末尾。"""
+        if not 0 <= row < self.model().rowCount() or not self.submit():
+            return False
+        index = self.model().index(row, self.first_editable_column())
+        return self.edit_from_end(index)
+
     def _edit_with_cursor(self, index, *, at_end: bool) -> bool:
         """按指定光标位置进入单元格编辑，同时取消整行选择。"""
         if not index.isValid() or not index.flags() & Qt.ItemFlag.ItemIsEditable:
@@ -1161,7 +1219,8 @@ class StructureTableView(QTableView):
 
     def selected_rows(self, *, include_current: bool = False) -> list[int]:
         """返回真实选中行；复制等兼容操作可按需使用当前光标行。"""
-        rows = sorted({index.row() for index in self.selectedIndexes()})
+        rows = sorted({row for span in self.selectionModel().selection()
+                       for row in range(span.top(), span.bottom() + 1)})
         if not rows and include_current and self.currentIndex().isValid():
             return [self.currentIndex().row()]
         return rows
@@ -1232,24 +1291,37 @@ class StructureTableView(QTableView):
             row for row in rows if 0 <= row < self.model().rowCount()
         })
         selection = self.selectionModel()
-        selection.clearSelection()
         if not valid_rows:
+            selection.clearSelection()
             self._header_selection_requested = False
             self._update_header_selection()
             return
         # 表头高亮由视觉范围决定，不能仅根据是否选中数据行推断。
-        self._header_selection_requested = bool(header_selection)
+        requested_header = bool(header_selection)
+        # 表格拖动事件按像素频率到达；目标行未变化时保持原选区，
+        # 不重复清空/重建 QItemSelection，也不触发表头重绘。
+        if (
+            self.selected_rows() == valid_rows
+            and self._header_selection_requested == requested_header
+        ):
+            return
+        self._header_selection_requested = requested_header
         target_column = self.first_editable_column() if column is None else column
+        # 连续行合成一个范围，一次发布选区；保留信号让原生视图可靠刷新。
+        ranges = QItemSelection()
+        first = last = valid_rows[0]
+        for row in valid_rows[1:]:
+            if row == last + 1:
+                last = row
+                continue
+            ranges.select(self.model().index(first, 0), self.model().index(last, self.model().columnCount() - 1))
+            first = last = row
+        ranges.select(self.model().index(first, 0), self.model().index(last, self.model().columnCount() - 1))
         selection.setCurrentIndex(
-            self.model().index(valid_rows[0], target_column),
-            QItemSelectionModel.SelectionFlag.NoUpdate,
+            self.model().index(valid_rows[0], target_column), QItemSelectionModel.SelectionFlag.NoUpdate,
         )
-        for row in valid_rows:
-            selection.select(
-                self.model().index(row, target_column),
-                QItemSelectionModel.SelectionFlag.Select
-                | QItemSelectionModel.SelectionFlag.Rows,
-            )
+        selection.select(ranges, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self._update_header_selection()
 
     def copy(self) -> None:
         controller = self._selection_controller

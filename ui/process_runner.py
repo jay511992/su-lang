@@ -42,7 +42,8 @@ class ProcessRunner(QObject):
         directory = Path(working_directory).resolve()
         if not directory.is_dir():
             raise ValueError(f"工作目录不存在：{directory}")
-        process_environment = QProcessEnvironment()
+        # 保留 PATH、系统区域设置等基础变量；构建配置只覆盖显式传入的键。
+        process_environment = QProcessEnvironment.systemEnvironment()
         for name, value in environment.items():
             process_environment.insert(name, value)
         self.process.setProcessEnvironment(process_environment)

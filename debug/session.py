@@ -123,7 +123,7 @@ class MiDebuggerSession(DebugSession):
             except (ValueError, TimeoutError):
                 pass
         executable_path = self._debugger_path(executable, working_directory)
-        self._command(f"-file-exec-and-symbols {self._quote(executable_path)}")
+        self._startup_command(f"-file-exec-and-symbols {self._quote(executable_path)}")
         self._breakpoint_numbers.clear()
         self._breakpoint_errors.clear()
         # 绝对源码路径由外部调用方直接传入时，补充其目录供 GDB 查找。IDE
@@ -153,7 +153,7 @@ class MiDebuggerSession(DebugSession):
                     self._breakpoint_errors.append((str(source_file), line, "GDB 未返回断点编号"))
             except (ValueError, TimeoutError) as error:
                 self._breakpoint_errors.append((str(source_file), line, str(error)))
-        self._command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
+        self._startup_command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
         # Keep MI textual records in UTF-8 so Chinese program output is not
         # converted through the active Windows ANSI code page.
         try:
@@ -161,8 +161,16 @@ class MiDebuggerSession(DebugSession):
             self._command("-gdb-set target-charset UTF-8")
         except (ValueError, TimeoutError):
             pass
-        self._command("-exec-run")
+        self._startup_command("-exec-run")
         self.state = DebugState.RUNNING
+
+    def _startup_command(self, command: str) -> list[str]:
+        """启动阶段失败时立即关闭已创建的调试器进程，避免遗留子进程。"""
+        try:
+            return self._command(command)
+        except (OSError, ValueError, TimeoutError):
+            self.close()
+            raise
 
     def _read_output(self) -> None:
         assert self.process and self.process.stdout
