@@ -158,8 +158,7 @@ class SourceSerializer:
     def _serialize_type_file_lines(self, assembly: Assembly) -> list[str]:
         lines: list[str] = []
         for definition in assembly.type_definitions:
-            kind = f", {definition.kind}" if definition.kind and definition.kind != "struct" else ""
-            lines.append(f".数据类型 {definition.name}{kind}" + self._remark(definition.remark))
+            lines.append(self._type_definition_line(definition))
             for member in definition.members:
                 lines.append(self._variable_line(".成员", member))
         return lines
@@ -310,7 +309,7 @@ class SourceSerializer:
         for variable in assembly.global_variables:
             lines.append(self._global_variable_line(variable))
         for type_definition in assembly.type_definitions:
-            lines.append(f".数据类型 {type_definition.name}, {type_definition.kind}" + self._remark(type_definition.remark))
+            lines.append(self._type_definition_line(type_definition, include_default_kind=True))
             for member in type_definition.members:
                 lines.append(self._variable_line(".成员", member))
         for subroutine in assembly.subroutines:
@@ -382,8 +381,7 @@ class SourceSerializer:
             elif section == "members" and isinstance(row, Variable):
                 lines.append(self._variable_line(".成员", row))
             elif section == "type_definitions" and isinstance(row, TypeDefinition):
-                kind = f", {row.kind}" if row.kind and row.kind != "struct" else ""
-                lines.append(f".数据类型 {row.name}{kind}" + self._remark(row.remark))
+                lines.append(self._type_definition_line(row))
                 lines.extend(self.serialize_table_rows("members", row.members).splitlines())
             elif section == "statements" and isinstance(row, Statement):
                 lines.extend(self.statement_source(row).split("\n"))
@@ -463,12 +461,7 @@ class SourceSerializer:
             elif section == "members":
                 node = self._parse_member_declaration(content, remark, line_number)
             else:
-                parts = [part.strip() for part in content.split(",")]
-                node = TypeDefinition(
-                    name=parts[0],
-                    kind=parts[1] if len(parts) > 1 else "struct",
-                    remark=remark,
-                )
+                node = self._parse_type_definition(content, remark, line_number)
                 current_type = node
             parsed.append(node)
         if section in {"assembly", "declaration"} and len(parsed) != 1:
@@ -608,12 +601,7 @@ class SourceSerializer:
             if line == ".数据类型" or line.startswith(".数据类型 "):
                 current_assembly = self._ensure_assembly(program, current_assembly)
                 value = line[6:].strip()
-                parts = [part.strip() for part in value.split(",")]
-                current_type = TypeDefinition(
-                    name=parts[0],
-                    kind=parts[1] if len(parts) > 1 else "struct",
-                    remark=remark,
-                )
+                current_type = self._parse_type_definition(value, remark, line_index + 1)
                 current_assembly.type_definitions.append(current_type)
                 current_subroutine = None
                 subroutine_body_started = False
@@ -1375,6 +1363,38 @@ class SourceSerializer:
 
     def _remark(self, remark: str) -> str:
         return f"  // {remark}" if remark else ""
+
+    def _type_definition_line(
+        self,
+        definition: TypeDefinition,
+        *,
+        include_default_kind: bool = False,
+    ) -> str:
+        """序列化数据类型声明，保留类别和公开标记。"""
+        fields = [definition.name]
+        if definition.kind and (include_default_kind or definition.kind != "struct"):
+            fields.append(definition.kind)
+        if definition.is_public:
+            fields.append("公开")
+        return f".数据类型 {', '.join(fields)}" + self._remark(definition.remark)
+
+    @staticmethod
+    def _parse_type_definition(value: str, remark: str, line_number: int) -> TypeDefinition:
+        """解析数据类型名称、类别和公开标记，兼容旧版两字段格式。"""
+        parts = [part.strip() for part in value.split(",")]
+        if not parts or not parts[0]:
+            raise ValueError(f"第 {line_number} 行：数据类型名称不能为空")
+        kind = "struct"
+        is_public = False
+        for field in parts[1:]:
+            if not field:
+                continue
+            if field == "公开":
+                is_public = True
+            else:
+                # 旧版本允许自定义类别名称；保留该兼容行为，表格不再暴露类别编辑列。
+                kind = field
+        return TypeDefinition(name=parts[0], kind=kind, is_public=is_public, remark=remark)
 
     def _split_remark(self, line: str) -> tuple[str, str]:
         match = re.search(r"\s+//\s*", line)

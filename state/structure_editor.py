@@ -8,6 +8,7 @@ from typing import Any
 from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import resolve_type
 from model.declarations import is_blank_name, named_declarations
+from model.identifiers import is_identifier
 from model.resources import RESOURCE_DIRECTIVE_KINDS
 from state.document import ProjectDocument
 
@@ -17,8 +18,8 @@ SECTION_FIELDS = {
     "declaration": ("name", "return_type", "is_public", "remark"),
     "parameters": ("name", "type", "is_by_ref", "is_nullable", "is_array", "remark"),
     "variables": ("name", "type", "is_static", "is_array", "remark"),
-    "type_definitions": ("name", "kind", "remark"),
-    "members": ("name", "type", "is_static", "is_array", "remark"),
+    "type_definitions": ("name", "is_public", "remark"),
+    "members": ("name", "type", "is_array", "remark"),
     "statements": ("text",),
 }
 DECLARATION_DIRECTIVES = {
@@ -98,13 +99,35 @@ class StructureEditor(ABC):
         setattr(node, field, value)
 
     def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
+        if (
+            field == "name"
+            and isinstance(value, str)
+            and not is_blank_name(value)
+            and not is_identifier(value.strip())
+        ):
+                raise ValueError(f"名称只能包含汉字、英文字母、数字和半角下划线，且不能以数字开头：{value}")
+
         def operation(program: Program) -> None:
             rows = self._rows(self._scope(program), section)
             node = next((item for item in rows if item.id == node_id), None)
             if node is None:
                 raise KeyError(f"找不到表格行：{node_id}")
+            if field == "name" and not is_blank_name(value):
+                normalized = value.strip().casefold()
+                if any(
+                    item.id != node_id
+                    and isinstance(getattr(item, "name", None), str)
+                    and getattr(item, "name", "").strip().casefold() == normalized
+                    for item in rows
+                ):
+                    raise ValueError(f"名称重复：{value.strip()}")
             self._assign(program, node, section, field, value)
 
+        # 清空声明与插入空白占位行一致：记录撤销，但不启动项目校验。
+        if field == "name" and is_blank_name(value):
+            return self.document.commit("修改表格单元格", operation)
+        if field == "name":
+            return self.document.commit("修改表格单元格", operation)
         return self._commit("修改表格单元格", operation)
 
     def _new_row(
@@ -374,7 +397,13 @@ class SubroutineEditor(StructureEditor):
         return found[1]
 
     def read_body(self) -> str:
-        return "\n".join(self.document.serializer.statement_source(node) for node in self.snapshot().statements)
+        # 正文读取只做序列化，不会修改 AST；直接读取当前作用域，
+        # 避免每次创建正文编辑器都深拷贝整个子程序。
+        routine = self._scope(self.document.program)
+        return "\n".join(
+            self.document.serializer.statement_source(node)
+            for node in routine.statements
+        )
 
     def replace_body(self, text: str) -> bool:
         if not isinstance(text, str):
@@ -422,11 +451,9 @@ class AssemblyEditor(StructureEditor):
                 and program.metadata.get("target_kind", "executable") == "executable"
                 and not any(program.all_subroutines())
             ):
-                requested_name = "_启动子程序"
+                requested_name = "_startup"
             if name is not None or requested_name:
-                if not requested_name:
-                    raise ValueError("子程序名称不能为空")
-                if requested_name in used:
+                if requested_name and requested_name in used:
                     raise ValueError(f"子程序名称重复：{requested_name}")
                 routine.name = requested_name
                 assembly.subroutines.insert(offset, routine)
@@ -437,7 +464,10 @@ class AssemblyEditor(StructureEditor):
             routine.name = f"子程序{suffix}"
             assembly.subroutines.insert(offset, routine)
 
-        self._commit("新建子程序", operation)
+        if is_blank_name(name):
+            self.document.commit("新建子程序", operation)
+        else:
+            self._commit("新建子程序", operation)
         return routine.id
 
     def add_type_definition(
@@ -456,9 +486,7 @@ class AssemblyEditor(StructureEditor):
                 raise ValueError("数据类型插入位置超出范围")
             if name is not None:
                 requested = name.strip()
-                if not requested:
-                    raise ValueError("数据类型名称不能为空")
-                if requested in used:
+                if requested and requested in used:
                     raise ValueError(f"数据类型名称重复：{requested}")
                 definition.name = requested
             else:
@@ -468,7 +496,10 @@ class AssemblyEditor(StructureEditor):
                 definition.name = f"数据类型{suffix}"
             assembly.type_definitions.insert(offset, definition)
 
-        self._commit("新建数据类型", operation)
+        if is_blank_name(name):
+            self.document.commit("新建数据类型", operation)
+        else:
+            self._commit("新建数据类型", operation)
         return definition.id
 
     def delete_type_definition(self, definition_id: str) -> bool:
@@ -506,9 +537,9 @@ class DeclarationFileEditor(StructureEditor):
     def _next_assembly_name(program: Program) -> str:
         names = {assembly.name for assembly in program.assemblies}
         number = 1
-        while f"程序集{number}" in names:
+        while f"Assembly{number}" in names:
             number += 1
-        return f"程序集{number}"
+        return f"Assembly{number}"
 
     def _existing_scope(self, program: Program) -> Assembly | None:
         code_file = self._declaration_file(program)

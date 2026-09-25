@@ -143,16 +143,18 @@ class Variable:
 @dataclass(slots=True)
 class TypeDefinition:
     id: str = field(default_factory=lambda: new_id("type"))
-    name: str = "新数据类型"
+    name: str = "NewType"
     kind: str = "struct"
     remark: str = ""
     members: list[Variable] = field(default_factory=list)
+    is_public: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "kind": self.kind,
+            "is_public": self.is_public,
             "remark": self.remark,
             "members": [item.to_dict() for item in self.members],
         }
@@ -162,8 +164,9 @@ class TypeDefinition:
         data = _mapping(data, "数据类型")
         return cls(
             id=str(data.get("id") or new_id("type")),
-            name=str(data.get("name", "新数据类型")),
+            name=str(data.get("name", "NewType")),
             kind=str(data.get("kind", "struct")),
+            is_public=bool(data.get("is_public", False)),
             remark=str(data.get("remark", "")),
             members=[Variable.from_dict(item) for item in _mapping_list(data, "members", "数据类型成员")],
         )
@@ -336,7 +339,7 @@ class Statement:
 @dataclass(slots=True)
 class Subroutine:
     id: str = field(default_factory=lambda: new_id("sub"))
-    name: str = "新子程序"
+    name: str = "Subroutine"
     return_type: DataType = field(default_factory=DataType)
     is_public: bool = False
     remark: str = ""
@@ -361,7 +364,7 @@ class Subroutine:
         data = _mapping(data, "子程序")
         return cls(
             id=str(data.get("id") or new_id("sub")),
-            name=str(data.get("name", "新子程序")),
+            name=str(data.get("name", "Subroutine")),
             return_type=DataType.from_dict(data.get("return_type", "无返回值")),
             is_public=bool(data.get("is_public", False)),
             remark=str(data.get("remark", "")),
@@ -374,7 +377,7 @@ class Subroutine:
 @dataclass(slots=True)
 class Assembly:
     id: str = field(default_factory=lambda: new_id("asm"))
-    name: str = "程序集1"
+    name: str = "Assembly1"
     remark: str = ""
     global_variables: list[Variable] = field(default_factory=list)
     type_definitions: list[TypeDefinition] = field(default_factory=list)
@@ -395,7 +398,7 @@ class Assembly:
         data = _mapping(data, "程序集")
         return cls(
             id=str(data.get("id") or new_id("asm")),
-            name=str(data.get("name", "程序集1")),
+            name=str(data.get("name", "Assembly1")),
             remark=str(data.get("remark", "")),
             global_variables=[Variable.from_dict(item) for item in _mapping_list(data, "global_variables", "全局变量")],
             type_definitions=[TypeDefinition.from_dict(item) for item in _mapping_list(data, "type_definitions", "数据类型")],

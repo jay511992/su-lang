@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QInputDialog, QTableWidgetItem
+from PySide6.QtWidgets import QApplication, QInputDialog, QTableWidgetItem
 
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
@@ -556,12 +556,48 @@ class DebugMixin:
         self.output_panel.show_tab(title)
 
     def _report_execution_error(self: MainWindowProtocol, message: str, *, tab: str = "错误列表") -> None:
+        # 运行/构建失败切换底部停靠页时，优先记住代码编辑器焦点；否则
+        # 错误列表会成为活动控件，用户会误以为代码页已被冻结。
+        restore_focus = self._error_restore_focus()
         self.show_output_tab(tab)
         target = self.output
         text = f"[错误] {message}"
-        target.appendPlainText(text)
-        self.output_panel.errors.appendPlainText(text)
+        if target.document().lastBlock().text() != text:
+            target.appendPlainText(text)
+        if self.output_panel.errors.document().lastBlock().text() != text:
+            self.output_panel.errors.appendPlainText(text)
+        if restore_focus is not None:
+            def _restore_editor_focus(widget=restore_focus) -> None:
+                try:
+                    if widget.isVisible() and widget.isEnabled():
+                        widget.setFocus()
+                except RuntimeError:
+                    return
+
+            QTimer.singleShot(0, _restore_editor_focus)
         self.statusBar().showMessage(message.splitlines()[0], 7000)
+
+    def _error_restore_focus(self: MainWindowProtocol):
+        """返回报错前应恢复的编辑控件，覆盖表格活动单元格。"""
+        focused = QApplication.focusWidget()
+        try:
+            if focused is not None and self.isAncestorOf(focused):
+                page = self.current_table_code_page()
+                if page is not None and page.isAncestorOf(focused):
+                    return focused
+        except RuntimeError:
+            pass
+        page = self.current_table_code_page()
+        if page is None:
+            return None
+        try:
+            table = page.active_table()
+            editor = getattr(getattr(table, "cell_delegate", None), "active_editor", None)
+            if editor is not None:
+                return editor
+            return page.current_editor()
+        except (RuntimeError, AttributeError):
+            return None
 
     def _on_process_command(self: MainWindowProtocol, command: str) -> None:
         target = self.output

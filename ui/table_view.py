@@ -12,7 +12,6 @@ from PySide6.QtCore import (
     QRectF,
     QSignalBlocker,
     Qt,
-    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
@@ -25,6 +24,7 @@ from PySide6.QtGui import (
     QPen,
     QTextLayout,
     QTextOption,
+    QValidator,
 )
 from PySide6.QtWidgets import (
     QAbstractItemDelegate,
@@ -42,7 +42,9 @@ from PySide6.QtWidgets import (
     QTableView,
 )
 
+from model.declarations import is_blank_name
 from model.editor_settings import EditorSettings
+from model.identifiers import is_identifier
 from modules.syntax_registry import SyntaxRegistry
 from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
@@ -85,6 +87,19 @@ class StructureHeaderView(QHeaderView):
         # 通过原生 paintSection 进入 Qt 的表头样式表绘制路径，避免直接
         # 调用 CE_Header 退回平台立体边框，产生颜色和线宽不一致。
         super().paintSection(painter, rect, logical_index)
+        # 样式表不再为最后一列额外绘制右边线；内部列分隔线在这里统一
+        # 绘制，避免“表头右边线 + 表格外框”相邻叠成两像素。
+        if logical_index < self.count() - 1:
+            table = self.parent()
+            configured_grid = getattr(
+                getattr(table, "_editor_settings", None),
+                "table_grid",
+                "#515154",
+            )
+            grid_color = QColor(configured_grid)
+            painter.save()
+            painter.fillRect(rect.right(), rect.top(), 1, rect.height(), grid_color)
+            painter.restore()
         if self._selection_active:
             # 样式表会覆盖 QHeaderView 的 Button 调色板角色，直接改 palette
             # 无法显示选中背景。先复用原生布局完成普通标题绘制，再覆盖
@@ -115,8 +130,39 @@ class StructureHeaderView(QHeaderView):
             painter.restore()
 
 
+class DeclarationNameValidator(QValidator):
+    """让键盘、输入法及粘贴共用声明规则，并允许清空后重新填写。"""
+
+    def validate(self, text: str, position: int):
+        if is_blank_name(text) or is_identifier(text):
+            return self.State.Acceptable, text, position
+        editor = self.parent()
+        previous = editor.text()
+        # 旧文件可能已有非法名称；允许逐字删除修正，不能锁死退格键。
+        if not is_identifier(previous) and len(text) < len(previous):
+            prefix = 0
+            while prefix < len(text) and text[prefix] == previous[prefix]:
+                prefix += 1
+            removed = len(previous) - len(text)
+            if previous[prefix + removed:] == text[prefix:]:
+                return self.State.Intermediate, text, position
+        return self.State.Invalid, text, position
+
+
 class CellLineEdit(QLineEdit):
     """支持在程序化进入编辑时固定文本光标位置。"""
+
+    def _identifier_input_allowed(self, text: str) -> bool:
+        """供页面粘贴入口检查替换选区后的完整名称。"""
+        validator = self.validator()
+        if validator is None:
+            return True
+        start = self.selectionStart()
+        if start < 0:
+            start = self.cursorPosition()
+        end = start + len(self.selectedText())
+        candidate = self.text()[:start] + text + self.text()[end:]
+        return validator.validate(candidate, start + len(text))[0] != QValidator.State.Invalid
 
     def focusInEvent(self, event) -> None:
         super().focusInEvent(event)
@@ -206,8 +252,9 @@ class CellDelegate(QStyledItemDelegate):
     @staticmethod
     def _content_rect(rect, index):
         right = int(index.column() < index.model().columnCount() - 1)
-        bottom = int(index.row() < index.model().rowCount() - 1)
-        return rect.adjusted(0, 0, -right, -bottom)
+        # 最后一行新增后会变成中间行；若只为中间行预留底部网格像素，
+        # 原最后一行的文字和编辑框会突然缩小一像素。所有行统一预留。
+        return rect.adjusted(0, 0, -right, -1)
 
     def editorEvent(self, event, model, option, index):
         if model.columns[index.column()].kind != "bool":
@@ -260,6 +307,11 @@ class CellDelegate(QStyledItemDelegate):
         else:
             editor = CellLineEdit(parent)
             editor.setFrame(False)
+            if index.model().columns[index.column()].field == "name":
+                # 声明名称在输入阶段就限制为与模型校验一致的标识符，
+                # 允许清空以便用户替换已有的非法名称。
+                editor.setValidator(DeclarationNameValidator(editor))
+                editor.inputRejected.connect(lambda: QApplication.beep())
         self.active_editor = editor
         editor.setProperty("cursor_at_start", self._cursor_at_start_requested)
         editor.setProperty("cursor_at_end", self._cursor_at_end_requested)
@@ -272,6 +324,9 @@ class CellDelegate(QStyledItemDelegate):
             register = getattr(controller, "register_context_menu_widget", None)
             if callable(register):
                 register(editor)
+            registrar = table._context_menu_registrar
+            if callable(registrar):
+                registrar(editor)
         if isinstance(editor, QComboBox):
             # QTableView 只会给组合框本身安装代理事件过滤器；键盘输入实际
             # 落在内部文本框，必须显式接入相同的剪贴板和提交逻辑。
@@ -279,6 +334,8 @@ class CellDelegate(QStyledItemDelegate):
             line_editor.installEventFilter(self)
             if isinstance(table, StructureTableView) and callable(register):
                 register(line_editor)
+            if isinstance(table, StructureTableView) and callable(table._context_menu_registrar):
+                table._context_menu_registrar(line_editor)
         if isinstance(table, QTableView):
             # 创建编辑框时显式同步，确保设置早于本次编辑时也能立即生效。
             self.apply_editor_font(table.font())
@@ -324,11 +381,14 @@ class CellDelegate(QStyledItemDelegate):
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
         editor.setProperty("original_value", value)
-        if isinstance(editor, QComboBox):
-            editor.setCurrentText(value)
-        else:
-            editor.setText(value)
         line_editor = self._line_editor(editor)
+        # 从模型填入原值并非编辑草稿；阻断代理转发的修改通知，
+        # 保留输入框自身信号，让自动列宽和可编辑下拉框照常同步。
+        with QSignalBlocker(self):
+            if isinstance(editor, QComboBox):
+                editor.setCurrentText(value)
+            else:
+                editor.setText(value)
         if editor.property("cursor_at_start"):
             line_editor.deselect()
             line_editor.setCursorPosition(0)
@@ -431,13 +491,43 @@ class CellDelegate(QStyledItemDelegate):
                 # 代理不能继续访问已失效的 C++ 对象。
                 self.active_editor = None
                 return False
+            table = self.parent()
+            if (
+                watched in {active_editor, line_editor}
+                and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+                and isinstance(table, StructureTableView)
+            ):
+                table._begin_editor_mouse_drag(event)
+            if (
+                watched in {active_editor, line_editor}
+                and event.type() == QEvent.Type.ShortcutOverride
+                and isinstance(table, StructureTableView)
+                and table._is_context_new_shortcut(event)
+            ):
+                event.accept()
+                return True
             if (
                 watched in {active_editor, line_editor}
                 and event.type() == QEvent.Type.KeyPress
             ):
                 key = event.key()
-                table = self.parent()
                 if isinstance(table, StructureTableView):
+                    if (
+                        key == Qt.Key.Key_N
+                        and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+                        and table.request_context_new()
+                    ):
+                        return True
+                    if key == Qt.Key.Key_F10 and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                        table.delete_selected()
+                        return True
+                    if (
+                        key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+                        and event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+                    ):
+                        table._edit_current_row()
+                        return True
                     if table._selection_controller is not None and table._selection_key_handled(event):
                         return True
                     if event.matches(QKeySequence.StandardKey.SelectAll):
@@ -459,8 +549,16 @@ class CellDelegate(QStyledItemDelegate):
                         ):
                             table.paste()
                             return True
+                        if isinstance(line_editor, CellLineEdit) and not line_editor._identifier_input_allowed(normalized):
+                            QApplication.beep()
+                            return True
                 if key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
                     current_row = table.currentIndex().row() if isinstance(table, StructureTableView) else -1
+                    if key in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and isinstance(table, StructureTableView):
+                        # 回车提交和新增由表格统一处理，避免全局变量/数据类型
+                        # 依赖 singleShot(0) 才执行，表现为按键有延时。
+                        table.finish_enter(active_editor, current_row)
+                        return True
                     self.commitData.emit(active_editor)
                     if active_editor.property("commit_ok"):
                         hint = QAbstractItemDelegate.EndEditHint.NoHint
@@ -469,28 +567,6 @@ class CellDelegate(QStyledItemDelegate):
                         elif key == Qt.Key.Key_Backtab:
                             hint = QAbstractItemDelegate.EndEditHint.EditPreviousItem
                         self.closeEditor.emit(active_editor, hint)
-                        if (
-                            key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
-                            and isinstance(table, StructureTableView)
-                            and table.model().section
-                            not in {"assembly", "declaration", "statements"}
-                            and not callable(table._enter_add_callback)
-                        ):
-                            QTimer.singleShot(
-                                0,
-                            lambda target=table, row=current_row:
-                            target.add_row(row + 1, blank_name=True),
-                            )
-                        elif (
-                            key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
-                            and isinstance(table, StructureTableView)
-                            and callable(table._enter_add_callback)
-                        ):
-                            QTimer.singleShot(
-                                0,
-                                lambda target=table, row=current_row:
-                                target.handle_enter_add(row),
-                            )
                     return True
             if watched is active_editor and event.type() == QEvent.Type.FocusOut:
                 if QApplication.activePopupWidget() is not None:
@@ -504,6 +580,8 @@ class StructureTableView(QTableView):
     focused = Signal(object)
     position_changed = Signal()
     draft_changed = Signal()
+    # 列宽或表格高度变化后通知所属声明块重新同步组宽度。
+    dimensions_changed = Signal()
 
     def __init__(self, model: StructureTableModel, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
@@ -514,14 +592,27 @@ class StructureTableView(QTableView):
         self._mouse_press_row = -1
         self._mouse_dragged = False
         self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+        self._editor_mouse_drag_row = -1
+        self._editor_mouse_drag_bounds = (0, 0)
+        self._editor_mouse_drag_started = False
         self._header_mouse_press_position = QPoint()
         self._header_mouse_dragged = False
         self._header_mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
         self._header_selection_requested = False
         self._context_add_callback = None
+        self._context_menu_registrar = None
         self._context_add_handles_rows = False
         self._context_delete_callback = None
         self._enter_add_callback = None
+        # 连续声明表只保留上一张表的底边，避免相邻外框叠成两像素粗线。
+        self._show_top_border = True
+        self._show_bottom_border = True
+        self._editor_settings: EditorSettings | None = None
+        self._uniform_width: int | None = None
+        self._uniform_width_guard = False
+        # 部分声明表需要保留一个可点击的空白占位行；数据类型的成员表
+        # 在没有成员时只显示表头，避免新建类型凭空多出一行成员。
+        self._show_empty_row = True
         self.setModel(model)
         self.setHorizontalHeader(StructureHeaderView(self))
         self.setObjectName("StructureTable")
@@ -628,6 +719,10 @@ class StructureTableView(QTableView):
         self._context_add_callback = callback
         self._context_add_handles_rows = bool(handles_row_insertion)
 
+    def set_context_menu_registrar(self, registrar) -> None:
+        """让独立声明页也能接管动态单元格编辑器的右键菜单。"""
+        self._context_menu_registrar = registrar
+
     def set_context_delete_callback(self, callback) -> None:
         """设置声明块整行删除动作，由页面处理跨表格结构刷新。"""
         self._context_delete_callback = callback
@@ -642,6 +737,23 @@ class StructureTableView(QTableView):
         self._context_add_callback()
         return True
 
+    def request_context_new(self) -> bool:
+        """执行声明页“新建”动作，供菜单和快捷键共用。"""
+        if not callable(self._context_add_callback):
+            return False
+        if not self.submit():
+            return True
+        self._context_add_callback()
+        return True
+
+    def _is_context_new_shortcut(self, event) -> bool:
+        """声明页优先处理单元格 Ctrl+N，避免主窗口新建项目动作抢占。"""
+        return bool(
+            callable(self._context_add_callback)
+            and event.key() == Qt.Key.Key_N
+            and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+        )
+
     def set_enter_add_callback(self, callback, *, trigger_column: int = 0) -> None:
         """设置当前行按回车新增关联结构项的回调。"""
         del trigger_column
@@ -654,6 +766,40 @@ class StructureTableView(QTableView):
             return
         self.add_row(row + 1, blank_name=True)
 
+    def _add_after_enter(self, row: int) -> None:
+        """统一执行回车后的结构新增动作。"""
+        if not callable(self._enter_add_callback) and self.model().section in {"assembly", "declaration"}:
+            return
+        self.handle_enter_add(row)
+
+    def finish_enter(self, editor=None, current_row: int | None = None) -> bool:
+        """统一处理所有表格编辑器的回车提交和关联行新增。"""
+        editor = editor or self.cell_delegate.active_editor
+        if editor is None or self.cell_delegate.active_editor is not editor:
+            return False
+        row = current_row
+        if row is None:
+            index = self.currentIndex()
+            row = index.row() if index.isValid() else -1
+        updates_enabled = self.updatesEnabled()
+        if updates_enabled:
+            self.setUpdatesEnabled(False)
+        try:
+            self.cell_delegate.commitData.emit(editor)
+            if not editor.property("commit_ok"):
+                editor.setFocus()
+                return False
+            self.cell_delegate.closeEditor.emit(
+                editor, QAbstractItemDelegate.EndEditHint.NoHint
+            )
+            if self.model().section != "statements":
+                self._add_after_enter(row)
+            return True
+        finally:
+            if updates_enabled:
+                self.setUpdatesEnabled(True)
+                self.viewport().update()
+
     def _selection_key_handled(self, event) -> bool:
         controller = self._selection_controller
         return bool(
@@ -664,6 +810,7 @@ class StructureTableView(QTableView):
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """把系统字体同步到表格、表头和正在编辑的单元格。"""
         settings = settings.normalized()
+        self._editor_settings = settings
         font = QFont(settings.font_family, settings.font_size)
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Base, QColor(settings.table_background))
@@ -683,7 +830,10 @@ class StructureTableView(QTableView):
             f" gridline-color: {settings.table_grid};"
             f" selection-background-color: {settings.table_selection_background};"
             f" selection-color: {settings.table_selection_foreground};"
-            " border: 1px solid " + settings.table_grid + "; outline: none; }"
+            " border: 1px solid " + settings.table_grid + ";"
+            f" border-top: {'1px' if self._show_top_border else '0px'} solid {settings.table_grid};"
+            f" border-bottom: {'1px' if self._show_bottom_border else '0px'} solid {settings.table_grid};"
+            " outline: none; }"
             " QTableView#StructureTable::item {"
             f" padding: {TABLE_CELL_VERTICAL_PADDING}px {TABLE_CELL_HORIZONTAL_PADDING}px; }}"
             " QTableView#StructureTable QHeaderView::section {"
@@ -707,8 +857,11 @@ class StructureTableView(QTableView):
                 f" background: {settings.table_header_background};"
                 f" color: {settings.table_header_foreground};"
                 " border: none;"
-                f" border-right: 1px solid {settings.table_grid};"
+            " border-right: none;"
                 f" border-bottom: 1px solid {settings.table_grid};"
+                " }"
+                " QHeaderView::section:last, QHeaderView::section:only-one {"
+                " border-right: none;"
                 " font-weight: normal; padding: 3px 6px;"
                 " }"
             )
@@ -722,6 +875,22 @@ class StructureTableView(QTableView):
         self.viewport().update()
         self._update_header_selection()
 
+    def set_outer_border_sides(
+        self,
+        *,
+        top: bool | None = None,
+        bottom: bool | None = None,
+    ) -> None:
+        """设置表格外框上下边线，连续表格共享一条分隔线。"""
+        if top is not None:
+            self._show_top_border = bool(top)
+        if bottom is not None:
+            self._show_bottom_border = bool(bottom)
+        # 当前主题设置保存在样式表中；重新应用即可只更新边框规则，
+        # 不触发表格模型刷新或编辑器重建。
+        if self._editor_settings is not None:
+            self.apply_editor_settings(self._editor_settings)
+
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """更新后续单元格编辑器持有的语法注册表。"""
         self.cell_delegate.syntax_registry = registry
@@ -734,14 +903,78 @@ class StructureTableView(QTableView):
             self.fontMetrics().height() + 2 * TABLE_CELL_VERTICAL_PADDING + 2,
         )
         self.verticalHeader().setDefaultSectionSize(section_height)
-        rows = max(1, self.model().rowCount())
+        rows = self.model().rowCount()
+        if rows == 0 and self._show_empty_row:
+            rows = 1
         self.horizontalHeader().setFixedHeight(section_height)
-        self.setFixedHeight(
+        target_height = (
             section_height
             + rows * self.verticalHeader().defaultSectionSize()
             + 2 * self.frameWidth()
         )
-        self.setFixedWidth(sum(self.columnWidth(column) for column in range(self.model().columnCount())) + 2 * self.frameWidth())
+        content_width = (
+            sum(self.columnWidth(column) for column in range(self.model().columnCount()))
+            + 2 * self.frameWidth()
+        )
+        target_width = max(content_width, self._uniform_width or 0)
+        height_changed = self.height() != target_height
+        size_changed = height_changed or self.width() != target_width
+        if height_changed:
+            self.setFixedHeight(target_height)
+        if self.width() != target_width:
+            self.setFixedWidth(target_width)
+        if self._uniform_width is not None and not self._uniform_width_guard:
+            # 组内表格使用同一宽度，最后一列吸收额外空间；手动调整而非
+            # 依赖平台样式的 StretchLastSection，保证离屏和 Windows 一致。
+            available = target_width - 2 * self.frameWidth()
+            current = sum(
+                self.columnWidth(column)
+                for column in range(self.model().columnCount())
+            )
+            extra = available - current
+            if extra > 0 and self.model().columnCount() > 0:
+                self._uniform_width_guard = True
+                try:
+                    last = self.model().columnCount() - 1
+                    self.horizontalHeader().resizeSection(
+                        last,
+                        self.columnWidth(last) + extra,
+                    )
+                finally:
+                    self._uniform_width_guard = False
+        if not size_changed:
+            return
+        self.updateGeometry()
+        self.dimensions_changed.emit()
+        # 固定高度改变后，嵌套在数据类型块中的表格不会总是自动触发
+        # 外层布局请求。只在高度真的变化时激活父布局，避免每个字符输入
+        # 引起整棵声明页重复布局。
+        if not height_changed:
+            return
+        parent = self.parentWidget()
+        while parent is not None:
+            layout = parent.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+            parent.updateGeometry()
+            parent = parent.parentWidget()
+
+    def set_empty_row_visible(self, visible: bool) -> None:
+        """设置空表是否保留一行视觉占位，不改变模型中的真实行。"""
+        visible = bool(visible)
+        if self._show_empty_row == visible:
+            return
+        self._show_empty_row = visible
+        self.fit_height()
+
+    def set_uniform_width(self, width: int | None) -> None:
+        """让同一声明组内的表格共享宽度，并拉伸最后一列。"""
+        normalized = None if width is None else max(0, int(width))
+        if self._uniform_width == normalized:
+            return
+        self._uniform_width = normalized
+        self.fit_height()
 
     def fit_columns_to_contents(self) -> None:
         """按内容调整普通列宽，并保留模型定义的最小宽度。"""
@@ -918,8 +1151,92 @@ class StructureTableView(QTableView):
         column = current.column() if current.isValid() else self.first_editable_column()
         self.select_rows(list(range(target_row + 1)), column, header_selection=True)
 
+    def _begin_editor_mouse_drag(self, event) -> None:
+        """记录文本框内按下位置，纵向离开本行时转入整行多选。"""
+        index = self.currentIndex()
+        if not index.isValid():
+            return
+        self._end_editor_mouse_drag()
+        row_rect = self.visualRect(index)
+        top = self.viewport().mapToGlobal(row_rect.topLeft()).y()
+        self._editor_mouse_drag_row = index.row()
+        self._editor_mouse_drag_bounds = (top, top + row_rect.height())
+        self._editor_mouse_drag_started = False
+        QApplication.instance().installEventFilter(self)
+
+    def _end_editor_mouse_drag(self) -> None:
+        """松开鼠标或重新按下后撤销临时全局鼠标监听。"""
+        if self._editor_mouse_drag_row >= 0:
+            QApplication.instance().removeEventFilter(self)
+        self._editor_mouse_drag_row = -1
+        self._editor_mouse_drag_started = False
+
+    def _editor_mouse_drag_event(self, event) -> bool | None:
+        """文本框内水平拖动仍选字；纵向跨行后沿用表格选择协调器。"""
+        if self._editor_mouse_drag_row < 0:
+            return None
+        event_type = event.type()
+        if event_type == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+            global_position = self._event_global_position(event)
+            if not self._editor_mouse_drag_started:
+                top, bottom = self._editor_mouse_drag_bounds
+                if top <= global_position.y() < bottom:
+                    return None
+                if not self.submit():
+                    self._end_editor_mouse_drag()
+                    return True
+                self._editor_mouse_drag_started = True
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self._mouse_press_row = self._editor_mouse_drag_row
+                self._mouse_dragged = True
+                controller = self._selection_controller
+                if controller is not None:
+                    anchor = self.viewport().mapToGlobal(
+                        self.visualRect(self.model().index(self._editor_mouse_drag_row, 0)).center()
+                    )
+                    controller.selection_mouse_press(self, anchor, Qt.KeyboardModifier.NoModifier)
+            controller = self._selection_controller
+            if controller is not None:
+                controller.selection_mouse_move(self, global_position)
+            else:
+                local = self.viewport().mapFromGlobal(global_position)
+                target_row = self._row_at_global_position(global_position)
+                if local.y() < 0:
+                    self.select_rows(
+                        list(range(self._editor_mouse_drag_row + 1)),
+                        header_selection=True,
+                    )
+                else:
+                    self._select_mouse_drag_range(target_row)
+            event.accept()
+            return True
+        if event_type == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            dragged = self._editor_mouse_drag_started
+            if dragged:
+                global_position = self._event_global_position(event)
+                controller = self._selection_controller
+                if controller is not None:
+                    controller.selection_mouse_release(self, global_position)
+                else:
+                    local = self.viewport().mapFromGlobal(global_position)
+                    if local.y() < 0:
+                        self.select_rows(
+                            list(range(self._editor_mouse_drag_row + 1)),
+                            header_selection=True,
+                        )
+                    else:
+                        self._select_mouse_drag_range(self._row_at_global_position(global_position))
+            self._end_editor_mouse_drag()
+            if dragged:
+                event.accept()
+                return True
+        return None
+
     def eventFilter(self, watched, event) -> bool:
         """让水平表头参与整行选择和跨控件组合选择。"""
+        handled = self._editor_mouse_drag_event(event)
+        if handled is not None:
+            return handled
         header = self.horizontalHeader()
         if watched not in {header, header.viewport()}:
             return super().eventFilter(watched, event)
@@ -1003,6 +1320,12 @@ class StructureTableView(QTableView):
         return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event):
+        # 右键只打开上下文菜单，不改变当前单元格、整行选区或跨表格选区。
+        # QAbstractItemView 默认会在右键按下时更新 currentIndex，随后
+        # 菜单构建又可能把命中行扩展为整行选中，导致用户已有多选被破坏。
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             # 表格行选择时把焦点从正文移到表格，避免正文仍绘制当前行背景，
             # 让选区颜色成为唯一的选择反馈。
@@ -1080,6 +1403,9 @@ class StructureTableView(QTableView):
                 line_editor.setCursorPosition(line_editor.cursorPositionAt(position))
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
         self._edit_click_position = event.position().toPoint()
         super().mouseReleaseEvent(event)
         if (
@@ -1160,9 +1486,17 @@ class StructureTableView(QTableView):
         if self.request_context_add():
             return
         offset = self.model().rowCount() if position is None else position
-        if self.model().insert_row(offset, blank_name=blank_name):
-            index = self.model().index(offset, self.first_editable_column())
-            self.edit_from_end(index)
+        updates_enabled = self.updatesEnabled()
+        if updates_enabled:
+            self.setUpdatesEnabled(False)
+        try:
+            if self.model().insert_row(offset, blank_name=blank_name):
+                index = self.model().index(offset, self.first_editable_column())
+                self.edit_from_end(index)
+        finally:
+            if updates_enabled:
+                self.setUpdatesEnabled(True)
+                self.viewport().update()
 
     def delete_selected(self) -> None:
         if self.submit():
@@ -1172,6 +1506,7 @@ class StructureTableView(QTableView):
                     self._context_delete_callback([
                         self.model().node_id(row) for row in rows
                     ])
+                    self.selectionModel().clearSelection()
                     return
                 if self.model().section == "declaration":
                     controller = self._selection_controller
@@ -1189,8 +1524,7 @@ class StructureTableView(QTableView):
                 )
                 # 删除后模型刷新可能短暂把当前项落到首行；按删除位置
                 # 恢复光标，删除中间行时优先定位后继行。
-                with QSignalBlocker(self.model()):
-                    changed = self.model().delete_rows(rows)
+                changed = self.model().delete_rows(rows, notify_changed=False)
                 if not changed:
                     return
                 if self.model().rowCount():
@@ -1386,8 +1720,7 @@ class StructureTableView(QTableView):
                     if current.isValid()
                     else self.first_editable_column()
                 )
-                with QSignalBlocker(self.model()):
-                    changed = self.model().delete_rows(rows)
+                changed = self.model().delete_rows(rows, notify_changed=False)
                 if not changed:
                     return
                 if self.model().rowCount():
@@ -1458,30 +1791,47 @@ class StructureTableView(QTableView):
         elif event.matches(QKeySequence.StandardKey.Cut):
             self.cut()
         elif (
-            event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}
-            and event.modifiers() in {
-                Qt.KeyboardModifier.NoModifier,
-                Qt.KeyboardModifier.ControlModifier,
-            }
-            and self.model().section != "assembly"
+            (
+                event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}
+                and event.modifiers() in {
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.KeyboardModifier.ControlModifier,
+                }
+                and self.model().section != "assembly"
+            )
+            or (
+                event.key() == Qt.Key.Key_F10
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            )
         ):
             self.delete_selected()
+        elif (
+            event.key() == Qt.Key.Key_N
+            and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+            and self.request_context_new()
+        ):
+            return
+        elif (
+            event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+            and event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+        ):
+            self._edit_current_row()
         elif event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down} and event.modifiers() == Qt.KeyboardModifier.AltModifier:
             self.move_selected(-1 if event.key() == Qt.Key.Key_Up else 1)
         elif event.key() in {
             Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter
-        } and callable(self._enter_add_callback):
-            self.handle_enter_add(
+        }:
+            self._add_after_enter(
                 self.currentIndex().row() if self.currentIndex().isValid() else -1
             )
-            return
-        elif event.key() in {
-            Qt.Key.Key_Insert, Qt.Key.Key_Return, Qt.Key.Key_Enter
-        } and self.model().section not in {"assembly", "declaration"}:
-            offset = self.currentIndex().row() + 1 if self.currentIndex().isValid() else 0
-            self.add_row(offset, blank_name=True)
         else:
             super().keyPressEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride and self._is_context_new_shortcut(event):
+            event.accept()
+            return True
+        return super().event(event)
 
     def _selection_routine_block(self):
         controller = self._selection_controller
@@ -1534,9 +1884,6 @@ class StructureTableView(QTableView):
 
     def build_context_menu(self, position) -> QMenu:
         """构建表格编辑器右键菜单，供界面和自动化测试复用。"""
-        index = self.indexAt(position)
-        if index.isValid() and not self.selectionModel().isSelected(index):
-            self.select_rows([index.row()], index.column())
         section = self.model().section
         can_insert = section not in {"assembly", "declaration"}
         can_delete = section != "assembly"
@@ -1555,7 +1902,9 @@ class StructureTableView(QTableView):
                     else self.model().rowCount()
                 )
             new_action = add_menu_action(menu, f"N.{add_label}\tCtrl+N")
-            new_action.triggered.connect(add_callback)
+            new_action.triggered.connect(
+                self.request_context_new if callable(self._context_add_callback) else add_callback
+            )
         else:
             new_action = add_menu_action(menu, "N.新子程序\tCtrl+N")
             add_subroutine = getattr(controller, "add_subroutine", None)

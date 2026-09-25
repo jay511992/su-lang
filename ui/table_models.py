@@ -9,6 +9,8 @@ from PySide6.QtGui import QColor
 
 from model.ast import Assembly, DataType, TypeDefinition
 from model.data_types import type_choices, type_label
+from model.declarations import is_blank_name
+from model.identifiers import is_identifier
 from modules.flow_commands import is_flow_tail
 from modules.syntax_registry import SyntaxRegistry
 from state.structure_editor import SECTION_FIELDS, StructureEditor
@@ -16,6 +18,15 @@ from storage.source_identity import visible_value
 
 # 作为 rowCount/columnCount 的默认父索引，避免在函数默认参数中重复构造。
 _INVALID_INDEX = QModelIndex()
+_NAME_LABELS = {
+    "assembly": "程序集",
+    "global_variables": "全局变量",
+    "declaration": "子程序",
+    "parameters": "参数",
+    "variables": "局部变量",
+    "type_definitions": "数据类型",
+    "members": "成员",
+}
 
 
 @dataclass(frozen=True)
@@ -49,13 +60,13 @@ TABLE_COLUMNS = {
         TableColumn("备注", "remark", width=150),
     ),
     "type_definitions": (
-        TableColumn("数据类型名", "name", width=180),
-        TableColumn("类型", "kind", width=100),
+        TableColumn("类型名称", "name", width=180),
+        TableColumn("公开", "is_public", "bool", 44),
         TableColumn("备注", "remark", width=180),
     ),
     "members": (
         TableColumn("成员名", "name", width=180), TableColumn("类型", "type", "type"),
-        TableColumn("静态", "is_static", "bool", 44), TableColumn("数组", "is_array", "bool", 44),
+        TableColumn("数组", "is_array", "bool", 44),
         TableColumn("备注", "remark", width=180),
     ),
     "statements": (TableColumn("流程", "", "flow", 36), TableColumn("代码语句", "text", width=600)),
@@ -85,7 +96,26 @@ class StructureTableModel(QAbstractTableModel):
         self.last_error = ""
 
     def _read_rows(self) -> list:
-        routine = self.commands.snapshot()
+        # 表格模型只读文档当前对象；这里不需要为每个表格深拷贝整棵
+        # 子程序。编辑提交后文档会替换对象，调用 refresh() 时重新取值即可。
+        # 大型项目每个函数有三个声明表，逐表 snapshot 会把初始化成本
+        # 放大为 O(函数数 * AST 大小)。声明文件在尚未关联程序集时仍
+        # 保留 snapshot 的合成程序集行为，避免读取阶段修改项目。
+        document = getattr(self.commands, "document", None)
+        # 测试/扩展中的轻量命令适配器可能只提供 snapshot()；保留该
+        # 兼容路径，同时让正式编辑器使用当前 AST 避免深拷贝。
+        if document is None:
+            return self._rows_from_scope(self.commands.snapshot())
+        program = document.program
+        if hasattr(self.commands, "_existing_scope"):
+            routine = self.commands._existing_scope(program)
+            if routine is None:
+                routine = self.commands.snapshot()
+        else:
+            routine = self.commands._scope(program)
+        return self._rows_from_scope(routine)
+
+    def _rows_from_scope(self, routine):
         if self.section in {"assembly", "declaration"}:
             return [routine]
         if self.section == "type_definitions" and isinstance(routine, TypeDefinition):
@@ -175,6 +205,18 @@ class StructureTableModel(QAbstractTableModel):
         self.validation_failed.emit(self.last_error)
         return False
 
+    def _validate_name_input(self, value: Any) -> bool:
+        """在提交前快速校验声明名称，避免非法输入触发整项目校验。"""
+        if not isinstance(value, str):
+            return self.fail(ValueError("名称必须是文本"))
+        name = value
+        label = _NAME_LABELS.get(self.section, "声明")
+        if is_blank_name(name):
+            return True
+        if not is_identifier(name):
+            return self.fail(ValueError(f"{label}名称不符合标识符规则：{name}"))
+        return True
+
     def setData(self, index, value: Any, role=Qt.ItemDataRole.EditRole) -> bool:
         if not index.isValid() or not 0 <= index.row() < self.rowCount():
             return False
@@ -185,6 +227,14 @@ class StructureTableModel(QAbstractTableModel):
             if column.kind != "bool":
                 return False
             value = value == Qt.CheckState.Checked or value == Qt.CheckState.Checked.value
+        # 旧声明只点击后离开时不重新提交，允许用户导航到其他错误逐个修正。
+        if role == Qt.ItemDataRole.EditRole and value == index.data(Qt.ItemDataRole.EditRole):
+            return True
+        if (
+            column.field == "name" and role == Qt.ItemDataRole.EditRole
+            and not self._validate_name_input(value)
+        ):
+            return False
         if not self.before_edit():
             return False
         try:
@@ -228,7 +278,7 @@ class StructureTableModel(QAbstractTableModel):
         self.changed.emit()
         return node_id
 
-    def delete_rows(self, rows: list[int]) -> bool:
+    def delete_rows(self, rows: list[int], *, notify_changed: bool = True) -> bool:
         if not self.before_edit():
             return False
         try:
@@ -237,7 +287,10 @@ class StructureTableModel(QAbstractTableModel):
             return self.fail(error)
         if changed:
             self.refresh()
-            self.changed.emit()
+            # 视图必须收到 modelReset 才能更新行几何；批量删除时只需
+            # 合并页面级 changed 通知，不能屏蔽整个模型的 Qt 信号。
+            if notify_changed:
+                self.changed.emit()
         return changed
 
     def serialize_rows(self, rows: list[int]) -> str:

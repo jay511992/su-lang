@@ -1,5 +1,7 @@
 """结构化编辑器跨表格拖选的交互回归测试。"""
 
+from itertools import pairwise
+
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextCursor
@@ -15,8 +17,8 @@ def _build_editor() -> tuple[StructuredCodeEditor, str, str]:
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     commands = AssemblyEditor(document, assembly.id)
-    first_id = commands.add_subroutine("第一个")
-    second_id = commands.add_subroutine("第二个")
+    first_id = commands.add_subroutine("FirstRoutine")
+    second_id = commands.add_subroutine("SecondRoutine")
     document.get_subroutine(first_id).statements = [
         Statement(text=f"第一行{index}") for index in range(4)
     ]
@@ -24,11 +26,13 @@ def _build_editor() -> tuple[StructuredCodeEditor, str, str]:
         Statement(text=f"第二行{index}") for index in range(3)
     ]
     document.get_subroutine(first_id).parameters = [
-        Parameter(name=f"参数{index}", type=DataType("整数型")) for index in range(3)
+        Parameter(name=f"param{index}", type=DataType("整数型")) for index in range(3)
     ]
     editor = StructuredCodeEditor(document, assembly.id)
     editor.show_all_subroutines()
     editor.resize(1100, 850)
+    # 离屏平台会逐个错开顶层窗口；固定原点保证右侧空白坐标仍在虚拟屏幕内。
+    editor.move(0, 0)
     editor.show()
     QApplication.processEvents()
     return editor, first_id, second_id
@@ -141,6 +145,44 @@ def test_header_click_positions_current_column_without_selecting_rows(selection_
     assert table.hasFocus()
 
 
+def test_routine_declaration_tables_are_contiguous(selection_page):
+    """函数名、参数和局部变量表之间不保留额外纵向空白。"""
+    _editor, block = selection_page
+    tables = [
+        block.tables[section]
+        for section in ("declaration", "parameters", "variables")
+        if block.tables[section].isVisible()
+    ]
+    assert block.declarations_layout.spacing() == 0
+    for previous, current in pairwise(tables):
+        assert current.geometry().top() == previous.geometry().bottom() + 1
+
+
+def test_routine_tables_keep_bottom_borders(selection_page):
+    """连续函数表由后一张表的顶边承担接缝，末张表保留底边。"""
+    _editor, block = selection_page
+    visible = [table for table in block.tables.values() if table.isVisible()]
+    assert visible
+    assert all(table._show_bottom_border is (table is visible[-1]) for table in visible)
+
+
+def test_context_menu_does_not_select_right_clicked_row(selection_page):
+    """右键菜单只读取已有选区，不应把命中行自动加入整行选区。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    table.select_rows([0, 1])
+    current_id = table.currentIndex().data(Qt.ItemDataRole.UserRole)
+    menu = table.build_context_menu(
+        QPoint(10, table.rowViewportPosition(2) + table.rowHeight(2) // 2)
+    )
+    try:
+        assert menu is not None
+        assert table.selected_rows() == [0, 1]
+        assert table.currentIndex().data(Qt.ItemDataRole.UserRole) == current_id
+    finally:
+        menu.deleteLater()
+
+
 @pytest.mark.parametrize("first,last", [(-1, 1), (2, -1), (2, 0)])
 def test_drag_within_table_respects_header_boundary(selection_page, first, last):
     _editor, block = selection_page
@@ -151,6 +193,42 @@ def test_drag_within_table_respects_header_boundary(selection_page, first, last)
     _mouse(receiver, QEvent.Type.MouseButtonRelease, _table_point(table, last))
     assert table.selected_rows() == list(range(max(0, min(first, last)), max(first, last) + 1))
     assert table.horizontalHeader()._selection_active == (min(first, last) == -1)
+
+
+@pytest.mark.parametrize("last", [2, -1])
+def test_drag_from_active_cell_editor_switches_to_row_selection(selection_page, last):
+    """单元格有输入光标时，鼠标纵向越过本行仍能选择数据行或表头。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    assert table.edit_from_end(table.model().index(0, 0))
+    line = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    start = line.mapToGlobal(line.rect().center())
+    _mouse(line, QEvent.Type.MouseButtonPress, start)
+    _mouse(line, QEvent.Type.MouseMove, _table_point(table, 0))
+    assert table.selected_rows() == []
+    assert table.cell_delegate.active_editor is not None
+    end = _table_point(table, last)
+    _mouse(line, QEvent.Type.MouseMove, end)
+    _mouse(table.viewport(), QEvent.Type.MouseButtonRelease, end)
+    assert table.cell_delegate.active_editor is None
+    assert table.selected_rows() == (list(range(last + 1)) if last == 2 else [0])
+    assert table.horizontalHeader()._selection_active == (last == -1)
+
+
+def test_drag_within_active_cell_editor_keeps_text_editing(selection_page):
+    """光标所在行内的横向拖动仍交给单元格编辑器。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    assert table.edit_from_end(table.model().index(0, 0))
+    line = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    left = line.mapToGlobal(QPoint(4, line.height() // 2))
+    right = line.mapToGlobal(QPoint(45, line.height() // 2))
+    _mouse(line, QEvent.Type.MouseButtonPress, left)
+    _mouse(line, QEvent.Type.MouseMove, right)
+    _mouse(line, QEvent.Type.MouseButtonRelease, right)
+    assert table.cell_delegate.active_editor is not None
+    assert table.selected_rows() == []
+    assert not table.horizontalHeader()._selection_active
 
 
 @pytest.mark.parametrize("first,last", [(0, 2), (2, 1), (-1, 2), (2, -1)])
@@ -233,7 +311,7 @@ def test_reverse_drag_only_selects_header_when_pointer_reaches_it(selection_page
     assert editor.has_composite_selection()
     assert editor.copy_composite_selection()
     copied = QApplication.clipboard().text()
-    assert "参数2" in copied and "参数0" not in copied
+    assert "param2" in copied and "param0" not in copied
 
 
 def test_blank_drag_can_cross_body_and_return_to_same_table(selection_page):
@@ -291,7 +369,7 @@ def test_header_drag_into_body_keeps_header_selected(selection_page):
     assert body.textCursor().hasSelection()
     assert body.textCursor().position() == body.textCursor().selectionStart()
     assert editor.copy_composite_selection()
-    assert "参数0" in QApplication.clipboard().text()
+    assert "param0" in QApplication.clipboard().text()
 
 
 def test_shift_click_header_extends_from_data_row(selection_page):
@@ -361,9 +439,9 @@ def test_blank_click_clears_selection_and_select_all_includes_headers(selection_
 def test_header_paste_inserts_before_first_parameter(selection_page):
     editor, block = selection_page
     table = block.tables["parameters"]
-    assert editor._paste_composite_source((table, -1), ".参数 新参数, 整数型")
+    assert editor._paste_composite_source((table, -1), ".参数 new_param, 整数型")
     assert [item.name for item in editor.document.get_subroutine(block.subroutine_id).parameters] == [
-        "新参数", "参数0", "参数1", "参数2",
+        "new_param", "param0", "param1", "param2",
     ]
 
 
@@ -385,3 +463,59 @@ def test_context_new_row_does_not_submit_entire_structured_page(selection_page, 
     assert table.model().rowCount() == before + 1
     assert calls == 0
     assert table.cell_delegate.active_editor is not None
+
+
+def test_enter_adds_next_row_without_intermediate_table_repaint(selection_page, monkeypatch, qtbot):
+    """名称回车提交并新增时，表格在同一帧内完成，避免旧布局闪烁。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    table.edit_from_end(table.model().index(0, 0))
+    line = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    line.setText("renamed")
+    updates = []
+    original = table.setUpdatesEnabled
+
+    def tracked(enabled):
+        updates.append(enabled)
+        return original(enabled)
+
+    monkeypatch.setattr(table, "setUpdatesEnabled", tracked)
+    qtbot.keyClick(line, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert table.model().rowCount() == 4
+    assert updates[:2] == [False, True]
+
+
+def test_add_subroutine_does_not_refresh_existing_blocks(selection_page, monkeypatch):
+    """右键新建子程序只创建新块，不重建已有函数编辑器。"""
+    editor, block = selection_page
+    original_refresh = type(block).refresh
+    calls = 0
+
+    def counted_refresh(instance):
+        nonlocal calls
+        calls += 1
+        return original_refresh(instance)
+
+    monkeypatch.setattr(type(block), "refresh", counted_refresh)
+    node_id = editor.add_subroutine(block.subroutine_id)
+    assert node_id in editor.blocks
+    assert calls == 0
+    assert editor.blocks[node_id] is not block
+    assert editor.blocks[node_id].tables["declaration"].cell_delegate.active_editor is not None
+
+
+def test_add_subroutine_skips_clean_body_sync(selection_page, monkeypatch):
+    """新建子程序时没有正文草稿，不应触发已有函数的正文转换。"""
+    editor, block = selection_page
+    calls = 0
+    original_sync = block.body.sync
+
+    def counted_sync():
+        nonlocal calls
+        calls += 1
+        return original_sync()
+
+    monkeypatch.setattr(block.body, "sync", counted_sync)
+    editor.add_subroutine(block.subroutine_id)
+    assert calls == 0

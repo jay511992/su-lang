@@ -4,6 +4,8 @@ from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QMenu,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -16,6 +18,8 @@ from ui.table_code_page import TableCodePage
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
 
+TYPE_DEFINITION_BLOCK_SPACING = 8
+
 
 class DeclarationFilePage(TableCodePage):
     """全局变量和数据类型文件的表格、易源码与 C++ 源码页。"""
@@ -27,6 +31,7 @@ class DeclarationFilePage(TableCodePage):
         parent=None,
         syntax_registry: SyntaxRegistry | None = None,
         editor_settings: EditorSettings | None = None,
+        defer_source_load: bool = False,
     ):
         code_file = document.get_code_file(code_file_id)
         if code_file.file_kind not in {"globals", "types"}:
@@ -34,18 +39,42 @@ class DeclarationFilePage(TableCodePage):
         super().__init__(
             document, code_file_id, parent,
             syntax_registry=syntax_registry, editor_settings=editor_settings,
+            defer_source_load=defer_source_load,
         )
         self.code_file = code_file
         self.content = QWidget()
         self._register_context_menu_widget(self.content)
+        # 声明表格的行数和列宽都可能超过编辑区；外层滚动区负责承载
+        # 全局变量与数据类型页面，避免内容高度把整个主窗口顶出屏幕。
+        self.content.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(8, 8, 24, 24)
-        self.content_layout.setSpacing(8)
-        self._install_content(self.content)
+        # 类型声明表和成员表在块内相接；不同数据类型块之间保留与函数块
+        # 一致的窗口间隔，便于区分相邻声明。
+        self.content_layout.setSpacing(TYPE_DEFINITION_BLOCK_SPACING)
+        self.content_scroll = QScrollArea()
+        self.content_scroll.setObjectName("DeclarationContentScrollArea")
+        self.content_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.content_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.content_scroll.setWidget(self.content)
+        self._install_content(self.content_scroll)
         self.tables: list[StructureTableView] = []
         self._active_table: StructureTableView | None = None
         self._table_locations: dict[StructureTableView, tuple[str, str]] = {}
         self._table_layout_key: tuple | None = None
+        self._synchronizing_type_table_widths = False
+        self._document_change_timer = QTimer(self)
+        self._document_change_timer.setSingleShot(True)
+        self._document_change_timer.timeout.connect(self._flush_document_change)
         self.refresh_from_document()
         self._register_context_menu_descendants(self)
 
@@ -81,6 +110,7 @@ class DeclarationFilePage(TableCodePage):
                 raise ValueError(table.model().last_error or "请修正未完成的声明编辑")
 
     def _shutdown_table_content(self) -> None:
+        self._document_change_timer.stop()
         for table in self.tables:
             table.cell_delegate.cancel()
 
@@ -101,7 +131,9 @@ class DeclarationFilePage(TableCodePage):
         self.code_file = self.document.get_code_file(self.code_file_id)
         assembly_ids = set(self.code_file.assembly_ids)
         layout_key = tuple(
-            (assembly.id, tuple(item.id for item in assembly.type_definitions)
+            (assembly.id, tuple(
+                (item.id, bool(item.members)) for item in assembly.type_definitions
+            )
              if self.file_kind == "types" else ())
             for assembly in self.document.program.assemblies if assembly.id in assembly_ids
         )
@@ -109,6 +141,7 @@ class DeclarationFilePage(TableCodePage):
             # 回车新增和单元格提交都会通知主窗口刷新，不能销毁刚获得焦点的编辑框。
             for table in self.tables:
                 table.refresh_from_document()
+            self._synchronize_type_table_widths()
             return
         active = self.active_table()
         location = self._table_locations.get(active) if active is not None else None
@@ -158,7 +191,9 @@ class DeclarationFilePage(TableCodePage):
                 )
                 continue
             for definition in assembly.type_definitions:
-                self._add_type_definition_block(assembly.id, definition.id)
+                self._add_type_definition_block(
+                    assembly.id, definition.id, has_members=bool(definition.members)
+                )
         if not has_assembly:
             self._add_table(
                 DeclarationFileEditor(self.document, self.code_file_id),
@@ -166,6 +201,7 @@ class DeclarationFilePage(TableCodePage):
                 "",
             )
         self.content_layout.addStretch(1)
+        self._synchronize_type_table_widths()
         if location is not None:
             self._active_table = next((
                 item for item in self.tables
@@ -207,17 +243,40 @@ class DeclarationFilePage(TableCodePage):
                     line.setSelection(selection_start, selection_length)
         self._register_context_menu_descendants(self)
 
+    def _synchronize_type_table_widths(self) -> None:
+        """让每个数据类型块的声明表和成员表共享同一宽度。"""
+        if self._synchronizing_type_table_widths:
+            return
+        self._synchronizing_type_table_widths = True
+        try:
+            self._synchronize_type_table_widths_impl()
+        finally:
+            self._synchronizing_type_table_widths = False
+
+    def _synchronize_type_table_widths_impl(self) -> None:
+        blocks: dict[QWidget, list[StructureTableView]] = {}
+        for table in self.tables:
+            if table.model().section in {"type_definitions", "members"}:
+                blocks.setdefault(table.parentWidget(), []).append(table)
+        for tables in blocks.values():
+            width = max((table.width() for table in tables), default=0)
+            for table in tables:
+                table.set_uniform_width(width)
+
     def _add_type_definition_block(
         self,
         assembly_id: str,
         definition_id: str,
+        *,
+        has_members: bool,
     ) -> None:
         """按函数声明块的方式连续显示数据类型声明及其成员。"""
         block = QWidget(self.content)
         block.setObjectName("TypeDefinitionBlock")
         block_layout = QVBoxLayout(block)
         block_layout.setContentsMargins(0, 0, 0, 0)
-        block_layout.setSpacing(6)
+        # 类型声明表和成员表纵向相接，避免中间出现额外空白。
+        block_layout.setSpacing(0)
         commands = TypeDefinitionEditor(self.document, definition_id)
         declaration = self._add_table(
             commands,
@@ -234,13 +293,19 @@ class DeclarationFilePage(TableCodePage):
             lambda _target, _row, target_definition=definition_id:
             self._add_member_for_type(target_definition, blank_name=True)
         )
-        self._add_table(
-            commands,
-            "members",
-            assembly_id,
-            parent=block,
-            target_layout=block_layout,
-        )
+        # 没有成员时不创建成员表，连同表头一起隐藏；首次新增成员后，
+        # layout_key 会变化并重建该类型块，成员表再正常显示。
+        if has_members:
+            self._add_table(
+                commands,
+                "members",
+                assembly_id,
+                parent=block,
+                target_layout=block_layout,
+            )
+            # 类型名称表与成员表相接时只保留成员表顶边，避免两条边线
+            # 在同一接缝处叠加成粗线；成员表底边仍保持完整。
+            declaration.set_outer_border_sides(bottom=False)
         self.content_layout.addWidget(block, 0, Qt.AlignmentFlag.AlignLeft)
 
     def _add_table(
@@ -261,6 +326,7 @@ class DeclarationFilePage(TableCodePage):
             parent or self.content,
             self.syntax_registry,
         )
+        table.set_context_menu_registrar(self._register_context_menu_widget)
         if self.editor_settings is not None:
             table.apply_editor_settings(self.editor_settings)
         table.model().changed.connect(self._changed)
@@ -285,6 +351,8 @@ class DeclarationFilePage(TableCodePage):
         else:
             target_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         self.tables.append(table)
+        if section in {"type_definitions", "members"}:
+            table.dimensions_changed.connect(self._synchronize_type_table_widths)
         self._table_locations[table] = (assembly_id, commands.node_id)
         self._register_context_menu_widget(table.parentWidget())
         return table
@@ -302,6 +370,9 @@ class DeclarationFilePage(TableCodePage):
         ):
             return
         self.refresh_from_document()
+        # 删除多个类型后，活动表可能已被重建；清除旧表选区，避免
+        # Qt 继续把已销毁行当成当前选择并影响下一次删除。
+        self.clear_table_selection()
         self.document_changed.emit()
 
     def _add_from_context_menu(
@@ -491,9 +562,15 @@ class DeclarationFilePage(TableCodePage):
 
     def _changed(self) -> None:
         self._invalidate_cpp_source()
-        # 单元格提交信号发生在代理关闭编辑器之前，延后一轮再刷新其他页面，
-        # 避免当前编辑器在 setModelData 调用栈中被销毁。
-        QTimer.singleShot(0, self.document_changed.emit)
+        # 单元格提交和回车新增会连续发出两次 changed；合并为一次页面级
+        # 刷新，避免当前编辑器刚关闭就被外层重复重建而闪烁。
+        if not self._document_change_timer.isActive():
+            self._document_change_timer.start(0)
+
+    def _flush_document_change(self) -> None:
+        """提交后本地刷新声明布局，再通知主窗口更新其他页面。"""
+        self._refresh_table_content()
+        self.document_changed.emit()
 
     def _table_draft_changed(self) -> None:
         """与函数布局一致，单元格输入立即更新草稿标记和预览缓存。"""

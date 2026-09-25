@@ -27,6 +27,7 @@ class PlainBodyEditor(TableCodeEditor):
         embedded: bool = False,
         source_file_id: str = "",
     ) -> None:
+        self._pending_projection_cache: tuple[int, str] | None = None
         super().__init__(syntax_registry, embedded=embedded)
         self.commands = commands
         self._source_context_file_id = str(source_file_id)
@@ -41,7 +42,10 @@ class PlainBodyEditor(TableCodeEditor):
         """按正文序列化顺序建立语句 ID 到物理行的映射。"""
         statement_ids: dict[int, str] = {}
         row = 0
-        for statement in self.commands.snapshot().statements:
+        # 这里只建立行号映射，不执行写操作，直接读取当前子程序，
+        # 避免正文编辑器初始化时重复深拷贝 AST。
+        routine = self.commands._scope(self.commands.document.program)
+        for statement in routine.statements:
             source = self.commands.document.serializer.statement_source(statement)
             statement_ids[row] = statement.id
             row += max(1, len(source.split("\n")))
@@ -54,9 +58,23 @@ class PlainBodyEditor(TableCodeEditor):
     def pending(self) -> bool:
         return self.pending_source() is not None
 
+    def setPlainText(self, text: str) -> None:
+        # setPlainText 可能重置文档修订号，不能复用上一次载入的投影。
+        self._pending_projection_cache = None
+        super().setPlainText(text)
+        self._pending_projection_cache = None
+
     def pending_source(self) -> str | None:
         """返回未提交正文，正文未修改时返回空值。"""
-        draft = self.to_source_text()
+        # Qt 修订号同时覆盖文字和块格式（逻辑缩进、判断标签等）变化。
+        # 标签、属性面板和保存检查在同一次输入后可复用源码投影；
+        # 不用 isModified 判断，以兼容程序化载入及撤销回到基线。
+        revision = self.document().revision()
+        cache = self._pending_projection_cache
+        if cache is None or cache[0] != revision:
+            cache = (revision, self.to_source_text())
+            self._pending_projection_cache = cache
+        draft = cache[1]
         if draft == self._baseline:
             return None
         return draft

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, QThread, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QInputDialog,
@@ -28,6 +28,9 @@ from ui.code_editor import CodeEditor
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_code_page import TableCodePage
 from ui.table_view import StructureTableView
+
+# 无父对象的线程必须活到执行结束，页面关闭只废弃结果，不销毁运行中的线程。
+_SOURCE_PREVIEW_WORKERS: set[QThread] = set()
 
 
 class _CppPreviewWorker(QThread):
@@ -84,6 +87,31 @@ class _CppPreviewWorker(QThread):
             self.failed.emit(str(error))
         else:
             self.completed.emit(generated.content)
+
+
+class _SourcePreviewWorker(QThread):
+    """后台生成易源码文本；线程只处理不可变的程序字典。"""
+
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, program_data: dict, code_file_id: str) -> None:
+        super().__init__()
+        self.program_data = program_data
+        self.code_file_id = str(code_file_id)
+        self.generation = 0
+        self.program_identity = 0
+
+    def run(self) -> None:
+        try:
+            from model.ast import Program
+
+            program = Program.from_dict(self.program_data)
+            source = SourceSerializer().serialize_code_file(program, self.code_file_id)
+        except Exception as error:  # noqa: BLE001 - 线程边界统一转换为界面信号
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(source)
 
 
 class CodePage(TableCodePage):
@@ -157,7 +185,8 @@ class CodePage(TableCodePage):
 
     def __init__(self, document: ProjectDocument, node_id: str,
                  syntax_registry: SyntaxRegistry | None = None,
-                 editor_settings: EditorSettings | None = None, *, parent=None):
+                 editor_settings: EditorSettings | None = None, *,
+                 parent=None, defer_source_load: bool = False):
         document.program.ensure_code_files()
         found = document.program.find_subroutine(node_id)
         code_file = document.program.find_code_file(node_id) or document.code_file_for_node(node_id)
@@ -177,12 +206,30 @@ class CodePage(TableCodePage):
         super().__init__(
             document, code_file.id, parent,
             syntax_registry=syntax_registry, editor_settings=editor_settings,
+            defer_source_load=defer_source_load,
         )
         self.assembly_id = assembly.id
         self.subroutine_id = found[1].id if found else (assembly.subroutines[0].id if assembly.subroutines else "")
         self._cpp_source_generation = 0
         self._cpp_preview_workers: set[_CppPreviewWorker] = set()
         self._cpp_preview_running_generation: int | None = None
+        self._source_generation = 0
+        self._source_cache_generation = -1 if self._source_deferred else 0
+        self._source_cache = self.source_baseline
+        self._source_cache_program = 0 if self._source_deferred else id(document.program)
+        self._source_preview_stale = self._source_deferred
+        self._source_preview_worker: _SourcePreviewWorker | None = None
+        self._source_preview_closed = False
+        self._source_preview_timer = QTimer(self)
+        self._source_preview_timer.setSingleShot(True)
+        self._source_preview_timer.setInterval(400)
+        self._source_preview_timer.timeout.connect(self._schedule_source_preview)
+        self._structure_change_timer = QTimer(self)
+        self._structure_change_timer.setSingleShot(True)
+        self._structure_change_timer.timeout.connect(self._emit_structure_changed)
+        self._navigation_refresh_timer = QTimer(self)
+        self._navigation_refresh_timer.setSingleShot(True)
+        self._navigation_refresh_timer.timeout.connect(self.refresh_navigation)
         self._completion_source_key: tuple | None = None
         self._breakpoint_lines: set[int] = set()
         self._saved_assembly = assembly.to_dict()
@@ -264,15 +311,6 @@ class CodePage(TableCodePage):
             self.document.program,
             routine_ids=source_routine_ids,
         )
-        structured_symbols = {
-            routine.id: collect_editor_symbols(
-                self.document.program,
-                routine_ids=(routine.id,),
-            )
-            for assembly in self.document.program.assemblies
-            if assembly.id == self.assembly_id
-            for routine in assembly.subroutines
-        }
         # 支持库符号：从模块引用的头文件解析
         header_functions: dict[str, LibraryFunction] = {}
         header_types: dict[str, LibraryType] = {}
@@ -323,10 +361,6 @@ class CodePage(TableCodePage):
             "constants": tuple(sorted(header_constants, key=str.casefold)),
         }
         self.source_editor.set_project_symbols(replace(source_symbols, **external_symbols))
-        self.structured.set_project_symbols({
-            routine_id: replace(symbols, **external_symbols)
-            for routine_id, symbols in structured_symbols.items()
-        })
         source_entries = list(self.syntax_registry.completion_entries())
         table_entries = list(
             self.syntax_registry.completion_entries(flow_source_prefix=False)
@@ -342,8 +376,24 @@ class CodePage(TableCodePage):
             registry=self.syntax_registry,
         )
         component_entries = self._component_completion_entries()
-        structured_entries = {
-            routine_id: (
+        # 项目函数和类型对所有正文相同，仅生成一次；每个函数只追加局部作用域。
+        shared_project_entries = self._symbol_completion_entries(
+            replace(source_symbols, parameters=(), local_variables=()),
+            program=self.document.program,
+        )
+        routine_entries: dict[str, tuple] = {}
+
+        def completion_for_routine(routine_id: str) -> tuple:
+            # 大型代码文件只创建已显示函数的补全数据。共享项目候选
+            # 保持同一份，参数与局部变量在函数首次打开时才补充。
+            cached = routine_entries.get(routine_id)
+            if cached is not None:
+                return cached
+            symbols = collect_editor_symbols(
+                self.document.program,
+                routine_ids=(routine_id,),
+            )
+            entries = (
                 *table_entries,
                 *header_entries,
                 *component_entries,
@@ -351,23 +401,19 @@ class CodePage(TableCodePage):
                     symbols,
                     program=self.document.program,
                     routine_id=routine_id,
+                    shared_entries=shared_project_entries,
                 ),
             )
-            for routine_id, symbols in structured_symbols.items()
-        }
-        # 当前子程序正文按需创建；若正文编辑块尚未激活，候选也要预先
-        # 同步到结构化编辑器缓存，避免第一次点击代码区时仍只有系统语法。
-        for routine_id, entries in structured_entries.items():
-            block = self.structured.blocks.get(routine_id)
-            if block is not None:
-                block.body.set_completion_entries(entries)
+            result = replace(symbols, **external_symbols), entries
+            routine_entries[routine_id] = result
+            return result
+
+        # 当前子程序正文按需创建；同步已显示块，未显示块在首次创建时
+        # 通过提供器取得完整候选与着色符号。
         self.source_editor.set_completion_entries(
             [*source_entries, *header_entries, *component_entries, *source_project_entries]
         )
-        self.structured.set_completion_entries(
-            table_entries,
-            structured_entries,
-        )
+        self.structured.set_completion_provider(completion_for_routine)
 
     @classmethod
     def _header_completion_entries(
@@ -549,6 +595,7 @@ class CodePage(TableCodePage):
         *,
         program=None,
         routine_id: str = "",
+        shared_entries: list[tuple] | None = None,
     ) -> list[tuple]:
         """把已声明符号转换为带作用域分类的正文候选。"""
         categories = (
@@ -560,10 +607,17 @@ class CodePage(TableCodePage):
             (symbols.global_variables, "全局变量", "当前程序集"),
             (symbols.member_variables, "成员变量", "项目类型"),
         )
-        entries: list[tuple] = []
+        local_only = shared_entries is not None
+        if local_only:
+            categories = tuple(item for item in categories if item[1] in {"参数", "局部变量"})
+        entries: list[tuple] = list(shared_entries or ())
         seen: set[tuple[str, str]] = set()
-        details = cls._project_symbol_completion_details(program, routine_id)
-        variable_types = cls._project_variable_completion_types(program, routine_id)
+        details = cls._project_symbol_completion_details(program, routine_id, local_only=local_only)
+        variable_types = cls._project_variable_completion_types(program, routine_id, local_only=local_only)
+        functions_by_name = {}
+        if program is not None and not local_only:
+            for routine in program.all_subroutines():
+                functions_by_name.setdefault(routine.name, routine)
         for names, category, parent in categories:
             for name in names:
                 value = str(name).strip()
@@ -574,14 +628,7 @@ class CodePage(TableCodePage):
                 insert_text = value
                 cursor_offset = 0
                 if category == "函数" and program is not None:
-                    routine = next(
-                        (
-                            candidate
-                            for candidate in program.all_subroutines()
-                            if candidate.name == value
-                        ),
-                        None,
-                    )
+                    routine = functions_by_name.get(value)
                     if routine is not None:
                         count = len(named_declarations(routine.parameters))
                         insert_text, cursor_offset = empty_call_completion(value, count)
@@ -612,6 +659,7 @@ class CodePage(TableCodePage):
     def _project_variable_completion_types(
         program,
         routine_id: str,
+        *, local_only: bool = False,
     ) -> dict[tuple[str, str], str]:
         """收集变量候选的声明类型；同名异型时按未知类型处理。"""
         if program is None:
@@ -623,7 +671,7 @@ class CodePage(TableCodePage):
             type_name = str(variable.type.qualified_name or variable.type.name)
             candidates.setdefault(key, set()).add(type_name)
 
-        for assembly in program.assemblies:
+        for assembly in (() if local_only else program.assemblies):
             for variable in assembly.global_variables:
                 register("全局变量", variable)
             for definition in assembly.type_definitions:
@@ -643,13 +691,15 @@ class CodePage(TableCodePage):
         }
 
     @staticmethod
-    def _project_symbol_completion_details(program, routine_id: str) -> dict[tuple[str, str], str]:
+    def _project_symbol_completion_details(
+        program, routine_id: str, *, local_only: bool = False,
+    ) -> dict[tuple[str, str], str]:
         """生成项目函数和变量的类型、参数及备注说明。"""
         if program is None:
             return {}
         details: dict[tuple[str, str], str] = {}
         selected_routine = program.find_subroutine(routine_id) if routine_id else None
-        for assembly in program.assemblies:
+        for assembly in (() if local_only else program.assemblies):
             details[("程序集", assembly.name)] = (
                 f"程序集：{assembly.name}\n说明：{assembly.remark or '未填写'}"
             )
@@ -798,20 +848,43 @@ class CodePage(TableCodePage):
 
     @property
     def is_modified(self) -> bool:
-        assembly = self.structured.commands.snapshot()
-        return self.has_pending or assembly.to_dict() != self._saved_assembly
+        # 只读比较不需要复制整棵 AST；有草稿时也无需扫描已提交的正文。
+        if self.has_pending:
+            return True
+        assembly = next(
+            (item for item in self.document.program.assemblies if item.id == self.assembly_id),
+            None,
+        )
+        return assembly is None or assembly.to_dict() != self._saved_assembly
 
     def mark_saved(self) -> None:
         self._saved_assembly = self.structured.commands.snapshot().to_dict()
-        self._saved_source = self.source_editor.toPlainText()
+        self._saved_source = self.read_source()
         self.source_baseline = self._saved_source
         self.source_editor.document().setModified(False)
 
     def _on_structure_changed(self) -> None:
         self.clear_error()
-        self._load_source(self._serialize_for_mode("e_source"))
+        # 表格编辑期间不在界面线程序列化整份源码；用不可变字典交给后台缓存。
+        self._source_generation += 1
+        self._source_preview_stale = True
+        # 连续结构修改合并为一次后台预计算。Python 序列化仍争用 GIL，
+        # 不应在新建控件的同步事件链中立刻启动，与布局和候选生成抢占 CPU。
+        self._source_preview_timer.start()
         self._invalidate_cpp_source()
-        self.refresh_navigation()
+        # 失焦提交只更新文档和缓存标记；候选词、项目树等页面级联动
+        # 放到下一轮事件循环，避免点击其他控件时同步阻塞界面。
+        self._schedule_navigation_refresh()
+        if not self._structure_change_timer.isActive():
+            self._structure_change_timer.start(0)
+
+    def _schedule_navigation_refresh(self) -> None:
+        """合并连续声明修改后的候选和导航刷新。"""
+        if not self._navigation_refresh_timer.isActive():
+            self._navigation_refresh_timer.start(0)
+
+    def _emit_structure_changed(self) -> None:
+        """在失焦事件返回后广播文档结构变化。"""
         self.document_changed.emit()
 
     def refresh_navigation(self) -> None:
@@ -865,6 +938,9 @@ class CodePage(TableCodePage):
         # 大型正文草稿交给后台预览解析，避免切换时同步整个结构编辑器。
         if mode == "cpp_source":
             self._submit_cpp_preview_table_drafts()
+        elif mode == "e_source":
+            if self.structured.pending:
+                self.structured.submit()
         else:
             self.sync()
 
@@ -882,7 +958,82 @@ class CodePage(TableCodePage):
         self.structured.clear_table_selection()
 
     def read_source(self) -> str:
+        if self._source_cache_generation == self._source_generation and self._source_cache_program == id(self.document.program):
+            return self._source_cache
+        if (
+            getattr(self, "_source_preview_stale", False)
+            or getattr(self, "_source_cache_program", None) != id(self.document.program)
+        ):
+            # 后台结果尚未到达时，显式读取必须保证内容最新；通常点击源码页
+            # 会直接命中已完成的内存缓存，只有极短竞态窗口才走这条同步兜底。
+            self._load_source(self._serialize_for_mode("e_source"))
         return self.source_editor.toPlainText()
+
+    def _serialize_for_mode(self, mode: str) -> str:
+        if mode == "e_source":
+            return self._source_cache if self._source_cache_generation == self._source_generation else self.document.read_code_file_source(self.code_file_id)
+        return super()._serialize_for_mode(mode)
+
+    def _load_source(self, source: str) -> None:
+        super()._load_source(source)
+        self._source_cache = source
+        self._source_cache_generation = getattr(self, "_source_generation", 0)
+        self._source_cache_program = id(self.document.program)
+        self._source_preview_stale = False
+
+    def _schedule_source_preview(self) -> None:
+        """提交当前版本的程序字典，旧版本完成后直接丢弃。"""
+        if self._source_preview_closed:
+            return
+        worker = self._source_preview_worker
+        if worker is not None:
+            return
+        if self._source_cache_generation == self._source_generation and self._source_cache_program == id(self.document.program):
+            return
+        worker = _SourcePreviewWorker(self.document.program.to_dict(), self.code_file_id)
+        worker.generation = self._source_generation
+        worker.program_identity = id(self.document.program)
+        generation = self._source_generation
+        self._source_preview_worker = worker
+        _SOURCE_PREVIEW_WORKERS.add(worker)
+        worker.finished.connect(lambda worker=worker: _SOURCE_PREVIEW_WORKERS.discard(worker))
+        worker.completed.connect(
+            lambda source, worker=worker, generation=generation:
+            self._source_preview_completed(generation, source, worker)
+        )
+        worker.failed.connect(
+            lambda message, worker=worker, generation=generation:
+            self._source_preview_failed(generation, message, worker)
+        )
+        worker.finished.connect(lambda worker=worker: self._source_preview_finished(worker))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _source_preview_completed(self, generation: int, source: str, worker: _SourcePreviewWorker) -> None:
+        if (
+            self._source_preview_closed or worker is not self._source_preview_worker
+            or generation != self._source_generation
+            or worker.program_identity != id(self.document.program)
+        ):
+            return
+        self._source_cache = source
+        self._source_cache_generation = generation
+        self._source_cache_program = worker.program_identity
+        self._source_preview_stale = False
+        if self.mode == "e_source":
+            self._load_source(source)
+
+    def _source_preview_failed(self, generation: int, message: str, worker: _SourcePreviewWorker) -> None:
+        if not self._source_preview_closed and worker is self._source_preview_worker and generation == self._source_generation:
+            self._source_preview_stale = True
+            self.show_error(f"易源码缓存生成失败：{message}")
+
+    def _source_preview_finished(self, worker: _SourcePreviewWorker) -> None:
+        if self._source_preview_worker is worker:
+            self._source_preview_worker = None
+            # 同一版本失败不循环重试；有更新版本时再调度一次。
+            if not self._source_preview_closed and worker.generation != self._source_generation:
+                self._source_preview_timer.start()
 
     def _submit_cpp_preview_table_drafts(self) -> None:
         """提交活动声明单元格，同时保留正文给后台预览解析。"""
@@ -1047,14 +1198,18 @@ class CodePage(TableCodePage):
 
     def add_subroutine(self) -> None:
         try:
-            self.sync()
+            # 新建入口已经由结构化编辑器提交活动表格和正文草稿；
+            # 这里不要先同步一次，再通过 set_mode("table") 重复同步。
             node_id = self.structured.add_subroutine()
             self.subroutine_id = node_id
-            self.set_mode("table")
+            if self.mode != "table":
+                self.set_mode("table")
+            else:
+                self.stack.setCurrentWidget(self.table_content)
+                self._update_mode_buttons()
             # 切换回表格时同步过程会结束先前的编辑器，因此在页面可见后
             # 重新进入名称编辑，并把光标稳定放到默认名称末尾。
             self.structured.focus_subroutine(node_id, cursor_at_name_end=True)
-            self.refresh_navigation()
             self.selection_changed.emit("subroutine", node_id)
             self.cursor_changed.emit()
         except (ValueError, KeyError) as error:
@@ -1154,6 +1309,15 @@ class CodePage(TableCodePage):
         return "未选中子程序"
 
     def _shutdown_table_content(self) -> None:
+        self._source_preview_closed = True
+        self._source_preview_timer.stop()
+        self._structure_change_timer.stop()
+        self._navigation_refresh_timer.stop()
+        self._source_generation += 1
+        source_worker = self._source_preview_worker
+        if source_worker is not None:
+            source_worker.requestInterruption()
+            self._source_preview_worker = None
         self._cpp_source_generation += 1
         self._cpp_preview_running_generation = None
         for worker in tuple(self._cpp_preview_workers):

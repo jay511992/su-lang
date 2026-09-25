@@ -6,9 +6,9 @@
   "subsystem": "console",
   "has_startup": true,
   "initial_content": "startup",
-  "assembly_name": "主程序集",
+  "assembly_name": "MainAssembly",
   "code_file_name": "程序启动",
-  "routine_name": "_启动子程序",
+  "routine_name": "_startup",
   "startup_statements": [
     "打印输出（“欢迎使用 **SuLang（速语言）**”）",
     "等待输入（）"

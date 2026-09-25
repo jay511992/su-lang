@@ -8,11 +8,13 @@ from typing import Any
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QDockWidget,
     QFileDialog,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -322,7 +324,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         for dock, visible in visibility.items():
             dock.setVisible(visible)
 
-    def refresh_project_tree(self):
+    def refresh_project_tree(self, *, skip_page: CodePage | None = None):
         self.build_configuration = self._effective_build_configuration()
         if self.has_open_project:
             self.project_panel.refresh(self.document.program, self.build_configuration)
@@ -331,7 +333,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, TableCodePage) and page.document is self.document:
+            if (
+                isinstance(page, TableCodePage)
+                and page.document is self.document
+                and page is not skip_page
+            ):
                 page.refresh_navigation()
         self._refresh_breakpoint_markers()
         self._refresh_properties()
@@ -1511,11 +1517,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.property_panel.set_pending(bool(page and page.has_pending))
         self._update_cursor_status()
 
-    def _on_document_changed(self) -> None:
+    def _on_document_changed(self, *, origin: TableCodePage | None = None) -> None:
         if self._syncing_page:
             return
-        self.refresh_project_tree()
-        self.refresh_open_pages()
+        # 代码页已在本地更新结构；重复载入会重建整页布局，还会打断活动单元格。
+        # 属性面板等外部修改仍走完整刷新，其他已打开页面也继续同步。
+        skip_page = origin if isinstance(origin, TableCodePage) and origin.mode == "table" else None
+        self.refresh_project_tree(skip_page=skip_page)
+        self.refresh_open_pages(skip_page=skip_page)
 
     def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
         """通过文档事务提交右侧属性面板中的窗体修改。"""
@@ -1722,6 +1731,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = TableCodePage.create_for_file(
             self.document, code_file.id, self,
             syntax_registry=self.syntax_registry, editor_settings=self.editor_settings,
+            # 项目加载后的首个表格页默认停留在表格模式；易源码由用户
+            # 点击时再读取，避免打开大型文件时同步序列化整份源码。
+            defer_source_load=True,
         )
         self._connect_table_code_page(page)
         if isinstance(page, CodePage):
@@ -1736,7 +1748,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page.navigate_requested.connect(self.open_code_page)
         page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
         page.draft_changed.connect(lambda: self.on_page_modified(page, page.has_pending))
-        page.document_changed.connect(self._on_document_changed)
+        page.document_changed.connect(lambda: self._on_document_changed(origin=page))
         page.selection_changed.connect(self._on_editor_selection)
         page.cursor_changed.connect(self._update_cursor_status)
         page.validation_failed.connect(lambda message: self._on_page_validation_failed(page, message))
@@ -1760,11 +1772,55 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def _on_page_validation_failed(self, page: TableCodePage, message: str) -> None:
         """把代码页校验错误同步到统一的底部错误列表。"""
+        # 表格单元格提交失败时，错误信号是在活动编辑器仍然存在的同步
+        # 调用链中发出的。切换底部错误页会让 Qt 暂时把焦点交给停靠栏，
+        # 如果不恢复焦点，用户修正非法名称时键盘输入会落到错误列表。
+        focused = QApplication.focusWidget()
+        restore_focus = None
+        if focused is not None:
+            try:
+                if focused is page or page.isAncestorOf(focused):
+                    restore_focus = focused
+            except RuntimeError:
+                # 页面正在关闭时 Qt 包装对象可能已经失效，不能阻断错误上报。
+                restore_focus = None
         text = f"[代码] {page.page_name}：{message}"
-        self.output_panel.errors.appendPlainText(text)
-        # 校验错误默认进入错误列表，避免页面顶部错误条遮挡编辑区域。
-        self.show_output_tab("错误列表")
+        # 同一轮焦点切换可能触发多次提交失败；重复追加错误文本会迅速
+        # 放大底部编辑器的布局开销，看起来像整个代码页被冻结。
+        if not self._last_diagnostic_text(text, self.output_panel.errors):
+            self.output_panel.errors.appendPlainText(text)
+        # 活动声明编辑器提交失败时不能切换到底部错误页：切换会触发
+        # 编辑框 FocusOut，再次提交同一非法文本，形成重复报错和焦点抖动，
+        # 最终表现为代码页像卡死。错误仍记录到错误列表，但保持当前页。
+        active_cell_editor = (
+            isinstance(restore_focus, QLineEdit)
+            and restore_focus.property("original_value") is not None
+        )
+        if not active_cell_editor:
+            self.show_output_tab("错误列表")
+        # 仅在输入层没有拦截时提示；提交错误由编辑器自身保持焦点，
+        # 避免每次 FocusOut/提交失败重复播放提示音。
+        if not active_cell_editor:
+            QApplication.beep()
+        if restore_focus is not None and QApplication.focusWidget() is not restore_focus:
+            def _restore_editor_focus(widget=restore_focus) -> None:
+                try:
+                    if widget.isVisible() and widget.isEnabled():
+                        widget.setFocus(Qt.FocusReason.OtherFocusReason)
+                except RuntimeError:
+                    # 页面关闭或编辑器销毁后忽略恢复请求。
+                    return
+
+            # 只有错误处理确实改变了焦点时才延后一轮事件恢复。
+            QTimer.singleShot(0, _restore_editor_focus)
         self.statusBar().showMessage(message, 7000)
+
+    @staticmethod
+    def _last_diagnostic_text(text: str, target) -> bool:
+        """判断诊断页末尾是否已经记录相同消息。"""
+        document = target.document()
+        last = document.lastBlock().text()
+        return last == text
 
     def close_code_tab(self, index):
         if index < 0:
@@ -1879,7 +1935,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if self._syncing_page:
             return
         self.document.dirty = self.document.dirty or changed
-        self._update_tab_titles()
+        index = self.code_tabs.indexOf(page)
+        if index >= 0:
+            self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
         self.property_panel.set_pending(page.has_pending)
         self._update_window_title()
 
@@ -1979,13 +2037,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._update_tab_titles()
             self._update_window_title()
 
-    def _update_tab_titles(self):
+    def _update_tab_titles(self, *, skip_page: CodePage | None = None):
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, TableCodePage):
                 self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
                 self.code_tabs.setTabToolTip(index, f"{page.profile.title} · {page.page_name}")
-                page.refresh_navigation()
+                if page is not skip_page:
+                    page.refresh_navigation()
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {page.editor.form.title}")
@@ -2044,7 +2103,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         except (KeyError, ValueError) as error:
             self.statusBar().showMessage(str(error), 7000)
 
-    def refresh_open_pages(self):
+    def refresh_open_pages(self, *, skip_page: CodePage | None = None):
         code_file_ids = {item.id for item in self.document.program.code_files}
         for index in reversed(range(self.code_tabs.count())):
             page = self.code_tabs.widget(index)
@@ -2053,7 +2112,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     page.shutdown()
                     self.code_tabs.removeTab(index)
                     page.deleteLater()
-                else:
+                elif page is not skip_page:
                     page.refresh_from_document()
             elif isinstance(page, FormDesignerPage):
                 if self.document.program.find_form(page.form_id) is None:
@@ -2064,7 +2123,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             elif isinstance(page, ResourceEditorPage):
                 page.refresh_from_document()
         self._refresh_breakpoint_markers()
-        self._update_tab_titles()
+        self._update_tab_titles(skip_page=skip_page)
         self._update_window_title()
 
     def new_code_file(self, relative_directory: str = "", *, use_name_dialog: bool = False):
@@ -2131,7 +2190,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 if item.id in code_file.assembly_ids
             )
             routine_name = (
-                "_启动子程序"
+                "_startup"
                 if self.document.program.metadata.get("target_kind", "executable") == "executable"
                 else None
             )
@@ -2151,7 +2210,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 assembly_id=declaration_assembly.id,
             )
             node_id = AssemblyEditor(self.document, declaration_assembly.id).add_subroutine(
-                "_启动子程序"
+                "_startup"
                 if self.document.program.metadata.get("target_kind", "executable") == "executable"
                 else None
             )

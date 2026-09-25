@@ -7,8 +7,9 @@ from pathlib import Path
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.data_types import effective_return_type, type_label
-from model.declarations import named_declarations
+from model.declarations import is_blank_name, named_declarations
 from model.flow_ast import FlowReturn, build_flow_ast
+from model.identifiers import is_identifier
 from model.module_fields import (
     is_library_path,
     normalize_compile_definition,
@@ -21,6 +22,10 @@ from modules.call_validation import validate_function_calls
 from storage.source_identity import decode_index_value
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
+_DECLARATION_IDENTIFIER_LABELS = frozenset({
+    "程序集", "全局变量", "数据类型", "类型成员", "子程序", "参数", "局部变量",
+    "参数或局部变量", "成员",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +389,9 @@ class ModelValidator:
             self._check_unique(names, variable.name, label, variable.id, issues)
 
     def _check_name(self, name, label, node_id, issues):
+        # 未填写的声明是编辑占位，不参与名称校验。
+        if label in _DECLARATION_IDENTIFIER_LABELS and is_blank_name(name):
+            return
         if not isinstance(name, str):
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称必须是文本：{name!r}", node_id))
             return
@@ -393,7 +401,9 @@ class ModelValidator:
             return
         if not name.strip():
             issues.append(ValidationIssue("error", "empty_name", f"{label}名称不能为空", node_id))
-        elif not _IDENTIFIER.match(name):
+        elif label in _DECLARATION_IDENTIFIER_LABELS and not is_identifier(name):
+            issues.append(ValidationIssue("error", "invalid_name", f"{label}名称只能包含汉字、英文字母、数字和半角下划线，且不能以数字开头：{name}", node_id))
+        elif label not in _DECLARATION_IDENTIFIER_LABELS and not _IDENTIFIER.match(name):
             issues.append(ValidationIssue("error", "invalid_name", f"{label}名称不符合标识符规则：{name}", node_id))
 
     def _check_unique(self, names, name, label, node_id, issues):

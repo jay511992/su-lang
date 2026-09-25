@@ -7,9 +7,9 @@
   "ui_framework": "mfc",
   "has_startup": true,
   "initial_content": "startup",
-  "assembly_name": "主程序集",
+  "assembly_name": "MainAssembly",
   "code_file_name": "程序集_启动窗口",
-  "routine_name": "_启动窗口_创建完毕",
+  "routine_name": "_window_created",
   "startup_statements": [],
   "sample_statements": [
     ""

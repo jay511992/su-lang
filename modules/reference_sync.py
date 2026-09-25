@@ -24,8 +24,7 @@ def initialize_default_support_libraries(
     module_ids: tuple[str, ...] = DEFAULT_SUPPORT_LIBRARY_IDS,
 ) -> tuple[Program, tuple[str, ...]]:
     """首次打开项目时加入默认支持库，用户后续移除后不再自动恢复。"""
-    refreshed = deepcopy(program)
-    raw_initialized = refreshed.metadata.get(_DEFAULT_SUPPORT_LIBRARY_MARKER, [])
+    raw_initialized = program.metadata.get(_DEFAULT_SUPPORT_LIBRARY_MARKER, [])
     initialized = (
         {
             str(item).strip()
@@ -37,26 +36,37 @@ def initialize_default_support_libraries(
     )
     existing_ids = {
         reference.module_id
-        for reference in refreshed.module_references
+        for reference in program.module_references
         if reference.module_id
     }
-    added: list[str] = []
+    pending: list[tuple[str, tuple[ModuleManifest, ...]]] = []
+    initialized_updates = set(initialized)
     for module_id in module_ids:
         if module_id in initialized:
             continue
         manifest = registry.get(module_id)
         if manifest is None:
-            # 当前安装未包含默认库时保留待初始化状态，后续发现后仍可补齐。
             continue
-        for dependency in registry.resolve_dependencies(module_id):
+        dependencies = tuple(registry.resolve_dependencies(module_id))
+        pending.append((module_id, dependencies))
+        initialized_updates.add(module_id)
+    if not pending and initialized_updates == initialized:
+        return program, ()
+    refreshed = deepcopy(program)
+    existing_ids = {
+        reference.module_id
+        for reference in refreshed.module_references
+        if reference.module_id
+    }
+    added: list[str] = []
+    for module_id, dependencies in pending:
+        for dependency in dependencies:
             if dependency.id in existing_ids:
                 continue
             refreshed.module_references.append(dependency.to_reference())
             existing_ids.add(dependency.id)
             added.append(dependency.id)
-        initialized.add(module_id)
-    if initialized:
-        refreshed.metadata[_DEFAULT_SUPPORT_LIBRARY_MARKER] = sorted(initialized)
+    refreshed.metadata[_DEFAULT_SUPPORT_LIBRARY_MARKER] = sorted(initialized_updates)
     return refreshed, tuple(added)
 
 
@@ -74,9 +84,9 @@ def synchronize_module_references(
         module_id.casefold(): manifest
         for module_id, manifest in manifests.items()
     }
-    refreshed = deepcopy(program)
     changes: list[str] = []
-    for index, current in enumerate(refreshed.module_references):
+    changed_references: list[tuple[int, ModuleReference]] = []
+    for index, current in enumerate(program.module_references):
         module_id = current.module_id.strip()
         manifest = manifests_by_id.get(module_id.casefold()) if module_id else None
         if manifest is None:
@@ -84,8 +94,13 @@ def synchronize_module_references(
         replacement = _reference_from_manifest(current, manifest)
         if replacement.to_dict() == current.to_dict():
             continue
-        refreshed.module_references[index] = replacement
+        changed_references.append((index, replacement))
         changes.append(f"{manifest.id} {manifest.version}")
+    if not changed_references:
+        return program, ()
+    refreshed = deepcopy(program)
+    for index, replacement in changed_references:
+        refreshed.module_references[index] = replacement
     return refreshed, tuple(changes)
 
 

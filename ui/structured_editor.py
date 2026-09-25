@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from difflib import SequenceMatcher
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,7 +28,8 @@ from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
 
-DECLARATION_TABLE_SPACING = 6
+# 声明、参数和局部变量表需要首尾相接，表格边框统一承担分隔线。
+DECLARATION_TABLE_SPACING = 0
 ROUTINE_COLLAPSED_BOTTOM_SPACING = 8
 
 
@@ -275,6 +276,7 @@ class RoutineBlock(QWidget):
         owner.register_context_menu_widget(self)
         self._collapsed = False
         self.tables: dict[str, StructureTableView] = {}
+        self._synchronizing_table_widths = False
         layout = QVBoxLayout(self)
         self.block_layout = layout
         layout.setContentsMargins(0, 0, 0, 0)
@@ -300,10 +302,14 @@ class RoutineBlock(QWidget):
             table.focused.connect(lambda table_ref, node_id=subroutine_id: owner.table_focused(table_ref, node_id))
             table.draft_changed.connect(owner.draft_changed)
             table.position_changed.connect(lambda table_ref=table: self._selected(table_ref))
+            table.dimensions_changed.connect(self._synchronize_table_widths)
             model.changed.connect(self._table_changed)
             model.validation_failed.connect(owner.validation_failed)
             self.tables[section] = table
             declarations_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
+        # 每张函数表都必须保留完整外框，尤其是函数代码表底边不能缺失。
+        # 边框宽度统一由表格样式控制，避免在编辑或选中状态下被移除。
+        self._synchronize_table_widths()
         self.tables["declaration"].set_enter_add_callback(
             lambda _target, _row, owner=owner, routine_id=subroutine_id:
             owner.add_row_for_routine(routine_id, "parameters", blank_name=True)
@@ -351,7 +357,7 @@ class RoutineBlock(QWidget):
 
     def _table_changed(self) -> None:
         self.update_visibility()
-        self.owner.document_changed.emit()
+        self.owner._schedule_document_changed()
 
     @property
     def collapsed(self) -> bool:
@@ -372,17 +378,50 @@ class RoutineBlock(QWidget):
         # 收起后只剩函数声明表；在函数块内部保留底部空白，使下一函数
         # 不会紧贴当前声明，同时继续作为同一次原子布局提交的一部分。
         self.update_layout_margins(self.owner._gutter_width)
-        for section in ("parameters", "variables"):
-            self.tables[section].setVisible(
-                not self._collapsed and self.tables[section].model().rowCount() > 0
-            )
+        parameters_visible = (
+            not self._collapsed and self.tables["parameters"].model().rowCount() > 0
+        )
+        variables_visible = (
+            not self._collapsed and self.tables["variables"].model().rowCount() > 0
+        )
+        self.tables["parameters"].setVisible(parameters_visible)
+        self.tables["variables"].setVisible(variables_visible)
+        self._update_table_seams(parameters_visible, variables_visible)
         self.body.setVisible(not self._collapsed)
+
+    def _update_table_seams(
+        self,
+        parameters_visible: bool,
+        variables_visible: bool,
+    ) -> None:
+        """让后一张表的顶边承担相邻表格的唯一接缝。"""
+        self.tables["declaration"].set_outer_border_sides(
+            bottom=not parameters_visible
+        )
+        self.tables["parameters"].set_outer_border_sides(
+            bottom=not variables_visible
+        )
 
     def refresh(self) -> None:
         for table in self.tables.values():
             table.refresh_from_document()
+        self._synchronize_table_widths()
         self.body.refresh()
         self.update_visibility()
+
+    def _synchronize_table_widths(self) -> None:
+        """让函数声明、参数和局部变量表共用参数组宽度。"""
+        if self._synchronizing_table_widths:
+            return
+        width = max((table.width() for table in self.tables.values()), default=0)
+        if width <= 0:
+            return
+        self._synchronizing_table_widths = True
+        try:
+            for table in self.tables.values():
+                table.set_uniform_width(width)
+        finally:
+            self._synchronizing_table_widths = False
 
     def submit(self) -> None:
         for table in self.tables.values():
@@ -427,7 +466,12 @@ class StructuredCodeEditor(QScrollArea):
         )
         self._completion_entries_by_routine: dict[str, tuple] = {}
         self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
+        self._completion_provider: Callable[[str], tuple[EditorSymbolSet, tuple]] | None = None
         self._committing_body_layout = False
+        # 连续提交声明时只通知页面一次，避免失焦路径同步刷新整页导航。
+        self._document_change_timer = QTimer(self)
+        self._document_change_timer.setSingleShot(True)
+        self._document_change_timer.timeout.connect(self.document_changed.emit)
         self._selection_anchor: tuple[StructureTableView | PlainBodyEditor, int] | None = None
         self._mouse_selection_anchor: tuple[StructureTableView | PlainBodyEditor, int] | None = None
         self._mouse_selection_managed = False
@@ -1527,12 +1571,27 @@ class StructuredCodeEditor(QScrollArea):
             for routine_id, routine_entries in (entries_by_routine or {}).items()
         }
         for routine_id, block in self.blocks.items():
-            block.body.set_completion_entries(
-                self._completion_entries_by_routine.get(
-                    routine_id,
-                    self._completion_entries,
-                )
+            self._apply_completion_to_block(routine_id, block)
+
+    def set_completion_provider(
+        self,
+        provider: Callable[[str], tuple[EditorSymbolSet, tuple]],
+    ) -> None:
+        """只为已创建的正文装配项目候选；后续函数在首次显示时生成。"""
+        self._completion_provider = provider
+        for routine_id, block in self.blocks.items():
+            self._apply_completion_to_block(routine_id, block)
+
+    def _apply_completion_to_block(self, routine_id: str, block: RoutineBlock) -> None:
+        if self._completion_provider is not None:
+            symbols, entries = self._completion_provider(routine_id)
+        else:
+            symbols = self._project_symbols_by_routine.get(routine_id)
+            entries = self._completion_entries_by_routine.get(
+                routine_id, self._completion_entries,
             )
+        block.body.set_completion_entries(entries)
+        block.body.set_project_symbols(symbols)
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """将项目语法范围同步到声明表格和全部正文编辑器。"""
@@ -1549,7 +1608,7 @@ class StructuredCodeEditor(QScrollArea):
         """按子程序作用域同步参数、局部变量和其余项目符号。"""
         self._project_symbols_by_routine = dict(symbols_by_routine)
         for routine_id, block in self.blocks.items():
-            block.body.set_project_symbols(self._project_symbols_by_routine.get(routine_id))
+            self._apply_completion_to_block(routine_id, block)
 
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """把全局编辑器设置同步到正文、行号和所有声明表格。"""
@@ -1700,15 +1759,7 @@ class StructuredCodeEditor(QScrollArea):
         block = RoutineBlock(self, routine.id, self.syntax_registry)
         self._register_background_selection_widget(block)
         self._register_context_menu_descendants(block)
-        block.body.set_completion_entries(
-            self._completion_entries_by_routine.get(
-                routine.id,
-                self._completion_entries,
-            )
-        )
-        block.body.set_project_symbols(
-            self._project_symbols_by_routine.get(routine.id)
-        )
+        self._apply_completion_to_block(routine.id, block)
         block.hide()
         self.blocks[routine.id] = block
         if place:
@@ -1936,7 +1987,8 @@ class StructuredCodeEditor(QScrollArea):
 
     def sync_bodies(self) -> None:
         for block in self.blocks.values():
-            block.body.sync()
+            if block.body.pending:
+                block.body.sync()
 
     def try_sync_bodies(self) -> bool:
         try:
@@ -1946,10 +1998,16 @@ class StructuredCodeEditor(QScrollArea):
             return False
         return True
 
+    def _schedule_document_changed(self) -> None:
+        """把表格提交后的页面级刷新合并到下一轮 Qt 事件循环。"""
+        if not self._document_change_timer.isActive():
+            self._document_change_timer.start(0)
+
     def submit(self) -> None:
         self.submit_table_drafts()
         for block in self.blocks.values():
-            block.body.sync()
+            if block.body.pending:
+                block.body.sync()
 
     def submit_table_drafts(self) -> None:
         """只提交声明表格中的活动单元格，不触碰可能很大的正文草稿。"""
@@ -1986,13 +2044,7 @@ class StructuredCodeEditor(QScrollArea):
             block = self.blocks.get(routine.id)
             if block is None:
                 continue
-            block.body.set_completion_entries(
-                self._completion_entries_by_routine.get(
-                    routine.id,
-                    self._completion_entries,
-                )
-            )
-            block.body.set_project_symbols(self._project_symbols_by_routine.get(routine.id))
+            self._apply_completion_to_block(routine.id, block)
             block.refresh()
         self._place_cached_blocks(assembly)
         if active_block is not None:
@@ -2043,7 +2095,12 @@ class StructuredCodeEditor(QScrollArea):
             if routine.id == anchor_id
         ), len(assembly.subroutines))
         node_id = self.commands.add_subroutine(position=position)
-        self.refresh()
+        # 新增子程序只会影响新块和内容布局；逐个刷新已有函数的表格、正文
+        # 和流程缓存会把右键新建放大成整页同步，函数较多时会明显卡顿。
+        # 直接按新快照创建目标块并重排已缓存块，既保留懒加载，也避免无关重建。
+        assembly = self.commands.snapshot()
+        self._ensure_routine_block(node_id, assembly=assembly, place=False)
+        self._place_cached_blocks(assembly)
         self.document_changed.emit()
         self.focus_subroutine(node_id, cursor_at_name_end=True)
         return node_id

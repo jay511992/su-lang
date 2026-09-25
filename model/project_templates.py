@@ -89,11 +89,11 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
     if initial_content == "blank":
         default_assembly, default_code_file, default_routine = "", "", ""
     elif target_kind == "module":
-        default_assembly, default_code_file, default_routine = "模块程序集", "模块入口", "模块入口"
+        default_assembly, default_code_file, default_routine = "ModuleAssembly", "模块入口", "ModuleEntry"
     elif initial_content == "library":
-        default_assembly, default_code_file, default_routine = "库程序集", "库接口", "示例函数"
+        default_assembly, default_code_file, default_routine = "LibraryAssembly", "库接口", "ExampleFunction"
     else:
-        default_assembly, default_code_file, default_routine = "主程序集", "程序启动", "_启动子程序"
+        default_assembly, default_code_file, default_routine = "MainAssembly", "程序启动", "_startup"
     return ProjectTemplate(
         id=template_id,
         name=str(data.get("name", template_id)),
@@ -179,19 +179,19 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
         statements = [Statement(kind="raw", text=x) for x in template.startup_statements]
         statements.extend(Statement(kind="cpp_embed", metadata={"cpp_embed": x}) for x in template.startup_embeds)
         routines = [Subroutine(
-            name=template.routine_name or "_启动子程序",
+            name=template.routine_name or "_startup",
             return_type=DataType("无返回值"),
             statements=statements,
         )]
-        assemblies = [Assembly(name=template.assembly_name or "程序集1", subroutines=routines)]
+        assemblies = [Assembly(name=template.assembly_name or "Assembly1", subroutines=routines)]
     else:
         routines = [Subroutine(
-            name=template.routine_name or "示例函数",
+            name=template.routine_name or "ExampleFunction",
             return_type=DataType("整数型"),
             is_public=True,
             statements=[Statement(kind="raw", text=x) for x in template.sample_statements],
         )]
-        assemblies = [Assembly(name=template.assembly_name or "程序集1", subroutines=routines)]
+        assemblies = [Assembly(name=template.assembly_name or "Assembly1", subroutines=routines)]
     program = Program(name=name, assemblies=assemblies)
     program.metadata.update({
         "project_template": template.id,

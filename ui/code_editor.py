@@ -11,6 +11,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     QRegularExpression,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -274,6 +275,7 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     def _rebuild_patterns(self) -> None:
         """缓存每类语法的合并正则，避免每个代码行重复编译正则。"""
+        self._project_patterns_stale = False
         categories: tuple[tuple[Sequence[str], QTextCharFormat], ...]
         if self.language == "cpp":
             categories = (
@@ -370,11 +372,28 @@ class CodeHighlighter(QSyntaxHighlighter):
         symbols = symbols or EditorSymbolSet()
         if symbols == self.project_symbols:
             return
+        # 符号增删只影响包含这些名称的文本块，不能每次新建函数都重画全文。
+        # 分类迁移（例如参数变为全局变量）同样需要重新着色。
+        changed_names: set[str] = set()
+        for category in EditorSymbolSet.__dataclass_fields__:
+            changed_names.update(
+                set(getattr(symbols, category)) ^ set(getattr(self.project_symbols, category))
+            )
         self.project_symbols = symbols
-        self._rebuild_patterns()
-        self.rehighlight()
+        self._project_patterns_stale = True
+        if not changed_names:
+            return
+        affected = QRegularExpression("|".join(re.escape(name) for name in changed_names))
+        block = self.document().firstBlock()
+        while block.isValid():
+            if affected.match(block.text()).hasMatch():
+                self.rehighlightBlock(block)
+            block = block.next()
 
     def highlightBlock(self, text: str):
+        # 未引用新符号的正文无需马上编译正则，首次实际着色时再更新。
+        if self._project_patterns_stale:
+            self._rebuild_patterns()
         for expression, formats in self._patterns:
             match = expression.match(text)
             while match.hasMatch():
@@ -668,7 +687,10 @@ class CodeEditor(QPlainTextEdit):
         self.highlighter.set_syntax_registry(registry)
 
     def set_project_symbols(self, symbols: EditorSymbolSet | None) -> None:
-        self.highlighter.set_project_symbols(symbols)
+        # Qt 重新高亮也会发出编辑框的 textChanged；符号着色不是正文编辑，
+        # 不应触发草稿、补全、全页脏状态检查。保留文档与布局信号供 Qt 重绘。
+        with QSignalBlocker(self):
+            self.highlighter.set_project_symbols(symbols)
 
     @property
     def syntax_registry(self) -> SyntaxRegistry:
@@ -1056,6 +1078,31 @@ class CodeEditor(QPlainTextEdit):
         # 光标信号已经为本次编辑请求过重绘；这里只需重置闪烁计时，
         # 避免同一按键再次刷新整个流程视口。
         self._restart_cursor_blink_timer()
+
+    def _rehighlight_completion_range(
+        self,
+        first_block: int | None = None,
+        last_block: int | None = None,
+    ) -> None:
+        """候选插入后立即重绘受影响文本块。
+
+        补全确认会在 ``_completion_input`` 状态内合并多次文档修改，
+        Qt 的语法高亮调度可能等到下一轮事件循环才执行。这里仅重绘
+        候选所在块及相邻少量块，避免为了一个候选扫描整篇源码。
+        """
+        document = self.document()
+        block_count = document.blockCount()
+        if block_count <= 0:
+            return
+        current = self.textCursor().blockNumber()
+        first = current if first_block is None else int(first_block)
+        last = current if last_block is None else int(last_block)
+        first = max(0, min(first, last, block_count - 1) - 1)
+        last = min(block_count - 1, max(first, last) + 2)
+        block = document.findBlockByNumber(first)
+        while block.isValid() and block.blockNumber() <= last:
+            self.highlighter.rehighlightBlock(block)
+            block = block.next()
 
     def _prepare_cursor_for_edit(self, *, keep_trailing_whitespace: bool = False,
                                  complete_flow_dot: bool = False) -> None:
@@ -1968,7 +2015,14 @@ class CodeEditor(QPlainTextEdit):
         block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
         top = round(block_rect.top() + block.layout().boundingRect().top())
         bottom = top + self._block_text_height(block)
-        if bottom <= rect.top() or top >= rect.bottom():
+        border_width = 2
+        # 上下线位于文字布局矩形外侧，避免覆盖行首/行尾文字的实际像素。
+        # 外移后的边框仍可能落在局部刷新区域之外，因此命中判断要把
+        # 边框宽度纳入，保证光标切换时外侧横线能够及时擦除和重绘。
+        if (
+            bottom + border_width <= rect.top()
+            or top - border_width >= rect.bottom()
+        ):
             return
         self._draw_current_line_border(
             painter,
@@ -1990,32 +2044,37 @@ class CodeEditor(QPlainTextEdit):
         draw_right: bool = True,
     ) -> None:
         """绘制当前行矩形边框，并按所在画布选择左右外框。"""
-        visible = row.intersected(clip)
-        if not visible.isValid() or row.height() <= 0:
+        if row.height() <= 0 or row.width() <= 0:
             return
         color = QColor(self._current_line_background)
         color.setAlpha(_CURRENT_LINE_BORDER_ALPHA)
         width = min(2, row.height(), max(1, row.width()))
+        # 上下边框在行矩形外侧，命中检测也要使用扩展后的范围。
+        visible = row.adjusted(0, -width, 0, width).intersected(clip)
+        if not visible.isValid():
+            return
 
         def fill(rect: QRect) -> None:
-            """只在行和裁剪区的交集内绘制，避免越过行边界。"""
-            clipped = rect.intersected(row).intersected(clip)
+            """只在边框和裁剪区的交集内绘制。"""
+            clipped = rect.intersected(clip)
             if clipped.isValid():
                 painter.fillRect(clipped, color)
 
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        # 上下边框始终贯穿行号栏和正文，拼接后形成连续横线。
-        fill(QRect(row.left(), row.top(), row.width(), width))
-        if row.height() > width:
-            fill(QRect(row.left(), row.top() + row.height() - width, row.width(), width))
-        interior_height = row.height() - width * 2
+        # 上下边框绘制在文字布局矩形外侧。这样边框不会覆盖文字首行和
+        # 末行的实际像素，行距变化时也不会把边框误看成内边框。
+        outer_left = row.left() - width
+        outer_width = row.width() + width * 2
+        fill(QRect(outer_left, row.top() - width, outer_width, width))
+        fill(QRect(outer_left, row.bottom() + 1, outer_width, width))
+        interior_height = row.height()
         if interior_height > 0:
             if draw_left:
-                fill(QRect(row.left(), row.top() + width, width, interior_height))
+                fill(QRect(row.left(), row.top(), width, interior_height))
             if draw_right:
-                fill(QRect(row.right() - width + 1, row.top() + width, width, interior_height))
+                fill(QRect(row.right() - width + 1, row.top(), width, interior_height))
         painter.restore()
 
     def _block_text_height(self, block: QTextBlock) -> int:
@@ -3033,6 +3092,7 @@ class CodeEditor(QPlainTextEdit):
         if flow_command_key(flow_command) != "switch":
             self._prepare_cursor_for_edit()
         cursor = self.textCursor()
+        completion_block = cursor.blockNumber()
         word, start, end, constant_mode = self._completion_context()
         block = cursor.block()
         right_text = block.text()[max(0, end - block.position()):]
@@ -3062,6 +3122,7 @@ class CodeEditor(QPlainTextEdit):
                 cursor.setPosition(target)
             self.setTextCursor(cursor)
             self._post_edit_cursor_sync()
+            self._rehighlight_completion_range(completion_block)
             return
         if word:
             if flow_command:
@@ -3108,6 +3169,10 @@ class CodeEditor(QPlainTextEdit):
                 self.setTextCursor(original_cursor)
         self._post_edit_cursor_sync(
             preserve_whitespace=insertion.endswith((" ", "\t")),
+        )
+        self._rehighlight_completion_range(
+            completion_block,
+            self.textCursor().blockNumber(),
         )
 
     def _flow_completion_text(self, command: str) -> str:

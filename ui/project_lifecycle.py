@@ -195,9 +195,20 @@ class ProjectLifecycleMixin:
         if not self._restore_workspace_session():
             first_file = next(iter(self.document.program.code_files), None)
             if first_file:
-                # 项目首次打开默认展示代码文件的全部函数，避免懒加载只显示
-                # 当前函数导致用户误以为源码丢失。
-                self.open_code_file(first_file.id, show_all=True)
+                # 小文件继续一次性展示全部函数；大型代码文件只先创建当前
+                # 函数块，其他函数在滚动、导航或显式打开文件时按需创建。
+                # 每个正文编辑器都会初始化文档、高亮器、补全模型和流程布局，
+                # 启动时批量创建会把项目加载放大为 O(函数数) 的同步 UI 工作。
+                assembly = next(
+                    (
+                        item
+                        for item in self.document.program.assemblies
+                        if item.id in first_file.assembly_ids
+                    ),
+                    None,
+                )
+                show_all = bool(assembly is None or len(assembly.subroutines) <= 12)
+                self.open_code_file(first_file.id, show_all=show_all)
             else:
                 self.on_code_tab_changed(-1)
         if recent_path is not None:

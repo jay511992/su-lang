@@ -6,9 +6,9 @@
   "subsystem": "library",
   "has_startup": false,
   "initial_content": "library",
-  "assembly_name": "库程序集",
+  "assembly_name": "LibraryAssembly",
   "code_file_name": "库接口",
-  "routine_name": "示例函数",
+  "routine_name": "ExampleFunction",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

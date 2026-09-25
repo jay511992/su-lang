@@ -106,8 +106,8 @@ def test_selection_background_follows_centered_chinese_text(editor):
     assert min(selected_rows) > top
 
 
-def test_current_line_uses_low_alpha_two_pixel_horizontal_borders(editor):
-    """当前行四边完整，行号栏与正文交界处不重复绘制竖线。"""
+def test_current_line_uses_low_alpha_two_pixel_outer_horizontal_borders(editor):
+    """当前行上下线位于文字区域外侧，左右边框不在栏正文交界处重复。"""
     editor.apply_editor_settings(replace(
         editor.editor_settings,
         current_line_background="#147bc3",
@@ -133,10 +133,11 @@ def test_current_line_uses_low_alpha_two_pixel_horizontal_borders(editor):
     bottom = top + height - 1
     border = QColor("#147bc3")
     background = QColor(editor.editor_settings.editor_background)
-    assert image.pixelColor(image.width() // 2, top) != background
-    assert image.pixelColor(image.width() // 2, top) != border
-    top_color = image.pixelColor(image.width() // 2, top + 1)
-    bottom_color = image.pixelColor(image.width() // 2, bottom)
+    # 上下边框位于文字布局矩形外侧，文字行内部保持编辑器底色。
+    assert image.pixelColor(image.width() // 2, top) == background
+    assert image.pixelColor(image.width() // 2, bottom) == background
+    top_color = image.pixelColor(image.width() // 2, top - 1)
+    bottom_color = image.pixelColor(image.width() // 2, bottom + 1)
     assert top_color == bottom_color
     assert top_color != background
     assert top_color != border

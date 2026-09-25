@@ -121,7 +121,7 @@ class CppProject:
 class CppGenerator:
     """按预览或构建用途生成结构一致的 C++ 项目。"""
 
-    STARTUP_SUBROUTINE_NAME: ClassVar[str] = "_启动子程序"
+    STARTUP_SUBROUTINE_NAME: ClassVar[str] = "_startup"
 
     CPP_KEYWORDS: ClassVar[set[str]] = {
         "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
@@ -892,7 +892,10 @@ class CppGenerator:
 
     def _render_type_definition(self, type_definition: TypeDefinition) -> list[str]:
         kind = "class" if type_definition.kind.casefold() == "class" else "struct"
-        lines = [f"{kind} {self._symbol(type_definition)} {{"]
+        api_prefix = ""
+        if type_definition.is_public and self._target_kind in {"shared", "module"}:
+            api_prefix = f"{self._api_macro} "
+        lines = [f"{api_prefix}{kind} {self._symbol(type_definition)} {{"]
         if kind == "class":
             lines.append("public:")
         for member in named_declarations(type_definition.members):
@@ -1733,8 +1736,8 @@ class CppGenerator:
     def _startup_names(cls, program: Program) -> tuple[str, ...]:
         """MFC 同时兼容旧项目入口和窗口模板的创建完毕事件。"""
         if program.metadata.get("ui_framework") == "mfc":
-            return cls.STARTUP_SUBROUTINE_NAME, "_启动窗口_创建完毕"
-        return (cls.STARTUP_SUBROUTINE_NAME,)
+            return cls.STARTUP_SUBROUTINE_NAME, "_window_created", "_启动子程序", "_启动窗口_创建完毕"
+        return (cls.STARTUP_SUBROUTINE_NAME, "_启动子程序")
 
     @classmethod
     def _startup_label(cls, program: Program) -> str:

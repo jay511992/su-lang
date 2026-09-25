@@ -730,6 +730,10 @@ class TableCodeEditor(CodeEditor):
             super()._insert_completion(text, cursor_offset, category)
             if self.embedded:
                 self._project_judge_head_labels()
+                # 表格模式会在候选插入后把“判断开始”投影为“判断”，
+                # 该次块文本替换可能发生在基类局部高亮之后；投影完成后
+                # 再局部重绘一次，确保候选最终文本立即使用正确颜色。
+                self._rehighlight_completion_range()
 
     @staticmethod
     def _judge_source_label(block, text: str) -> str:

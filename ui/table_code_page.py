@@ -72,6 +72,7 @@ class TableCodePage(QWidget):
         *,
         syntax_registry: SyntaxRegistry | None = None,
         editor_settings: EditorSettings | None = None,
+        defer_source_load: bool = False,
     ):
         super().__init__(parent)
         self.document = document
@@ -99,8 +100,10 @@ class TableCodePage(QWidget):
             editor.delegate_history = True
             editor.history_requested.connect(self.history_requested)
             editor.cursorPositionChanged.connect(self.cursor_changed)
-        # 布局子类此时尚未创建，初始化只读取文档，不能调用子类的序列化钩子。
-        self.source_baseline: str = document.read_code_file_source(code_file_id)
+        # 表格页首次打开默认显示表格，易源码预览按需读取；大型项目中
+        # 这里若立即序列化整个代码文件，会在创建第一个页面时阻塞界面。
+        self._source_deferred = bool(defer_source_load)
+        self.source_baseline: str = "" if self._source_deferred else document.read_code_file_source(code_file_id)
         self._load_source(self.source_baseline)
 
     @classmethod
@@ -108,18 +111,27 @@ class TableCodePage(QWidget):
         cls, document: ProjectDocument, code_file_id: str, parent=None,
         *, syntax_registry: SyntaxRegistry | None = None,
         editor_settings: EditorSettings | None = None,
+        defer_source_load: bool = False,
     ) -> TableCodePage:
         """统一创建入口；资源的二进制导入编辑仍由资源页负责。"""
         profile = cls.profile_for_kind(document.get_code_file(code_file_id).file_kind)
         if profile.file_kind == "code":
             from ui.code_page import CodePage
 
-            return CodePage(document, code_file_id, syntax_registry, editor_settings, parent=parent)
+            return CodePage(
+                document,
+                code_file_id,
+                syntax_registry,
+                editor_settings,
+                parent=parent,
+                defer_source_load=defer_source_load,
+            )
         from ui.declaration_file_page import DeclarationFilePage
 
         return DeclarationFilePage(
             document, code_file_id, parent,
             syntax_registry=syntax_registry, editor_settings=editor_settings,
+            defer_source_load=defer_source_load,
         )
 
     @staticmethod
@@ -206,6 +218,7 @@ class TableCodePage(QWidget):
             self._prepare_mode(mode)
             if mode == "e_source":
                 self._load_source(self._serialize_for_mode(mode))
+                self._source_deferred = False
             elif mode == "cpp_source" and not self._cpp_source_ready:
                 self._refresh_cpp_source()
         except (OSError, ValueError, KeyError) as error:
@@ -305,7 +318,12 @@ class TableCodePage(QWidget):
     def refresh_from_document(self) -> None:
         """刷新具体布局并统一废弃预览；当前可见预览始终跟随文档。"""
         self._refresh_table_content()
-        self._load_source(self._serialize_for_mode("e_source"))
+        # 表格视图及 C++ 预览期间无需同步序列化易源码。用户切到
+        # 易源码时 set_mode() 会读取最新文档，避免声明失焦时阻塞 UI。
+        if self.mode == "e_source":
+            self._load_source(self._serialize_for_mode("e_source"))
+        else:
+            self._source_deferred = True
         self._invalidate_cpp_source()
         # 模式切换中的同步只更新结构；离开 C++ 视图时无需重新生成旧预览。
         if self.mode == "cpp_source" and not self._switching_mode:

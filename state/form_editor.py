@@ -5,7 +5,8 @@ from copy import deepcopy
 from typing import Any
 
 from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Subroutine
-from model.component_events import event_display_name, event_parameters
+from model.component_events import event_parameters
+from model.identifiers import is_identifier
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
 from project_formats import SOURCE_SUFFIX
 from state.document import ProjectDocument
@@ -108,27 +109,39 @@ class FormEditor:
                 return
 
             assembly = self._event_assembly(program)
-            event_label = event_display_name(event_name)
-            base_name = f"事件_{component.name}_{event_label}"
+            component_name = component.name if is_identifier(component.name) else component.kind
+            event_key = event_name if is_identifier(event_name) else "event"
+            base_name = f"on_{component_name}_{event_key}"
+            if not is_identifier(base_name):
+                base_name = "on_component_event"
             used_names = {item.name.casefold() for item in assembly.subroutines}
             handler_name = base_name
             suffix = 2
             while handler_name.casefold() in used_names:
                 handler_name = f"{base_name}_{suffix}"
                 suffix += 1
+            parameters = []
+            parameter_names = set()
+            for index, parameter in enumerate(event_parameters(event_name)):
+                base = parameter.name if is_identifier(parameter.name) else f"param{index + 1}"
+                parameter_name = base
+                suffix = 2
+                # 支持库的中文参数改名后仍需避免与其他参数重名。
+                while parameter_name.casefold() in parameter_names:
+                    parameter_name = f"{base}_{suffix}"
+                    suffix += 1
+                parameter_names.add(parameter_name.casefold())
+                parameters.append(Parameter(
+                    name=parameter_name,
+                    type=DataType(parameter.type_name),
+                    is_by_ref=parameter.is_by_ref,
+                    is_array=parameter.is_array,
+                    remark=parameter.remark,
+                ))
             routine = Subroutine(
                 name=handler_name,
                 return_type=DataType("无返回值"),
-                parameters=[
-                    Parameter(
-                        name=parameter.name,
-                        type=DataType(parameter.type_name),
-                        is_by_ref=parameter.is_by_ref,
-                        is_array=parameter.is_array,
-                        remark=parameter.remark,
-                    )
-                    for parameter in event_parameters(event_name)
-                ],
+                parameters=parameters,
             )
             assembly.subroutines.append(routine)
             component.events[event_name] = routine.id
@@ -142,7 +155,7 @@ class FormEditor:
         """返回窗体事件默认程序集；空白项目首次绑定时补齐源码归属。"""
         if program.assemblies:
             return program.assemblies[0]
-        assembly = Assembly(name="窗体事件")
+        assembly = Assembly(name="FormEvents")
         code_file = CodeFile(
             name="窗体事件",
             relative_path=f"窗体事件{SOURCE_SUFFIX}",

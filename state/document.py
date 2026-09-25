@@ -22,6 +22,7 @@ from model.ast import (
 from model.build_configuration import BuildConfiguration
 from model.data_types import resolve_type, type_label
 from model.declarations import named_declarations
+from model.identifiers import invalid_declaration_names
 from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
 from project_formats import (
@@ -170,29 +171,37 @@ class ProjectDocument:
 
     def commit(self, description: str, operation: Callable[[Program], None]) -> bool:
         self._migrate_debug_breakpoints()
-        before = self.snapshot()
+        # 当前对象作为旧状态交给历史记录；只复制一份工作副本执行操作，
+        # 这样下一次编辑不会改写上一条记录，同时避免 before/after 双快照。
+        before = self.program
+        working = self.snapshot()
         try:
-            operation(self.program)
-            self.program.ensure_code_files()
-            self._normalize_debug_breakpoints(self.program)
-        except Exception:
+            operation(working)
+            working.ensure_code_files()
+            self._normalize_debug_breakpoints(working)
+        except BaseException:
             self.program = before
             raise
-        after = self.snapshot()
+        after = working
         if after.to_dict() == before.to_dict():
+            self.program = before
             return False
+        # after 本身就是操作完成后的独立快照，直接作为当前文档和历史
+        # 记录使用，避免再次序列化复制大型项目。
+        self.history.record_owned(before, after, description)
         self.program = after
         self.program.ensure_code_files()
-        self.history.record(before, after, description)
         self._refresh_dirty_state()
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
         project_root = self.path.parent if self.path is not None else None
+        previous_names = invalid_declaration_names(self.program)
 
         def validated(program: Program) -> None:
             operation(program)
             program.ensure_code_files()
+            remaining_names = invalid_declaration_names(program) if previous_names else {}
             errors = [
                 issue.message
                 for issue in self.validator.validate(
@@ -200,7 +209,11 @@ class ProjectDocument:
                     project_root,
                     validate_calls=False,
                 )
-                if issue.level == "error"
+                if issue.level == "error" and not (
+                    issue.code == "invalid_name"
+                    and issue.node_id in previous_names
+                    and remaining_names.get(issue.node_id) == previous_names[issue.node_id]
+                )
             ]
             if errors:
                 raise ValueError("\n".join(errors))
@@ -611,17 +624,32 @@ class ProjectDocument:
         """返回统一按易源码序列化的当前项目。"""
         return self.program
 
-    def parse_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> Program:
+    def parse_code_file_source(
+        self,
+        code_file_id: str,
+        source: str,
+        *,
+        validate: bool = True,
+        base_program: Program | None = None,
+        resolve_types: bool = True,
+    ) -> Program:
+        """解析代码文件；批量载入时可复用同一份工作快照。
+
+        普通编辑仍为每次调用创建独立候选，保证事务隔离。项目打开时
+        多个源码文件会连续合并，传入 ``base_program`` 可避免每个文件
+        重复深拷贝整个项目；类型解析也延后到全部文件合并后统一执行。
+        """
         code_file = self.get_code_file(code_file_id)
         parsed = self.serializer.deserialize_code_file(source, code_file.name)
-        candidate = self.snapshot()
+        candidate = base_program if base_program is not None else self.snapshot()
         if code_file.file_kind == "resources":
             self._apply_parsed_resource_file(candidate, parsed)
         elif code_file.file_kind in {"globals", "types"}:
             self._apply_parsed_declaration_file(candidate, code_file_id, parsed)
         else:
             self._apply_parsed_code_file(candidate, code_file_id, parsed)
-        self._resolve_program_types(candidate)
+        if resolve_types:
+            self._resolve_program_types(candidate)
         if validate:
             errors = [
                 issue.message
@@ -908,25 +936,35 @@ class ProjectDocument:
                 self.program.code_files,
                 key=lambda item: (order.get(item.file_kind, 99), item.relative_path.casefold()),
             )
+            # 所有源码文件在同一份候选项目上顺序合并；旧实现每个文件都
+            # snapshot 一次，项目函数越多，打开时重复深拷贝越明显。
+            candidate = before
             for code_file in code_files:
                 source_path = self.source_path_for_code_file(code_file.id, project_root)
                 if not source_path.exists():
                     if require_all:
                         raise FileNotFoundError(f"找不到代码文件源码：{source_path}")
                     continue
-                self.load_code_file_source(
-                    code_file.id,
-                    source_path,
-                    strict=strict,
-                    validate_candidate=False,
-                    collect_diagnostics=False,
-                )
+                try:
+                    source = source_path.read_text(encoding="utf-8")
+                    candidate = self.parse_code_file_source(
+                        code_file.id,
+                        source,
+                        validate=False,
+                        base_program=candidate,
+                        resolve_types=False,
+                    )
+                except (OSError, UnicodeError, ValueError, KeyError) as error:
+                    if strict:
+                        raise
+                    message = "文件不是有效的 UTF-8 文本" if isinstance(error, UnicodeError) else str(error)
+                    self._append_load_diagnostic(f"{source_path.name}：{message}")
             # 独立文件可能互相引用数据类型，全部合并后再统一解析一次，
             # 避免函数或全局变量先于数据类型文件载入时丢失自定义类型关系。
-            self._resolve_program_types(self.program)
+            self._resolve_program_types(candidate)
             errors = [
                 issue for issue in self.validator.validate(
-                    self.program,
+                    candidate,
                     Path(project_root),
                     validate_calls=False,
                 )
@@ -937,6 +975,7 @@ class ProjectDocument:
             if not strict:
                 for issue in errors:
                     self._append_load_diagnostic(issue.message)
+            self.program = candidate
         except Exception:
             self.program = before
             self.load_diagnostics[:] = previous_diagnostics
@@ -1431,9 +1470,9 @@ class ProjectDocument:
     def _next_assembly_name(self) -> str:
         names = {assembly.name for assembly in self.program.assemblies}
         number = 1
-        while f"程序集{number}" in names:
+        while f"Assembly{number}" in names:
             number += 1
-        return f"程序集{number}"
+        return f"Assembly{number}"
 
     def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None) -> None:
         root = project_path.parent.resolve()

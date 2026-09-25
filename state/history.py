@@ -27,6 +27,18 @@ class History:
             self.past.pop(0)
         self.future.clear()
 
+    def record_owned(self, before: Program, after: Program, description: str) -> None:
+        """记录调用方已隔离的快照，避免编辑事务再次深拷贝大型项目。
+
+        ``ProjectDocument.commit`` 会在调用此方法前分别生成 before/after
+        快照，并且之后不再修改这两个对象；撤销和重做仍会在取出记录时
+        深拷贝，保证历史记录不会把可变 AST 暴露给界面代码。
+        """
+        self.past.append(HistoryEntry(before, after, description))
+        if len(self.past) > self.limit:
+            self.past.pop(0)
+        self.future.clear()
+
     def undo(self, current: Program) -> Program | None:
         if not self.past:
             return None

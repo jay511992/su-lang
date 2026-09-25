@@ -6,9 +6,9 @@
   "subsystem": "library",
   "has_startup": false,
   "initial_content": "library",
-  "assembly_name": "模块程序集",
+  "assembly_name": "ModuleAssembly",
   "code_file_name": "模块入口",
-  "routine_name": "模块入口",
+  "routine_name": "ModuleEntry",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"
