@@ -69,6 +69,24 @@ def test_left_click_keeps_cursor_and_right_click_keeps_selection(declaration_tab
     assert menu.actions()[0].isEnabled()
 
 
+def test_small_mouse_movement_during_click_does_not_select_row(declaration_table):
+    """按下后轻微移动仍是光标定位，不能触发页面级整行选择。"""
+    _page, table = declaration_table
+    row = 0 if table.model().section == "type_definitions" else 1
+    index = table.model().index(row, 0)
+    start = table.viewport().mapToGlobal(table.visualRect(index).center())
+    end = start + QPoint(1, 0)
+    _drag_event(table.viewport(), QEvent.Type.MouseButtonPress, start)
+    _drag_event(table.viewport(), QEvent.Type.MouseMove, end)
+    assert table.selected_rows() == []
+    _drag_event(table.viewport(), QEvent.Type.MouseButtonRelease, end)
+    assert table.currentIndex().row() == row
+    assert table.selected_rows() == []
+    assert not table._mouse_press_active
+    _drag_event(table.viewport(), QEvent.Type.MouseMove, end + QPoint(1, 0))
+    assert table.selected_rows() == []
+
+
 def test_editor_right_click_uses_declaration_menu(declaration_table):
     page, table = declaration_table
     assert table.edit_from_end(table.model().index(0, 0))

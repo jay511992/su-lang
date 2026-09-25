@@ -94,6 +94,7 @@ class StructureTableModel(QAbstractTableModel):
         self._rows = self._read_rows()
         self.before_edit = lambda: True
         self.last_error = ""
+        self.navigation_changed = True
 
     def _read_rows(self) -> list:
         # 表格模型只读文档当前对象；这里不需要为每个表格深拷贝整棵
@@ -132,6 +133,21 @@ class StructureTableModel(QAbstractTableModel):
         self._rows = rows
         self.endResetModel()
 
+    def _refresh_after_insert(self, position: int, node_id: str) -> bool:
+        """单行插入使用 Qt 增量通知，避免重算整张表的每一列。"""
+        rows = self._read_rows()
+        if (
+            len(rows) == len(self._rows) + 1
+            and 0 <= position < len(rows)
+            and rows[position].id == node_id
+        ):
+            self.beginInsertRows(_INVALID_INDEX, position, position)
+            self._rows = rows
+            self.endInsertRows()
+            return True
+        self.refresh()
+        return False
+
     def rowCount(self, parent=_INVALID_INDEX) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
@@ -140,6 +156,10 @@ class StructureTableModel(QAbstractTableModel):
 
     def node_id(self, row: int) -> str:
         return self._rows[row].id
+
+    def column_for_index(self, index) -> TableColumn:
+        """普通表格列固定；混合行模型可覆写为逐行列定义。"""
+        return self.columns[index.column()]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or not 0 <= index.row() < len(self._rows):
@@ -243,8 +263,9 @@ class StructureTableModel(QAbstractTableModel):
             return self.fail(error)
         self.last_error = ""
         self._rows = self._read_rows()
-        self.dataChanged.emit(self.index(index.row(), 0), self.index(index.row(), self.columnCount() - 1))
+        self.dataChanged.emit(index, index)
         if changed:
+            self.navigation_changed = True
             self.changed.emit()
         return True
 
@@ -274,7 +295,43 @@ class StructureTableModel(QAbstractTableModel):
         except (ValueError, KeyError) as error:
             self.fail(error)
             return None
-        self.refresh()
+        self._refresh_after_insert(position if position is not None else len(self._rows), node_id)
+        self.navigation_changed = not blank_name
+        self.changed.emit()
+        return node_id
+
+    def update_name_and_insert(
+        self,
+        row: int,
+        name: str,
+        target_section: str,
+        position: int,
+    ) -> str | None:
+        """名称回车只发出一次结构变更，避免两次完整项目事务。"""
+        if not 0 <= row < self.rowCount() or not self._validate_name_input(name):
+            return None
+        if not self.before_edit():
+            return None
+        old_name = self.data(self.index(row, 0), Qt.ItemDataRole.EditRole)
+        try:
+            node_id = self.commands.update_name_and_insert(
+                self.section, self.node_id(row), name, target_section, position
+            )
+        except (ValueError, TypeError, KeyError) as error:
+            self.fail(error)
+            return None
+        self.last_error = ""
+        if target_section == self.section:
+            if self._refresh_after_insert(position, node_id):
+                updated_row = row + int(position <= row)
+                self.dataChanged.emit(self.index(updated_row, 0), self.index(updated_row, 0))
+        else:
+            self._rows = self._read_rows()
+            self.dataChanged.emit(self.index(row, 0), self.index(row, 0))
+        self.navigation_changed = (
+            name.strip() != str(old_name).strip()
+            or (target_section == "members" and not is_blank_name(name))
+        )
         self.changed.emit()
         return node_id
 

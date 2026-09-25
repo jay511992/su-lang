@@ -56,6 +56,8 @@ class TableCodePage(QWidget):
 
     navigate_requested = Signal(str)
     document_changed = Signal()
+    # 声明页可提示主窗口跳过无变化的导航树重建。
+    navigation_changed = Signal(bool)
     draft_changed = Signal()
     selection_changed = Signal(str, str)
     cursor_changed = Signal()

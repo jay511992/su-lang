@@ -145,6 +145,21 @@ def test_header_click_positions_current_column_without_selecting_rows(selection_
     assert table.hasFocus()
 
 
+def test_small_mouse_movement_during_cell_click_does_not_select_row(selection_page):
+    """函数表格轻微鼠标抖动也不能误建整行选区。"""
+    _editor, block = selection_page
+    table = block.tables["parameters"]
+    start = _table_point(table, 1)
+    end = start + QPoint(1, 0)
+    _mouse(table.viewport(), QEvent.Type.MouseButtonPress, start)
+    _mouse(table.viewport(), QEvent.Type.MouseMove, end)
+    assert table.selected_rows() == []
+    _mouse(table.viewport(), QEvent.Type.MouseButtonRelease, end)
+    assert table.currentIndex().row() == 1
+    assert table.selected_rows() == []
+    assert not table._mouse_press_active
+
+
 def test_routine_declaration_tables_are_contiguous(selection_page):
     """函数名、参数和局部变量表之间不保留额外纵向空白。"""
     _editor, block = selection_page
@@ -484,6 +499,22 @@ def test_enter_adds_next_row_without_intermediate_table_repaint(selection_page, 
     QApplication.processEvents()
     assert table.model().rowCount() == 4
     assert updates[:2] == [False, True]
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_routine_declaration_enter_adds_parameter(selection_page, qtbot, editing):
+    """函数声明表和名称编辑框回车仍进入参数表。"""
+    _owner, block = selection_page
+    table = block.tables["declaration"]
+    table.setCurrentIndex(table.model().index(0, 0))
+    target = table
+    if editing:
+        assert table.edit_from_end(table.currentIndex())
+        target = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    before = block.tables["parameters"].model().rowCount()
+    qtbot.keyClick(target, Qt.Key.Key_Return)
+    assert block.tables["parameters"].model().rowCount() == before + 1
+    assert block.tables["parameters"].cell_delegate.active_editor is not None
 
 
 def test_add_subroutine_does_not_refresh_existing_blocks(selection_page, monkeypatch):

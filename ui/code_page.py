@@ -245,6 +245,7 @@ class CodePage(TableCodePage):
             source_file_id=self.code_file_id,
             active_subroutine_id=self.subroutine_id,
             lazy_routines=True,
+            sections=self.profile.sections,
         )
         self._install_content(self.structured)
         self.source_editor.textChanged.connect(self._source_draft_changed)

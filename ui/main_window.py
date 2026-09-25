@@ -1517,13 +1517,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.property_panel.set_pending(bool(page and page.has_pending))
         self._update_cursor_status()
 
-    def _on_document_changed(self, *, origin: TableCodePage | None = None) -> None:
+    def _on_document_changed(
+        self, *, origin: TableCodePage | None = None, refresh_navigation: bool = True
+    ) -> None:
         if self._syncing_page:
             return
         # 代码页已在本地更新结构；重复载入会重建整页布局，还会打断活动单元格。
         # 属性面板等外部修改仍走完整刷新，其他已打开页面也继续同步。
         skip_page = origin if isinstance(origin, TableCodePage) and origin.mode == "table" else None
-        self.refresh_project_tree(skip_page=skip_page)
+        if refresh_navigation:
+            self.refresh_project_tree(skip_page=skip_page)
         self.refresh_open_pages(skip_page=skip_page)
 
     def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
@@ -1749,6 +1752,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
         page.draft_changed.connect(lambda: self.on_page_modified(page, page.has_pending))
         page.document_changed.connect(lambda: self._on_document_changed(origin=page))
+        page.navigation_changed.connect(
+            lambda changed: self._on_document_changed(
+                origin=page, refresh_navigation=changed
+            )
+        )
         page.selection_changed.connect(self._on_editor_selection)
         page.cursor_changed.connect(self._update_cursor_status)
         page.validation_failed.connect(lambda message: self._on_page_validation_failed(page, message))

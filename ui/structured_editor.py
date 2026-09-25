@@ -25,7 +25,8 @@ from state.structure_editor import AssemblyEditor, SubroutineEditor
 from ui.code_editor import CodeEditor
 from ui.editor_geometry import LINE_NUMBER_TRAILING_PADDING
 from ui.subroutine_body_editor import PlainBodyEditor
-from ui.table_models import StructureTableModel
+from ui.table_background_selection import BackgroundTableGesture
+from ui.table_editor import create_section_editor
 from ui.table_view import StructureTableView
 
 # 声明、参数和局部变量表需要首尾相接，表格边框统一承担分隔线。
@@ -288,17 +289,13 @@ class RoutineBlock(QWidget):
         self.declarations_layout = declarations_layout
         declarations_layout.setContentsMargins(36, 0, 0, 0)
         declarations_layout.setSpacing(DECLARATION_TABLE_SPACING)
-        for section in ("declaration", "parameters", "variables"):
-            model = StructureTableModel(
-                self.commands,
-                section,
-                self,
-                syntax_registry=syntax_registry,
+        for section in owner.table_sections:
+            table = create_section_editor(
+                section, self.commands, declarations, syntax_registry,
+                owner.editor_settings, owner, model_parent=self,
             )
+            model = table.model()
             model.before_edit = owner.try_sync_bodies
-            table = StructureTableView(model, declarations, syntax_registry)
-            table.set_selection_controller(owner)
-            table.apply_editor_settings(owner.editor_settings)
             table.focused.connect(lambda table_ref, node_id=subroutine_id: owner.table_focused(table_ref, node_id))
             table.draft_changed.connect(owner.draft_changed)
             table.position_changed.connect(lambda table_ref=table: self._selected(table_ref))
@@ -315,19 +312,12 @@ class RoutineBlock(QWidget):
             owner.add_row_for_routine(routine_id, "parameters", blank_name=True)
         )
         layout.addWidget(declarations)
-        self.body = PlainBodyEditor(
-            self.commands,
-            syntax_registry,
-            embedded=True,
+        self.body = create_section_editor(
+            "statements", self.commands, self, syntax_registry,
+            owner.editor_settings, owner,
             source_file_id=owner.source_file_id,
         )
         self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.body.set_selection_controller(owner)
-        self.body.apply_editor_settings(owner.editor_settings)
-        self.body.set_selection_colors(
-            owner.editor_settings.table_selection_background,
-            owner.editor_settings.table_selection_foreground,
-        )
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
         self.body.history_requested.connect(owner.history_requested)
         self.body.breakpoint_requested.connect(
@@ -444,13 +434,22 @@ class StructuredCodeEditor(QScrollArea):
                  syntax_registry: SyntaxRegistry | None = None,
                  editor_settings: EditorSettings | None = None,
                  source_file_id: str = "", active_subroutine_id: str = "",
-                 lazy_routines: bool = False):
+                 lazy_routines: bool = False,
+                 sections: tuple[str, ...] = (
+                     "assembly", "declaration", "parameters", "variables", "statements",
+                 )):
         super().__init__(parent)
+        required_sections = ("assembly", "declaration", "parameters", "variables", "statements")
+        if sections != required_sections:
+            raise ValueError("代码文件缺少必需的程序集、函数声明或正文区段")
         self.document = document
         self.syntax_registry = syntax_registry or build_syntax_registry()
         self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.assembly_id = assembly_id
         self.source_file_id = str(source_file_id)
+        self.table_sections = tuple(section for section in sections if section in {
+            "declaration", "parameters", "variables",
+        })
         self.commands = AssemblyEditor(document, assembly_id)
         self.active_id = str(active_subroutine_id)
         self._lazy_routines = bool(lazy_routines)
@@ -495,10 +494,7 @@ class StructuredCodeEditor(QScrollArea):
         self.content.setMinimumHeight(0)
         self.content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._background_selection_widgets: set[QWidget] = set()
-        self._background_mouse_selection_source: QWidget | None = None
-        self._background_mouse_selection_dragged = False
-        self._background_mouse_cursor_target: tuple[StructureTableView, int] | None = None
-        self._background_mouse_press_position = QPoint()
+        self._background_gesture = BackgroundTableGesture(self)
         # 同一正文行内移动光标不会改变共享行号栏的当前行边框；缓存该位置，
         # 避免每个字符输入都触发共享栏整页重绘和外层滚动定位。
         self._last_body_cursor_key: tuple[PlainBodyEditor, int] | None = None
@@ -532,17 +528,13 @@ class StructuredCodeEditor(QScrollArea):
         header_layout.setContentsMargins(36, 0, 0, 14)
         header_layout.setSpacing(DECLARATION_TABLE_SPACING)
         self.tables: dict[str, StructureTableView] = {}
-        for section in ("assembly",):
-            model = StructureTableModel(
-                self.commands,
-                section,
-                self,
-                syntax_registry=self.syntax_registry,
+        for section in (item for item in sections if item == "assembly"):
+            table = create_section_editor(
+                section, self.commands, assembly_header, self.syntax_registry,
+                self.editor_settings, self, model_parent=self,
             )
+            model = table.model()
             model.before_edit = self.try_sync_bodies
-            table = StructureTableView(model, assembly_header, self.syntax_registry)
-            table.set_selection_controller(self)
-            table.apply_editor_settings(self.editor_settings)
             table.draft_changed.connect(self.draft_changed)
             table.focused.connect(lambda table_ref: self.table_focused(table_ref))
             model.changed.connect(self._assembly_changed)
@@ -673,12 +665,10 @@ class StructuredCodeEditor(QScrollArea):
             distances.append((distance, candidate))
         return min(distances, key=lambda item: item[0])[1]
 
-    def _mouse_selection_grab_widget(self, widget: QWidget) -> QWidget:
-        """返回负责持续接收本次拖动事件的窗口级控件。"""
-        del widget
-        # 统一由结构化编辑器接收拖动过程中的移动和释放事件，鼠标从
-        # 表格空白、行号栏或正文间隙移入其他子控件时不会丢失选区。
-        return self
+    @property
+    def _background_mouse_selection_source(self) -> QWidget | None:
+        """兼容现有选择状态查询，手势状态由公共模块保存。"""
+        return self._background_gesture.source
 
     def _begin_background_mouse_selection(self, watched, event) -> bool:
         """从编辑器任意空白控件开始一次页面级鼠标选择。"""
@@ -704,18 +694,7 @@ class StructuredCodeEditor(QScrollArea):
         # 清掉正文焦点，避免开始表格/行号栏选择后正文继续显示当前行背景。
         for block in self.blocks.values():
             block.body.clearFocus()
-        self._background_mouse_selection_source = watched
-        self._background_mouse_selection_dragged = False
-        self._background_mouse_press_position = QPoint(global_position)
-        self._background_mouse_cursor_target = (
-            self._table_right_blank_target(segment, global_position)
-            if modifiers == Qt.KeyboardModifier.NoModifier else None
-        )
-        # Qt offscreen 插件不支持抓取鼠标；桌面平台依靠编辑器自身和
-        # 子控件的事件过滤持续接收拖动，不能让抓取失败影响普通点击。
-        grab_widget = self._mouse_selection_grab_widget(watched)
-        if grab_widget is not None:
-            grab_widget.grabMouse()
+        self._background_gesture.begin(watched, global_position, modifiers, segment)
         point = self._selection_point_from_global(segment, global_position)
         self.selection_mouse_press(segment, global_position, modifiers)
         self.selection_mouse_pressed(segment, global_position, modifiers)
@@ -723,35 +702,27 @@ class StructuredCodeEditor(QScrollArea):
         # 其他空白入口继续保留原有的锚点反馈。
         if (
             not modifiers & Qt.KeyboardModifier.ShiftModifier
-            and self._background_mouse_cursor_target is None
+            and self._background_gesture.cursor_target is None
         ):
             self._apply_composite_selection(point, point)
         return True
 
     def _move_background_mouse_selection(self, global_position: QPoint) -> None:
         """更新从编辑器空白区域开始的页面级选择。"""
-        if self._background_mouse_selection_source is None:
-            return
-        if (
-            not self._background_mouse_selection_dragged
-            and (global_position - self._background_mouse_press_position).manhattanLength()
-            < QApplication.startDragDistance()
-        ):
+        if self._background_gesture.source is None:
             return
         segment = self._selection_segment_for_global(global_position)
-        if segment is not None:
-            self._background_mouse_selection_dragged = True
+        if segment is not None and self._background_gesture.move(global_position):
             self.selection_mouse_move(segment, global_position)
 
     def _finish_background_mouse_selection(self, event) -> bool:
         """完成从编辑器空白区域开始的鼠标选择。"""
-        source = self._background_mouse_selection_source
-        if source is None or event.button() != Qt.MouseButton.LeftButton:
+        if self._background_gesture.source is None or event.button() != Qt.MouseButton.LeftButton:
             return False
         cursor_target = None
         segment = self._selection_segment_for_global(self._event_global_position(event))
         if segment is not None:
-            if self._background_mouse_selection_dragged:
+            if self._background_gesture.dragged:
                 self.selection_mouse_release(
                     segment,
                     self._event_global_position(event),
@@ -760,37 +731,13 @@ class StructuredCodeEditor(QScrollArea):
                 # 数据行右侧单击放置输入光标，其他空白仍只清除选区。
                 # 完成鼠标释放和状态清理后再打开编辑框，避免焦点事件重入。
                 self._clear_selection_from_background()
-                cursor_target = self._background_mouse_cursor_target
-        grab_widget = self._mouse_selection_grab_widget(source)
-        if QWidget.mouseGrabber() is grab_widget:
-            grab_widget.releaseMouse()
-        self._background_mouse_selection_source = None
-        self._background_mouse_selection_dragged = False
-        self._background_mouse_cursor_target = None
-        self._background_mouse_press_position = QPoint()
+                cursor_target = self._background_gesture.cursor_target
+        self._background_gesture.finish()
         if cursor_target is not None:
             table, row = cursor_target
             if table.focus_row_at_end(row):
                 self._selection_anchor = (table, row)
         return True
-
-    @staticmethod
-    def _table_right_blank_target(
-        segment: StructureTableView | PlainBodyEditor,
-        global_position: QPoint,
-    ) -> tuple[StructureTableView, int] | None:
-        """返回表格右侧空白单击对应的表格行。"""
-        if not isinstance(segment, StructureTableView):
-            return None
-        local = segment.mapFromGlobal(global_position)
-        if local.x() < segment.width():
-            return None
-        # 单击必须真实落在数据行高度内，不能使用拖选时的首末行截断。
-        viewport_position = segment.viewport().mapFromGlobal(global_position)
-        if not 0 <= viewport_position.y() < segment.viewport().height():
-            return None
-        row = segment.rowAt(viewport_position.y())
-        return (segment, row) if row >= 0 else None
 
     def mouseMoveEvent(self, event) -> None:
         if (
@@ -809,24 +756,17 @@ class StructuredCodeEditor(QScrollArea):
         super().mouseReleaseEvent(event)
 
     def eventFilter(self, watched, event) -> bool:
-        if self._background_mouse_selection_source is not None:
-            # 空白区拖选抓取鼠标后，事件可能送到编辑器、视口或途中经过的
-            # 子控件；整次手势共用一个锚点，不能限定为最初按下的控件。
-            if event.type() == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
-                self._move_background_mouse_selection(self._event_global_position(event))
-                event.accept()
-                return True
-            if event.type() == QEvent.Type.MouseButtonRelease and self._finish_background_mouse_selection(event):
-                event.accept()
-                return True
-        if (
-            watched in getattr(self, "_background_selection_widgets", ())
-            and watched is not self.shared_line_number_area
-            and event.type() == QEvent.Type.MouseButtonPress
-            and event.button() == Qt.MouseButton.LeftButton
-            and self._begin_background_mouse_selection(watched, event)
+        if self._background_gesture.dispatch_event(
+            watched, event,
+            position=self._event_global_position,
+            begin=self._begin_background_mouse_selection,
+            move=self._move_background_mouse_selection,
+            finish=self._finish_background_mouse_selection,
+            allow_begin=(
+                watched in getattr(self, "_background_selection_widgets", ())
+                and watched is not self.shared_line_number_area
+            ),
         ):
-            event.accept()
             return True
         if (
             watched in getattr(self, "_context_menu_widgets", ())

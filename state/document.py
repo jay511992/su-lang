@@ -174,7 +174,8 @@ class ProjectDocument:
         # 当前对象作为旧状态交给历史记录；只复制一份工作副本执行操作，
         # 这样下一次编辑不会改写上一条记录，同时避免 before/after 双快照。
         before = self.program
-        working = self.snapshot()
+        before_data = before.to_dict()
+        working = Program.from_dict(before_data)
         try:
             operation(working)
             working.ensure_code_files()
@@ -183,7 +184,8 @@ class ProjectDocument:
             self.program = before
             raise
         after = working
-        if after.to_dict() == before.to_dict():
+        after_data = after.to_dict()
+        if after_data == before_data:
             self.program = before
             return False
         # after 本身就是操作完成后的独立快照，直接作为当前文档和历史
@@ -191,7 +193,8 @@ class ProjectDocument:
         self.history.record_owned(before, after, description)
         self.program = after
         self.program.ensure_code_files()
-        self._refresh_dirty_state()
+        # 比较修改和更新脏标记共用事务快照，避免每次按键重复序列化项目。
+        self.dirty = after_data != self._clean_state
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:

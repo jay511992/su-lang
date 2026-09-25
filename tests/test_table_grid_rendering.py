@@ -92,6 +92,43 @@ def test_header_right_edge_is_one_pixel(qtbot):
         assert image.pixelColor(right - 1, y) != grid
 
 
+def test_selected_header_last_column_fills_to_outer_border(qtbot):
+    """多行选中时最后一列表头不能在外框内侧露出原生黑线。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine_id = AssemblyEditor(document, assembly.id).add_subroutine("SelectedHeaderBorder")
+    document.get_subroutine(routine_id).parameters = [
+        Parameter(name=f"parameter_{row}") for row in range(3)
+    ]
+    table = StructureTableView(
+        StructureTableModel(SubroutineEditor(document, routine_id), "parameters")
+    )
+    qtbot.addWidget(table)
+    settings = EditorSettings(table_grid="#ed176a", table_selection_background="#2688cc")
+    table.apply_editor_settings(settings)
+    table.show()
+    QApplication.processEvents()
+    table.select_rows([0, 1, 2], header_selection=True)
+    QApplication.processEvents()
+    image = QImage(table.size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor("white"))
+    table.render(image)
+    header = table.horizontalHeader().viewport()
+    right = header.mapTo(table, QPoint(header.width() - 1, 0)).x()
+    y = header.mapTo(table, QPoint(0, header.height() // 2)).y()
+    assert image.pixelColor(right, y) == image.pixelColor(right - 1, y)
+    assert image.pixelColor(right + 1, y) == QColor(settings.table_grid)
+    top = header.mapTo(table, QPoint(0, 0)).y()
+    for column in range(table.model().columnCount()):
+        x = header.mapTo(table, QPoint(table.columnViewportPosition(column) + 12, 0)).x()
+        assert image.pixelColor(x, top) == image.pixelColor(x, top + 1), (
+            column, [image.pixelColor(x, top + offset).name() for offset in range(-1, 4)]
+        )
+        assert image.pixelColor(x, top - 1) == QColor(settings.table_selection_background), [
+            image.pixelColor(x, top + offset).name() for offset in range(-2, 5)
+        ]
+
+
 @pytest.mark.parametrize("section", ["parameters", "global_variables", "members"])
 def test_existing_last_row_keeps_content_geometry_after_add(qtbot, section):
     """新增行后，原最后一行的文字和编辑框不能缩小一像素。"""

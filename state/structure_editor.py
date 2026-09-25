@@ -206,6 +206,46 @@ class StructureEditor(ABC):
             self._commit("插入表格行", operation)
         return inserted_id
 
+    def update_name_and_insert(
+        self,
+        section: str,
+        node_id: str,
+        name: str,
+        target_section: str,
+        position: int,
+    ) -> str:
+        """回车时一次提交名称和下一空行，保留完整项目撤销快照。"""
+        if not isinstance(name, str):
+            raise TypeError("名称必须是文本")
+        if not is_blank_name(name) and not is_identifier(name.strip()):
+            raise ValueError(f"名称不符合标识符规则：{name}")
+        inserted_id = ""
+
+        def operation(program: Program) -> None:
+            nonlocal inserted_id
+            scope = self._scope(program)
+            rows = self._rows(scope, section)
+            node = next((item for item in rows if item.id == node_id), None)
+            if node is None:
+                raise KeyError(f"找不到表格行：{node_id}")
+            normalized = name.strip().casefold()
+            if normalized and any(
+                item.id != node_id
+                and getattr(item, "name", "").strip().casefold() == normalized
+                for item in rows
+            ):
+                raise ValueError(f"名称重复：{name.strip()}")
+            self._assign(program, node, section, "name", name)
+            target_rows = self._rows(scope, target_section)
+            if not 0 <= position <= len(target_rows):
+                raise ValueError("插入位置超出表格范围")
+            inserted = self._new_row(scope, target_section, blank_name=True)
+            target_rows.insert(position, inserted)
+            inserted_id = inserted.id
+
+        self.document.commit("回车修改名称并插入表格行", operation)
+        return inserted_id
+
     def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
         if section in {"assembly", "declaration"}:
             raise ValueError("不能删除子程序声明行")
