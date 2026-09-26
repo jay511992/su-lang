@@ -41,7 +41,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:QT_QPA_PLATFORM = "offscreen"
-.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_project_templates.py
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_completion_context_and_type_combo.py
 .\.venv\Scripts\python.exe -m ruff check --no-cache model/project_templates.py model/project_template_catalog.py
 .\.venv\Scripts\python.exe -m mypy
 ```
@@ -217,7 +217,7 @@ docs/RELEASE_ENVIRONMENT.json # 可复现发布环境及工具链校验清单
 
 兼容 `from app import MainWindow, CodePage, CodeEditor`，代码页仍使用 `read_source()` / `write_source()`。页面导航不触发源码重解析，未完成输入可保留在原标签；保存流程继续通过 `ProjectDocument`。
 
-`tests/test_ui.py` 覆盖面板显隐、布局恢复、真实节点导航、代码文件 TAB 去重、新建代码文件、只读属性、草稿保留、关闭取消、JSON 保存后属性同步及小窗口布局。仅在无窗口 Qt 平台缺少字体时，测试进程会加载系统已有字体，不安装依赖、不修改系统字体。
+面板、布局、导航、代码文件和草稿行为由 `tests/test_declaration_table_events.py`、`tests/test_new_subroutine_integration.py`、`tests/test_diagnostic_and_routine_properties.py` 及相关 Qt 回归覆盖。仅在无窗口 Qt 平台缺少字体时，测试进程会加载系统已有字体，不安装依赖、不修改系统字体。
 
 
 ## 代码区内嵌表格（2026-09-08）

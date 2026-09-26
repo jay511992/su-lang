@@ -185,7 +185,7 @@ class DebugMixin:
             self.sync_all_pages(force=True)
             # 调试启动前完整校验易代码，包含函数参数数量和类型，
             # 预检失败时不再把可识别的问题交给 C++ 编译器兜底。
-            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            errors = [self._format_validation_issue(issue) for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error("调试前检查失败：\n" + "\n".join(errors))
                 return
@@ -567,14 +567,19 @@ class DebugMixin:
     def _report_execution_error(self: MainWindowProtocol, message: str, *, tab: str = "错误列表") -> None:
         # 运行/构建失败切换底部停靠页时，优先记住代码编辑器焦点；否则
         # 错误列表会成为活动控件，用户会误以为代码页已被冻结。
+        QApplication.beep()
         restore_focus = self._error_restore_focus()
         self.show_output_tab(tab)
         target = self.output
         text = f"[错误] {message}"
         if target.document().lastBlock().text() != text:
             target.appendPlainText(text)
-        if self.output_panel.errors.document().lastBlock().text() != text:
-            self.output_panel.errors.appendPlainText(text)
+        error_text = "\n".join(
+            line if line.startswith("[错误]") else f"[错误] {line}"
+            for line in text.splitlines()
+        )
+        if self.output_panel.errors.document().lastBlock().text() != error_text:
+            self.output_panel.errors.appendPlainText(error_text)
         if restore_focus is not None:
             def _restore_editor_focus(widget=restore_focus) -> None:
                 try:

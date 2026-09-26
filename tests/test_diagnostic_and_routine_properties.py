@@ -4,7 +4,7 @@ import re
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from debug.source_map import SourceMap, SourceMapEntry
 from model.ast import ModuleReference, Statement
@@ -13,6 +13,14 @@ from ui.diagnostic_links import diagnostic_link
 from ui.inline_parameters import call_expression_at
 from ui.main_window import MainWindow
 from ui.panels import OutputPanel
+
+
+def test_diagnostic_rows_default_to_20_pixels(qtbot):
+    panel = OutputPanel()
+    qtbot.addWidget(panel)
+    panel.errors.appendPlainText("[错误] main.su:1: 失败")
+    assert panel.errors.rowHeight(0) == 20
+    assert panel.errors.horizontalHeader().height() == 20
 
 
 def test_output_timestamps_stream_fragments_and_location_click(qtbot):
@@ -43,6 +51,7 @@ def test_output_timestamps_stream_fragments_and_location_click(qtbot):
     assert diagnostic_link("文件：C:/work/run.log", 0) is None
     assert diagnostic_link("文件：C:/work/run.log", 7).path == "C:/work/run.log"
     assert diagnostic_link("源文件 main.su 第 18 行：名称不存在", 0, entire_line=True).line == 18
+    assert diagnostic_link("src/main.su:12:4: error", 0, entire_line=True).column == 4
 
 
 def test_error_list_uses_number_line_message_columns_and_double_click(qtbot):
@@ -63,12 +72,80 @@ def test_error_list_uses_number_line_message_columns_and_double_click(qtbot):
     assert panel.errors.rowCount() == 0
 
 
+def test_error_list_refreshes_locations_after_source_map_is_ready(qtbot):
+    panel = OutputPanel()
+    qtbot.addWidget(panel)
+    panel.errors.appendPlainText("C:/build/generated/main.cpp:12:4: error: 名称不存在")
+    assert panel.errors.item(0, 1).text() == "12"
+    assert panel.errors.item(0, 3).text() == "C:/build/generated/main.cpp"
+
+    panel.errors.set_location_resolver(lambda path, line: ("main.su", 7) if path.endswith("main.cpp") else None)
+    assert panel.errors.item(0, 1).text() == "7"
+    assert panel.errors.item(0, 3).text() == "main.su"
+
+
+def test_validation_issue_is_formatted_with_statement_source_location(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = ProjectDocument.create_default()
+    window.document = document
+    code_file = document.program.code_files[0]
+    subroutine = document.program.assemblies[0].subroutines[0]
+    if not subroutine.statements:
+        subroutine.statements.append(Statement(text="输出调试文本 (1)"))
+    statement = subroutine.statements[0]
+    issue = type("Issue", (), {"message": "调用后存在多余内容：22", "node_id": statement.id})()
+    formatted = window._format_validation_issue(issue)
+    assert formatted.startswith(f"{code_file.relative_path}:")
+    assert "调用后存在多余内容：22" in formatted
+    window.close()
+
+
+def test_validation_issue_uses_one_table_row_per_statement(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = ProjectDocument.create_default()
+    window.document = document
+    code_file = document.program.code_files[0]
+    subroutine = document.program.assemblies[0].subroutines[0]
+    subroutine.statements = [
+        Statement(text='输出调试文本("前缀", "内容")'),
+        Statement(text='输出调试文本("标题", 1, "结束") 22'),
+    ]
+    class Body:
+        def display_line_number(self, line):
+            return 8 + line
+    class Block:
+        body = Body()
+    class Structured:
+        def __init__(self):
+            self.blocks = {subroutine.id: Block()}
+    class Page(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.structured = Structured()
+    window.code_tabs.addTab(Page(), "test")
+    issue = type("Issue", (), {"message": "调用后存在多余内容：22", "node_id": subroutine.statements[1].id})()
+    assert window._format_validation_issue(issue) == f"{code_file.relative_path}:9: 调用后存在多余内容：22"
+    window.close()
+
+
+def test_multiline_execution_error_marks_each_error_row(qtbot):
+    panel = OutputPanel()
+    qtbot.addWidget(panel)
+    text = "[错误] 调试前检查失败：\n[错误] 程序启动.su:9: 调用后存在多余内容：22"
+    panel.errors.appendPlainText(text)
+    assert panel.errors.counts()["error"] == 2
+    assert panel.errors.item(1, 0).icon().isNull() is False
+
+
 def test_error_filters_use_checkable_buttons(qtbot):
     panel = OutputPanel()
     qtbot.addWidget(panel)
     for button in panel.error_filter_buttons.values():
         assert button.isCheckable()
         assert button.isChecked()
+        assert not button.icon().isNull()
 
 
 def test_source_map_resolves_path_variants_and_nearby_generated_lines():

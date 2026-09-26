@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QStackedWidget,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -1879,10 +1880,21 @@ class OutputPanel(QWidget):
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
         self.error_filters = QHBoxLayout()
+        self.error_filters.setContentsMargins(6, 2, 6, 2)
+        self.error_filters.setSpacing(2)
         self.error_filter_buttons: dict[str, QToolButton] = {}
+        self.errors: DiagnosticListWidget
+        filter_icons = {
+            "error": QStyle.StandardPixmap.SP_MessageBoxCritical,
+            "warning": QStyle.StandardPixmap.SP_MessageBoxWarning,
+            "message": QStyle.StandardPixmap.SP_MessageBoxInformation,
+        }
+        self.error_filters.addStretch(1)
         for kind, label in (("error", "错误"), ("warning", "警告"), ("message", "消息")):
             button = QToolButton()
             button.setText(label)
+            button.setIcon(QApplication.style().standardIcon(filter_icons[kind]))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             button.setObjectName(f"DiagnosticFilter_{kind}")
             button.setCheckable(True)
             button.setAutoRaise(True)
@@ -1892,7 +1904,6 @@ class OutputPanel(QWidget):
             self.error_filters.addWidget(button)
         self.error_count = QLabel("错误 0 · 警告 0 · 消息 0")
         self.error_filters.addWidget(self.error_count)
-        self.error_filters.addStretch(1)
         for title in ("终端", "输出", "调用表", "变量表"):
             if title in {"调用表", "变量表"}:
                 page = QTableWidget()

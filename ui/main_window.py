@@ -235,7 +235,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._diagnostic_source_map = SourceMap()
         self.output_panel.errors.set_location_resolver(self._resolve_diagnostic_location)
         for page in (self.output_panel.errors, self.output_panel.output):
-            page.location_activated.connect(self._open_diagnostic_location)
+            page.location_position_activated.connect(self._open_diagnostic_location)
         self.output_panel.breakpoints.breakpoint_activated.connect(self._navigate_to_breakpoint)
         self.bottom_tabs = self.output_panel.tabs
         self.output = self.output_panel.output
@@ -252,6 +252,48 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             return None
         code_file = self.document.program.find_code_file(entry.source_file_id)
         return (code_file.relative_path if code_file is not None else entry.source_file_id, entry.source_line)
+
+    def _format_validation_issue(self, issue) -> str:
+        """把模型校验问题补齐为错误列表可识别的源码位置。"""
+        message = str(getattr(issue, "message", issue))
+        node_id = str(getattr(issue, "node_id", ""))
+        if node_id:
+            found_subroutine = self.document.program.find_subroutine(node_id)
+            if found_subroutine is None:
+                found_subroutine = next(
+                    (
+                        (assembly, subroutine)
+                        for assembly in self.document.program.assemblies
+                        for subroutine in assembly.subroutines
+                        if any(statement.id == node_id for statement in subroutine.statements)
+                    ),
+                    None,
+                )
+            if found_subroutine is not None:
+                _, owner = found_subroutine
+                code_file = self.document.code_file_for_node(owner.id)
+                if code_file is not None:
+                    # 表格模式的编号会隐藏流程尾部等不可见行，优先从已打开
+                    # 的结构化页面读取最终显示行号，避免退回易源码物理行号。
+                    local_line = 1
+                    for statement in owner.statements:
+                        if statement.id == node_id:
+                            break
+                        # 表格正文按语句显示，一条语句对应一行；不能使用
+                        # 易源码序列化后的物理行数，否则多行展开会把表格行号推大。
+                        local_line += 1
+                    for index in range(self.code_tabs.count()):
+                        page = self.code_tabs.widget(index)
+                        structured = getattr(page, "structured", None)
+                        block = getattr(structured, "blocks", {}).get(owner.id) if structured is not None else None
+                        if block is not None:
+                            return f"{code_file.relative_path}:{block.body.display_line_number(local_line - 1)}: {message}"
+            for code_file in self.document.program.code_files:
+                ranges = self.document.get_statement_line_ranges(code_file.id)
+                source_range = ranges.get(node_id)
+                if source_range is not None:
+                    return f"{code_file.relative_path}:{source_range[0]}: {message}"
+        return message
 
     def _make_empty_editor(self) -> QWidget:
         panel = QWidget()
@@ -1810,7 +1852,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.select_resource(node_id)
         self.on_code_tab_changed(self.code_tabs.indexOf(page))
 
-    def _open_diagnostic_location(self, file_name: str, line: int) -> None:
+    def _open_diagnostic_location(self, file_name: str, line: int, column: int = 1) -> None:
         candidate = Path(file_name.strip().strip('"'))
         normalized = candidate.as_posix().casefold()
         exact = None
@@ -1828,11 +1870,18 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if matched is not None:
             self.open_code_file(matched.id)
             page = self.current_table_code_page()
+            if page is not None and self._focus_table_diagnostic(page, line, column):
+                return
             if page is not None and page.set_mode("e_source"):
                 editor = page.source_editor
                 cursor = editor.textCursor()
                 cursor.movePosition(cursor.MoveOperation.Start)
                 cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, max(0, line - 1))
+                cursor.movePosition(
+                    cursor.MoveOperation.Right,
+                    cursor.MoveMode.MoveAnchor,
+                    max(0, int(column) - 1),
+                )
                 editor.setTextCursor(cursor)
                 editor.ensureCursorVisible()
                 editor.setFocus()
@@ -1841,6 +1890,37 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         path = candidate if candidate.is_absolute() else self._project_root() / candidate
         if path.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+    @staticmethod
+    def _focus_table_diagnostic(page: TableCodePage, line: int, column: int = 1) -> bool:
+        """按表格可见行号定位正文语句，避免诊断跳到易源码预览。"""
+        structured = getattr(page, "structured", None)
+        if structured is None:
+            return False
+        for block in getattr(structured, "blocks", {}).values():
+            body = getattr(block, "body", None)
+            if body is None:
+                continue
+            for block_number in range(body.blockCount()):
+                if body.display_line_number(block_number) != int(line):
+                    continue
+                if page.mode != "table" and not page.set_mode("table"):
+                    return False
+                reference = body.source_line_map.editor_to_source(block_number)
+                statement_id = getattr(reference, "statement_id", "") if reference is not None else ""
+                if statement_id:
+                    structured.focus_statement(statement_id)
+                text_block = body.document().findBlockByLineNumber(block_number)
+                if text_block.isValid():
+                    cursor = body.textCursor()
+                    cursor.setPosition(text_block.position() + min(
+                        max(0, int(column) - 1), len(text_block.text()),
+                    ))
+                    body.setTextCursor(cursor)
+                    body.ensureCursorVisible()
+                    body.setFocus(Qt.FocusReason.OtherFocusReason)
+                return True
+        return False
 
     def open_code_page(self, node_id: str, *, select_table_item: bool = True):
         code_file = self.document.code_file_for_node(node_id)

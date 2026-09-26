@@ -23,7 +23,7 @@ QToolBar#MainToolbar QComboBox::down-arrow { image: url("${UI_ASSETS}/chevron_do
 QToolBar#MainToolbar QComboBox QAbstractItemView::item { padding: 3px 6px; }
 QToolButton { background: transparent; border: 1px solid transparent; border-radius: 2px; padding: 4px 7px; }
 QToolButton:hover, QToolButton:checked { background: #3a3d41; border-color: #53565b; }
-QToolButton[objectName^="DiagnosticFilter_"] { padding: 3px 10px; border: 1px solid transparent; border-radius: 2px; }
+QToolButton[objectName^="DiagnosticFilter_"] { padding: 2px 8px; border: 1px solid transparent; border-radius: 2px; }
 QToolButton[objectName^="DiagnosticFilter_"]:checked { background: #094771; color: #ffffff; border-color: #1677b7; }
 QToolButton[objectName^="DiagnosticFilter_"]:unchecked { color: #929298; }
 QToolButton:disabled { color: #707070; }

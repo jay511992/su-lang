@@ -7,6 +7,7 @@ import pytest
 from model.ast import Program
 from state.history import History
 from storage.project_store import ProjectStore
+from storage.recent_projects import RecentProjects
 from ui.process_runner import ProcessRunner
 
 
@@ -42,3 +43,23 @@ def test_process_runner_keeps_system_environment(qtbot, tmp_path):
         assert "True" in "".join(output)
     finally:
         runner.shutdown()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "50"])
+def test_recent_projects_rejects_invalid_limit(tmp_path, limit):
+    with pytest.raises(ValueError):
+        RecentProjects(tmp_path / "recent.json", limit)
+
+
+def test_recent_projects_load_deduplicates_case_insensitive_paths(tmp_path):
+    history = tmp_path / "recent.json"
+    history.write_text(
+        '[{"path":"C:/Work/Demo.suproj","pinned":false},'
+        ' {"path":"c:/work/demo.suproj","pinned":true},'
+        ' {"path":"C:/Work/Other.suproj","pinned":false}]',
+        encoding="utf-8",
+    )
+    assert RecentProjects(history).load() == [
+        {"path": "C:/Work/Demo.suproj", "pinned": False},
+        {"path": "C:/Work/Other.suproj", "pinned": False},
+    ]

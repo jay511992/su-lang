@@ -387,7 +387,7 @@ IDE 只保存布局坐标、尺寸、组件实例名称、属性值和事件绑�
 在项目根目录执行专项测试和静态检查：
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests/test_support_library.py tests/test_cpp_generator.py -q
+.venv\Scripts\python.exe -m pytest tests/test_support_library_tree.py tests/test_core_support_library.py -q
 .venv\Scripts\python.exe -m ruff check model modules compiler ui
 .venv\Scripts\python.exe -m compileall model modules compiler ui
 ```

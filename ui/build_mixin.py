@@ -12,7 +12,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
 from debug.source_map import SourceMap
@@ -156,7 +156,9 @@ class BuildMixin:
             self.sync_all_pages(force=True)
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("文档检查未通过：\n" + "\n".join(issue.message for issue in errors))
+                self._report_execution_error(
+                    "文档检查未通过：\n" + "\n".join(self._format_validation_issue(issue) for issue in errors)
+                )
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
             self.output_message(f"[检查] {self.document.program.name}：结构与函数调用检查通过。")
@@ -175,7 +177,9 @@ class BuildMixin:
             self.sync_all_pages(force=True)
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors))
+                self._report_execution_error(
+                    "导出前检查失败：\n" + "\n".join(self._format_validation_issue(issue) for issue in errors)
+                )
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
             if not directory:
@@ -200,7 +204,7 @@ class BuildMixin:
             self.sync_all_pages(force=True)
             # 编译前完整校验易代码，包含函数参数数量和类型，
             # 预检失败时不启动后台 C++ 编译。
-            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
+            errors = [self._format_validation_issue(issue) for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
             configuration = self._effective_build_configuration()
@@ -278,9 +282,11 @@ class BuildMixin:
                 for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
                     source_positions[statement_id] = (code_file.id, line)
             self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
+            self.output_panel.errors.refresh_locations()
         if result.output:
             self.output.appendPlainText(result.output)
             if not result.success:
+                QApplication.beep()
                 self.output_panel.errors.appendPlainText(result.output)
                 self.show_output_tab("错误列表")
         if result.output_path:

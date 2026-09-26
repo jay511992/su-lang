@@ -67,7 +67,7 @@ $BackupPath = Join-Path $OutputParent ".sulang-portable-backup-$Nonce"
 New-Item -ItemType Directory -Path $StagePath | Out-Null
 
 try {
-$Files = "app.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyproject.toml"
+$Files = "app.py", "logging_config.py", "project_formats.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyproject.toml"
     foreach ($Item in $Files) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath
     }

@@ -10,8 +10,10 @@ class RecentProjects:
     """Small user-level history store; project files remain pure project data."""
 
     def __init__(self, path: str | Path | None = None, limit: int = 12):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("最近项目数量限制必须是正整数")
         self.path = Path(path) if path else Path.home() / ".sulang" / "recent-projects.json"
-        self.limit = max(1, limit)
+        self.limit = limit
 
     def load(self) -> list[dict[str, object]]:
         try:
@@ -21,9 +23,15 @@ class RecentProjects:
         if not isinstance(data, list):
             return []
         result = []
+        seen: set[str] = set()
         for item in data:
             if isinstance(item, dict) and str(item.get("path", "")).strip():
-                result.append({"path": str(item["path"]), "pinned": bool(item.get("pinned", False))})
+                path = str(item["path"])
+                key = path.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append({"path": path, "pinned": bool(item.get("pinned", False))})
         return sorted(result, key=lambda item: not bool(item.get("pinned", False)))[:self.limit]
 
     def _save(self, items: list[dict[str, object]]) -> None:
@@ -34,8 +42,9 @@ class RecentProjects:
 
     def add(self, project_path: str | Path) -> None:
         path = str(Path(project_path).resolve())
-        existing = next((item for item in self.load() if str(item["path"]).casefold() == path.casefold()), None)
-        items = [item for item in self.load() if str(item["path"]).casefold() != path.casefold()]
+        items = self.load()
+        existing = next((item for item in items if str(item["path"]).casefold() == path.casefold()), None)
+        items = [item for item in items if str(item["path"]).casefold() != path.casefold()]
         items.insert(0, {"path": path, "pinned": bool(existing and existing.get("pinned", False))})
         self._save(items)
 

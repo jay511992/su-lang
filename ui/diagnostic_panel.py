@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 
 from ui.diagnostic_links import diagnostic_link
 
+DIAGNOSTIC_ROW_HEIGHT = 20
+
 _TIME = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]")
 _LEVEL = re.compile(r"\[(?:错误|失败|警告|成功|完成|检查|开始|构建|输出|命令|程序输出|调试|配置|环境|IDE|代码)\]")
 
@@ -55,6 +57,7 @@ class DiagnosticHighlighter(QSyntaxHighlighter):
 
 class DiagnosticTextEdit(QPlainTextEdit):
     location_activated = Signal(str, int)
+    location_position_activated = Signal(str, int, int)
 
     def __init__(self, *, timestamped: bool = False):
         super().__init__()
@@ -106,6 +109,7 @@ class DiagnosticTextEdit(QPlainTextEdit):
         )
         if link is not None:
             self.location_activated.emit(link.path, link.line)
+            self.location_position_activated.emit(link.path, link.line, link.column)
 
     def mouseMoveEvent(self, event) -> None:
         cursor = self.cursorForPosition(event.position().toPoint())
@@ -120,6 +124,7 @@ class DiagnosticListWidget(QTableWidget):
     """按类型筛选的诊断表格，布局接近 Visual Studio 错误列表。"""
 
     location_activated = Signal(str, int)
+    location_position_activated = Signal(str, int, int)
     records_changed = Signal()
 
     def __init__(self):
@@ -131,8 +136,10 @@ class DiagnosticListWidget(QTableWidget):
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setAlternatingRowColors(False)
         self.setWordWrap(True)
-        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.verticalHeader().setDefaultSectionSize(24)
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.verticalHeader().setMinimumSectionSize(DIAGNOSTIC_ROW_HEIGHT)
+        self.verticalHeader().setDefaultSectionSize(DIAGNOSTIC_ROW_HEIGHT)
+        self.horizontalHeader().setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
         self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -164,6 +171,34 @@ class DiagnosticListWidget(QTableWidget):
 
     def set_location_resolver(self, resolver: Callable[[str, int], tuple[str, int] | None] | None) -> None:
         self._location_resolver = resolver
+        self.refresh_locations()
+
+    def refresh_locations(self) -> None:
+        """在源码映射更新后重新计算已有诊断的表格位置。"""
+        changed = False
+        for record in self._records:
+            raw = str(record.get("raw", ""))
+            link = diagnostic_link(raw, 0, entire_line=True)
+            if link is None:
+                continue
+            file_text = link.path
+            line_text = str(link.line)
+            location: tuple[str, int, int] | None = (link.path, link.line, link.column)
+            if self._location_resolver is not None:
+                mapped = self._location_resolver(link.path, link.line)
+                if mapped is not None:
+                    file_text, mapped_line = mapped
+                    line_text = str(mapped_line)
+                    location = (*mapped, link.column)
+            if (record.get("line"), record.get("file"), record.get("location")) != (
+                line_text, file_text, location
+            ):
+                record["line"] = line_text
+                record["file"] = file_text
+                record["location"] = location
+                changed = True
+        if changed:
+            self._rebuild()
 
     def clear(self) -> None:
         self._records.clear()
@@ -176,17 +211,17 @@ class DiagnosticListWidget(QTableWidget):
         line_text = str(link.line) if link is not None else ""
         message = text
         file_text = ""
-        location = None
+        location: tuple[str, int, int] | None = None
         if link is not None:
             file_text = link.path
             message = f"{text[:link.start]}{text[link.end:].lstrip(' ：:，,')}".strip()
-            location = (link.path, link.line)
+            location = (link.path, link.line, link.column)
             if self._location_resolver is not None:
                 mapped = self._location_resolver(link.path, link.line)
                 if mapped is not None:
                     file_text, mapped_line = mapped
                     line_text = str(mapped_line)
-                    location = mapped
+                    location = (*mapped, link.column)
         self._records.append({"kind": kind, "line": line_text, "message": message,
                               "file": file_text, "raw": text,
                               "location": location})
@@ -231,22 +266,29 @@ class DiagnosticListWidget(QTableWidget):
                     item.setToolTip(str(record["raw"]))
                     self.setItem(row - 1, column, item)
                 if record["location"]:
-                    self.item(row - 1, 0).setData(Qt.ItemDataRole.UserRole, record["location"])
-            self.resizeRowsToContents()
-            for index, record in enumerate(visible):
-                if "\n" not in str(record["message"]):
-                    self.setRowHeight(index, 24)
+                    location_item = self.item(row - 1, 0)
+                    if location_item is not None:
+                        location_item.setData(Qt.ItemDataRole.UserRole, record["location"])
+            for index in range(len(visible)):
+                self.setRowHeight(index, DIAGNOSTIC_ROW_HEIGHT)
         finally:
             self.setUpdatesEnabled(True)
         self.records_changed.emit()
-        self._document.setPlainText("\n".join(
-            self.item(index, 2).text() if self.item(index, 2) else ""
-            for index in range(self.rowCount())
-        ))
+        messages: list[str] = []
+        for index in range(self.rowCount()):
+            message_item = self.item(index, 2)
+            messages.append(message_item.text() if message_item is not None else "")
+        self._document.setPlainText("\n".join(messages))
 
     def _activate_item(self, item: QTableWidgetItem) -> None:
         if item is None or item.row() < 0 or item.row() >= self.rowCount():
             return
-        location = self.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+        location_item = self.item(item.row(), 0)
+        if location_item is None:
+            return
+        location = location_item.data(Qt.ItemDataRole.UserRole)
         if location:
-            self.location_activated.emit(*location)
+            path, line, *column = tuple(location)
+            source_column = int(column[0]) if column else 1
+            self.location_activated.emit(str(path), int(line))
+            self.location_position_activated.emit(str(path), int(line), source_column)
