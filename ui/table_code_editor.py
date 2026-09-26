@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent, QTextBlock, QTextCursor, QTextFormat
 from PySide6.QtWidgets import QApplication, QFrame, QPlainTextEdit
 
@@ -142,11 +142,11 @@ class TableCodeEditor(CodeEditor):
         self._maintaining_terminal_exit_line = False
         # 末尾占位行通常不会因普通字符输入改变；缓存上次检查结果，
         # 避免每个按键都从首块扫描整篇文档。
-        self._terminal_exit_check_key = None
+        self._terminal_exit_check_key: tuple[object, ...] | None = None
         self._terminal_exit_marked_blocks: tuple[QTextBlock, ...] | None = None
         self._selection_controller = None
         # 同一版本的重复尺寸通知共用高度；文字、字体和换行宽度变化均失效。
-        self._visible_height_cache_key = None
+        self._visible_height_cache_key: tuple[object, ...] | None = None
         self._visible_height_cache = 0.0
         # 流程布局源码按编辑器行缓存；普通单字符输入只更新当前块。
         self._source_lines_cache: list[str] | None = None
@@ -557,10 +557,11 @@ class TableCodeEditor(CodeEditor):
     def _document_contents_changed(self, position: int, removed: int, added: int) -> None:
         """记录源码投影受影响的块；跨行修改时放弃旧缓存。"""
         self._visible_height_cache_key = None
-        if getattr(self, "_source_lines_cache", None) is None:
+        source_lines_cache = getattr(self, "_source_lines_cache", None)
+        if source_lines_cache is None:
             return
         document = self.document()
-        if len(self._source_lines_cache) != document.blockCount():
+        if len(source_lines_cache) != document.blockCount():
             self._source_lines_cache = None
             return
         first = document.findBlock(position)
@@ -651,6 +652,10 @@ class TableCodeEditor(CodeEditor):
 
     def keyPressEvent(self, event) -> None:
         """把行首缩进按键写入行状态，避免重新产生可编辑空格。"""
+        if self._is_variable_shortcut(event):
+            handler = getattr(self._selection_controller, "handle_variable_shortcut", None)
+            if callable(handler) and handler(self, event):
+                return
         if self._selection_key_handled(event):
             return
         if not self.isReadOnly() and event.key() in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}:
@@ -676,6 +681,23 @@ class TableCodeEditor(CodeEditor):
                 super().keyPressEvent(event)
             return
         super().keyPressEvent(event)
+
+    def _is_variable_shortcut(self, event) -> bool:
+        """只在 Ctrl+L 时查询组合页，普通输入不遍历函数编辑块。"""
+        if (
+            event.key() != Qt.Key.Key_L
+            or event.modifiers() != Qt.KeyboardModifier.ControlModifier
+        ):
+            return False
+        can_handle = getattr(self._selection_controller, "can_handle_variable_shortcut", None)
+        return bool(callable(can_handle) and can_handle(self))
+
+    def event(self, event):
+        """让组合编辑页在快捷键覆盖阶段优先消费局部变量插入。"""
+        if event.type() == QEvent.Type.ShortcutOverride and self._is_variable_shortcut(event):
+            event.accept()
+            return True
+        return super().event(event)
 
     def _input_body_indent(self, block) -> str | None:
         """输入前补齐表格正文缺失的逻辑缩进，避免后续行被解析到分支外。"""

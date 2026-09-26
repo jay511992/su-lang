@@ -131,6 +131,7 @@ class ProjectStore:
                 {
                     "id": item.id,
                     "fingerprint": resource_fingerprint(item.name, item.resource_id),
+                    "resource_id": item.resource_id,
                 }
                 for item in program.resources
             ],
@@ -282,6 +283,7 @@ class ProjectStore:
             return ProjectResource(
                 id=str(item.get("id") or ""),
                 name=encode_index_value(fingerprint),
+                resource_id=str(item.get("resource_id", "")),
             )
         return ProjectResource.from_dict(item)
 

@@ -3,10 +3,12 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace
 {
@@ -118,6 +120,71 @@ bool position(OpenFileState &file, LARGE_INTEGER &result)
     LARGE_INTEGER distance{};
     return SetFilePointerEx(file.handle, distance, &result, FILE_CURRENT) != FALSE;
 }
+
+bool shift_file_data(OpenFileState &file, const sulang::core::ByteArray *insert, std::int32_t remove)
+{
+    if (!file.readable || !file.writable || remove < 0)
+        return false;
+    LARGE_INTEGER current{};
+    LARGE_INTEGER size{};
+    if (!position(file, current) || !GetFileSizeEx(file.handle, &size) || current.QuadPart > size.QuadPart)
+        return false;
+    const auto removed = std::min<std::int64_t>(remove, size.QuadPart - current.QuadPart);
+    const auto inserted = insert ? static_cast<std::int64_t>(insert->size()) : 0;
+    if (inserted > INT32_MAX || size.QuadPart - removed > INT64_MAX - inserted)
+        return false;
+    constexpr DWORD chunk_size = 64 * 1024;
+    std::vector<std::uint8_t> buffer(chunk_size);
+    auto seek = [&](std::int64_t offset) {
+        LARGE_INTEGER target{};
+        target.QuadPart = offset;
+        return SetFilePointerEx(file.handle, target, nullptr, FILE_BEGIN) != FALSE;
+    };
+    const auto tail_start = current.QuadPart + removed;
+    const auto tail_size = size.QuadPart - tail_start;
+    const auto shift = inserted - removed;
+    if (shift > 0)
+    {
+        if (!seek(size.QuadPart + shift) || !SetEndOfFile(file.handle))
+            return false;
+        for (std::int64_t remaining = tail_size; remaining > 0;)
+        {
+            const auto amount = static_cast<DWORD>(std::min<std::int64_t>(remaining, chunk_size));
+            const auto source = tail_start + remaining - amount;
+            DWORD read = 0;
+            DWORD written = 0;
+            if (!seek(source) || !ReadFile(file.handle, buffer.data(), amount, &read, nullptr) || read != amount ||
+                !seek(source + shift) || !WriteFile(file.handle, buffer.data(), amount, &written, nullptr) ||
+                written != amount)
+                return false;
+            remaining -= amount;
+        }
+    }
+    else if (shift < 0)
+    {
+        for (std::int64_t copied = 0; copied < tail_size;)
+        {
+            const auto amount = static_cast<DWORD>(std::min<std::int64_t>(tail_size - copied, chunk_size));
+            DWORD read = 0;
+            DWORD written = 0;
+            if (!seek(tail_start + copied) || !ReadFile(file.handle, buffer.data(), amount, &read, nullptr) ||
+                read != amount || !seek(tail_start + copied + shift) ||
+                !WriteFile(file.handle, buffer.data(), amount, &written, nullptr) || written != amount)
+                return false;
+            copied += amount;
+        }
+    }
+    if (insert && !insert->empty())
+    {
+        DWORD written = 0;
+        if (!seek(current.QuadPart) || !WriteFile(file.handle, insert->data(), static_cast<DWORD>(insert->size()),
+                                                &written, nullptr) || written != insert->size())
+            return false;
+    }
+    if (shift < 0 && (!seek(size.QuadPart + shift) || !SetEndOfFile(file.handle)))
+        return false;
+    return seek(current.QuadPart + inserted);
+}
 } // namespace
 
 std::int32_t CoreOpenFile(const std::string &path, std::int32_t mode, std::int32_t sharing)
@@ -168,6 +235,11 @@ bool CoreSeekFile(std::int32_t handle, std::int32_t origin, std::int64_t offset)
     LARGE_INTEGER distance{};
     distance.QuadPart = offset;
     return SetFilePointerEx(item->handle, distance, nullptr, method) != FALSE;
+}
+
+bool CoreSeekFile(std::int32_t handle, std::int64_t offset)
+{
+    return CoreSeekFile(handle, 1, offset);
 }
 
 bool CoreSeekFileBegin(std::int32_t handle)
@@ -247,6 +319,78 @@ std::string CoreReadLine(std::int32_t handle)
 bool CoreWriteLine(std::int32_t handle, const std::string &value)
 {
     return CoreWriteText(handle, value + "\r\n");
+}
+
+bool CoreInsertBinary(std::int32_t handle, const sulang::core::ByteArray &data)
+{
+    std::scoped_lock lock(files_mutex);
+    auto *item = find_file(handle);
+    return item && shift_file_data(*item, &data, 0);
+}
+
+bool CoreInsertText(std::int32_t handle, const std::string &value)
+{
+    return CoreInsertBinary(handle, {value.begin(), value.end()});
+}
+
+bool CoreInsertLine(std::int32_t handle, const std::string &value)
+{
+    return CoreInsertText(handle, value + "\r\n");
+}
+
+bool CoreDeleteFileData(std::int32_t handle, std::int32_t length)
+{
+    std::scoped_lock lock(files_mutex);
+    auto *item = find_file(handle);
+    return item && shift_file_data(*item, nullptr, length);
+}
+
+bool CoreLockFile(std::int32_t handle, std::int32_t offset, std::int32_t length, std::int32_t retry_ms)
+{
+    if (offset < 0 || length <= 0)
+        return false;
+    HANDLE native = INVALID_HANDLE_VALUE;
+    {
+        std::scoped_lock lock(files_mutex);
+        auto *item = find_file(handle);
+        if (!item)
+            return false;
+        if (!DuplicateHandle(GetCurrentProcess(), item->handle, GetCurrentProcess(), &native, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS))
+            return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    for (;;)
+    {
+        OVERLAPPED region{};
+        region.Offset = static_cast<DWORD>(offset);
+        if (LockFileEx(native, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                       0, static_cast<DWORD>(length), 0, &region))
+        {
+            CloseHandle(native);
+            return true;
+        }
+        if (retry_ms == 0 || (retry_ms > 0 &&
+            std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(retry_ms)))
+        {
+            CloseHandle(native);
+            return false;
+        }
+        Sleep(10);
+    }
+}
+
+bool CoreUnlockFile(std::int32_t handle, std::int32_t offset, std::int32_t length)
+{
+    if (offset < 0 || length <= 0)
+        return false;
+    std::scoped_lock lock(files_mutex);
+    auto *item = find_file(handle);
+    if (!item)
+        return false;
+    OVERLAPPED region{};
+    region.Offset = static_cast<DWORD>(offset);
+    return UnlockFileEx(item->handle, 0, static_cast<DWORD>(length), 0, &region) != FALSE;
 }
 
 bool CoreFileEof(std::int32_t handle, bool text_mode)

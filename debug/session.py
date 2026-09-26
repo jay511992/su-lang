@@ -116,7 +116,10 @@ class MiDebuggerSession(DebugSession):
         self._reader.start()
         # 尽早关闭交互确认、分页和在线符号拉取，避免 GDB 在启动阶段阻塞。
         setup_commands = ("-gdb-set confirm off", "-gdb-set pagination off",
-                          "-gdb-set debuginfod enabled off", "-gdb-set new-console on")
+                          "-gdb-set debuginfod enabled off",
+                          # 关闭独立控制台，让被调试程序 stdout 进入 MI 管道，
+                          # 由 IDE 底部输出框统一接收显示。
+                          "-gdb-set new-console off")
         for setup in setup_commands:
             try:
                 self._command(setup)
@@ -255,10 +258,13 @@ class MiDebuggerSession(DebugSession):
         elif "*running" in line:
             self.state = DebugState.RUNNING
             events.append(DebugEvent("running"))
-        elif line.startswith("~\""):
-            events.append(DebugEvent("console", {"text": self._mi_field(line, "text")}))
-        elif line.startswith("@\""):
-            events.append(DebugEvent("output", {"text": self._mi_field(line, "text")}))
+        elif '~"' in line or '@"' in line:
+            marker = '@"' if '@"' in line else '~"'
+            text = self._mi_stream_text(line, marker)
+            if marker == '@"' or "[调试输出] " in text:
+                events.append(DebugEvent("output", {"text": text}))
+            else:
+                events.append(DebugEvent("console", {"text": text}))
         elif "^error" in line and not line.startswith(("*", "=", "~", "@")):
             msg = self._mi_field(line, "msg")
             if msg:
@@ -458,6 +464,16 @@ class MiDebuggerSession(DebugSession):
         if not match:
             return ""
         return MiDebuggerSession._decode_mi_string(match.group(1))
+
+    @staticmethod
+    def _mi_stream_text(line: str, marker: str | None = None) -> str:
+        """解析 GDB MI 的 console/target 流记录，兼容 token 前缀。"""
+        marker = marker or ('@"' if '@"' in line else '~"')
+        start = line.find(marker)
+        if start < 0:
+            return ""
+        value = line[start + 2:].removesuffix('"')
+        return MiDebuggerSession._decode_mi_string(value)
 
     @staticmethod
     def _decode_mi_string(value: str) -> str:

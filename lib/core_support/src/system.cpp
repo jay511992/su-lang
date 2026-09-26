@@ -10,6 +10,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 #include <windows.h>
 
 namespace
@@ -46,6 +47,60 @@ std::filesystem::path path_from_utf8(const std::string &value)
 std::string path_to_utf8(const std::filesystem::path &value)
 {
     return utf8(value.native());
+}
+HKEY registry_root(std::int32_t root)
+{
+    switch (root)
+    {
+    case 1: return HKEY_CLASSES_ROOT;
+    case 2: return HKEY_CURRENT_CONFIG;
+    case 3: return HKEY_CURRENT_USER;
+    case 4: return HKEY_LOCAL_MACHINE;
+    case 5: return HKEY_USERS;
+    default: return nullptr;
+    }
+}
+bool registry_path(const std::string &path, std::wstring &key, std::wstring &name)
+{
+    const auto full = wide(path);
+    const auto separator = full.rfind(L'\\');
+    if (full.empty() || separator == std::wstring::npos || separator == 0)
+        return false;
+    key = full.substr(0, separator);
+    name = full.substr(separator + 1);
+    return true;
+}
+bool registry_key_exists(std::int32_t root, const std::wstring &path)
+{
+    const auto hive = registry_root(root);
+    if (!hive || path.empty())
+        return false;
+    HKEY opened = nullptr;
+    const auto status = RegOpenKeyExW(hive, path.c_str(), 0, KEY_READ, &opened);
+    if (status == ERROR_SUCCESS)
+        RegCloseKey(opened);
+    return status == ERROR_SUCCESS;
+}
+bool registry_value(std::int32_t root, const std::string &path, DWORD &type, std::vector<std::uint8_t> &data)
+{
+    const auto hive = registry_root(root);
+    std::wstring key;
+    std::wstring name;
+    if (!hive || !registry_path(path, key, name))
+        return false;
+    HKEY opened = nullptr;
+    if (RegOpenKeyExW(hive, key.c_str(), 0, KEY_QUERY_VALUE, &opened) != ERROR_SUCCESS)
+        return false;
+    DWORD size = 0;
+    auto status = RegQueryValueExW(opened, name.c_str(), nullptr, &type, nullptr, &size);
+    if (status == ERROR_SUCCESS)
+    {
+        data.resize(size);
+        status = RegQueryValueExW(opened, name.c_str(), nullptr, &type, data.data(), &size);
+        data.resize(size);
+    }
+    RegCloseKey(opened);
+    return status == ERROR_SUCCESS;
 }
 } // namespace
 
@@ -150,6 +205,11 @@ std::int32_t CoreColorCount()
         return std::numeric_limits<std::int32_t>::max();
     return 1 << bits;
 }
+std::int32_t CoreDefaultBackgroundColor()
+{
+    const COLORREF color = GetSysColor(COLOR_WINDOW);
+    return static_cast<std::int32_t>(color & 0x00FFFFFF);
+}
 std::int32_t CoreMessageBox(const std::string &message, std::int32_t buttons, const std::string &title)
 {
     return MessageBoxW(nullptr, wide(message).c_str(), wide(title).c_str(), static_cast<UINT>(buttons));
@@ -190,8 +250,13 @@ std::string CoreReadIni(const std::string &file, const std::string &section, con
 bool CoreWriteIni(const std::string &file, const std::string &section, const std::string &key,
                     const std::string &value)
 {
-    return WritePrivateProfileStringW(wide(section).c_str(), wide(key).c_str(), wide(value).c_str(),
-                                      wide(file).c_str()) != FALSE;
+    const auto wide_section = wide(section);
+    const auto wide_key = wide(key);
+    const auto wide_value = wide(value);
+    const auto wide_file = wide(file);
+    return WritePrivateProfileStringW(wide_section.c_str(), key.empty() ? nullptr : wide_key.c_str(),
+                                      key.empty() || value.empty() ? nullptr : wide_value.c_str(),
+                                      wide_file.c_str()) != FALSE;
 }
 std::vector<std::string> CoreIniSections(const std::string &file)
 {
@@ -246,4 +311,133 @@ sulang::core::ByteArray CoreUnifiedText(const std::string &value, bool is_wide, 
 std::int32_t CoreUnifiedTextLength(const std::string &value, bool is_wide)
 {
     return static_cast<std::int32_t>((is_wide ? CoreTextToUtf16(value) : CoreTextToUtf8(value)).size());
+}
+
+std::string CoreReadRegistryText(std::int32_t root, const std::string &path, const std::string &fallback)
+{
+    DWORD type = 0;
+    std::vector<std::uint8_t> data;
+    if (!registry_value(root, path, type, data) || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        data.size() % sizeof(wchar_t) != 0)
+        return fallback;
+    std::wstring value(data.size() / sizeof(wchar_t), L'\0');
+    if (!data.empty())
+        std::memcpy(value.data(), data.data(), data.size());
+    if (const auto terminator = value.find(L'\0'); terminator != std::wstring::npos)
+        value.resize(terminator);
+    return utf8(value);
+}
+
+std::int32_t CoreReadRegistryNumber(std::int32_t root, const std::string &path, std::int32_t fallback)
+{
+    DWORD type = 0;
+    std::vector<std::uint8_t> data;
+    if (!registry_value(root, path, type, data) || type != REG_DWORD || data.size() != sizeof(std::int32_t))
+        return fallback;
+    std::int32_t result = 0;
+    std::memcpy(&result, data.data(), sizeof(result));
+    return result;
+}
+
+sulang::core::ByteArray CoreReadRegistryBinary(std::int32_t root, const std::string &path,
+                                               const sulang::core::ByteArray &fallback)
+{
+    DWORD type = 0;
+    std::vector<std::uint8_t> data;
+    return registry_value(root, path, type, data) && type == REG_BINARY ? data : fallback;
+}
+
+bool CoreWriteRegistry(std::int32_t root, const std::string &path, const std::any &value)
+{
+    const auto hive = registry_root(root);
+    std::wstring key;
+    std::wstring name;
+    if (!hive || !registry_path(path, key, name))
+        return false;
+    DWORD type = 0;
+    std::vector<std::uint8_t> data;
+    if (value.type() == typeid(std::string) || value.type() == typeid(const char *))
+    {
+        const auto text = value.type() == typeid(std::string) ? std::any_cast<std::string>(value)
+                                                               : std::string(std::any_cast<const char *>(value));
+        const auto wide_text = wide(text) + L'\0';
+        const auto *bytes = reinterpret_cast<const std::uint8_t *>(wide_text.data());
+        data.assign(bytes, bytes + wide_text.size() * sizeof(wchar_t));
+        type = REG_SZ;
+    }
+    else if (value.type() == typeid(std::int32_t))
+    {
+        const auto number = std::any_cast<std::int32_t>(value);
+        const auto *bytes = reinterpret_cast<const std::uint8_t *>(&number);
+        data.assign(bytes, bytes + sizeof(number));
+        type = REG_DWORD;
+    }
+    else if (value.type() == typeid(sulang::core::ByteArray))
+    {
+        data = std::any_cast<sulang::core::ByteArray>(value);
+        type = REG_BINARY;
+    }
+    if (type == 0)
+        return false;
+    HKEY opened = nullptr;
+    if (RegCreateKeyExW(hive, key.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &opened, nullptr) != ERROR_SUCCESS)
+        return false;
+    const auto status = RegSetValueExW(opened, name.c_str(), 0, type, data.data(),
+                                       static_cast<DWORD>(data.size()));
+    RegCloseKey(opened);
+    return status == ERROR_SUCCESS;
+}
+
+bool CoreDeleteRegistry(std::int32_t root, const std::string &path)
+{
+    const auto hive = registry_root(root);
+    std::wstring key;
+    std::wstring name;
+    if (!hive || !registry_path(path, key, name))
+        return false;
+    HKEY opened = nullptr;
+    if (RegOpenKeyExW(hive, key.c_str(), 0, KEY_SET_VALUE, &opened) == ERROR_SUCCESS)
+    {
+        const auto status = RegDeleteValueW(opened, name.c_str());
+        RegCloseKey(opened);
+        if (status == ERROR_SUCCESS)
+            return true;
+    }
+    return !name.empty() && RegDeleteKeyW(hive, wide(path).c_str()) == ERROR_SUCCESS;
+}
+
+bool CoreRegistryExists(std::int32_t root, const std::string &path)
+{
+    DWORD type = 0;
+    std::vector<std::uint8_t> data;
+    if (registry_value(root, path, type, data))
+        return true;
+    const auto full = wide(path);
+    return !full.empty() && full.back() != L'\\' && registry_key_exists(root, full);
+}
+
+std::int32_t CoreRuntimeDataType(const std::any &value)
+{
+    const auto &type = value.type();
+    if (type == typeid(std::uint8_t) || type == typeid(std::int8_t))
+        return 1;
+    if (type == typeid(std::int16_t) || type == typeid(std::uint16_t))
+        return 2;
+    if (type == typeid(std::int32_t) || type == typeid(std::uint32_t))
+        return 3;
+    if (type == typeid(std::int64_t) || type == typeid(std::uint64_t))
+        return 4;
+    if (type == typeid(float))
+        return 5;
+    if (type == typeid(double) || type == typeid(long double))
+        return 6;
+    if (type == typeid(bool))
+        return 7;
+    if (type == typeid(sulang::core::DateTime))
+        return 8;
+    if (type == typeid(std::string) || type == typeid(const char *))
+        return 10;
+    if (type == typeid(sulang::core::ByteArray))
+        return 11;
+    return 0;
 }

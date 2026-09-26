@@ -56,7 +56,7 @@ std::int32_t CoreDaysInMonth(std::int32_t year, std::int32_t month);
 // @param_type part 整数型
 // @param part 可以被省略。参数值可以为以下常量： 1、#全部转换； 2、#日期部分；
 // 3、#时间部分。如果省略了本参数，默认为“#全部转换”。
-std::string CoreTimeToText(sulang::core::DateTime value, std::int32_t part);
+std::string CoreTimeToText(sulang::core::DateTime value, std::int32_t part = 1);
 // @name 取时间部分
 // @description 返回年份、季度、月份、周、日、星期、小时、分钟或秒。
 // @return_type 整数型
@@ -138,12 +138,19 @@ std::int32_t CoreSecond(sulang::core::DateTime value);
 // @param_name second 秒
 // @param_type second 整数型
 // @param second 可以被省略。如果本参数被省略，默认为 0 秒。
-sulang::core::DateTime CoreMakeTime(std::int32_t year, std::int32_t month, std::int32_t day, std::int32_t hour,
-                                      std::int32_t minute, std::int32_t second);
+sulang::core::DateTime CoreMakeTime(std::int32_t year, std::int32_t month = 1, std::int32_t day = 1, std::int32_t hour = 0,
+                                      std::int32_t minute = 0, std::int32_t second = 0);
 // @name 取现行时间
 // @description 返回系统当前时间。
 // @return_type 日期时间型
 sulang::core::DateTime CoreNow();
+// @name 置现行时间
+// @description 将系统本地时间设置为指定值；权限不足或时间超出 Windows 可表示范围时返回假。
+// @return_type 逻辑型
+// @param_name value 欲设置的时间
+// @param_type value 日期时间型
+// @param value 指定要写入系统时钟的本地日期和时间。
+bool CoreSetCurrentTime(sulang::core::DateTime value);
 // @name 取日期
 // @description 返回同一天零时的时间值。
 // @return_type 日期时间型

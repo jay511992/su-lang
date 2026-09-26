@@ -52,6 +52,11 @@ bool CorePlayMp3(std::int32_t repeat_count, const std::string &file)
         command += L" repeat";
     return mci(command);
 }
+
+bool CorePlayMp3(const std::string &file)
+{
+    return CorePlayMp3(1, file);
+}
 bool CorePlayMp3Sync(const std::string &file, std::int32_t start_ms)
 {
     std::scoped_lock lock(media_mutex);

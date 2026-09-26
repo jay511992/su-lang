@@ -5,8 +5,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -50,12 +50,14 @@ from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinit
 from storage.editor_settings import EditorSettingsStore
 from storage.recent_projects import RecentProjects
 from ui.build_mixin import BuildMixin, _BuildWorker
+from ui.call_property_editor import CallPropertyTarget
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.debug_mixin import DebugMixin
 from ui.declaration_file_page import DeclarationFilePage
 from ui.form_designer import FormDesignerPage
 from ui.icons import SolutionIcons
+from ui.inline_parameters import ParameterField, call_expression_at
 from ui.module_reference_mixin import ModuleReferenceMixin
 from ui.new_code_file_dialog import NewCodeFileDialog
 from ui.options_dialog import EditorOptionsDialog
@@ -226,9 +228,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.property_panel.form_event_handler_requested.connect(
             self._create_component_event_handler
         )
+        self.property_panel.call_argument_changed.connect(self._on_call_argument_changed)
         self.property_dock = self._make_dock("属性", "PropertyDock", self.property_panel)
 
         self.output_panel = OutputPanel()
+        self._diagnostic_source_map = SourceMap()
+        self.output_panel.errors.set_location_resolver(self._resolve_diagnostic_location)
         for page in (self.output_panel.errors, self.output_panel.output):
             page.location_activated.connect(self._open_diagnostic_location)
         self.output_panel.breakpoints.breakpoint_activated.connect(self._navigate_to_breakpoint)
@@ -240,6 +245,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.refresh_project_tree()
+
+    def _resolve_diagnostic_location(self, generated_file: str, line: int) -> tuple[str, int] | None:
+        entry = self._diagnostic_source_map.by_generated(generated_file, line)
+        if entry is None:
+            return None
+        code_file = self.document.program.find_code_file(entry.source_file_id)
+        return (code_file.relative_path if code_file is not None else entry.source_file_id, entry.source_line)
 
     def _make_empty_editor(self) -> QWidget:
         panel = QWidget()
@@ -296,7 +308,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             dock.show()
         self.resizeDocks([self.project_dock, self.property_dock], [250, 220], Qt.Orientation.Horizontal)
         self.resizeDocks([self.bottom_dock], [165], Qt.Orientation.Vertical)
-        self.bottom_dock.hide()
+        self.bottom_dock.show()
         self.left_tabs.setCurrentIndex(0)
         self.toolbar.show()
         self.debug_toolbar.show()
@@ -313,7 +325,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.project_panel.show_project()
         self.project_dock.show()
         self.property_dock.hide()
-        self.bottom_dock.hide()
+        self.bottom_dock.show()
 
     def _restore_workspace_panels(self) -> None:
         """进入项目后恢复显示启动页前的停靠面板状态。"""
@@ -802,7 +814,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
                        self.copy_action):
             action.setEnabled(project_open and editable_page_open)
-        # 资源页目前使用专用表格编辑，不提供通用文本剪切、粘贴和标识符重命名；
+        # 表格代码页（包括资源页）统一由 TableCodePage 分派剪贴板和编辑操作；
         # 声明源码预览只读，不能误显示为可编辑代码页。
         editable_content = (
             current_table_page is not None and current_table_page.mode == "table"
@@ -1517,6 +1529,109 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.property_panel.set_pending(bool(page and page.has_pending))
         self._update_cursor_status()
 
+    def _call_fields(self, name: str) -> tuple[tuple[ParameterField, ...], str, str, str] | None:
+        """从系统、支持库或项目函数解析参数与说明。"""
+        core = syntax_by_name(name)
+        if core is not None:
+            return (
+                tuple(ParameterField(*value) for value in core.parameters),
+                core.signature, core.description, "系统函数",
+            )
+        for entry in self.syntax_registry.entries.get("library_function", ()):
+            if name.casefold() not in {alias.casefold() for alias in entry.names}:
+                continue
+            module_id = entry.source.split(":", 1)[1] if ":" in entry.source else ""
+            manifest = self.module_registry.get(module_id)
+            if manifest is None:
+                continue
+            try:
+                symbols = manifest.parse_symbols()
+            except (OSError, ValueError):
+                continue
+            function = next((
+                item for item in symbols.functions
+                if name.casefold() in {
+                    item.name.casefold(), (item.display_name or item.name).casefold(),
+                }
+            ), None)
+            if function is None:
+                continue
+            fields = tuple(ParameterField(
+                item.display_name or item.name,
+                item.display_type or item.type,
+                item.description,
+            ) for item in function.parameters)
+            return fields, function.signature, function.description or function.remark, manifest.name
+        routine = next((
+            item for item in self.document.program.all_subroutines()
+            if item.name.casefold() == name.casefold()
+        ), None)
+        if routine is None:
+            return None
+        fields = tuple(ParameterField(item.name, item.type.name, item.remark) for item in routine.parameters)
+        signature = f"{routine.return_type.name} {routine.name}({', '.join(item.name for item in routine.parameters)})"
+        return fields, signature, routine.remark, "项目函数"
+
+    def _show_call_for_editor(self, editor, *, refresh_only: bool = False) -> bool:
+        """点击代码调用后在属性栏展示该调用，不切换代码页焦点。"""
+        page = self.current_page()
+        if page is None or editor is page.cpp_source_editor or editor.isReadOnly() or not editor.isVisible():
+            return False
+        cursor = editor.textCursor()
+        expression = call_expression_at(cursor.block().text(), cursor.positionInBlock())
+        if expression is None or (not refresh_only and cursor.positionInBlock() > expression.name_end):
+            return False
+        details = self._call_fields(expression.name)
+        if details is None:
+            return False
+        fields, signature, description, source = details
+        target = CallPropertyTarget(
+            editor, cursor.blockNumber(), expression, fields, signature, description, source,
+        )
+        self.property_panel.show_call(target)
+        if not refresh_only:
+            self.property_dock.show()
+        return True
+
+    def _on_call_argument_changed(self, target: CallPropertyTarget, index: int, value: str) -> None:
+        """只替换原调用片段，保留当前行其它代码与撤销历史。"""
+        editor = target.editor
+        try:
+            page = self.current_page()
+            if page is None or not page.isAncestorOf(editor):
+                self.statusBar().showMessage("调用所属代码页已切换，请重新点击函数调用", 5000)
+                return
+            if editor.isReadOnly():
+                self.statusBar().showMessage("当前是只读源码预览，请在表格正文中修改调用参数", 5000)
+                return
+            block = editor.document().findBlockByNumber(target.block_number)
+            expression = target.expression
+            if not block.isValid():
+                self.statusBar().showMessage("调用位置已变化，请重新点击函数调用", 5000)
+                return
+            current = call_expression_at(block.text(), expression.start)
+            if current != expression:
+                self.statusBar().showMessage("调用位置已变化，请重新点击函数调用", 5000)
+                return
+            values = list(current.arguments)
+            while len(values) <= index:
+                values.append("")
+            values[index] = value
+            replacement = f"{current.name}({','.join(values)})"
+            cursor = editor.textCursor()
+            cursor.setPosition(block.position() + current.start)
+            cursor.setPosition(block.position() + current.end, cursor.MoveMode.KeepAnchor)
+            cursor.insertText(replacement)
+            editor.setTextCursor(cursor)
+            updated = call_expression_at(cursor.block().text(), current.start)
+            if updated is not None:
+                self.property_panel.call_editor.show_call(CallPropertyTarget(
+                    editor, target.block_number, updated, target.fields,
+                    target.signature, target.description, target.source,
+                ))
+        except RuntimeError:
+            self.statusBar().showMessage("代码编辑器已关闭，请重新打开函数调用", 5000)
+
     def _on_document_changed(
         self, *, origin: TableCodePage | None = None, refresh_navigation: bool = True
     ) -> None:
@@ -1528,6 +1643,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if refresh_navigation:
             self.refresh_project_tree(skip_page=skip_page)
         self.refresh_open_pages(skip_page=skip_page)
+
 
     def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
         """通过文档事务提交右侧属性面板中的窗体修改。"""
@@ -1686,7 +1802,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         ), None)
         if page is None:
             page = ResourceEditorPage(self.document, self)
-            page.document_changed.connect(self._on_document_changed)
+            self._connect_table_code_page(page)
             index = self.code_tabs.addTab(page, page.page_name)
             self.code_tabs.setTabToolTip(index, "项目资源编辑器")
         self.code_tabs.setCurrentWidget(page)
@@ -1695,21 +1811,36 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.on_code_tab_changed(self.code_tabs.indexOf(page))
 
     def _open_diagnostic_location(self, file_name: str, line: int) -> None:
-        candidate = Path(file_name)
+        candidate = Path(file_name.strip().strip('"'))
+        normalized = candidate.as_posix().casefold()
+        exact = None
+        basename_matches = []
         for code_file in self.document.program.code_files:
             source = Path(code_file.relative_path)
-            if source.name != candidate.name and source.as_posix() != candidate.as_posix():
-                continue
-            self.open_code_file(code_file.id)
-            page = self.current_page()
-            editor = getattr(page, "source_editor", None) if page else None
-            if editor is not None:
+            source_name = source.name.casefold()
+            source_path = source.as_posix().casefold()
+            if source_path == normalized or normalized.endswith("/" + source_path):
+                exact = code_file
+                break
+            if source_name == candidate.name.casefold():
+                basename_matches.append(code_file)
+        matched = exact or (basename_matches[0] if len(basename_matches) == 1 else None)
+        if matched is not None:
+            self.open_code_file(matched.id)
+            page = self.current_table_code_page()
+            if page is not None and page.set_mode("e_source"):
+                editor = page.source_editor
                 cursor = editor.textCursor()
                 cursor.movePosition(cursor.MoveOperation.Start)
                 cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, max(0, line - 1))
                 editor.setTextCursor(cursor)
                 editor.ensureCursorVisible()
+                editor.setFocus()
             return
+        # 构建产物或其他现有文件交给系统默认程序；不把任意日志文字当作命令执行。
+        path = candidate if candidate.is_absolute() else self._project_root() / candidate
+        if path.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def open_code_page(self, node_id: str, *, select_table_item: bool = True):
         code_file = self.document.code_file_for_node(node_id)
@@ -1758,6 +1889,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             )
         )
         page.selection_changed.connect(self._on_editor_selection)
+        if isinstance(page, CodePage):
+            page.call_clicked.connect(self._show_call_for_editor)
         page.cursor_changed.connect(self._update_cursor_status)
         page.validation_failed.connect(lambda message: self._on_page_validation_failed(page, message))
 
@@ -2027,7 +2160,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._update_tab_titles()
             self._update_window_title()
 
-    def sync_all_pages(self, *, validate: bool = True) -> None:
+    def sync_all_pages(self, *, validate: bool = True, force: bool = False) -> None:
         changed = False
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
@@ -2037,7 +2170,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 # 每次 F5 都触发完整编辑器同步。
                 pending = page.has_pending
                 changed = changed or pending
-                if not pending:
+                if not pending and not force:
                     continue
                 self.sync_page_to_document(page, validate=validate, refresh_ui=False)
         if changed:
@@ -2250,8 +2383,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_table_code_page()
         if page:
             page.clipboard_action("copy")
-        elif (resource := self.current_resource_editor()) is not None:
-            resource.copy_selection()
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("copy")
 

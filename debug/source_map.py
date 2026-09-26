@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +24,39 @@ class SourceMap:
         self.entries.append(entry)
 
     def by_generated(self, path: str, line: int) -> SourceMapEntry | None:
-        return next((item for item in self.entries if item.generated_file == path and item.generated_line == line), None)
+        """按编译器报告的位置查找源码映射。
+
+        编译器可能使用绝对路径或不同的相对路径前缀，且错误行可能落在
+        同一易代码语句生成的后续 C++ 行，因此精确匹配失败时取最近的前置映射。
+        """
+        normalized = self._normalize_path(path)
+        candidates = [
+            item for item in self.entries
+            if self._normalize_path(item.generated_file) == normalized
+        ]
+        if not candidates:
+            file_name = PurePosixPath(normalized).name.casefold()
+            candidates = [
+                item for item in self.entries
+                if PurePosixPath(self._normalize_path(item.generated_file)).name.casefold() == file_name
+            ]
+        if not candidates:
+            return None
+        exact = next((item for item in candidates if item.generated_line == line), None)
+        if exact is not None:
+            return exact
+        preceding = [item for item in candidates if item.generated_line <= line]
+        if not preceding:
+            return None
+        nearest = max(preceding, key=lambda item: item.generated_line)
+        return nearest if line - nearest.generated_line <= 50 else None
+
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        value = str(path).replace("\\", "/")
+        while value.startswith("./"):
+            value = value[2:]
+        return value.rstrip("/").casefold()
 
     def by_source(self, file_id: str, line: int) -> list[SourceMapEntry]:
         return [item for item in self.entries if item.source_file_id == file_id and item.source_line == line]

@@ -141,6 +141,9 @@ class CdbDebuggerSession(DebugSession):
 
     def _parse_event_line(self, line: str, events: list[DebugEvent]) -> None:
         text = self._strip_prompt(line)
+        if "[调试输出] " in text:
+            events.append(DebugEvent("output", {"text": text[text.index("[调试输出] "):]}))
+            return
         if self._STOP_MARKER in text:
             self._stop_lines = []
             return

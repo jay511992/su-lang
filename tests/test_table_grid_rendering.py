@@ -58,13 +58,21 @@ def test_table_grid_is_one_pixel_in_all_states(qtbot, state, font_size):
     for row in range(model.rowCount() - 1):
         y = origin.y() + table.rowViewportPosition(row + 1) - 1
         check_line(origin.x() + 3, y, 0, 1)
-    check_line(origin.x() + 3, origin.y() - 1, 0, 1)
+    if state == "selected":
+        x = origin.x() + 3
+        assert image.pixelColor(x, origin.y() - 1) == image.pixelColor(x, origin.y() - 2)
+    else:
+        check_line(origin.x() + 3, origin.y() - 1, 0, 1)
     # 外框邻接的内部像素不应再画一次网格。
     for edge, inside in [(0, 1), (image.width() - 1, image.width() - 2)]:
         assert image.pixelColor(edge, origin.y() + 3) == grid
         assert image.pixelColor(inside, origin.y() + 3) != grid
     for edge, inside in [(0, 1), (image.height() - 1, image.height() - 2)]:
-        assert image.pixelColor(origin.x() + 3, edge) == grid
+        expected = (
+            QColor(settings.table_selection_background)
+            if edge == 0 and state == "selected" else grid
+        )
+        assert image.pixelColor(origin.x() + 3, edge) == expected
         assert image.pixelColor(origin.x() + 3, inside) != grid
 
 
@@ -117,6 +125,7 @@ def test_selected_header_last_column_fills_to_outer_border(qtbot):
     right = header.mapTo(table, QPoint(header.width() - 1, 0)).x()
     y = header.mapTo(table, QPoint(0, header.height() // 2)).y()
     assert image.pixelColor(right, y) == image.pixelColor(right - 1, y)
+    assert image.pixelColor(right, y) == QColor(settings.table_selection_background)
     assert image.pixelColor(right + 1, y) == QColor(settings.table_grid)
     top = header.mapTo(table, QPoint(0, 0)).y()
     for column in range(table.model().columnCount()):
@@ -124,9 +133,11 @@ def test_selected_header_last_column_fills_to_outer_border(qtbot):
         assert image.pixelColor(x, top) == image.pixelColor(x, top + 1), (
             column, [image.pixelColor(x, top + offset).name() for offset in range(-1, 4)]
         )
-        assert image.pixelColor(x, top - 1) == QColor(settings.table_selection_background), [
+        assert image.pixelColor(x, top - 1) == image.pixelColor(x, top), [
             image.pixelColor(x, top + offset).name() for offset in range(-2, 5)
         ]
+        bottom = top + header.height() - 1
+        assert image.pixelColor(x, bottom) == image.pixelColor(x, bottom - 1)
 
 
 @pytest.mark.parametrize("section", ["parameters", "global_variables", "members"])
@@ -236,6 +247,60 @@ def test_contiguous_tables_share_one_seam_border(qtbot):
     assert parameters._show_top_border is True
     # 接缝由参数表顶边绘制；前一张表不再重复绘制底边。
     assert declaration._show_bottom_border is False
+
+
+def test_selected_routine_declaration_has_no_dark_seam_before_parameters(qtbot):
+    """子程序名行选中后，底部残留框架像素不能形成深色横线。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine_id = AssemblyEditor(document, assembly.id).add_subroutine("SelectedSeam")
+    document.get_subroutine(routine_id).parameters = [Parameter(name="parameter")]
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show_all_subroutines()
+    editor.resize(1000, 700)
+    editor.show()
+    QApplication.processEvents()
+    block = editor.blocks[routine_id]
+    declaration = block.tables["declaration"]
+    parameters = block.tables["parameters"]
+    editor._apply_composite_selection((declaration, -1), (parameters, 0))
+    QApplication.processEvents()
+    group = declaration.parentWidget()
+    image = QImage(group.size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor("white"))
+    group.render(image)
+    x = declaration.geometry().left() + 12
+    seam = declaration.geometry().bottom()
+    assert image.pixelColor(x, seam) == image.pixelColor(x, seam - 1)
+    assert image.pixelColor(x, seam + 1) == image.pixelColor(x, seam + 2)
+
+
+def test_unselected_last_row_keeps_normal_table_seam(qtbot):
+    """只选中前面的参数行时，底部接缝仍保持未选中底色。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine_id = AssemblyEditor(document, assembly.id).add_subroutine("PartialSeam")
+    document.get_subroutine(routine_id).parameters = [
+        Parameter(name=f"parameter_{row}") for row in range(3)
+    ]
+    document.get_subroutine(routine_id).variables = [Variable(name="local")]
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show_all_subroutines()
+    editor.resize(1000, 700)
+    editor.show()
+    QApplication.processEvents()
+    parameters = editor.blocks[routine_id].tables["parameters"]
+    assert not parameters._show_bottom_border
+    parameters.select_rows([0])
+    QApplication.processEvents()
+    image = QImage(parameters.size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor("white"))
+    parameters.render(image)
+    assert image.pixelColor(12, parameters.height() - 1) == QColor(
+        editor.editor_settings.table_background
+    )
 
 
 def test_function_tables_share_width_and_stretch_last_column(qtbot):

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QToolTip,
 )
 
+from modules.code_context import in_protected_code
 from modules.pinyin import pinyin_initials, to_pinyin
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion_details import COMPLETION_CATEGORY_COLORS, format_completion_detail
@@ -38,15 +39,25 @@ __all__ = [
     "COMPLETION_DETAIL_DELAY_MS",
     "COMPLETION_DETAIL_ROLE",
     "COMPLETION_TOOLTIP_STYLE",
+    "PROJECT_RESOURCE_CATEGORY",
     "SUPPORT_LIBRARY_CONSTANT_CATEGORY",
     "SmartCompleter",
     "avoid_duplicate_call_parentheses",
     "configure_line_edit_completion",
+    "configure_type_combo_completion",
     "constant_completion_context",
     "format_completion_detail",
+    "hash_completion_context",
 ]
 
 SUPPORT_LIBRARY_CONSTANT_CATEGORY = "支持库常量"
+PROJECT_RESOURCE_CATEGORY = "项目资源"
+# 井号引用只允许支持库常量和项目资源；数据类型走普通标识符补全。
+HASH_REFERENCE_CATEGORIES = (
+    SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+    PROJECT_RESOURCE_CATEGORY,
+)
+COMPLETION_PAGE_SIZE = 50
 COMPLETION_DETAIL_ROLE = Qt.ItemDataRole.UserRole + 8
 # 单位毫秒；仅影响悬停详情，避免鼠标经过候选时连续弹出提示。
 COMPLETION_DETAIL_DELAY_MS = 500
@@ -54,6 +65,7 @@ COMPLETION_TOOLTIP_STYLE = (
     "QToolTip { border: 1px solid #34383d; padding: 3px; }"
 )
 _COMPLETION_IDENTIFIER_PATTERN = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
+_HASH_REFERENCE_PATTERN = rf"(?:{_COMPLETION_IDENTIFIER_PATTERN}|\d+)"
 _COMPLETION_MODEL_CACHE: OrderedDict[
     tuple,
     tuple[QStandardItemModel, dict[str, str], dict[str, str]],
@@ -82,13 +94,76 @@ def constant_completion_context(
 ) -> tuple[str, int, int] | None:
     """识别光标处的 ``#常量`` 查询，并返回查询文本及替换范围。"""
     position = max(0, min(int(cursor_position), len(text)))
-    match = re.search(rf"#({_COMPLETION_IDENTIFIER_PATTERN})?$", text[:position])
+    match = re.search(rf"#({_HASH_REFERENCE_PATTERN})?$", text[:position])
     if match is None:
         return None
     suffix = re.match(r"[\w\u4e00-\u9fff]*", text[position:])
     end = position + (len(suffix.group(0)) if suffix else 0)
     start = match.start() + 1
     return text[start:end], start, end
+
+
+def hash_completion_context(text: str, cursor_position: int) -> tuple[str, int, int] | None:
+    """识别光标处的井号引用，保留旧常量函数名兼容入口。"""
+    return constant_completion_context(text, cursor_position)
+
+
+def configure_type_combo_completion(combo, names: Collection[str]) -> SmartCompleter:
+    """为类型及资源类别下拉框提供首拼候选。"""
+    line = combo.lineEdit()
+    if line is None:
+        raise RuntimeError("类型下拉框缺少文本编辑器")
+    completer = SmartCompleter(combo)
+    completer.setWidget(line)
+    completer.set_completion_entries([
+        (name, name, "数据类型", "", (name.casefold(), to_pinyin(name), pinyin_initials(name)))
+        for name in names
+    ])
+    combo.setProperty("smart_completer", completer)
+
+    timer = QTimer(combo)
+    timer.setSingleShot(True)
+    timer.setInterval(0)
+
+    def update() -> None:
+        # Qt 可在组合框应用样式或设置编辑值时替换内部文本框；每次取当前实例。
+        current_line = combo.lineEdit()
+        if current_line is None:
+            return
+        query = current_line.text().strip()
+        if not query or not current_line.hasFocus():
+            completer.popup().hide()
+            return
+        completer.set_completion_query(query)
+        if not completer.proxy_model.rowCount():
+            completer.popup().hide()
+            return
+        if completer.widget() is not current_line:
+            completer.setWidget(current_line)
+        rect = current_line.cursorRect()
+        rect.setWidth(max(combo.width(), 240))
+        completer.complete(rect)
+
+    def accept(index: QModelIndex) -> None:
+        value = str(index.data(Qt.ItemDataRole.UserRole) or index.data(Qt.ItemDataRole.DisplayRole) or "")
+        timer.stop()
+        current_line = combo.lineEdit()
+        if current_line is None:
+            return
+        item = combo.findText(value)
+        if item >= 0:
+            combo.setCurrentIndex(item)
+        else:
+            combo.setCurrentText(value)
+        current_line = combo.lineEdit()
+        if current_line is not None:
+            current_line.setCursorPosition(len(value))
+        completer.popup().hide()
+
+    completer.activated[QModelIndex].connect(accept)
+    timer.timeout.connect(update)
+    line.textEdited.connect(lambda _text: timer.start())
+    return completer
 
 
 class _CompletionGroup(TypedDict):
@@ -112,7 +187,7 @@ class _CompletionPopup(QListView):
         self.setMouseTracking(True)
         self._hovered_row = -1
         self.verticalScrollBar().valueChanged.connect(
-            lambda _value: self._reset_hover_detail()
+            self._on_vertical_scroll
         )
         self.horizontalScrollBar().valueChanged.connect(
             lambda _value: self._reset_hover_detail()
@@ -123,9 +198,15 @@ class _CompletionPopup(QListView):
         self._hovered_row = -1
         self.completer._hide_detail()
 
+    def _on_vertical_scroll(self, value: int) -> None:
+        self._reset_hover_detail()
+        scroll_bar = self.verticalScrollBar()
+        if self.isVisible() and scroll_bar.maximum() > 0 and value >= scroll_bar.maximum():
+            self.completer.load_next_page()
+
     def sizeHintForColumn(self, column: int) -> int:
         """候选采用固定双列布局，测宽不再遍历全部检索结果。"""
-        return max(420, self.fontMetrics().horizontalAdvance("M") * 60)
+        return 400
 
     def mouseMoveEvent(self, event):
         """跨候选行后重新计时，同一行内移动不重复刷新详情。"""
@@ -220,7 +301,9 @@ class SmartCompleter(QCompleter):
         self.proxy_model.excluded_categories = frozenset()
         self.proxy_model.setSourceModel(self.source_model)
         self.proxy_model.setDynamicSortFilter(True)
-        super().__init__(self.proxy_model, parent)
+        self.page_model = _CompletionPageModel(parent)
+        self.page_model.setSourceModel(self.proxy_model)
+        super().__init__(self.page_model, parent)
         self._query = ""
         self.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.setFilterMode(Qt.MatchFlag.MatchContains)
@@ -266,7 +349,9 @@ class SmartCompleter(QCompleter):
         popup.setMouseTracking(True)
         popup.setUniformItemSizes(True)
         popup.setItemDelegate(_CompletionDelegate(popup))
-        popup.setMinimumWidth(420)
+        popup.setMinimumWidth(400)
+        popup.setMaximumWidth(400)
+        popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         popup.setStyleSheet(
             "QListView { background: #252526; color: #d7e2ee; border: 1px solid #34373b; padding: 2px; outline: none; }"
             "QListView::item { padding: 0; border: 0; }"
@@ -376,9 +461,14 @@ class SmartCompleter(QCompleter):
     def accept_current_completion(self) -> None:
         """提交当前候选，兼容 popup 获取焦点后的回车事件。"""
         index = self.popup().currentIndex()
-        if not index.isValid() and self.proxy_model.rowCount():
+        if not index.isValid() and self.page_model.rowCount():
             index = self.completionModel().index(0, 0)
         self._accept_index(index)
+
+    def load_next_page(self) -> None:
+        """滚动到当前页末尾时，按排序后的顺序再显示一批候选。"""
+        if self.page_model.rowCount() < self.proxy_model.rowCount():
+            self.page_model.set_limit(self.page_model.limit + COMPLETION_PAGE_SIZE)
 
     def complete(self, rect=None):
         self._configure_popup()
@@ -394,6 +484,7 @@ class SmartCompleter(QCompleter):
         if signature == self._entries_signature:
             return
         self.popup()._reset_hover_detail()
+        self.page_model.set_limit(COMPLETION_PAGE_SIZE)
         self._entries_signature = signature
         cached = _COMPLETION_MODEL_CACHE.get(signature)
         if cached is not None:
@@ -489,6 +580,7 @@ class SmartCompleter(QCompleter):
                 "支持库函数": "library_function",
                 "支持库类型": "type_definition",
                 "支持库常量": "library_constant",
+                "项目资源": "resource",
                 "项目符号": "code_file",
                 "程序集": "assembly",
                 "函数": "subroutine",
@@ -581,7 +673,7 @@ class SmartCompleter(QCompleter):
         """设置普通查询；普通查询不检索支持库常量。"""
         self.set_completion_query(
             prefix,
-            excluded_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
+            excluded_categories=HASH_REFERENCE_CATEGORIES,
         )
 
     def set_completion_query(
@@ -603,13 +695,14 @@ class SmartCompleter(QCompleter):
         self._query = query
         if changed:
             self.popup()._reset_hover_detail()
+            self.page_model.set_limit(COMPLETION_PAGE_SIZE)
             self.proxy_model.query = self._query
             self.proxy_model.only_categories = only
             self.proxy_model.excluded_categories = excluded
             self.proxy_model.invalidate()
             self.proxy_model.sort(0, Qt.SortOrder.AscendingOrder)
         super().setCompletionPrefix("")
-        if self.proxy_model.rowCount():
+        if self.page_model.rowCount():
             self.setCurrentRow(0)
             self.popup().setCurrentIndex(self.completionModel().index(0, 0))
 
@@ -695,6 +788,29 @@ class _CompletionProxyModel(QSortFilterProxyModel):
         return sort_key(left) < sort_key(right)
 
 
+class _CompletionPageModel(QSortFilterProxyModel):
+    """只展示已加载的前缀，保留上游完整的筛选与匹配排序。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.limit = COMPLETION_PAGE_SIZE
+
+    def set_limit(self, limit: int) -> None:
+        limit = max(COMPLETION_PAGE_SIZE, int(limit))
+        if limit != self.limit:
+            if hasattr(self, "beginFilterChange") and hasattr(QSortFilterProxyModel, "Direction"):
+                self.beginFilterChange()
+                self.limit = limit
+                self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+            else:
+                # 项目仍支持旧版 Qt，其代理模型只有 invalidateFilter 接口。
+                self.limit = limit
+                self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row, source_parent):
+        return source_row < self.limit
+
+
 class _CompletionDelegate(QStyledItemDelegate):
     """绘制图标、中文名称和所属父级。"""
 
@@ -712,13 +828,13 @@ class _CompletionDelegate(QStyledItemDelegate):
             )
             icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
         name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        parent = str(index.data(Qt.ItemDataRole.UserRole + 5) or "")
-        name_rect = option.rect.adjusted(34, 0, -170, 0)
-        parent_rect = option.rect.adjusted(max(40, option.rect.width() - 165), 0, -10, 0)
+        # 右侧只显示中文分类，不显示支持库英文模块名或 C++ 别名。
+        category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
+        name_rect = option.rect.adjusted(34, 0, -110, 0)
+        parent_rect = option.rect.adjusted(max(40, option.rect.width() - 105), 0, -10, 0)
         metrics = option.fontMetrics
         name = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(1, name_rect.width()))
-        parent = metrics.elidedText(parent, Qt.TextElideMode.ElideLeft, max(1, parent_rect.width()))
-        category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
+        parent = metrics.elidedText(category, Qt.TextElideMode.ElideLeft, max(1, parent_rect.width()))
         name_color = COMPLETION_CATEGORY_COLORS.get(category, "#d7e2ee")
         painter.setPen(QColor(name_color))
         painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
@@ -728,8 +844,7 @@ class _CompletionDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         # 名称与来源均在绘制时省略，超长名称不会撑宽或撑高整张列表。
-        return QSize(max(420, option.fontMetrics.horizontalAdvance("M") * 60),
-                     max(28, option.fontMetrics.height() + 8))
+        return QSize(400, 20)
 
 
 def configure_line_edit_completion(editor: QLineEdit, registry: SyntaxRegistry | None = None) -> SmartCompleter:
@@ -777,12 +892,15 @@ def _update_line_edit_completion(
     editor: QLineEdit, completer: SmartCompleter, text: str, *, show_popup: bool = True,
 ) -> None:
     """在表格单元格的行内编辑框中主动显示补全。"""
-    constant_context = constant_completion_context(text, editor.cursorPosition())
+    if in_protected_code(text, editor.cursorPosition()):
+        completer.popup().hide()
+        return
+    constant_context = hash_completion_context(text, editor.cursorPosition())
     if constant_context is not None:
         word, _start, _end = constant_context
         completer.set_completion_query(
             word,
-            only_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
+            only_categories=HASH_REFERENCE_CATEGORIES,
         )
     else:
         match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
@@ -792,7 +910,7 @@ def _update_line_edit_completion(
             return
         completer.set_completion_query(
             word,
-            excluded_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
+            excluded_categories=HASH_REFERENCE_CATEGORIES,
         )
     if not completer.proxy_model.rowCount():
         completer.popup().hide()
@@ -803,7 +921,7 @@ def _update_line_edit_completion(
     rect = editor.cursorRect()
     rect.setWidth(
         max(
-            420,
+            400,
             completer.popup().sizeHintForColumn(0) + completer.popup().verticalScrollBar().sizeHint().width(),
         )
     )
@@ -817,8 +935,8 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     text = editor.text()
     position = editor.cursorPosition()
     category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
-    constant_context = constant_completion_context(text, editor.cursorPosition())
-    if category == SUPPORT_LIBRARY_CONSTANT_CATEGORY and constant_context is not None:
+    constant_context = hash_completion_context(text, editor.cursorPosition())
+    if category in HASH_REFERENCE_CATEGORIES and constant_context is not None:
         _word, start, end = constant_context
         editor.setSelection(start, end - start)
         editor.insert(str(value))

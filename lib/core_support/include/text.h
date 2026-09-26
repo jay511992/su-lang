@@ -1,6 +1,14 @@
 #pragma once
 #include "types.h"
 
+// @name 指针到文本
+// @description 复制有效地址处以零字节结尾的 UTF-8 文本；调用方必须保证地址及结束零有效。
+// @return_type 文本型
+// @param_name address 内存文本指针
+// @param_type address 整数型
+// @param address 必须传入当前进程中的完整指针值，64 位进程可使用长整数保存地址。
+std::string CorePointerToText(std::uintptr_t address);
+
 // @name 取文本长度
 // @description 返回 UTF-8 文本包含的 Unicode 字符数量；无效字节按单个字符处理。
 // @return_type 整数型
@@ -63,7 +71,7 @@ std::string CoreCharacter(std::uint8_t code);
 // @param_name position 欲取其代码的字符位置
 // @param_type position 整数型
 // @param position 可以被省略。1为首位置，2为第2个位置，如此类推。如果本参数被省略，默认为首位置。
-std::int32_t CoreCharacterCode(const std::string &value, std::int32_t position);
+std::int32_t CoreCharacterCode(const std::string &value, std::int32_t position = 1);
 // @name 寻找文本
 // @description 从以 1 为起点的位置向后查找文本，未找到时返回 -1。
 // @return_type 整数型
@@ -79,7 +87,36 @@ std::int32_t CoreCharacterCode(const std::string &value, std::int32_t position);
 // @param_name ignore_case 是否不区分大小写
 // @param_type ignore_case 逻辑型
 // @param ignore_case 初始值为“假”。为真不区分大小写，为假区分。
-std::int32_t CoreFindText(const std::string &value, const std::string &needle, std::int32_t start, bool ignore_case);
+std::int32_t CoreFindText(const std::string &value, const std::string &needle, std::int32_t start,
+                          bool ignore_case);
+// @name 寻找文本
+// @description 省略起始位置时从文本首部寻找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+std::int32_t CoreFindText(const std::string &value, const std::string &needle);
+// @name 寻找文本
+// @description 指定起始位置时按区分大小写的默认方式寻找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+// @param_name start 起始搜寻位置
+// @param_type start 整数型
+std::int32_t CoreFindText(const std::string &value, const std::string &needle, std::int32_t start);
+// @name 寻找文本
+// @description 指定大小写规则且省略起始位置时从文本首部寻找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+// @param_name ignore_case 是否不区分大小写
+// @param_type ignore_case 逻辑型
+std::int32_t CoreFindText(const std::string &value, const std::string &needle, bool ignore_case);
 // @name 倒找文本
 // @description 从指定位置向前查找文本，起始位置小于等于零时从尾部开始，未找到时返回 -1。
 // @return_type 整数型
@@ -97,6 +134,34 @@ std::int32_t CoreFindText(const std::string &value, const std::string &needle, s
 // @param ignore_case 初始值为“假”。为真不区分大小写，为假区分。
 std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, std::int32_t start,
                                    bool ignore_case);
+// @name 倒找文本
+// @description 省略起始位置时从文本末尾倒找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle);
+// @name 倒找文本
+// @description 指定起始位置时按区分大小写的默认方式倒找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+// @param_name start 起始搜寻位置
+// @param_type start 整数型
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, std::int32_t start);
+// @name 倒找文本
+// @description 指定大小写规则且省略起始位置时从文本末尾倒找。
+// @return_type 整数型
+// @param_name value 被搜寻的文本
+// @param_type value 文本型
+// @param_name needle 欲寻找的文本
+// @param_type needle 文本型
+// @param_name ignore_case 是否不区分大小写
+// @param_type ignore_case 逻辑型
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, bool ignore_case);
 // @name 到大写
 // @description 按当前 C++ 区域设置把文本中的大小写字符转换为大写。
 // @return_type 文本型
@@ -176,7 +241,7 @@ std::string CoreRemoveWhitespace(const std::string &value);
 // @param_type replacement 文本型
 // @param replacement 可以被省略。如果本参数被省略，则删除文本中的指定部分。
 std::string CoreReplaceText(const std::string &value, std::int32_t start, std::int32_t length,
-                              const std::string &replacement);
+                              const std::string &replacement = "");
 // @name 子文本替换
 // @description 从指定位置开始替换子文本，可限制次数；次数小于等于零表示全部替换。
 // @return_type 文本型
@@ -200,6 +265,53 @@ std::string CoreReplaceText(const std::string &value, std::int32_t start, std::i
 // @param case_sensitive 初始值为“真”。为真区分大小写，为假不区分。
 std::string CoreReplaceSubstring(const std::string &value, const std::string &needle, const std::string &replacement,
                                    std::int32_t start, std::int32_t count, bool case_sensitive);
+// @name 子文本替换
+// @description 使用区分大小写的默认方式替换全部匹配文本。
+// @return_type 文本型
+// @param_name value 欲被替换的文本
+// @param_type value 文本型
+// @param_name needle 欲被替换的子文本
+// @param_type needle 文本型
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle);
+// @name 子文本替换
+// @description 指定替换文本，其余参数使用默认值。
+// @return_type 文本型
+// @param_name value 欲被替换的文本
+// @param_type value 文本型
+// @param_name needle 欲被替换的子文本
+// @param_type needle 文本型
+// @param_name replacement 用作替换的子文本
+// @param_type replacement 文本型
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement);
+// @name 子文本替换
+// @description 指定起始位置，其余参数使用默认值。
+// @return_type 文本型
+// @param_name value 欲被替换的文本
+// @param_type value 文本型
+// @param_name needle 欲被替换的子文本
+// @param_type needle 文本型
+// @param_name replacement 用作替换的子文本
+// @param_type replacement 文本型
+// @param_name start 进行替换的起始位置
+// @param_type start 整数型
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement, std::int32_t start);
+// @name 子文本替换
+// @description 指定替换次数，是否区分大小写保持默认值真。
+// @return_type 文本型
+// @param_name value 欲被替换的文本
+// @param_type value 文本型
+// @param_name needle 欲被替换的子文本
+// @param_type needle 文本型
+// @param_name replacement 用作替换的子文本
+// @param_type replacement 文本型
+// @param_name start 进行替换的起始位置
+// @param_type start 整数型
+// @param_name count 替换进行的次数
+// @param_type count 整数型
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement, std::int32_t start, std::int32_t count);
 // @name 取空白文本
 // @description 返回由指定数量 ASCII 空格组成的文本。
 // @return_type 文本型
@@ -243,7 +355,7 @@ std::int32_t CoreCompareText(const std::string &left, const std::string &right, 
 // @param_name limit 要返回的子文本数目
 // @param_type limit 整数型
 // @param limit 可以被省略。如果被省略，则默认返回所有的子文本。
-std::vector<std::string> CoreSplitText(const std::string &value, const std::string &separator, std::int32_t limit);
+std::vector<std::string> CoreSplitText(const std::string &value, const std::string &separator = ",", std::int32_t limit = 0);
 // @name 文本到UTF8
 // @description 返回文本原始 UTF-8 字节。
 // @return_type 字节集

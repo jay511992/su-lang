@@ -17,7 +17,7 @@ from modules.symbols import (
 
 # 匹配函数声明：返回类型 函数名(参数列表) ;
 _FUNCTION_RE = re.compile(
-    r"^\s*(?:(?:extern\s+)(?:\"C\"\s*)?)?([\w:\s\*&<>]+?)\s+(~?\w+)\s*\(([^)]*)\)\s*;?\s*$"
+    r"^\s*(?:(?:extern\s+)(?:\"C\"\s*)?)?([\w:\s\*&<>]+?)\s+(~?\w+)\s*\((.*)\)\s*;?\s*$"
 )
 
 # 匹配 typedef 类型别名
@@ -111,6 +111,31 @@ def _split_cpp_default(parameter: str) -> tuple[str, str]:
         elif character == "=" and not stack:
             return parameter[:index].strip(), parameter[index + 1:].strip()
     return parameter.strip(), ""
+
+
+def _has_top_level_brace(value: str) -> bool:
+    """判断花括号是否位于函数参数括号之外，避免累积函数定义正文。"""
+    depth = 0
+    quote = ""
+    escaped = False
+    for character in value:
+        if quote:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = ""
+            continue
+        if character in {'"', "'"}:
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth = max(0, depth - 1)
+        elif character == "{" and depth == 0:
+            return True
+    return False
 
 
 def _parse_parameters(param_text: str) -> tuple[LibraryParameter, ...]:
@@ -289,7 +314,7 @@ class HeaderParser:
 
             # 累积多行声明
             buffer = (buffer + " " + stripped).strip() if buffer else stripped
-            if not buffer.endswith(";") and "{" not in buffer:
+            if not buffer.endswith(";") and not _has_top_level_brace(buffer):
                 continue
 
             # 尝试解析函数声明

@@ -16,7 +16,7 @@ std::string CoreHostName();
 // @param timeout_ms
 // 可以被省略。指定最长等待被测试主机响应的时间，单位为毫秒。超过此时间即认为无法与被测试主机通讯。如果省略本参数，则默认为
 // 10 * 1000 毫秒，即 10 秒。
-std::int32_t CorePing(const std::string &host, std::int32_t timeout_ms);
+std::int32_t CorePing(const std::string &host, std::int32_t timeout_ms = 10000);
 // @name 转换为主机名
 // @description 对 IPv4 或 IPv6 地址执行反向 DNS 查询，失败时返回空文本。
 // @return_type 文本型

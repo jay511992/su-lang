@@ -7,6 +7,11 @@ void CoreConsoleWrite(std::int32_t direction, const std::string &value)
 {
     (direction == 2 ? std::cerr : std::cout) << value;
 }
+
+void CoreConsoleWrite(const std::string &value)
+{
+    CoreConsoleWrite(1, value);
+}
 std::string CoreConsoleRead(bool echo)
 {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);

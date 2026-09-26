@@ -15,6 +15,7 @@ from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import QFileDialog
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
+from debug.source_map import SourceMap
 from services.build_service import BuildService
 from ui.build_environment_dialog import BuildConfigurationDialog
 
@@ -151,7 +152,8 @@ class BuildMixin:
             return False
         self.show_output_tab("输出")
         try:
-            self.sync_all_pages()
+            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
+            self.sync_all_pages(force=True)
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error("文档检查未通过：\n" + "\n".join(issue.message for issue in errors))
@@ -169,7 +171,8 @@ class BuildMixin:
         if not self.has_open_project or self._execution_active():
             return
         try:
-            self.sync_all_pages()
+            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
+            self.sync_all_pages(force=True)
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error("导出前检查失败：\n" + "\n".join(issue.message for issue in errors))
@@ -193,9 +196,11 @@ class BuildMixin:
             operation = "build"
         self.show_output_tab("输出")
         try:
-            self.sync_all_pages()
-            # 函数调用校验由构建线程执行一次，避免界面线程和后台重复解析支持库。
-            errors = [issue.message for issue in self.document.validate(validate_calls=False) if issue.level == "error"]
+            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
+            self.sync_all_pages(force=True)
+            # 编译前完整校验易代码，包含函数参数数量和类型，
+            # 预检失败时不启动后台 C++ 编译。
+            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 raise ValueError("\n".join(errors))
             configuration = self._effective_build_configuration()
@@ -266,6 +271,13 @@ class BuildMixin:
             QTimer.singleShot(0, self._start_debug_session)
 
     def _finish_build(self: MainWindowProtocol, result, operation: str) -> None:
+        generated_project = getattr(result, "generated_project", None)
+        if generated_project is not None:
+            source_positions = {}
+            for code_file in self.document.program.code_files:
+                for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
+                    source_positions[statement_id] = (code_file.id, line)
+            self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
         if result.output:
             self.output.appendPlainText(result.output)
             if not result.success:

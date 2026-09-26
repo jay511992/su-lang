@@ -11,6 +11,7 @@ from model.ast import Assembly, DataType, TypeDefinition
 from model.data_types import type_choices, type_label
 from model.declarations import is_blank_name
 from model.identifiers import is_identifier
+from model.resources import RESOURCE_KINDS
 from modules.flow_commands import is_flow_tail
 from modules.syntax_registry import SyntaxRegistry
 from state.structure_editor import SECTION_FIELDS, StructureEditor
@@ -26,6 +27,7 @@ _NAME_LABELS = {
     "variables": "局部变量",
     "type_definitions": "数据类型",
     "members": "成员",
+    "resources": "资源",
 }
 
 
@@ -73,6 +75,14 @@ TABLE_COLUMNS = {
 }
 
 TABLE_COLUMNS["global_variables"] = TABLE_COLUMNS["variables"]
+TABLE_COLUMNS["resources"] = (
+    TableColumn("名称", "name", width=180),
+    TableColumn("类型", "kind", "resource_kind", 110),
+    TableColumn("资源 ID", "resource_id", width=110),
+    TableColumn("文件", "path", "readonly", 240),
+    TableColumn("公开", "is_public", "bool", 44),
+    TableColumn("备注", "remark", width=180),
+)
 
 
 class StructureTableModel(QAbstractTableModel):
@@ -183,6 +193,18 @@ class StructureTableModel(QAbstractTableModel):
         if column.kind == "reserved":
             return None
         value = getattr(node, column.field)
+        if column.kind == "resource_kind":
+            if role == Qt.ItemDataRole.EditRole:
+                return str(value)
+            if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+                return RESOURCE_KINDS.get(str(value), str(value))
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QColor("#4ec9b0")
+            return None
+        if column.kind == "readonly":
+            if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole):
+                return visible_value(value)
+            return None
         if column.kind == "bool":
             if role == Qt.ItemDataRole.TextAlignmentRole:
                 return Qt.AlignmentFlag.AlignCenter
@@ -218,7 +240,7 @@ class StructureTableModel(QAbstractTableModel):
         kind = self.columns[index.column()].kind
         if kind == "bool":
             return flags | Qt.ItemFlag.ItemIsUserCheckable
-        return flags if kind in {"flow", "reserved"} else flags | Qt.ItemFlag.ItemIsEditable
+        return flags if kind in {"flow", "reserved", "readonly"} else flags | Qt.ItemFlag.ItemIsEditable
 
     def fail(self, error: Exception) -> bool:
         self.last_error = str(error)
@@ -277,6 +299,9 @@ class StructureTableModel(QAbstractTableModel):
         if self.syntax_registry is not None:
             names.extend(self.syntax_registry.primary_names("library_type"))
         return list(dict.fromkeys(names))
+
+    def available_resource_kinds(self) -> list[tuple[str, str]]:
+        return list(RESOURCE_KINDS.items())
 
     def insert_row(
         self,

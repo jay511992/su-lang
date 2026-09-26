@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from model.ast import Program
@@ -54,7 +54,7 @@ def migrate_legacy_default_names(program: Program) -> bool:
     changed = False
     replacements: dict[str, str] = {}
 
-    def rename(node: object) -> None:
+    def rename(node: Any) -> None:
         nonlocal changed
         name = getattr(node, "name", None)
         replacement = legacy_default_name(name)
@@ -81,7 +81,8 @@ def migrate_legacy_default_names(program: Program) -> bool:
     if replacements:
         for assembly in program.assemblies:
             for routine in assembly.subroutines:
-                for node in (*routine.parameters, *routine.variables):
+                for raw_node in (*routine.parameters, *routine.variables):
+                    node: Any = raw_node
                     data_type = node.type
                     type_name = data_type.name
                     qualified = data_type.qualified_name
@@ -114,7 +115,8 @@ def invalid_declaration_names(program: Program) -> dict[str, str]:
             nodes.extend(definition.members)
         for routine in assembly.subroutines:
             nodes.extend([routine, *routine.parameters, *routine.variables])
-        for node in nodes:
+        for raw_node in nodes:
+            node: Any = raw_node
             if isinstance(node.name, str) and node.name.strip() and not is_identifier(node.name):
                 result[node.id] = node.name
     return result

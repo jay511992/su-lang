@@ -1,27 +1,38 @@
 #pragma once
 #include "types.h"
 
+// @name 寻找文件
+// @description 使用 Windows 通配符逐个返回文件或目录名称；传入新模式重置查找，省略模式继续上次查找。
+// @return_type 文本型
+// @param_name pattern 欲寻找的文件或目录名称
+// @param_type pattern 文本型
+// @param pattern 可包含 * 与 ?；省略时继续当前线程的上一次查找。
+// @param_name attributes 欲寻找文件的属性
+// @param_type attributes 整数型
+// @param attributes 可组合只读 1、隐藏 2、系统 4、子目录 16 和存档 32；默认排除目录。
+std::string CoreFindFile(const std::string &pattern = "", std::int32_t attributes = 0);
+
 // @name 取磁盘总空间
 // @description 返回指定路径所在文件系统的总字节数，失败时返回 -1。
 // @return_type 长整数型
 // @param_name path 磁盘驱动器字符
 // @param_type path 文本型
 // @param path 可以被省略。类似“A”、“B”、“C”等，只取用给定文本的第一个字符。如果本参数被省略，默认使用当前驱动器。
-std::int64_t CoreDiskTotalSpace(const std::string &path);
+std::int64_t CoreDiskTotalSpace(const std::string &path = "");
 // @name 取磁盘剩余空间
 // @description 返回指定路径所在文件系统可供当前进程使用的字节数，失败时返回 -1。
 // @return_type 长整数型
 // @param_name path 磁盘驱动器字符
 // @param_type path 文本型
 // @param path 可以被省略。类似“A”、“B”、“C”等，只取用给定文本的第一个字符。如果本参数被省略，默认使用当前驱动器。
-std::int64_t CoreDiskFreeSpace(const std::string &path);
+std::int64_t CoreDiskFreeSpace(const std::string &path = "");
 // @name 取磁盘卷标
 // @description 返回指定磁盘的卷标；读取失败时返回空文本。
 // @return_type 文本型
 // @param_name drive 磁盘驱动器字符
 // @param_type drive 文本型
 // @param drive 可以被省略。类似“A”、“B”、“C”等，只取第一个字符；省略时使用当前驱动器。
-std::string CoreDiskLabel(const std::string &drive);
+std::string CoreDiskLabel(const std::string &drive = "");
 // @name 置磁盘卷标
 // @description 设置指定磁盘的卷标，成功返回真，失败返回假。
 // @return_type 逻辑型
@@ -32,6 +43,12 @@ std::string CoreDiskLabel(const std::string &drive);
 // @param_type label 文本型
 // @param label 欲设置的卷标文本。
 bool CoreSetDiskLabel(const std::string &drive, const std::string &label);
+// @name 置磁盘卷标
+// @description 省略驱动器时设置当前驱动器的卷标。
+// @return_type 逻辑型
+// @param_name label 新的磁盘卷标
+// @param_type label 文本型
+bool CoreSetDiskLabel(const std::string &label);
 // @name 改变驱动器
 // @description 将当前进程的默认驱动器切换到指定盘符，成功返回真。
 // @return_type 逻辑型
@@ -146,7 +163,7 @@ std::int64_t CoreFileLength(const std::string &path);
 // @param_name directory 目录名
 // @param_type directory 文本型
 // @param directory 可以被省略。如果省略本参数，默认将使用系统的标准临时目录。
-std::string CoreTemporaryFile(const std::string &directory);
+std::string CoreTemporaryFile(const std::string &directory = "");
 // @name 读入文件
 // @description 一次读取文件全部字节，失败时抛出异常。
 // @return_type 字节集

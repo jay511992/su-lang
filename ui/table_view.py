@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+from collections.abc import Callable
 
 from PySide6.QtCore import (
     QEvent,
@@ -46,6 +47,7 @@ from model.declarations import is_blank_name
 from model.editor_settings import EditorSettings
 from model.identifiers import is_identifier
 from modules.syntax_registry import SyntaxRegistry
+from ui.completion import configure_type_combo_completion
 from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
 
@@ -108,11 +110,20 @@ class StructureHeaderView(QHeaderView):
             # 内部列保留一像素分隔线；最后一列右侧直接贴表格外框，
             # 不再露出原生表头背景形成深色竖线。
             right_inset = 1 if logical_index < self.count() - 1 else 0
-            selected_rect = rect.adjusted(0, 0, -right_inset, -1)
+            # 选中背景覆盖完整表头高度，避免表格接缝露出原生底线。
+            selected_rect = rect.adjusted(0, 0, -right_inset, 0)
+            table = self.parent()
+            settings = getattr(table, "_editor_settings", None)
+            selection_color = QColor(settings.table_selection_background) if settings else self.palette().color(
+                QPalette.ColorRole.Highlight
+            )
+            text_palette = self.palette()
+            if settings:
+                text_palette.setColor(QPalette.ColorRole.HighlightedText, QColor(settings.table_selection_foreground))
             painter.save()
             painter.fillRect(
                 selected_rect,
-                self.palette().color(QPalette.ColorRole.Highlight),
+                selection_color,
             )
             label_rect = style.subElementRect(
                 QStyle.SubElement.SE_HeaderLabel,
@@ -125,7 +136,7 @@ class StructureHeaderView(QHeaderView):
                 painter,
                 label_rect,
                 option.textAlignment,
-                self.palette(),
+                text_palette,
                 True,
                 option.text,
                 QPalette.ColorRole.HighlightedText,
@@ -225,6 +236,21 @@ class CellDelegate(QStyledItemDelegate):
             cell_option.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
         style = cell_option.widget.style() if cell_option.widget else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, cell_option, painter, cell_option.widget)
+        column_kind = index.model().column_for_index(index).kind
+        if column_kind in {"type", "resource_kind"}:
+            # 非编辑态仍提示此列可下拉；右侧保留独立区域，不覆盖文字。
+            arrow = QRectF(cell_option.rect.right() - 16, cell_option.rect.top(), 14, cell_option.rect.height())
+            center = arrow.center()
+            painter.save()
+            color_role = (QPalette.ColorRole.HighlightedText
+                          if cell_option.state & QStyle.StateFlag.State_Selected
+                          else QPalette.ColorRole.Text)
+            painter.setPen(QPen(cell_option.palette.color(color_role), 1.3))
+            painter.drawLine(QPoint(int(center.x() - 4), int(center.y() - 2)),
+                             QPoint(int(center.x()), int(center.y() + 2)))
+            painter.drawLine(QPoint(int(center.x()), int(center.y() + 2)),
+                             QPoint(int(center.x() + 4), int(center.y() - 2)))
+            painter.restore()
         if is_boolean and cell_option.checkState == Qt.CheckState.Checked:
             bounds = QRectF(0, 0, 12, 8)
             bounds.moveCenter(QRectF(cell_option.rect).center())
@@ -250,6 +276,20 @@ class CellDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect.right(), option.rect.top(), 1, option.rect.height(), grid_color)
         if index.row() < index.model().rowCount() - 1:
             painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, grid_color)
+        elif (
+            isinstance(table, StructureTableView)
+            and not table._show_bottom_border
+            and table._bottom_selection_active
+            and table.selectionModel().isSelected(index)
+        ):
+            # 表格关闭底边时，委托区域仍会留下最后一行的一像素保留区；
+            # 末行选中时必须与外框使用相同选中色，避免表格接缝出现黑线。
+            selection_color = QColor(
+                table._editor_settings.table_selection_background
+                if table._editor_settings is not None
+                else cell_option.palette.color(QPalette.ColorRole.Highlight)
+            )
+            painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, selection_color)
         painter.restore()
 
     @staticmethod
@@ -296,17 +336,34 @@ class CellDelegate(QStyledItemDelegate):
         editor = self.active_editor
         if editor is None:
             return False
-        value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
+        value = (
+            editor.currentData()
+            if isinstance(editor, QComboBox) and editor.property("resource_kind_editor")
+            else editor.currentText() if isinstance(editor, QComboBox) else editor.text()
+        )
         return value != editor.property("original_value")
 
     def createEditor(self, parent, option, index):
-        if index.model().column_for_index(index).kind == "type":
+        column_kind = index.model().column_for_index(index).kind
+        if column_kind in {"type", "resource_kind"}:
             editor = QComboBox(parent)
             editor.setFrame(False)
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            editor.addItems(index.model().available_types(index.column()))
-            editor.setCompleter(None)
+            if column_kind == "resource_kind":
+                for key, label in index.model().available_resource_kinds():
+                    editor.addItem(label, key)
+                editor.setCompleter(None)
+                configure_type_combo_completion(
+                    editor,
+                    [editor.itemText(row) for row in range(editor.count())],
+                )
+            else:
+                choices = index.model().available_types(index.column())
+                editor.addItems(choices)
+                editor.setCompleter(None)
+                configure_type_combo_completion(editor, choices)
+            editor.setProperty("resource_kind_editor", column_kind == "resource_kind")
         else:
             editor = CellLineEdit(parent)
             editor.setFrame(False)
@@ -389,7 +446,10 @@ class CellDelegate(QStyledItemDelegate):
         # 保留输入框自身信号，让自动列宽和可编辑下拉框照常同步。
         with QSignalBlocker(self):
             if isinstance(editor, QComboBox):
-                editor.setCurrentText(value)
+                if index.model().column_for_index(index).kind == "resource_kind":
+                    editor.setCurrentIndex(max(0, editor.findData(value)))
+                else:
+                    editor.setCurrentText(value)
             else:
                 editor.setText(value)
         if editor.property("cursor_at_start"):
@@ -415,7 +475,13 @@ class CellDelegate(QStyledItemDelegate):
         editor.setGeometry(cell_option.rect)
         line_editor = self._line_editor(editor)
         foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
-        editor.setStyleSheet(f"color: {foreground};")
+        # 组合框的局部样式表会替换内部 QLineEdit；改用调色板设置文字色，
+        # 保留已安装的首拼候选信号和当前文本框实例。
+        palette = editor.palette()
+        palette.setColor(QPalette.ColorRole.Text, QColor(foreground))
+        editor.setPalette(palette)
+        if not isinstance(editor, QComboBox):
+            editor.setStyleSheet(f"color: {foreground};")
         line_editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         editor.ensurePolished()
         line_editor.ensurePolished()
@@ -453,7 +519,12 @@ class CellDelegate(QStyledItemDelegate):
         line_editor.setTextMargins(left_margin, top_margin, right_margin, 0)
 
     def setModelData(self, editor, model, index):
-        value = editor.currentText() if isinstance(editor, QComboBox) else editor.text()
+        value = (
+            editor.currentData()
+            if isinstance(editor, QComboBox)
+            and index.model().column_for_index(index).kind == "resource_kind"
+            else editor.currentText() if isinstance(editor, QComboBox) else editor.text()
+        )
         accepted = model.setData(index, value)
         editor.setProperty("commit_ok", accepted)
         if accepted:
@@ -506,7 +577,7 @@ class CellDelegate(QStyledItemDelegate):
                 watched in {active_editor, line_editor}
                 and event.type() == QEvent.Type.ShortcutOverride
                 and isinstance(table, StructureTableView)
-                and table._is_context_new_shortcut(event)
+                and (table._is_context_new_shortcut(event) or table._is_variable_shortcut(event))
             ):
                 event.accept()
                 return True
@@ -590,12 +661,14 @@ class StructureTableView(QTableView):
         self._header_mouse_dragged = False
         self._header_mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
         self._header_selection_requested = False
+        self._bottom_selection_active = False
         self._context_add_callback = None
         self._context_menu_registrar = None
         self._context_add_handles_rows = False
         self._context_delete_callback = None
+        self._path_picker_callback = None
         self._enter_add_callback = None
-        self._enter_insert_target = None
+        self._enter_insert_target: tuple[str, Callable[[str, int], None]] | None = None
         # 连续声明表只保留上一张表的底边，避免相邻外框叠成两像素粗线。
         self._show_top_border = True
         self._show_bottom_border = True
@@ -617,6 +690,7 @@ class StructureTableView(QTableView):
             "parameters": "参数表",
             "variables": "局部变量表",
             "statements": "代码行表",
+            "resources": "资源表",
         }[model.section])
         # 单元格显示状态由样式提供统一内边距；编辑器几何继续使用
         # SE_ItemViewItemText，因此双击进入编辑后文字不会跳回单元格边缘。
@@ -684,8 +758,15 @@ class StructureTableView(QTableView):
         header = self.horizontalHeader()
         if isinstance(header, StructureHeaderView):
             active = self._header_selection_requested and has_selection
-            if header._selection_active != active:
+            last_row = self.model().rowCount() - 1
+            bottom_active = (
+                not self._show_bottom_border
+                and last_row >= 0
+                and self.selectionModel().isSelected(self.model().index(last_row, 0))
+            )
+            if header._selection_active != active or self._bottom_selection_active != bottom_active:
                 header.set_selection_active(active)
+                self._bottom_selection_active = bottom_active
                 if self._editor_settings is not None:
                     self._apply_table_stylesheet(self._editor_settings)
 
@@ -722,6 +803,10 @@ class StructureTableView(QTableView):
         """设置声明块整行删除动作，由页面处理跨表格结构刷新。"""
         self._context_delete_callback = callback
 
+    def set_path_picker_callback(self, callback) -> None:
+        """设置只读路径列的双击选择回调。"""
+        self._path_picker_callback = callback
+
     def request_context_add(self) -> bool:
         """请求页面执行结构级新增；普通表格返回未处理。"""
         if (
@@ -749,10 +834,24 @@ class StructureTableView(QTableView):
             and event.modifiers() == Qt.KeyboardModifier.ControlModifier
         )
 
+    def _is_variable_shortcut(self, event) -> bool:
+        """判断当前变量表是否支持统一的局部变量插入快捷键。"""
+        if (
+            event.key() != Qt.Key.Key_L
+            or event.modifiers() != Qt.KeyboardModifier.ControlModifier
+        ):
+            return False
+        controller = self._selection_controller
+        handler = getattr(controller, "can_handle_variable_shortcut", None)
+        return bool(callable(handler) and handler(self))
+
     def _handle_structure_shortcut(self, event) -> bool:
         """表格和动态单元格共用新建、删除和编辑当前行的事件分派。"""
         if self._is_context_new_shortcut(event):
             return self.request_context_new()
+        if self._is_variable_shortcut(event):
+            handler = getattr(self._selection_controller, "handle_variable_shortcut", None)
+            return bool(callable(handler) and handler(self, event))
         if event.key() == Qt.Key.Key_F10 and event.modifiers() == Qt.KeyboardModifier.NoModifier:
             self.delete_selected()
             return True
@@ -767,7 +866,9 @@ class StructureTableView(QTableView):
         del trigger_column
         self._enter_add_callback = callback
 
-    def set_enter_insert_target(self, target_section: str, callback) -> None:
+    def set_enter_insert_target(
+        self, target_section: str, callback: Callable[[str, int], None]
+    ) -> None:
         """为名称回车提供单次事务的插入目标和新行定位动作。"""
         self._enter_insert_target = (target_section, callback)
 
@@ -881,10 +982,17 @@ class StructureTableView(QTableView):
         self._update_header_selection()
 
     def _apply_table_stylesheet(self, settings: EditorSettings) -> None:
-        """仅在设置或表头选中状态改变时更新外框颜色。"""
+        """同步表头选中状态和相接表格末行背景对应的外框颜色。"""
         top_color = (
             settings.table_selection_background
             if self.horizontalHeader()._selection_active else settings.table_grid
+        )
+        # 相接的表格即使关闭底边，Qt 仍为框架预留一像素。将这一像素
+        # 绘成相邻单元格的背景，避免选中“子程序名”后出现深色横线。
+        bottom_color = (
+            settings.table_grid if self._show_bottom_border else
+            settings.table_selection_background if self._bottom_selection_active else
+            settings.table_background
         )
         self.setStyleSheet(
             "QTableView#StructureTable {"
@@ -894,7 +1002,7 @@ class StructureTableView(QTableView):
             f" selection-color: {settings.table_selection_foreground};"
             " border: 1px solid " + settings.table_grid + ";"
             f" border-top: {'1px' if self._show_top_border else '0px'} solid {top_color};"
-            f" border-bottom: {'1px' if self._show_bottom_border else '0px'} solid {settings.table_grid};"
+            f" border-bottom: 1px solid {bottom_color};"
             " outline: none; }"
             " QTableView#StructureTable::item {"
             f" padding: {TABLE_CELL_VERTICAL_PADDING}px {TABLE_CELL_HORIZONTAL_PADDING}px; }}"
@@ -1486,30 +1594,62 @@ class StructureTableView(QTableView):
             event.accept()
             return
         self._edit_click_position = event.position().toPoint()
-        super().mouseReleaseEvent(event)
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._mouse_press_active
-            and self._mouse_dragged
-            and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
-            and not getattr(self._selection_controller, "_suppress_native_drag", False)
-        ):
-            self._select_mouse_drag_range(
-                self._row_at_global_position(self._event_global_position(event))
-            )
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._mouse_press_active
-            and not self._mouse_dragged
-            and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
-        ):
-            self.selectionModel().clearSelection()
-        controller = self._selection_controller
-        if controller is not None and event.button() == Qt.MouseButton.LeftButton:
-            controller.selection_mouse_release(
-                self,
-                event.globalPosition().toPoint(),
-            )
+        try:
+            super().mouseReleaseEvent(event)
+            if (
+                event.button() == Qt.MouseButton.LeftButton
+                and self._mouse_press_active
+                and self._mouse_dragged
+                and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
+                and not getattr(self._selection_controller, "_suppress_native_drag", False)
+            ):
+                self._select_mouse_drag_range(
+                    self._row_at_global_position(self._event_global_position(event))
+                )
+            if (
+                event.button() == Qt.MouseButton.LeftButton
+                and self._mouse_press_active
+                and not self._mouse_dragged
+                and self._mouse_press_modifiers == Qt.KeyboardModifier.NoModifier
+            ):
+                self.selectionModel().clearSelection()
+            controller = self._selection_controller
+            if controller is not None and event.button() == Qt.MouseButton.LeftButton:
+                controller.selection_mouse_release(
+                    self,
+                    event.globalPosition().toPoint(),
+                )
+        finally:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._mouse_press_position = QPoint()
+                self._mouse_press_row = -1
+                self._mouse_press_active = False
+                self._mouse_dragged = False
+                self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+
+    def mouseDoubleClickEvent(self, event):
+        """资源路径列双击打开文件选择；其他单元格沿用 Qt 默认编辑。"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            index = self.indexAt(event.position().toPoint())
+            column = self.model().columns[index.column()] if index.isValid() else None
+            if (
+                index.isValid()
+                and column is not None
+                and column.kind == "readonly"
+                and column.field == "path"
+                and callable(self._path_picker_callback)
+            ):
+                # 双击事件通常已经经过一次按下/释放；路径选择回调会提前
+                # 返回，因此这里也要清掉按下状态，避免后续鼠标移动被误判为拖选。
+                self._mouse_press_position = QPoint()
+                self._mouse_press_row = -1
+                self._mouse_press_active = False
+                self._mouse_dragged = False
+                self._mouse_press_modifiers = Qt.KeyboardModifier.NoModifier
+                self._path_picker_callback(index)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
         if event.button() == Qt.MouseButton.LeftButton:
             self._mouse_press_position = QPoint()
             self._mouse_press_row = -1
@@ -1912,7 +2052,9 @@ class StructureTableView(QTableView):
             super().keyPressEvent(event)
 
     def event(self, event):
-        if event.type() == QEvent.Type.ShortcutOverride and self._is_context_new_shortcut(event):
+        if event.type() == QEvent.Type.ShortcutOverride and (
+            self._is_context_new_shortcut(event) or self._is_variable_shortcut(event)
+        ):
             event.accept()
             return True
         return super().event(event)

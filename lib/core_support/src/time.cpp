@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <windows.h>
 
 namespace
 {
@@ -179,6 +180,23 @@ sulang::core::DateTime CoreMakeTime(std::int32_t year, std::int32_t month, std::
 sulang::core::DateTime CoreNow()
 {
     return std::chrono::system_clock::now();
+}
+bool CoreSetCurrentTime(sulang::core::DateTime value)
+{
+    const auto item = local_time(value);
+    const auto year = item.tm_year + 1900;
+    if (year < 1601 || year > 30827)
+        return false;
+    SYSTEMTIME target{};
+    target.wYear = static_cast<WORD>(year);
+    target.wMonth = static_cast<WORD>(item.tm_mon + 1);
+    target.wDay = static_cast<WORD>(item.tm_mday);
+    target.wHour = static_cast<WORD>(item.tm_hour);
+    target.wMinute = static_cast<WORD>(item.tm_min);
+    target.wSecond = static_cast<WORD>(item.tm_sec);
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(value.time_since_epoch()).count();
+    target.wMilliseconds = static_cast<WORD>((milliseconds % 1000 + 1000) % 1000);
+    return SetLocalTime(&target) != FALSE;
 }
 sulang::core::DateTime CoreDatePart(sulang::core::DateTime value)
 {

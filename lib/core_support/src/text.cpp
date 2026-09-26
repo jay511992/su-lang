@@ -2,10 +2,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <typeinfo>
+
+std::string CorePointerToText(std::uintptr_t address)
+{
+    if (address == 0)
+        throw std::invalid_argument("内存文本指针不能为空");
+    return std::string(reinterpret_cast<const char *>(address));
+}
 
 namespace
 {
@@ -187,6 +195,21 @@ std::int32_t CoreFindText(const std::string &value, const std::string &needle, s
     return CoreTextLength(source.substr(0, found)) + 1;
 }
 
+std::int32_t CoreFindText(const std::string &value, const std::string &needle)
+{
+    return CoreFindText(value, needle, 1, false);
+}
+
+std::int32_t CoreFindText(const std::string &value, const std::string &needle, std::int32_t start)
+{
+    return CoreFindText(value, needle, start, false);
+}
+
+std::int32_t CoreFindText(const std::string &value, const std::string &needle, bool ignore_case)
+{
+    return CoreFindText(value, needle, 1, ignore_case);
+}
+
 std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, std::int32_t start,
                                    bool ignore_case)
 {
@@ -197,6 +220,21 @@ std::int32_t CoreFindTextReverse(const std::string &value, const std::string &ne
     if (found == std::string::npos)
         return -1;
     return CoreTextLength(source.substr(0, found)) + 1;
+}
+
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle)
+{
+    return CoreFindTextReverse(value, needle, 0, false);
+}
+
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, std::int32_t start)
+{
+    return CoreFindTextReverse(value, needle, start, false);
+}
+
+std::int32_t CoreFindTextReverse(const std::string &value, const std::string &needle, bool ignore_case)
+{
+    return CoreFindTextReverse(value, needle, 0, ignore_case);
 }
 
 std::string CoreUpper(const std::string &value)
@@ -320,6 +358,29 @@ std::string CoreReplaceSubstring(const std::string &value, const std::string &ne
         ++replaced;
     }
     return result;
+}
+
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle)
+{
+    return CoreReplaceSubstring(value, needle, "", 1, 0, true);
+}
+
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement)
+{
+    return CoreReplaceSubstring(value, needle, replacement, 1, 0, true);
+}
+
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement, std::int32_t start)
+{
+    return CoreReplaceSubstring(value, needle, replacement, start, 0, true);
+}
+
+std::string CoreReplaceSubstring(const std::string &value, const std::string &needle,
+                                   const std::string &replacement, std::int32_t start, std::int32_t count)
+{
+    return CoreReplaceSubstring(value, needle, replacement, start, count, true);
 }
 
 std::string CoreSpaces(std::int32_t count)

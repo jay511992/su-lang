@@ -152,6 +152,35 @@ std::string CoreFormatNumber(long double value, std::int32_t decimals, bool thou
         result.insert(position - 3, 1, ',');
     return result;
 }
+
+std::string CoreFormatNumber(long double value)
+{
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(std::numeric_limits<double>::digits10) << value;
+    auto result = stream.str();
+    const auto point = result.find('.');
+    if (point != std::string::npos)
+    {
+        while (result.size() > point + 1 && result.back() == '0')
+            result.pop_back();
+        if (!result.empty() && result.back() == '.')
+            result.pop_back();
+    }
+    return result;
+}
+
+std::string CoreFormatNumber(long double value, bool thousands)
+{
+    auto result = CoreFormatNumber(value);
+    if (!thousands)
+        return result;
+    const auto point = result.find('.');
+    const auto end = point == std::string::npos ? result.size() : point;
+    const std::size_t begin = !result.empty() && (result[0] == '-' || result[0] == '+') ? 1 : 0;
+    for (std::size_t position = end; position > begin + 3; position -= 3)
+        result.insert(position - 3, 1, ',');
+    return result;
+}
 std::string CoreHexText(std::int32_t value)
 {
     std::ostringstream stream;

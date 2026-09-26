@@ -1,0 +1,5 @@
+"""IDE 调试输出命令的共享名称与调用规则。"""
+
+DEBUG_OUTPUT_TEXT = "输出调试文本"
+DEBUG_OUTPUT_ANY = "调试输出"
+DEBUG_OUTPUT_COMMANDS = frozenset((DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_ANY))

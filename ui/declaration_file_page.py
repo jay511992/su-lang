@@ -444,7 +444,7 @@ class DeclarationFilePage(TableCodePage):
         )
         declaration.set_enter_insert_target(
             "members",
-            lambda _node_id, _position, target=declaration:
+            lambda _node_id, _position, target=declaration:  # type: ignore[misc]
             self._reveal_first_member(target),
         )
         tables = [declaration]
@@ -493,7 +493,7 @@ class DeclarationFilePage(TableCodePage):
         if section in {"global_variables", "members"}:
             table.set_enter_insert_target(
                 section,
-                lambda node_id, _position, target=table:
+                lambda node_id, _position, target=table:  # type: ignore[misc]
                 self._reveal_inserted_row(target, node_id),
             )
         table.selectionModel().currentChanged.connect(
@@ -565,7 +565,9 @@ class DeclarationFilePage(TableCodePage):
                 block.layout().activate()
                 self._synchronize_type_block_height(block)
                 self.content_layout.activate()
-                self.content_scroll.widget().adjustSize()
+                scroll_widget = self.content_scroll.widget()
+                if scroll_widget is not None:
+                    scroll_widget.adjustSize()
                 self.content_scroll.ensureWidgetVisible(member_table, 20, 30)
         finally:
             if updates_enabled and not self.content_scroll.updatesEnabled():
@@ -717,6 +719,8 @@ class DeclarationFilePage(TableCodePage):
                 return
             member_table = self._create_member_table(declaration)
             self._table_layout_key = None
+        if member_table is None:
+            return
         self._set_active_table(member_table)
         member_table.add_row(position, blank_name=blank_name)
         self.content_scroll.ensureWidgetVisible(member_table, 20, 30)

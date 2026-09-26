@@ -10,7 +10,7 @@
 // @param_name loop 是否循环播放
 // @param_type loop 逻辑型
 // @param loop 可以被省略。为真表示指定音乐将被循环播放，否则仅只播放一次。如果本参数被省略，默认为仅播放一次。
-bool CorePlayMusic(const std::string &file, bool loop);
+bool CorePlayMusic(const std::string &file, bool loop = false);
 // @name 停止播放
 // @description 停止由核心支持库启动的 WAV 或 MCI 媒体播放。
 void CoreStopMusic();
@@ -25,6 +25,12 @@ void CoreStopMusic();
 // @param_type file 文本型
 // @param file 提供参数数据时可以同时提供数组或非数组数据。
 bool CorePlayMp3(std::int32_t repeat_count, const std::string &file);
+// @name 播放MP3
+// @description 省略播放次数时播放一次。
+// @return_type 逻辑型
+// @param_name file 欲播放的MP3文件名
+// @param_type file 文本型
+bool CorePlayMp3(const std::string &file);
 // @name 同步播放MP3
 // @description 从指定毫秒位置同步播放单个 MP3 文件。
 // @return_type 逻辑型
@@ -34,7 +40,7 @@ bool CorePlayMp3(std::int32_t repeat_count, const std::string &file);
 // @param_name start_ms 起始播放位置
 // @param_type start_ms 整数型
 // @param start_ms 起始播放位置，单位为毫秒；负数按零处理。
-bool CorePlayMp3Sync(const std::string &file, std::int32_t start_ms);
+bool CorePlayMp3Sync(const std::string &file, std::int32_t start_ms = 0);
 // @name 暂停播放MP3
 // @description 暂停当前由核心支持库打开的 MP3 播放。
 void CorePauseMp3();

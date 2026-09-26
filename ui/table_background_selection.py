@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
 from ui.table_view import StructureTableView
@@ -88,6 +89,7 @@ class BackgroundTableGesture:
         """统一分派页面空白区的按下、拖动和释放事件。"""
         if self.source is not None:
             if (event.type() == QEvent.Type.MouseMove
+                    and isinstance(event, QMouseEvent)
                     and event.buttons() & Qt.MouseButton.LeftButton):
                 move(position(event))
                 event.accept()

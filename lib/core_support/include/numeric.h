@@ -43,7 +43,21 @@ std::string CoreNumberToMoney(long double value, bool simplified);
 // @param_name thousands 是否进行千分位分隔
 // @param_type thousands 逻辑型
 // @param thousands 初始值为“假”。如果参数值为真，数值文本的每个千分位上都将被自动插入一个逗号进行分隔。
-std::string CoreFormatNumber(long double value, std::int32_t decimals, bool thousands);
+std::string CoreFormatNumber(long double value, std::int32_t decimals, bool thousands = false);
+// @name 数值到格式文本
+// @description 省略小数位时保留输入数值的有效小数位。
+// @return_type 文本型
+// @param_name value 欲转换为文本的数值
+// @param_type value 双精度小数型
+std::string CoreFormatNumber(long double value);
+// @name 数值到格式文本
+// @description 省略小数位但指定千分位分隔时，保留有效小数位。
+// @return_type 文本型
+// @param_name value 欲转换为文本的数值
+// @param_type value 双精度小数型
+// @param_name thousands 是否进行千分位分隔
+// @param_type thousands 逻辑型
+std::string CoreFormatNumber(long double value, bool thousands);
 // @name 取十六进制文本
 // @description 返回整数的大写十六进制文本，不添加前缀。
 // @return_type 文本型

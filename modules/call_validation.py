@@ -12,6 +12,8 @@ from pathlib import Path
 
 from model.ast import Assembly, DataType, Program, Subroutine
 from model.declarations import named_declarations
+from model.resources import resource_reference_names
+from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
 from modules.flow_commands import canonical_flow_command, flow_command_key
 from modules.header_parser import HeaderParser
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter
@@ -107,6 +109,7 @@ class _FunctionResolver:
                 spec.name,
                 tuple((item.type_name, item.is_array, item.is_by_ref) for item in spec.parameters),
                 spec.source,
+                tuple(item.has_default for item in spec.parameters),
             )
             if all(
                 (
@@ -116,6 +119,7 @@ class _FunctionResolver:
                         for item in existing.parameters
                     ),
                     existing.source,
+                    tuple(item.has_default for item in existing.parameters),
                 )
                 != signature
                 for existing in bucket
@@ -162,11 +166,28 @@ def validate_function_calls(
                 text = _strip_line_comment(statement.text)
                 ignored_outer = _flow_outer_call_key(text)
                 expression_text, expression_offset = _statement_expression(text)
-                for call in extract_calls(expression_text):
+                calls = extract_calls(expression_text)
+                # 识别“调用(...) 多余文本”这类易代码语法错误。此前只校验
+                # 括号内参数，尾随的数字或标识符会原样进入 C++，直到编译阶段才报错。
+                top_call = next((call for call in calls if call.start == 0), None)
+                if top_call is not None:
+                    trailing = expression_text[top_call.end:].strip()
+                    if trailing and re.match(rf"(?:{_IDENTIFIER}|\d|[\"“'])", trailing):
+                        issues.append(CallValidationIssue(
+                            "syntax_trailing_text",
+                            f"调用“{top_call.name}”后存在多余内容：{trailing}",
+                            statement.id,
+                        ))
+                for call in calls:
                     if (
                         call.start + expression_offset == ignored_outer[0]
                         and call.end + expression_offset == ignored_outer[1]
                     ):
+                        continue
+                    if call.name in {DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_ANY}:
+                        issues.extend(_validate_debug_output_call(
+                            call, resolver, symbols, constant_types, statement.id,
+                        ))
                         continue
                     specs = resolver.lookup(call.name)
                     if not specs:
@@ -182,6 +203,37 @@ def validate_function_calls(
                         )
                     )
     return tuple(issues)
+
+
+def _validate_debug_output_call(
+    call: CallExpression,
+    resolver: _FunctionResolver,
+    symbols: dict[str, ValueType],
+    constant_types: dict[str, ValueType],
+    statement_id: str,
+) -> list[CallValidationIssue]:
+    """校验调试输出的可变参数数量及文本专用命令的类型。"""
+    if not call.arguments:
+        return [CallValidationIssue(
+            "call_argument_count", f"调用“{call.name}”至少需要 1 个参数", statement_id,
+        )]
+    issues: list[CallValidationIssue] = []
+    for index, argument in enumerate(call.arguments, 1):
+        if not argument.strip():
+            issues.append(CallValidationIssue(
+                "call_argument_empty", f"调用“{call.name}”的第 {index} 个参数不能为空", statement_id,
+            ))
+            continue
+        if call.name != DEBUG_OUTPUT_TEXT:
+            continue
+        actual = _infer_expression_type(argument, resolver, symbols, constant_types)
+        if actual is not None and (actual.name != "文本型" or actual.is_array):
+            issues.append(CallValidationIssue(
+                "call_argument_type",
+                f"调用“{call.name}”的第 {index} 个参数需要文本型，实际 {actual.label}",
+                statement_id,
+            ))
+    return issues
 
 
 def _statement_expression(text: str) -> tuple[str, int]:
@@ -527,6 +579,11 @@ def _library_symbols(
 ) -> tuple[_FunctionResolver, dict[str, ValueType]]:
     resolver = _FunctionResolver()
     constants: dict[str, ValueType] = {}
+    for resource in named_declarations(program.resources):
+        if not str(resource.resource_id).strip():
+            continue
+        for name in resource_reference_names(resource):
+            constants[f"#{name}".casefold()] = ValueType("整数型")
     parser = HeaderParser()
     seen_headers: set[Path] = set()
     for reference in program.module_references:

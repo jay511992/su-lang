@@ -257,19 +257,23 @@ def build_syntax_registry(
             manifest.is_component_library
             or manifest.supports_capability("development_sdk")
         )
+        functions_by_name: dict[str, list] = {}
         for function in symbols.functions:
             if requires_public_name and not function.display_name:
                 continue
-            parameter_count = len(function.parameters)
+            functions_by_name.setdefault(function.display_name or function.name, []).append(function)
+        for display_name, overloads in functions_by_name.items():
+            function = min(overloads, key=lambda item: (len(item.parameters), item.name))
+            parameter_count = sum(1 for item in function.parameters if not item.default_value)
             completion_text, cursor_offset = empty_call_completion(
-                function.display_name or function.name,
+                display_name,
                 parameter_count,
             )
             detail = _library_function_detail(function, manifest.name or manifest.id)
             registry.register(SyntaxEntry(
-                function.display_name or function.name,
+                display_name,
                 "library_function",
-                tuple(item for item in (function.name,) if item != (function.display_name or function.name)),
+                tuple(dict.fromkeys(item.name for item in overloads if item.name != display_name)),
                 detail,
                 source,
                 completion_text,

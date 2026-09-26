@@ -7,8 +7,8 @@
   "has_startup": false,
   "initial_content": "library",
   "assembly_name": "ModuleAssembly",
-  "code_file_name": "模块入口",
-  "routine_name": "ModuleEntry",
+  "code_file_name": "程序启动",
+  "routine_name": "_启动子程序",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"

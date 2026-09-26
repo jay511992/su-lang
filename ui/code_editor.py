@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from model.editor_settings import EditorSettings
 from model.editor_symbols import EditorSymbolSet
+from modules.code_context import in_protected_code
 from modules.code_formatter import (
     FormatOptions,
     format_code,
@@ -57,7 +58,7 @@ from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion import (
     COMPLETION_DETAIL_DELAY_MS,
     COMPLETION_TOOLTIP_STYLE,
-    SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+    HASH_REFERENCE_CATEGORIES,
     SmartCompleter,
     avoid_duplicate_call_parentheses,
     configure_line_edit_completion,
@@ -92,7 +93,6 @@ from ui.text_ranges import identifier_at
 
 KEYWORDS = [
     "调用",
-    "调试输出",
     "信息框",
     "程序集",
     "子程序",
@@ -356,6 +356,22 @@ class CodeHighlighter(QSyntaxHighlighter):
                     expression,
                     {f"#{name}": self.constant_format for name in constant_names},
                 ))
+        resource_names = sorted(
+            {str(name) for name in self.project_symbols.resources if name},
+            key=len,
+            reverse=True,
+        ) if self.language == "sulang" else []
+        if resource_names:
+            expression = QRegularExpression(
+                rf"(?<![\p{{L}}\p{{N}}_#])"
+                rf"(#{'|#'.join(re.escape(name) for name in resource_names)})"
+                rf"(?![\p{{L}}\p{{N}}_])"
+            )
+            if expression.isValid():
+                self._patterns.append((
+                    expression,
+                    {f"#{name}": self.constant_format for name in resource_names},
+                ))
 
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
         registry = registry or (
@@ -451,6 +467,7 @@ class CodeEditor(QPlainTextEdit):
     history_requested = Signal(bool)
     breakpoint_requested = Signal(int)
     flow_layout_changed = Signal()
+    call_clicked = Signal(object)
 
     def __init__(self, syntax_registry: SyntaxRegistry | None = None, *, show_flow_guides: bool = False,
                  parent=None, create_line_number_area: bool = True, language: str = "sulang"):
@@ -1275,6 +1292,8 @@ class CodeEditor(QPlainTextEdit):
         super().mouseReleaseEvent(event)
         if event.button() == Qt.MouseButton.LeftButton:
             self._remap_aligned_mouse_cursor(event, preserve_anchor=True)
+            if not self.textCursor().hasSelection():
+                self.call_clicked.emit(self)
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -2960,7 +2979,7 @@ class CodeEditor(QPlainTextEdit):
         return word, start
 
     def _completion_context(self) -> tuple[str, int, int, bool]:
-        """返回补全查询、替换范围及是否为 ``#常量`` 查询。"""
+        """返回补全查询、替换范围及是否为井号引用查询。"""
         cursor = self.textCursor()
         block = cursor.block()
         context = constant_completion_context(block.text(), cursor.positionInBlock())
@@ -2980,7 +2999,7 @@ class CodeEditor(QPlainTextEdit):
         self._completer.set_completion_query(
             "",
             excluded_categories=(
-                SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+                *HASH_REFERENCE_CATEGORIES,
                 "组件方法",
                 "组件属性",
             ),
@@ -3002,6 +3021,18 @@ class CodeEditor(QPlainTextEdit):
         if not force and (not self._auto_completion or not self._completion_input):
             self._completer.popup().hide()
             return
+        cursor = self.textCursor()
+        block = cursor.block()
+        row = block.blockNumber()
+        in_block_comment = (
+            0 <= row < len(self._flow_layout.rows)
+            and self._flow_layout.rows[row].in_block_comment
+        )
+        if in_protected_code(
+            block.text(), cursor.positionInBlock(), block_comment=in_block_comment,
+        ):
+            self._clear_automatic_completion_query()
+            return
         word, start, end, constant_mode = self._completion_context()
         query = self._completion_query_before_cursor(word, start, end)
         member_context = self._member_completion_context()
@@ -3020,7 +3051,7 @@ class CodeEditor(QPlainTextEdit):
         if constant_mode:
             self._completer.set_completion_query(
                 query,
-                only_categories=(SUPPORT_LIBRARY_CONSTANT_CATEGORY,),
+                only_categories=HASH_REFERENCE_CATEGORIES,
             )
         elif member_context is not None:
             self._completer.set_completion_query(
@@ -3031,7 +3062,7 @@ class CodeEditor(QPlainTextEdit):
             self._completer.set_completion_query(
                 query,
                 excluded_categories=(
-                    SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+                    *HASH_REFERENCE_CATEGORIES,
                     "组件方法",
                     "组件属性",
                 ),
@@ -3107,7 +3138,7 @@ class CodeEditor(QPlainTextEdit):
                 # 函数参数和表达式中只插入变量名；行首选择变量时才展开赋值模板。
                 insertion = insertion.split(" = ", 1)[0]
                 cursor_offset = 0
-        if category == SUPPORT_LIBRARY_CONSTANT_CATEGORY and constant_mode:
+        if category in HASH_REFERENCE_CATEGORIES and constant_mode:
             cursor.setPosition(start)
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             cursor.beginEditBlock()
@@ -3327,7 +3358,8 @@ class CodeEditor(QPlainTextEdit):
         category = index.data(Qt.ItemDataRole.UserRole + 1) or ""
         cursor_offset = index.data(Qt.ItemDataRole.UserRole + 7) or 0
         if not value:
-            source_index = self._completer.proxy_model.mapToSource(index)
+            page_index = self._completer.page_model.mapToSource(index)
+            source_index = self._completer.proxy_model.mapToSource(page_index)
             value = source_index.data(Qt.ItemDataRole.UserRole) or source_index.data(Qt.ItemDataRole.DisplayRole)
             category = source_index.data(Qt.ItemDataRole.UserRole + 1) or ""
             cursor_offset = source_index.data(Qt.ItemDataRole.UserRole + 7) or 0

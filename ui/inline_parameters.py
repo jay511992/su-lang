@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import CoreSyntax, syntax_by_name
+from modules.debug_output import DEBUG_OUTPUT_COMMANDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +45,61 @@ class ParameterInvocation:
 
     @property
     def fields(self) -> tuple[ParameterField, ...]:
+        if self.command in DEBUG_OUTPUT_COMMANDS:
+            field = ParameterField(*self.syntax.parameters[0])
+            return tuple(field for _ in range(max(1, len(self.arguments) + 1)))
         return tuple(ParameterField(*item) for item in self.syntax.parameters)
+
+
+@dataclass(frozen=True, slots=True)
+class CallExpression:
+    """正文某一行中的函数调用位置，参数编辑只替换该范围。"""
+
+    name: str
+    start: int
+    end: int
+    arguments: tuple[str, ...]
+    name_end: int = 0
+
+
+_ANY_CALL = re.compile(r"(?<![\w\u4e00-\u9fff])(?P<name>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*(?P<opener>[（(])")
+
+
+def call_expression_at(line: str, column: int) -> CallExpression | None:
+    """定位点击处的完整调用；嵌套调用优先选择最内层。"""
+    selected = None
+    matches = [match for match in _ANY_CALL.finditer(line) if not _inside_quoted_text(line, match.start())]
+    for match in matches:
+        opener = match.group("opener")
+        closer = "）" if opener == "（" else ")"
+        close = _matching_close(line, match.end() - 1, opener, closer)
+        if close < 0 or not match.start() <= column <= close:
+            continue
+        expression = CallExpression(
+            match.group("name"), match.start(), close + 1,
+            tuple(_split_arguments(line[match.end():close])), match.end("name"),
+        )
+        if selected is None or expression.end - expression.start < selected.end - selected.start:
+            selected = expression
+    return selected
+
+
+def _inside_quoted_text(text: str, position: int) -> bool:
+    """忽略字符串中的伪函数调用，兼容常见单双引号与转义。"""
+    quote = ""
+    escaped = False
+    for char in text[:position]:
+        if not quote:
+            if char in {'"', "'", "“"}:
+                quote = char
+            continue
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == quote or (quote == "“" and char == "”"):
+            quote = ""
+    return bool(quote)
 
 
 _CALL_HEAD = re.compile(r"^(?P<prefix>\s*\.?\s*[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*(?P<opener>[（(])")
@@ -203,7 +258,10 @@ class InlineParameterPanel(QFrame):
         self._title.setText(f"{invocation.command} 参数")
         values = list(invocation.arguments)
         for index, field in enumerate(invocation.fields):
-            label = QLabel(field.name, self)
+            label = QLabel(
+                f"{field.name} {index + 1}" if invocation.command in DEBUG_OUTPUT_COMMANDS else field.name,
+                self,
+            )
             label.setToolTip(field.description)
             type_label = QLabel(field.type_name, self)
             type_label.setProperty("paramType", True)
@@ -244,6 +302,8 @@ class InlineParameterPanel(QFrame):
             return
         values = tuple(editor.text().strip() for editor in self._editors)
         invocation = self._invocation
+        if invocation.command in DEBUG_OUTPUT_COMMANDS:
+            values = tuple(value for value in values if value)
         row = self._row
         self.hide()
         self.applied.emit((row, invocation), values)

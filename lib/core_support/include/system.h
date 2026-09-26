@@ -14,7 +14,7 @@
 // @param_type show_mode 整数型
 // @param show_mode 可以被省略。参数值可以为以下常量之一：1、#隐藏窗口； 2、#普通激活； 3、#最小化激活；
 // 4、#最大化激活； 5、#普通不激活； 6、#最小化不激活。如果省略本参数，默认为“普通激活”方式。
-bool CoreRun(const std::string &command_line, bool wait, std::int32_t show_mode);
+bool CoreRun(const std::string &command_line, bool wait, std::int32_t show_mode = 2);
 // @name 取剪辑板文本
 // @description 返回 Windows 剪贴板中的 Unicode 文本，无文本时返回空文本。
 // @return_type 文本型
@@ -53,6 +53,10 @@ std::int32_t CoreCursorY();
 // @description 返回主显示设备可表达的颜色数量；超过 32 位整数范围时返回最大整数。
 // @return_type 整数型
 std::int32_t CoreColorCount();
+// @name 取默认底色
+// @description 返回 Windows 默认窗口背景色的 RGB 颜色值。
+// @return_type 整数型
+std::int32_t CoreDefaultBackgroundColor();
 // @name 信息框
 // @description 显示系统消息框并返回所选按钮编号。
 // @return_type 整数型
@@ -65,7 +69,7 @@ std::int32_t CoreColorCount();
 // @param_name title 窗口标题
 // @param_type title 文本型
 // @param title 信息框标题文本。
-std::int32_t CoreMessageBox(const std::string &message, std::int32_t buttons, const std::string &title);
+std::int32_t CoreMessageBox(const std::string &message, std::int32_t buttons, const std::string &title = "信息：");
 // @name 鸣叫
 // @description 播放系统默认提示音。
 void CoreBeep();
@@ -102,7 +106,7 @@ void CoreSleep(std::int32_t milliseconds);
 // @param default_value
 // 可以被省略。如果指定配置项不存在，将返回此默认文本。如果指定配置项不存在且本参数被省略，将返回空文本。
 std::string CoreReadIni(const std::string &file, const std::string &section, const std::string &key,
-                          const std::string &default_value);
+                          const std::string &default_value = "");
 // @name 写配置项
 // @description 向 INI 文件写入文本值。
 // @return_type 逻辑型
@@ -118,8 +122,8 @@ std::string CoreReadIni(const std::string &file, const std::string &section, con
 // @param_name value 欲写入值
 // @param_type value 文本型
 // @param value 可以被省略。参数值指定欲写入到指定配置项中的文本。如果参数值被省略，则删除所指定配置项。
-bool CoreWriteIni(const std::string &file, const std::string &section, const std::string &key,
-                    const std::string &value);
+bool CoreWriteIni(const std::string &file, const std::string &section, const std::string &key = "",
+                    const std::string &value = "");
 // @name 取配置节名
 // @description 返回 INI 文件中的全部节名称。
 // @return_type 文本型数组
@@ -161,7 +165,7 @@ std::int32_t CoreLastError();
 // @param_name append_zero 添加结束零字符
 // @param_type append_zero 逻辑型
 // @param append_zero 可以被省略。本参数如果为真则在文本尾部添加结束零字符,为假则不添加.本参数如果被省略,则默认值为真.
-sulang::core::ByteArray CoreUnifiedText(const std::string &value, bool wide, bool append_zero);
+sulang::core::ByteArray CoreUnifiedText(const std::string &value, bool wide = true, bool append_zero = true);
 // @name 取统一文本长度
 // @description 返回统一文本编码后的字节长度，不包含结束零。
 // @return_type 整数型
@@ -171,4 +175,74 @@ sulang::core::ByteArray CoreUnifiedText(const std::string &value, bool wide, boo
 // @param_name wide 转换到宽文本
 // @param_type wide 逻辑型
 // @param wide 可以被省略。本参数如果为真则转换到UTF-16宽字符文本,否则转换为UTF-8文本.本参数如果被省略,则默认值为真.
-std::int32_t CoreUnifiedTextLength(const std::string &value, bool wide);
+std::int32_t CoreUnifiedTextLength(const std::string &value, bool wide = true);
+
+// @name 取文本注册项
+// @description 读取 Windows 注册表的 REG_SZ/REG_EXPAND_SZ 值，缺失或类型不符时返回默认文本。
+// @return_type 文本型
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+// @param_name fallback 默认文本
+// @param_type fallback 文本型
+std::string CoreReadRegistryText(std::int32_t root, const std::string &path, const std::string &fallback = "");
+
+// @name 取数值注册项
+// @description 读取 REG_DWORD 值，缺失或类型不符时返回默认数值。
+// @return_type 整数型
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+// @param_name fallback 默认数值
+// @param_type fallback 整数型
+std::int32_t CoreReadRegistryNumber(std::int32_t root, const std::string &path, std::int32_t fallback = 0);
+
+// @name 取字节集注册项
+// @description 读取 REG_BINARY 值，缺失或类型不符时返回默认字节集。
+// @return_type 字节集
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+// @param_name fallback 默认字节集
+// @param_type fallback 字节集
+sulang::core::ByteArray CoreReadRegistryBinary(std::int32_t root, const std::string &path,
+                                               const sulang::core::ByteArray &fallback = {});
+
+// @name 写注册项
+// @description 保存文本、32 位数值或字节集；不支持的值类型返回假。
+// @return_type 逻辑型
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+// @param_name value 欲写入值
+// @param_type value 通用型
+bool CoreWriteRegistry(std::int32_t root, const std::string &path, const std::any &value);
+
+// @name 删除注册项
+// @description 删除指定值；末尾反斜杠表示默认值。删除子键时须先清空其内容。
+// @return_type 逻辑型
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+bool CoreDeleteRegistry(std::int32_t root, const std::string &path);
+
+// @name 注册项是否存在
+// @description 判断指定注册表值或子键是否存在。
+// @return_type 逻辑型
+// @param_name root 根目录
+// @param_type root 整数型
+// @param_name path 全路径注册项名
+// @param_type path 文本型
+bool CoreRegistryExists(std::int32_t root, const std::string &path);
+
+// @name 取运行时数据类型
+// @description 返回核心类型的稳定编号；未知自定义类型返回 0。
+// @return_type 整数型
+// @param_name value 欲取其数据类型的数据
+// @param_type value 通用型
+std::int32_t CoreRuntimeDataType(const std::any &value);

@@ -9,6 +9,7 @@ from itertools import chain
 from pathlib import Path
 from typing import ClassVar, Protocol
 
+from compiler.debug_output_runtime import RUNTIME_HEADER, debug_output_statement
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
 from model.data_types import (
     effective_return_type,
@@ -39,6 +40,9 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.resources import resource_reference_names
+from modules.call_validation import extract_calls
+from modules.debug_output import DEBUG_OUTPUT_COMMANDS
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from storage.source_serializer import SourceSerializer
 
@@ -155,6 +159,7 @@ class CppGenerator:
     }
 
     def __init__(self) -> None:
+        self.debug_output = False
         self._custom_type_map: dict[str, str] = {}
         self._assembly_names: dict[str, str] = {}
         self._symbol_names: dict[str, str] = {}
@@ -175,6 +180,7 @@ class CppGenerator:
         self._flow_ast_cache: dict[str, FlowAst] = {}
         self._library_symbol_map: dict[str, str] = {}
         self._library_constant_map: dict[str, str] = {}
+        self._resource_symbol_map: dict[str, str] = {}
         self._library_type_map: dict[str, str] = {}
         self._library_header_symbols: dict[str, set[str]] = {}
         self._shared_header_library_includes: set[str] = set()
@@ -240,6 +246,8 @@ class CppGenerator:
             elif startup is None:
                 entry_label = self._startup_label(program)
                 diagnostics.append(f"项目没有名为{entry_label}的默认入口，也没有嵌入 C++ main() 入口")
+        if any("#include \"eide_debug_output.hpp\"" in item.content for item in files):
+            files.append(GeneratedCppFile("eide_debug_output.hpp", RUNTIME_HEADER))
         cmake = self._render_cmake(program, files, root, output_root)
         return CppProject(program.name, files, cmake, diagnostics)
 
@@ -389,6 +397,7 @@ class CppGenerator:
         output_root = Path(generated_root).resolve() if generated_root else None
         # 支持库在 SuLang 中以显示名称调用，生成 C++ 时转换为头文件中的代码名称。
         self._library_symbol_map = self._build_library_symbol_map(program, root)
+        self._resource_symbol_map = self._build_resource_symbol_map(program)
         self._custom_type_map = self._build_custom_type_map(program)
         self._shared_header_name = (
             "eide_generated_types.hpp"
@@ -603,6 +612,8 @@ class CppGenerator:
             if line.strip().startswith("#include ")
         }
         includes: list[str] = []
+        if "eide_debug_output::" in content:
+            includes.append('#include "eide_debug_output.hpp"')
         standard_headers = (
             ("any", ("std::any",)),
             ("chrono", ("std::chrono::",)),
@@ -1302,6 +1313,15 @@ class CppGenerator:
         stripped = text.strip()
         if not stripped:
             return ""
+        calls = extract_calls(stripped)
+        if calls and calls[0].name in DEBUG_OUTPUT_COMMANDS and calls[0].start == 0:
+            call = calls[0]
+            if not stripped[call.end:].strip():
+                return debug_output_statement(
+                    call.name, [self._expression({"真": "true", "假": "false"}.get(
+                        argument.strip(), argument,
+                    )) for argument in call.arguments],
+                ) if self.debug_output else ""
         if self._has_command_boundary(stripped, "返回"):
             value = self._unwrap_parentheses(stripped[len("返回"):].strip())
             return "return;" if not value else f"return {self._expression(value)};"
@@ -1318,7 +1338,6 @@ class CppGenerator:
             ("打印输出", "std::cout"),
             ("输出", "std::cout"),
             ("打印", "std::cout"),
-            ("调试输出", "std::cout"),
         ):
             if self._has_command_boundary(stripped, prefix):
                 value = self._unwrap_parentheses(stripped[len(prefix):].strip())
@@ -1545,6 +1564,7 @@ class CppGenerator:
     def _replace_expression_symbols(self, value: str) -> str:
         replacements = {
             **getattr(self, "_library_constant_map", {}),
+            **getattr(self, "_resource_symbol_map", {}),
             **getattr(self, "_library_symbol_map", {}),
             **self._qualified_subroutine_symbols,
             **self._current_expression_symbols,
@@ -1588,6 +1608,24 @@ class CppGenerator:
             buffer.append(character)
         flush()
         return "".join(parts)
+
+    def _build_resource_symbol_map(self, program: Program) -> dict[str, str]:
+        """把井号资源引用转换为资源脚本使用的纯 ID。"""
+        result: dict[str, str] = {}
+        for resource in named_declarations(program.resources):
+            resource_id = str(resource.resource_id).strip().removeprefix("#")
+            if not resource_id:
+                continue
+            for name in resource_reference_names(resource):
+                alias = f"#{name}"
+                existing = result.get(alias) or self._library_constant_map.get(alias)
+                if existing is not None and existing != resource_id:
+                    self._library_diagnostics.append(
+                        f"井号引用名称冲突：{alias} -> {existing}/{resource_id}"
+                    )
+                    continue
+                result[alias] = resource_id
+        return result
 
     def _build_library_symbol_map(self, program: Program, project_root: Path | None) -> dict[str, str]:
         """将支持库显示名称、限定名称映射到头文件英文代码名称。"""

@@ -3,6 +3,169 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
+
+namespace
+{
+template <typename T>
+void AppendBinaryValue(sulang::core::ByteArray &result, const T &value)
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(&value);
+    result.insert(result.end(), bytes, bytes + sizeof(T));
+}
+
+template <typename T>
+bool TryAppendScalar(const std::any &value, sulang::core::ByteArray &result)
+{
+    if (value.type() != typeid(T))
+        return false;
+    AppendBinaryValue(result, std::any_cast<T>(value));
+    return true;
+}
+
+template <typename T>
+sulang::core::ByteArray BinaryFromVector(const std::vector<T> &values)
+{
+    sulang::core::ByteArray result;
+    result.reserve(values.size() * sizeof(T));
+    for (const auto &value : values)
+        AppendBinaryValue(result, value);
+    return result;
+}
+
+template <typename T>
+bool TryAppendVector(const std::any &value, sulang::core::ByteArray &result)
+{
+    if (value.type() != typeid(std::vector<T>))
+        return false;
+    result = BinaryFromVector(std::any_cast<const std::vector<T> &>(value));
+    return true;
+}
+
+template <typename T>
+T ReadBinaryValue(const sulang::core::ByteArray &value, std::size_t offset)
+{
+    if (offset > value.size() || sizeof(T) > value.size() - offset)
+        throw std::out_of_range("字节集数据读取越界");
+    T result{};
+    std::memcpy(&result, value.data() + offset, sizeof(T));
+    return result;
+}
+
+template <typename T>
+T ReadPointerValue(std::uintptr_t address)
+{
+    if (address == 0)
+        throw std::invalid_argument("内存数据指针不能为空");
+    T result{};
+    std::memcpy(&result, reinterpret_cast<const void *>(address), sizeof(T));
+    return result;
+}
+} // namespace
+
+sulang::core::ByteArray CoreToBinary(const std::any &value)
+{
+    if (!value.has_value())
+        throw std::invalid_argument("到字节集缺少输入数据");
+    const auto &type = value.type();
+    if (type == typeid(sulang::core::ByteArray))
+        return std::any_cast<sulang::core::ByteArray>(value);
+    if (type == typeid(std::string))
+    {
+        const auto &text = std::any_cast<const std::string &>(value);
+        return {text.begin(), text.end()};
+    }
+    if (type == typeid(const char *))
+    {
+        const auto *text = std::any_cast<const char *>(value);
+        return text ? sulang::core::ByteArray(text, text + std::strlen(text)) : sulang::core::ByteArray{};
+    }
+    sulang::core::ByteArray result;
+    if (TryAppendScalar<std::int8_t>(value, result) || TryAppendScalar<std::uint8_t>(value, result) ||
+        TryAppendScalar<std::int16_t>(value, result) || TryAppendScalar<std::uint16_t>(value, result) ||
+        TryAppendScalar<std::int32_t>(value, result) || TryAppendScalar<std::uint32_t>(value, result) ||
+        TryAppendScalar<std::int64_t>(value, result) || TryAppendScalar<std::uint64_t>(value, result) ||
+        TryAppendScalar<float>(value, result) || TryAppendScalar<double>(value, result) ||
+        TryAppendScalar<long double>(value, result) || TryAppendScalar<bool>(value, result))
+        return result;
+    if (type == typeid(sulang::core::DateTime))
+    {
+        const auto time = std::any_cast<sulang::core::DateTime>(value);
+        AppendBinaryValue(result, std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count());
+        return result;
+    }
+    if (TryAppendVector<std::int8_t>(value, result) || TryAppendVector<std::int16_t>(value, result) ||
+        TryAppendVector<std::uint16_t>(value, result) || TryAppendVector<std::int32_t>(value, result) ||
+        TryAppendVector<std::uint32_t>(value, result) || TryAppendVector<std::int64_t>(value, result) ||
+        TryAppendVector<std::uint64_t>(value, result) || TryAppendVector<float>(value, result) ||
+        TryAppendVector<double>(value, result) || TryAppendVector<long double>(value, result))
+        return result;
+    throw std::invalid_argument("到字节集不支持该数据类型");
+}
+
+std::any CoreGetBinaryElement(const sulang::core::ByteArray &value, std::int32_t type, std::int32_t start)
+{
+    if (start < 1 || static_cast<std::size_t>(start - 1) > value.size())
+        throw std::out_of_range("字节集起始索引越界");
+    const auto offset = static_cast<std::size_t>(start - 1);
+    switch (type)
+    {
+    case 1:
+        return ReadBinaryValue<std::uint8_t>(value, offset);
+    case 2:
+        return ReadBinaryValue<std::int16_t>(value, offset);
+    case 3:
+        return ReadBinaryValue<std::int32_t>(value, offset);
+    case 4:
+        return ReadBinaryValue<std::int64_t>(value, offset);
+    case 5:
+        return ReadBinaryValue<float>(value, offset);
+    case 6:
+        return ReadBinaryValue<double>(value, offset);
+    case 7:
+        return ReadBinaryValue<std::uint8_t>(value, offset) != 0;
+    case 8:
+    {
+        const auto seconds = ReadBinaryValue<std::int64_t>(value, offset);
+        return sulang::core::DateTime(std::chrono::seconds(seconds));
+    }
+    case 9:
+        return ReadBinaryValue<std::uintptr_t>(value, offset);
+    case 10:
+    {
+        auto end = std::find(value.begin() + static_cast<std::ptrdiff_t>(offset), value.end(), 0);
+        return std::string(value.begin() + static_cast<std::ptrdiff_t>(offset), end);
+    }
+    default:
+        throw std::invalid_argument("字节集数据类型编号无效");
+    }
+}
+
+sulang::core::ByteArray CorePointerToBinary(std::uintptr_t address, std::int32_t length)
+{
+    if (length < 0 || (address == 0 && length > 0))
+        throw std::invalid_argument("内存地址或数据长度无效");
+    if (length == 0)
+        return {};
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(address);
+    return {bytes, bytes + length};
+}
+
+std::int32_t CorePointerToInt32(std::uintptr_t address)
+{
+    return ReadPointerValue<std::int32_t>(address);
+}
+
+float CorePointerToFloat(std::uintptr_t address)
+{
+    return ReadPointerValue<float>(address);
+}
+
+double CorePointerToDouble(std::uintptr_t address)
+{
+    return ReadPointerValue<double>(address);
+}
 
 std::int32_t CoreBinaryLength(const sulang::core::ByteArray &value)
 {
@@ -39,7 +202,8 @@ std::int32_t CoreFindBinaryReverse(const sulang::core::ByteArray &value, const s
                                      std::int32_t start)
 {
     if (needle.empty())
-        return std::min<std::int32_t>(start, static_cast<std::int32_t>(value.size())) + 1;
+        return start <= 0 ? static_cast<std::int32_t>(value.size()) + 1
+                          : std::min<std::int32_t>(start, static_cast<std::int32_t>(value.size()) + 1);
     const auto end_index =
         start <= 0 ? value.size() : std::min<std::size_t>(value.size(), static_cast<std::size_t>(start));
     if (needle.size() > end_index)
@@ -102,6 +266,8 @@ sulang::core::ByteArray CoreRepeatBinary(std::int32_t count, const sulang::core:
 std::vector<sulang::core::ByteArray> CoreSplitBinary(const sulang::core::ByteArray &value,
                                                        const sulang::core::ByteArray &separator, std::int32_t limit)
 {
+    if (value.empty())
+        return {};
     if (separator.empty())
         return {value};
     std::vector<sulang::core::ByteArray> result;

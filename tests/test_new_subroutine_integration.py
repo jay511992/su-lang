@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from compiler.cpp_generator import CppGenerator
-from model.ast import Statement, Subroutine
+from model.ast import Statement, Subroutine, Variable
 from state.document import ProjectDocument
 from ui.main_window import MainWindow
 from ui.table_view import CellLineEdit
@@ -160,6 +160,125 @@ def test_body_pending_projection_cache_handles_load_edit_undo_and_indent(code_wi
     assert body.pending_source().startswith("    ")
     body.undo()
     assert not body.pending
+
+
+def test_ctrl_l_in_body_appends_local_variable_and_focuses_name_editor(code_window, qtbot):
+    """正文 Ctrl+L 总是追加局部变量，并把焦点交给新行名称。"""
+    page = code_window.current_page()
+    routine = code_window.document.program.assemblies[0].subroutines[0]
+    routine.variables = [Variable(name="已有变量")]
+    page.structured.refresh()
+    block = page.structured.blocks[routine.id]
+    body = block.body
+    table = block.tables["variables"]
+    table.setCurrentIndex(table.model().index(0, 0))
+    body.setPlainText("输出调试文本 (123)")
+    assert body.pending
+    body.setFocus()
+
+    qtbot.keyClick(body, Qt.Key.Key_L, modifier=Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+
+    assert table.model().rowCount() == 2
+    assert [item.name for item in code_window.document.get_subroutine(routine.id).variables] == [
+        "已有变量", "",
+    ]
+    assert not body.pending
+    assert "123" in code_window.document.get_subroutine(routine.id).statements[0].text
+    assert QApplication.focusWidget() is table.cell_delegate._line_editor(
+        table.cell_delegate.active_editor
+    )
+
+
+def test_ctrl_l_in_variable_table_inserts_after_current_row(code_window, qtbot):
+    """局部变量表 Ctrl+L 在当前行后插入。"""
+    page = code_window.current_page()
+    routine = code_window.document.program.assemblies[0].subroutines[0]
+    routine.variables = [
+        Variable(name="变量甲"),
+        Variable(name="变量乙"),
+        Variable(name="变量丙"),
+    ]
+    page.structured.refresh()
+    block = page.structured.blocks[routine.id]
+    table = block.tables["variables"]
+    table.setCurrentIndex(table.model().index(1, 0))
+    table.setFocus()
+
+    qtbot.keyClick(table, Qt.Key.Key_L, modifier=Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+
+    assert table.model().rowCount() == 4
+    assert [item.name for item in code_window.document.get_subroutine(routine.id).variables] == [
+        "变量甲", "变量乙", "", "变量丙",
+    ]
+    assert table.currentIndex().row() == 2
+    assert QApplication.focusWidget() is table.cell_delegate._line_editor(
+        table.cell_delegate.active_editor
+    )
+
+
+def test_ctrl_l_in_active_variable_cell_submits_and_inserts(code_window, qtbot):
+    """单元格编辑中按 Ctrl+L 先保存输入，再在当前行后插入。"""
+    page = code_window.current_page()
+    routine = code_window.document.program.assemblies[0].subroutines[0]
+    routine.variables = [Variable(name="原变量"), Variable(name="末变量")]
+    page.structured.refresh()
+    table = page.structured.blocks[routine.id].tables["variables"]
+    assert table.edit_from_end(table.model().index(0, 0))
+    line_editor = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    line_editor.setText("新名称")
+
+    qtbot.keyClick(line_editor, Qt.Key.Key_L, modifier=Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+
+    assert [item.name for item in code_window.document.get_subroutine(routine.id).variables] == [
+        "新名称", "", "末变量",
+    ]
+    assert table.currentIndex().row() == 1
+    assert QApplication.focusWidget() is table.cell_delegate._line_editor(
+        table.cell_delegate.active_editor
+    )
+
+
+def test_ctrl_l_in_variable_table_without_current_row_appends(code_window, qtbot):
+    """变量表无当前行时 Ctrl+L 追加到末尾。"""
+    page = code_window.current_page()
+    routine = code_window.document.program.assemblies[0].subroutines[0]
+    routine.variables = [Variable(name="原变量")]
+    page.structured.refresh()
+    table = page.structured.blocks[routine.id].tables["variables"]
+    table.setCurrentIndex(table.model().index(-1, -1))
+    table.setFocus()
+
+    qtbot.keyClick(table, Qt.Key.Key_L, modifier=Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+
+    assert [item.name for item in code_window.document.get_subroutine(routine.id).variables] == [
+        "原变量", "",
+    ]
+    assert table.currentIndex().row() == 1
+
+
+@pytest.mark.parametrize("section", ["declaration", "parameters"])
+def test_ctrl_l_in_other_routine_tables_appends_variable(code_window, qtbot, section):
+    """函数声明和参数表也属于当前函数，按快捷键追加局部变量。"""
+    page = code_window.current_page()
+    routine = code_window.document.program.assemblies[0].subroutines[0]
+    routine.variables = [Variable(name="原变量")]
+    page.structured.refresh()
+    block = page.structured.blocks[routine.id]
+    table = block.tables[section]
+    table.setCurrentIndex(table.model().index(0, 0))
+    table.setFocus()
+
+    qtbot.keyClick(table, Qt.Key.Key_L, modifier=Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+
+    assert [item.name for item in code_window.document.get_subroutine(routine.id).variables] == [
+        "原变量", "",
+    ]
+    assert block.tables["variables"].currentIndex().row() == 1
 
 
 @pytest.mark.parametrize("section", ["declaration", "parameters"])

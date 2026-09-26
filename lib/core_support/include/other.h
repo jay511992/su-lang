@@ -49,7 +49,7 @@ std::int32_t CoreSystemLanguage();
 // @param_name path DLL装载目录
 // @param_type path 文本型
 // @param path 可以被省略。本参数指定系统对DLL命令配置中DLL库文件的优先装载路径，如果被省略，则默认值为空文本。
-std::string CoreSetDllDirectory(const std::string &path);
+std::string CoreSetDllDirectory(const std::string &path = "");
 // @name 运行控制台程序
 // @description 执行控制台命令并合并捕获标准输出和标准错误，返回 UTF-8/本地编码原始文本。
 // @return_type 文本型

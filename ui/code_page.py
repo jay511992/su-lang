@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from compiler.cpp_generator import CppGenerator
-from model.ast import Assembly
+from model.ast import Assembly, Subroutine
 from model.declarations import named_declarations
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
@@ -25,6 +26,7 @@ from state.document import ProjectDocument
 from storage.source_identity import visible_value
 from storage.source_serializer import SourceSerializer
 from ui.code_editor import CodeEditor
+from ui.completion import PROJECT_RESOURCE_CATEGORY
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_code_page import TableCodePage
 from ui.table_view import StructureTableView
@@ -115,6 +117,7 @@ class _SourcePreviewWorker(QThread):
 
 
 class CodePage(TableCodePage):
+    call_clicked = Signal(object)
     # 生成器会按语句解析流程、表达式和支持库映射。小文件保留同步路径，
     # 大文件放入后台线程，避免普通项目测试和小页面出现异步时序变化。
     _CPP_PREVIEW_ASYNC_STATEMENT_THRESHOLD = 120
@@ -250,6 +253,7 @@ class CodePage(TableCodePage):
         self._install_content(self.structured)
         self.source_editor.textChanged.connect(self._source_draft_changed)
         self.source_editor.breakpoint_requested.connect(self._breakpoint_requested)
+        self.source_editor.call_clicked.connect(self.call_clicked)
         self.structured.document_changed.connect(self._on_structure_changed)
         self.structured.draft_changed.connect(self._structured_draft_changed)
         self.structured.validation_failed.connect(self.show_error)
@@ -258,6 +262,7 @@ class CodePage(TableCodePage):
         self.structured.active_changed.connect(self._active_changed)
         self.structured.history_requested.connect(self.history_requested)
         self.structured.breakpoint_requested.connect(self._body_breakpoint_requested)
+        self.structured.call_clicked.connect(self.call_clicked)
         self.refresh_navigation()
         self._refresh_completion_words()
 
@@ -288,6 +293,9 @@ class CodePage(TableCodePage):
                     tuple((item.id, visible_value(item.name)) for item in routine.variables))
                    for routine in assembly.subroutines))
             for assembly in self.document.program.assemblies
+        ), tuple(
+            (item.id, visible_value(item.name), str(item.resource_id))
+            for item in self.document.program.resources
         )
         completion_key = (id(self.syntax_registry), symbol_key,
                           tuple((item.id, item.enabled, item.path, tuple(item.headers),
@@ -599,7 +607,7 @@ class CodePage(TableCodePage):
         shared_entries: list[tuple] | None = None,
     ) -> list[tuple]:
         """把已声明符号转换为带作用域分类的正文候选。"""
-        categories = (
+        categories: tuple[tuple[Sequence[str], str, str], ...] = (
             (symbols.assemblies, "程序集", "项目"),
             (symbols.user_functions, "函数", "项目函数"),
             (symbols.user_types, "类型", "项目类型"),
@@ -607,6 +615,7 @@ class CodePage(TableCodePage):
             (symbols.local_variables, "局部变量", "当前函数"),
             (symbols.global_variables, "全局变量", "当前程序集"),
             (symbols.member_variables, "成员变量", "项目类型"),
+            (symbols.resources, PROJECT_RESOURCE_CATEGORY, "项目资源"),
         )
         local_only = shared_entries is not None
         if local_only:
@@ -615,7 +624,7 @@ class CodePage(TableCodePage):
         seen: set[tuple[str, str]] = set()
         details = cls._project_symbol_completion_details(program, routine_id, local_only=local_only)
         variable_types = cls._project_variable_completion_types(program, routine_id, local_only=local_only)
-        functions_by_name = {}
+        functions_by_name: dict[str, Subroutine] = {}
         if program is not None and not local_only:
             for routine in program.all_subroutines():
                 functions_by_name.setdefault(routine.name, routine)

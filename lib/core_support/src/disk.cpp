@@ -9,6 +9,18 @@
 
 namespace
 {
+struct FileSearchState
+{
+    ~FileSearchState()
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+            FindClose(handle);
+    }
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::int32_t attributes = 0;
+};
+thread_local FileSearchState file_search;
+
 std::wstring wide(const std::string &value)
 {
     const int size =
@@ -59,6 +71,45 @@ std::wstring drive_root(const std::string &value)
 }
 } // namespace
 
+std::string CoreFindFile(const std::string &pattern, std::int32_t attributes)
+{
+    WIN32_FIND_DATAW entry{};
+    if (!pattern.empty())
+    {
+        if (file_search.handle != INVALID_HANDLE_VALUE)
+            FindClose(file_search.handle);
+        file_search.handle = FindFirstFileW(wide(pattern).c_str(), &entry);
+        file_search.attributes = attributes;
+        if (file_search.handle == INVALID_HANDLE_VALUE)
+            return {};
+    }
+    else if (file_search.handle == INVALID_HANDLE_VALUE)
+        return {};
+    else if (!FindNextFileW(file_search.handle, &entry))
+    {
+        FindClose(file_search.handle);
+        file_search.handle = INVALID_HANDLE_VALUE;
+        return {};
+    }
+    for (;;)
+    {
+        const auto name = std::wstring(entry.cFileName);
+        const auto bits = entry.dwFileAttributes;
+        const bool directory = (bits & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (name != L"." && name != L".." &&
+            ((file_search.attributes == 0 && !directory) ||
+             (file_search.attributes != 0 &&
+              (bits & static_cast<DWORD>(file_search.attributes)) == static_cast<DWORD>(file_search.attributes))))
+            return utf8(name);
+        if (!FindNextFileW(file_search.handle, &entry))
+        {
+            FindClose(file_search.handle);
+            file_search.handle = INVALID_HANDLE_VALUE;
+            return {};
+        }
+    }
+}
+
 std::int64_t CoreDiskTotalSpace(const std::string &path)
 {
     std::error_code error;
@@ -89,6 +140,11 @@ bool CoreSetDiskLabel(const std::string &drive, const std::string &label)
 {
     const auto root = drive_root(drive);
     return !root.empty() && SetVolumeLabelW(root.c_str(), wide(label).c_str()) != FALSE;
+}
+
+bool CoreSetDiskLabel(const std::string &label)
+{
+    return CoreSetDiskLabel("", label);
 }
 bool CoreChangeDrive(const std::string &drive)
 {

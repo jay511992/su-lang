@@ -61,7 +61,8 @@ class BuildManager:
     def __init__(self, generator: CppGenerator | None = None):
         self.generator = generator or CppGenerator()
 
-    def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None) -> tuple[CppProject, list[Path]]:
+    def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
+                 *, debug_output: bool = False) -> tuple[CppProject, list[Path]]:
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
         source_dir, _build_dir = config.resolve_directories(root)
@@ -71,12 +72,16 @@ class BuildManager:
                 raise ValueError("生成目录不能包含项目源码")
         # 编译和调试共用项目配置中的符号策略；代码页单文件预览始终保留可读名称。
         symbol_mode = "hashed" if config.hash_build_symbols else "readable"
-        if program.metadata.get("ui_framework") == "mfc":
-            project = MfcProjectGenerator(self.generator).generate(
-                program, root, source_dir, symbol_mode=symbol_mode,
-            )
-        else:
-            project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
+        self.generator.debug_output = debug_output
+        try:
+            if program.metadata.get("ui_framework") == "mfc":
+                project = MfcProjectGenerator(self.generator).generate(
+                    program, root, source_dir, symbol_mode=symbol_mode,
+                )
+            else:
+                project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
+        finally:
+            self.generator.debug_output = False
         generated = project.write_to(source_dir, include_cmake=False)
         return project, generated
 
@@ -160,13 +165,13 @@ class BuildManager:
             project_root: 项目根目录。
             configuration: 构建配置；为空时使用默认配置。
             dry_run: 仅生成构建计划，不写入文件、不删除产物、不启动编译器。
-            operation: build、rebuild 或 clean。
+            operation: build、rebuild、clean 或仅 IDE 使用的 debug。
         返回：
             包含命令、生成文件和输出目标的构建结果。
         """
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
-        if operation not in {"build", "rebuild", "clean"}:
+        if operation not in {"build", "rebuild", "clean", "debug"}:
             raise ValueError(f"不支持的构建操作：{operation}")
         if dry_run:
             plan = self.plan(root, config, operation)
@@ -175,7 +180,11 @@ class BuildManager:
                                output_path=plan.build_dir, source_files=[])
         if operation == "clean":
             return self._clean(root, config)
-        return self._compile(program, root, config, force_rebuild=operation == "rebuild")
+        return self._compile(
+            program, root, config,
+            force_rebuild=operation == "rebuild",
+            debug_output=operation == "debug",
+        )
 
     def _clean(self, root: Path, config: BuildConfiguration) -> BuildResult:
         """清理构建产物目录和缓存目录。"""
@@ -196,6 +205,7 @@ class BuildManager:
         config: BuildConfiguration,
         *,
         force_rebuild: bool = False,
+        debug_output: bool = False,
     ) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
         # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
@@ -238,7 +248,7 @@ class BuildManager:
                 output_path=self.executable_path(program, root, config),
                 source_files=[],
             )
-        project, generated = self.generate(program, root, config)
+        project, generated = self.generate(program, root, config, debug_output=debug_output)
         source_dir, build_dir = config.resolve_directories(root)
         if project.diagnostics:
             # 派生流程 AST 报告语法损坏或不支持的命令时不能发布二进制；否则把
@@ -278,6 +288,8 @@ class BuildManager:
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
         sources.extend(module_sources)
         definitions = self._module_build_flags(program, root)[3]
+        if debug_output:
+            definitions = [*definitions, "-DEIDE_DEBUG_OUTPUT"]
         fingerprint = self._build_fingerprint(
             program,
             config,
@@ -286,6 +298,7 @@ class BuildManager:
             sources,
             runtime_files,
             root,
+            debug_output=debug_output,
         )
         if not force_rebuild and self._can_reuse_build(
             build_dir,
@@ -382,6 +395,8 @@ class BuildManager:
         sources: list[Path],
         runtime_files: list[tuple[Path, str]],
         root: Path,
+        *,
+        debug_output: bool = False,
     ) -> str:
         """收集直接编译输入，避免调试每次都重新编译未变化源码。"""
         generated_inputs = []
@@ -426,6 +441,7 @@ class BuildManager:
                 library_inputs.append(cls._file_signature(Path(value)))
         payload = {
             "build_recipe_version": cls.DIRECT_BUILD_RECIPE_VERSION,
+            "debug_output": debug_output,
             "program": program.id,
             "metadata": program.metadata,
             "module_references": [reference.to_dict() for reference in program.module_references],

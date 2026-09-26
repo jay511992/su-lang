@@ -48,6 +48,9 @@ TABLE_CODE_PAGE_PROFILES = MappingProxyType({
     "types": TableCodePageProfile(
         "types", "数据类型", "数据类型声明表格", ("type_definitions", "members"),
     ),
+    "resources": TableCodePageProfile(
+        "resources", "资源", "资源文件表格", ("resources",),
+    ),
 })
 
 
@@ -126,6 +129,16 @@ class TableCodePage(QWidget):
                 syntax_registry,
                 editor_settings,
                 parent=parent,
+                defer_source_load=defer_source_load,
+            )
+        if profile.file_kind == "resources":
+            from ui.resource_editor import ResourceEditorPage
+
+            return ResourceEditorPage(
+                document,
+                parent,
+                syntax_registry=syntax_registry,
+                editor_settings=editor_settings,
                 defer_source_load=defer_source_load,
             )
         from ui.declaration_file_page import DeclarationFilePage

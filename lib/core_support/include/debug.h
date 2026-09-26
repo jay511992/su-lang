@@ -1,12 +1,6 @@
 #pragma once
 #include "types.h"
 
-// @name 输出调试文本
-// @description 将 UTF-8 文本发送到系统调试输出，并在控制台调试器不可用时保持无副作用。
-// @param_name value 准备输出的调试文本信息
-// @param_type value 文本型
-// @param value 指定准备输出的调试文本信息。
-void CoreDebugOutput(const std::string &value);
 // @name 暂停
 // @description 调试构建中触发调试断点；发布构建中不执行操作。
 void CoreDebugBreak();

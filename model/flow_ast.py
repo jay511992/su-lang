@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import cast
 
 from model.ast import SourcePosition, Statement
 from modules.flow_commands import (
@@ -192,9 +193,10 @@ class FlowAstBuilder:
             while (stack and isinstance(stack[-1].node, FlowSwitch)
                    and indent <= stack[-1].indent):
                 frame = stack[-1]
+                switch = cast(FlowSwitch, frame.node)
                 same_level_branch = command_key in {"switch", "judge_default"} and indent == frame.indent
                 explicit_tail = command_key in {"judge_end", "judge_finish"}
-                if same_level_branch or explicit_tail or frame.node.requires_end:
+                if same_level_branch or explicit_tail or switch.requires_end:
                     break
                 stack.pop()
                 current = self._parent_body(stack) if stack else result.nodes
@@ -281,11 +283,12 @@ class FlowAstBuilder:
                     result.diagnostics.append(self._error("unexpected_branch", "默认分支没有对应的判断块", statement))
                     continue
                 frame = stack[-1]
-                if frame.node.has_default:
+                default_switch = cast(FlowSwitch, frame.node)
+                if default_switch.has_default:
                     result.diagnostics.append(self._error("duplicate_branch", "判断块不能重复添加默认分支", statement))
                     continue
-                frame.node.has_default = True
-                frame.body = frame.node.else_body
+                default_switch.has_default = True
+                frame.body = default_switch.else_body
                 current = frame.body
                 continue
             if command_key in {"switch", "judge_start"}:

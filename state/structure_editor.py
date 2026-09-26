@@ -9,7 +9,7 @@ from model.ast import Assembly, DataType, Parameter, Program, Statement, Subrout
 from model.data_types import resolve_type
 from model.declarations import is_blank_name, named_declarations
 from model.identifiers import is_identifier
-from model.resources import RESOURCE_DIRECTIVE_KINDS
+from model.resources import RESOURCE_DIRECTIVE_KINDS, ProjectResource, normalize_resource_kind
 from state.document import ProjectDocument
 
 SECTION_FIELDS = {
@@ -21,6 +21,7 @@ SECTION_FIELDS = {
     "type_definitions": ("name", "is_public", "remark"),
     "members": ("name", "type", "is_array", "remark"),
     "statements": ("text",),
+    "resources": ("name", "kind", "resource_id", "path", "is_public", "remark"),
 }
 DECLARATION_DIRECTIVES = {
     ".版本", ".项目", ".说明", ".程序集", ".子程序", ".参数", ".局部变量",
@@ -44,7 +45,11 @@ class StructureEditor(ABC):
         """根据稳定节点 ID 解析可编辑范围。"""
         raise NotImplementedError
 
-    def _rows(self, routine: Subroutine | Assembly | TypeDefinition, section: str) -> list:
+    def _rows(self, routine: Subroutine | Assembly | TypeDefinition | Program, section: str) -> list[Any]:
+        if section == "resources":
+            if not isinstance(routine, Program):
+                raise ValueError("资源表必须属于项目")
+            return routine.resources
         if isinstance(routine, Assembly):
             allowed = {"assembly", "global_variables", "type_definitions"}
         elif isinstance(routine, TypeDefinition):
@@ -76,6 +81,8 @@ class StructureEditor(ABC):
             value = resolve_type(program, value, getattr(node, field), field == "return_type")
         elif field == "name":
             value = value.strip()
+        elif section == "resources" and field == "kind":
+            value = normalize_resource_kind(value)
         elif field == "text":
             directive = value.strip().split(maxsplit=1)
             if directive and directive[0] in DECLARATION_DIRECTIVES:
@@ -136,7 +143,9 @@ class StructureEditor(ABC):
         section: str,
         *,
         blank_name: bool = False,
-    ) -> Statement | Parameter | Variable | TypeDefinition:
+    ) -> Statement | Parameter | Variable | TypeDefinition | ProjectResource:
+        if section == "resources":
+            return ProjectResource()
         if section == "statements":
             return Statement()
         if section == "type_definitions":
@@ -195,6 +204,8 @@ class StructureEditor(ABC):
             if not 0 <= offset <= len(rows):
                 raise ValueError("插入位置超出表格范围")
             node = self._new_row(routine, section, blank_name=blank_name)
+            if section == "resources" and isinstance(node, ProjectResource):
+                node.resource_id = self._next_resource_id(rows)
             rows.insert(offset, node)
             inserted_id = node.id
 
@@ -323,7 +334,7 @@ class StructureEditor(ABC):
     def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
         """解析并原子插入易源码行；任一行无效时整体回滚。"""
         pasted_type_name = ""
-        parsed: Sequence[Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement]
+        parsed: list[Any]
         if section == "members" and any(
             line.strip().startswith(".数据类型")
             for line in str(source).replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -339,7 +350,7 @@ class StructureEditor(ABC):
             pasted_type_name = type_rows[0].name
             parsed = list(type_rows[0].members)
         else:
-            parsed = self.document.serializer.deserialize_table_rows(section, source)
+            parsed = list(self.document.serializer.deserialize_table_rows(section, source))
         inserted_ids: list[str] = []
 
         def operation(program: Program) -> None:
@@ -384,6 +395,16 @@ class StructureEditor(ABC):
                 return
 
             nodes = deepcopy(parsed)
+            if section == "resources":
+                used = {node.resource_id for node in rows if isinstance(node, ProjectResource)}
+                next_id = int(self._next_resource_id(rows))
+                for node in nodes:
+                    if isinstance(node, ProjectResource) and not node.resource_id:
+                        while str(next_id) in used:
+                            next_id += 1
+                        node.resource_id = str(next_id)
+                        used.add(str(next_id))
+                        next_id += 1
             for node in nodes:
                 if isinstance(node, (Parameter, Variable, TypeDefinition)) and is_blank_name(node.name):
                     continue
@@ -403,6 +424,18 @@ class StructureEditor(ABC):
         self._commit("粘贴易源码行", operation)
         return inserted_ids
 
+    @staticmethod
+    def _next_resource_id(rows: Sequence[object]) -> str:
+        used = {
+            int(node.resource_id)
+            for node in rows
+            if isinstance(node, ProjectResource) and node.resource_id.isdecimal()
+        }
+        value = 2000
+        while value in used:
+            value += 1
+        return str(value)
+
     def paste_cells(self, section: str, row: int, column: int, matrix: Sequence[Sequence[Any]]) -> bool:
         fields = SECTION_FIELDS.get(section)
         if fields is None or not 0 <= column < len(fields):
@@ -417,7 +450,10 @@ class StructureEditor(ABC):
                 if not values or column + len(values) > len(fields):
                     raise ValueError("粘贴列数超出表格范围")
                 if row + offset == len(rows):
-                    rows.append(self._new_row(routine, section))
+                    node = self._new_row(routine, section)
+                    if section == "resources" and isinstance(node, ProjectResource):
+                        node.resource_id = self._next_resource_id(rows)
+                    rows.append(node)
                 for field, value in zip(fields[column:], values):
                     assigned_value: object = value
                     if field.startswith("is_") and isinstance(value, str):
@@ -427,6 +463,19 @@ class StructureEditor(ABC):
                     self._assign(program, rows[row + offset], section, field, assigned_value)
 
         return self._commit("粘贴表格内容", operation)
+
+
+class ResourceEditor(StructureEditor):
+    """资源表命令适配器，复用结构表事务和撤销历史。"""
+
+    def _scope(self, program: Program) -> Program:
+        return program
+
+    def serialize_rows(self, section: str, node_ids: Sequence[str]) -> str:
+        if section != "resources":
+            return super().serialize_rows(section, node_ids)
+        rows = [item for item in self.document.program.resources if item.id in set(node_ids)]
+        return self.document.serializer.serialize_table_rows("resources", rows)
 
 
 class SubroutineEditor(StructureEditor):

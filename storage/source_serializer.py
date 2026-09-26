@@ -25,8 +25,8 @@ from model.data_types import (
 from model.declarations import named_declarations
 from model.resources import (
     RESOURCE_DIRECTIVE_KINDS,
-    RESOURCE_KIND_DIRECTIVES,
     ProjectResource,
+    normalize_resource_kind,
 )
 from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import (
@@ -38,7 +38,7 @@ from modules.flow_commands import (
     flow_command_spec,
 )
 
-TableRow = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement
+TableRow = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement | ProjectResource
 
 
 class SourceSerializer:
@@ -143,13 +143,7 @@ class SourceSerializer:
         if program.resources:
             lines.append("")
         for resource in program.resources:
-            directive = RESOURCE_KIND_DIRECTIVES.get(resource.kind, "文件")
-            fields = [resource.name]
-            if resource.resource_id or resource.path:
-                fields.append(resource.resource_id)
-            if resource.path:
-                fields.append(resource.path)
-            lines.append(f".{directive} {', '.join(fields)}" + self._remark(resource.remark))
+            lines.append(self._resource_line(resource))
         return "\n".join(lines) + "\n"
 
     def _serialize_global_file_lines(self, assembly: Assembly) -> list[str]:
@@ -383,6 +377,8 @@ class SourceSerializer:
             elif section == "type_definitions" and isinstance(row, TypeDefinition):
                 lines.append(self._type_definition_line(row))
                 lines.extend(self.serialize_table_rows("members", row.members).splitlines())
+            elif section == "resources" and isinstance(row, ProjectResource):
+                lines.append(self._resource_line(row))
             elif section == "statements" and isinstance(row, Statement):
                 lines.extend(self.statement_source(row).split("\n"))
             else:
@@ -423,6 +419,23 @@ class SourceSerializer:
             "type_definitions": ".数据类型",
             "members": ".成员",
         }
+        if section == "resources":
+            parsed_resources: list[ProjectResource] = []
+            for line_number, stripped in meaningful:
+                value, remark = self._split_remark(stripped)
+                directive, _, content = value.partition(" ")
+                if directive == ".资源":
+                    parsed_resources.append(self._parse_resource_declaration(
+                        content.strip(), remark, line_number, directive
+                    ))
+                    continue
+                kind = RESOURCE_DIRECTIVE_KINDS.get(directive[1:] if directive.startswith(".") else "")
+                if kind is None:
+                    raise ValueError(f"第 {line_number} 行：当前资源表不能粘贴 {directive or '普通代码'}")
+                parsed_resources.append(self._parse_resource_declaration(
+                    content.strip(), remark, line_number, directive, kind
+                ))
+            return parsed_resources
         expected = directives.get(section)
         if expected is None:
             raise ValueError(f"不支持的表格区域：{section}")
@@ -562,25 +575,17 @@ class SourceSerializer:
             ), None)
             if resource_directive is not None:
                 value = line[len(resource_directive) + 2:].strip()
-                parts = [part.strip() for part in value.split(",")]
-                resources.append(ProjectResource(
-                    name=parts[0],
-                    kind=RESOURCE_DIRECTIVE_KINDS[resource_directive],
-                    resource_id=parts[1] if len(parts) > 1 else "",
-                    path=",".join(parts[2:]).strip() if len(parts) > 2 else "",
-                    remark=remark,
+                resources.append(self._parse_resource_declaration(
+                    value, remark, line_index + 1, f".{resource_directive}",
+                    RESOURCE_DIRECTIVE_KINDS[resource_directive],
                 ))
                 current_assembly = None
                 current_subroutine = None
                 current_type = None
                 continue
             if line.startswith(".资源 "):
-                parts = self._parts(line[4:].strip())
-                if len(parts) < 4:
-                    raise ValueError(f"第 {line_index + 1} 行：.资源 需要名称、类型、资源 ID 和文件路径")
-                resources.append(ProjectResource(
-                    name=parts[0], kind=parts[1], resource_id=parts[2],
-                    path=",".join(parts[3:]).strip(), remark=remark,
+                resources.append(self._parse_resource_declaration(
+                    line[4:].strip(), remark, line_index + 1, ".资源"
                 ))
                 current_assembly = None
                 current_subroutine = None
@@ -833,7 +838,7 @@ class SourceSerializer:
         """按顶层逗号拆分参数，保留模板、函数类型和字符串内的逗号。"""
         result: list[str] = []
         start = 0
-        stack: list[tuple[str, int]] = []
+        stack: list[str] = []
         pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
         quote: str | None = None
         escaped = False
@@ -1255,7 +1260,7 @@ class SourceSerializer:
     def _serialize_body_lines(self, statements: list[Statement]) -> list[str]:
         """按显式流程结构输出稳定的四空格缩进。"""
         lines: list[str] = []
-        stack: list[str] = []
+        stack: list[tuple[str, int]] = []
         for statement in statements:
             embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None
             if isinstance(embed_data, dict):
@@ -1326,7 +1331,7 @@ class SourceSerializer:
     def _is_structural_separator(self, line: str) -> bool:
         directive = line.split(maxsplit=1)[0] if line.strip() else ""
         return (
-            directive in {".程序集", ".子程序", ".数据类型", ".全局变量", ".参数", ".局部变量", ".成员", ".嵌入C++文件"}
+            directive in {".程序集", ".子程序", ".数据类型", ".全局变量", ".参数", ".局部变量", ".成员", ".资源", ".嵌入C++文件"}
             or directive in {f".{name}" for name in RESOURCE_DIRECTIVE_KINDS}
             or any(line.startswith(marker) for marker in self.CPP_BEGIN_MARKERS)
         )
@@ -1360,6 +1365,71 @@ class SourceSerializer:
 
     def _parts(self, value: str) -> list[str]:
         return [item.strip() for item in value.split(",") if item.strip()]
+
+    def _resource_line(self, resource: ProjectResource) -> str:
+        """输出统一的五字段资源声明；资源编号由项目清单和构建模型维护。"""
+        kind = resource.kind_name or resource.kind
+        visible = "公开" if resource.is_public else ""
+        fields = [resource.name, kind, resource.path, visible, resource.remark]
+        return f".资源 {', '.join(fields)}"
+
+    @staticmethod
+    def _parse_public(value: str, line_number: int) -> bool:
+        normalized = value.strip().casefold()
+        if normalized in {"", "否", "不公开", "false", "0", "no"}:
+            return False
+        if normalized in {"公开", "是", "true", "1", "yes"}:
+            return True
+        raise ValueError(f"第 {line_number} 行：资源公开字段只能是公开/是/否")
+
+    def _parse_resource_declaration(
+        self,
+        value: str,
+        remark: str,
+        line_number: int,
+        directive: str,
+        legacy_kind: str | None = None,
+    ) -> ProjectResource:
+        """解析新五字段资源格式，并兼容旧资源指令和旧四字段格式。"""
+        raw_parts = [part.strip() for part in value.split(",", 4)]
+        if not raw_parts or not raw_parts[0]:
+            raise ValueError(f"第 {line_number} 行：资源名称不能为空")
+        if legacy_kind is not None:
+            return ProjectResource(
+                name=raw_parts[0],
+                kind=legacy_kind,
+                resource_id=raw_parts[1] if len(raw_parts) > 1 else "",
+                path=",".join(raw_parts[2:]).strip() if len(raw_parts) > 2 else "",
+                remark=remark,
+            )
+        public_value = raw_parts[3] if len(raw_parts) >= 5 else ""
+        public_token = public_value.strip().casefold()
+        if len(raw_parts) >= 5 and public_token in {
+            "", "否", "不公开", "false", "0", "no", "公开", "是", "true", "1", "yes",
+        }:
+            return ProjectResource(
+                name=raw_parts[0],
+                kind=normalize_resource_kind(raw_parts[1]),
+                path=raw_parts[2],
+                is_public=self._parse_public(public_value, line_number),
+                remark=", ".join(raw_parts[4:]).strip() or remark,
+            )
+        if len(raw_parts) >= 4:
+            # 旧版 .资源 名称, 类型, 资源 ID, 路径
+            return ProjectResource(
+                name=raw_parts[0],
+                kind=normalize_resource_kind(raw_parts[1]),
+                resource_id=raw_parts[2],
+                path=", ".join(raw_parts[3:]).strip(),
+                remark=remark,
+            )
+        if len(raw_parts) >= 2:
+            return ProjectResource(
+                name=raw_parts[0],
+                kind=normalize_resource_kind(raw_parts[1]),
+                remark=remark,
+            )
+        raise ValueError(f"第 {line_number} 行：{directive} 需要名称和类型")
 
     def _remark(self, remark: str) -> str:
         return f"  // {remark}" if remark else ""

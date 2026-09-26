@@ -291,7 +291,7 @@ class RoutineBlock(QWidget):
         declarations_layout.setSpacing(DECLARATION_TABLE_SPACING)
         for section in owner.table_sections:
             table = create_section_editor(
-                section, self.commands, declarations, syntax_registry,
+                section, self.commands, declarations, owner.syntax_registry,
                 owner.editor_settings, owner, model_parent=self,
             )
             model = table.model()
@@ -313,12 +313,13 @@ class RoutineBlock(QWidget):
         )
         layout.addWidget(declarations)
         self.body = create_section_editor(
-            "statements", self.commands, self, syntax_registry,
+            "statements", self.commands, self, owner.syntax_registry,
             owner.editor_settings, owner,
             source_file_id=owner.source_file_id,
         )
         self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
+        self.body.call_clicked.connect(owner.call_clicked)
         self.body.history_requested.connect(owner.history_requested)
         self.body.breakpoint_requested.connect(
             lambda line: owner.breakpoint_requested.emit(
@@ -429,6 +430,7 @@ class StructuredCodeEditor(QScrollArea):
     cursor_changed = Signal()
     history_requested = Signal(bool)
     breakpoint_requested = Signal(str, int)
+    call_clicked = Signal(object)
 
     def __init__(self, document: ProjectDocument, assembly_id: str, parent=None,
                  syntax_registry: SyntaxRegistry | None = None,
@@ -444,6 +446,8 @@ class StructuredCodeEditor(QScrollArea):
             raise ValueError("代码文件缺少必需的程序集、函数声明或正文区段")
         self.document = document
         self.syntax_registry = syntax_registry or build_syntax_registry()
+        # 统一使用已解析的注册表，避免传入可选类型继续向表格工厂传播。
+        syntax_registry = self.syntax_registry
         self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.assembly_id = assembly_id
         self.source_file_id = str(source_file_id)
@@ -1218,6 +1222,52 @@ class StructuredCodeEditor(QScrollArea):
             if widget is block.body or widget in block.tables.values()
         ), None)
 
+    def can_handle_variable_shortcut(
+        self,
+        widget: StructureTableView | PlainBodyEditor,
+    ) -> bool:
+        """判断控件是否属于支持插入局部变量的函数编辑区域。"""
+        block = self._routine_block_for_widget(widget)
+        if block is None:
+            return False
+        return widget is block.body or widget in block.tables.values()
+
+    def handle_variable_shortcut(self, widget, event) -> bool:
+        """统一处理正文和局部变量表的 Ctrl+L 插入事务。"""
+        if (
+            event.key() != Qt.Key.Key_L
+            or event.modifiers() != Qt.KeyboardModifier.ControlModifier
+            or not self.can_handle_variable_shortcut(widget)
+        ):
+            return False
+        block = self._routine_block_for_widget(widget)
+        if block is None:
+            return False
+        table = block.tables["variables"]
+        if widget is block.body:
+            # 正文可能仍有草稿，先提交后再修改声明模型，避免新增变量覆盖正文修改。
+            try:
+                if block.body.pending:
+                    block.body.sync()
+            except (ValueError, KeyError) as error:
+                self.validation_failed.emit(str(error))
+                return True
+            position = table.model().rowCount()
+        elif widget is table:
+            index = table.currentIndex()
+            position = index.row() + 1 if index.isValid() else table.model().rowCount()
+        else:
+            if not widget.submit():
+                return True
+            position = table.model().rowCount()
+        self.add_row_for_routine(
+            block.subroutine_id,
+            "variables",
+            position=position,
+            blank_name=True,
+        )
+        return True
+
     def _parse_composite_routine_fragments(
         self,
         start: tuple[StructureTableView | PlainBodyEditor, int],
@@ -1523,6 +1573,7 @@ class StructuredCodeEditor(QScrollArea):
             self._apply_completion_to_block(routine_id, block)
 
     def _apply_completion_to_block(self, routine_id: str, block: RoutineBlock) -> None:
+        symbols: EditorSymbolSet | None
         if self._completion_provider is not None:
             symbols, entries = self._completion_provider(routine_id)
         else:
@@ -2011,6 +2062,7 @@ class StructuredCodeEditor(QScrollArea):
         subroutine_id: str,
         section: str,
         *,
+        position: int | None = None,
         blank_name: bool = False,
     ) -> None:
         """从函数声明行新增参数或其他函数级表格行。"""
@@ -2021,7 +2073,7 @@ class StructuredCodeEditor(QScrollArea):
         table = block.tables.get(section)
         if table is None:
             raise ValueError(f"不支持的函数表格区域：{section}")
-        table.add_row(blank_name=blank_name)
+        table.add_row(position, blank_name=blank_name)
         self.ensureWidgetVisible(table, 20, 30)
 
     def add_subroutine(self, after_subroutine_id: str = "") -> str:

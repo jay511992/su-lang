@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from modules.code_punctuation import normalize_code_punctuation
+from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
 from modules.flow_commands import FLOW_COMMAND_REGISTRY
 from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
 from modules.flow_commands import flow_command_source_name as _registry_flow_command_source_name
@@ -158,7 +159,18 @@ def _empty_arguments(rest: str) -> bool:
     return match is not None
 
 
-CORE_SYNTAX: tuple[CoreSyntax, ...] = _FLOW_SYNTAX + _DATA_TYPE_SYNTAX
+_CORE_FUNCTION_SYNTAX: tuple[CoreSyntax, ...] = (
+    CoreSyntax(DEBUG_OUTPUT_TEXT, "", "〈无返回值〉 输出调试文本（文本型 内容，［文本型 更多内容…］）",
+               "运行调试时将一个或多个文本值写入 IDE 底部输出框；普通编译忽略。",
+               (("内容", "文本型（std::string）", "至少一个文本值，可继续追加"),),
+               cpp="仅 IDE 调试构建启用；普通构建不生成调用。", category="核心函数"),
+    CoreSyntax(DEBUG_OUTPUT_ANY, "", "〈无返回值〉 调试输出（通用型 内容，［通用型 更多内容…］）",
+               "运行调试时将一个或多个任意类型值转换为文本并写入 IDE 底部输出框；普通编译忽略。",
+               (("内容", "通用型（all）", "至少一个值，可继续追加"),),
+               cpp="仅 IDE 调试构建启用；普通构建不生成调用。", category="核心函数"),
+)
+
+CORE_SYNTAX: tuple[CoreSyntax, ...] = _FLOW_SYNTAX + _DATA_TYPE_SYNTAX + _CORE_FUNCTION_SYNTAX
 
 
 def syntax_by_name(name: str) -> CoreSyntax | None:

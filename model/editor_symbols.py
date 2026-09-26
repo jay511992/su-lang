@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from model.ast import Program
 from model.declarations import named_declarations
+from model.resources import resource_reference_names
 from storage.source_identity import visible_value
 
 
@@ -31,6 +32,7 @@ class EditorSymbolSet:
     library_functions: tuple[str, ...] = ()
     library_types: tuple[str, ...] = ()
     constants: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
 
 
 def collect_editor_symbols(
@@ -78,5 +80,9 @@ def collect_editor_symbols(
             for assembly in program.assemblies
             for type_definition in named_declarations(assembly.type_definitions)
             for member in type_definition.members
+        ),
+        resources=_names(
+            name for resource in program.resources
+            for name in resource_reference_names(resource)
         ),
     )

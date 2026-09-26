@@ -14,11 +14,11 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QTableWidgetItem
 
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
+from debug.source_map import SourceMap
 from ui.code_page import CodePage
 
 if TYPE_CHECKING:
     from debug.session import DebugSession
-    from debug.source_map import SourceMap
     from model.build_configuration import BuildConfiguration
     from ui.main_window_protocol import MainWindowProtocol
 
@@ -181,9 +181,11 @@ class DebugMixin:
         else:
             self.output.clear()
         try:
-            self.sync_all_pages()
-            # 函数调用校验由构建线程执行一次，避免调试启动前重复扫描完整项目。
-            errors = [issue.message for issue in self.document.validate(validate_calls=False) if issue.level == "error"]
+            # 调试与编译使用同一套表格预检，不能遗漏仍处于编辑状态的单元格。
+            self.sync_all_pages(force=True)
+            # 调试启动前完整校验易代码，包含函数参数数量和类型，
+            # 预检失败时不再把可识别的问题交给 C++ 编译器兜底。
+            errors = [issue.message for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error("调试前检查失败：\n" + "\n".join(errors))
                 return
@@ -201,7 +203,7 @@ class DebugMixin:
             self.output.appendPlainText("[调试] 正在检查构建输入并编译当前配置…")
             self._launch_after_build = True
             self._start_build_worker(
-                self.document.program, root, configuration, "build",
+                self.document.program, root, configuration, "debug",
                 self._finish_debug_build,
             )
             return
@@ -232,6 +234,7 @@ class DebugMixin:
         for code_file in self.document.program.code_files:
             for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
                 source_positions[statement_id] = (code_file.id, line)
+        self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
         self._pending_debug_source_map = self.debug_service.build_source_map(
             generated_project,
             source_positions,
@@ -407,11 +410,17 @@ class DebugMixin:
 
     def _handle_debug_event(self: MainWindowProtocol, event: DebugEvent) -> None:
         if event.kind == "console":
-            if event.payload.get("text"):
-                self.output_message("[调试] " + event.payload["text"])
+            # GDB 的 console 流是调试器启动横幅、命令回显和线程提示，
+            # 不属于用户程序输出，避免将协议噪声写入底部输出框。
+            return
         elif event.kind == "output":
             if event.payload.get("text"):
-                self.output.appendPlainText(f"[程序输出] {event.payload['text'].rstrip()}")
+                message = event.payload["text"].rstrip()
+                self.show_output_tab("输出")
+                if message.startswith("[调试输出] "):
+                    self.output.appendPlainText(message)
+                else:
+                    self.output.appendPlainText(f"[程序输出] {message}")
         elif event.kind == "error":
             if event.payload.get("message"):
                 self.output_message(f"[调试] 错误：{event.payload['message']}")
@@ -602,19 +611,17 @@ class DebugMixin:
     def _on_process_command(self: MainWindowProtocol, command: str) -> None:
         target = self.output
         target.appendPlainText(f"[命令] {command}\n")
+        self.output_panel.terminal.appendPlainText(f"> {command}")
 
     def _on_process_output(self: MainWindowProtocol, text: str) -> None:
-        target = self.output
-        cursor = target.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
-        target.setTextCursor(cursor)
-        target.ensureCursorVisible()
+        self.output.append_stream(text)
+        self.output_panel.terminal.append_stream(text)
 
     def _on_process_finished(self: MainWindowProtocol, successful: bool, cancelled: bool) -> None:
         state = "已取消" if cancelled else "成功" if successful else "失败"
         target = self.output
         target.appendPlainText(f"[完成] {state}")
+        self.output_panel.terminal.appendPlainText(f"[完成] {state}")
         self.statusBar().showMessage(f"进程{state}", 5000)
         self._process_kind = ""
         self._update_debug_actions()

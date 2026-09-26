@@ -35,6 +35,8 @@ from model.window_form import component_property_names
 from modules.core_syntax import CORE_SYNTAX, CORE_SYNTAX_CATEGORIES
 from storage.source_identity import visible_value
 from ui.breakpoint_panel import BreakpointPanel
+from ui.call_property_editor import CallPropertyEditor, CallPropertyTarget
+from ui.diagnostic_panel import DiagnosticListWidget, DiagnosticTextEdit
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
@@ -449,24 +451,34 @@ class ProjectPanel(QWidget):
                 item.addChild(error_item)
                 item.setExpanded(False)
                 continue
+            # 节点数据中的 symbol_kind 用于详情页路由，icon_name 只负责视觉显示。
+            # 支持库函数在树中沿用项目树的子程序图标，但详情页仍需保留
+            # library_function 类型，避免把普通函数误路由到项目代码页。
             groups = (
-                ("函数", "library_function", tuple(
+                ("函数", "library_function", "subroutine", tuple(
                     value for value in getattr(symbols, "functions", ())
                     if str(value.display_name).strip()
                 ), lambda value: value.display_name),
-                ("数据类型", "type_definition", tuple(
+                ("数据类型", "type_definition", None, tuple(
                     value for value in getattr(symbols, "types", ())
                     if str(value.display_name).strip()
                 ), lambda value: value.display_name),
-                ("常量", "library_constant", tuple(
+                ("常量", "library_constant", "library_constant", tuple(
                     value for value in getattr(symbols, "constants", ())
                     if str(value.display_name).strip()
                 ), lambda value: value.display_name),
             )
 
+            def symbol_icon_name(symbol_kind: str, icon_name: str | None, value) -> str:
+                """返回支持库符号在树中的图标名。"""
+                if symbol_kind == "type_definition":
+                    return "class" if str(getattr(value, "kind", "")).casefold() == "class" else "type_definition"
+                return icon_name or symbol_kind
+
             def append_symbol(
                 parent,
-                icon_name: str,
+                symbol_kind: str,
+                icon_name: str | None,
                 value,
                 label,
                 *,
@@ -476,7 +488,7 @@ class ProjectPanel(QWidget):
                 category = getattr(value, "category", "")
                 description = getattr(value, "description", "") or label(value)
                 child = QTreeWidgetItem([label(value)])
-                child.setIcon(0, self.icons.icon(icon_name))
+                child.setIcon(0, self.icons.icon(symbol_icon_name(symbol_kind, icon_name, value)))
                 child.setToolTip(
                     0,
                     f"分类：{category}\n{description}" if category else description,
@@ -487,7 +499,7 @@ class ProjectPanel(QWidget):
                     (
                         "support_library_symbol",
                         module_id,
-                        icon_name,
+                        symbol_kind,
                         getattr(value, "name", ""),
                     ),
                 )
@@ -500,7 +512,7 @@ class ProjectPanel(QWidget):
                     *getattr(symbols, "categories", ()),
                     *(
                         getattr(value, "category", "")
-                        for _title, _icon_name, values, _label in groups
+                        for _title, _symbol_kind, _icon_name, values, _label in groups
                         for value in values
                     ),
                 )
@@ -509,8 +521,8 @@ class ProjectPanel(QWidget):
             if categories:
                 for category in categories:
                     category_values = [
-                        (icon_name, value, label)
-                        for _title, icon_name, values, label in groups
+                        (symbol_kind, icon_name, value, label)
+                        for _title, symbol_kind, icon_name, values, label in groups
                         for value in values
                         if getattr(value, "category", "") == category
                     ]
@@ -519,7 +531,7 @@ class ProjectPanel(QWidget):
                     category_item = QTreeWidgetItem([
                         f"{category} ({len(category_values)})"
                     ])
-                    category_item.setIcon(0, self.icons.icon("support_library"))
+                    category_item.setIcon(0, self.icons.icon("references_root"))
                     category_item.setToolTip(0, f"来源分类：{category}")
                     category_item.setData(
                         0,
@@ -527,19 +539,19 @@ class ProjectPanel(QWidget):
                         ("support_library_group", manifest.id, category),
                     )
                     item.addChild(category_item)
-                    for icon_name, value, label in category_values:
-                        append_symbol(category_item, icon_name, value, label)
+                    for symbol_kind, icon_name, value, label in category_values:
+                        append_symbol(category_item, symbol_kind, icon_name, value, label)
                     category_item.setExpanded(False)
 
                 # 没有分类信息的兼容符号仍直接显示，避免旧支持库接口丢失。
-                for _title, icon_name, values, label in groups:
+                for _title, symbol_kind, icon_name, values, label in groups:
                     for value in values:
                         if not getattr(value, "category", ""):
-                            append_symbol(item, icon_name, value, label)
+                            append_symbol(item, symbol_kind, icon_name, value, label)
             else:
-                for _title, icon_name, values, label in groups:
+                for _title, symbol_kind, icon_name, values, label in groups:
                     for value in values:
-                        append_symbol(item, icon_name, value, label)
+                        append_symbol(item, symbol_kind, icon_name, value, label)
             item.setExpanded(False)
             self._set_support_library_check_state(item, manifest.id)
 
@@ -983,6 +995,7 @@ class ProjectPanel(QWidget):
 class PropertyPanel(QWidget):
     form_property_changed = Signal(str, str, str, object)
     form_event_handler_requested = Signal(str, str)
+    call_argument_changed = Signal(object, int, str)
 
     def __init__(self):
         super().__init__()
@@ -997,9 +1010,12 @@ class PropertyPanel(QWidget):
         self.form_editor = FormPropertyEditor()
         self.form_editor.property_changed.connect(self.form_property_changed.emit)
         self.form_editor.event_handler_requested.connect(self.form_event_handler_requested.emit)
+        self.call_editor = CallPropertyEditor()
+        self.call_editor.argument_changed.connect(self.call_argument_changed.emit)
         self.content = QStackedWidget()
         self.content.addWidget(self.table)
         self.content.addWidget(self.form_editor)
+        self.content.addWidget(self.call_editor)
         self.notice = QLabel()
         self.notice.setObjectName("PendingNotice")
         self.notice.setWordWrap(True)
@@ -1166,6 +1182,15 @@ class PropertyPanel(QWidget):
                         return
         self.selection = None
         self.display("未选择对象", [])
+
+    def show_call(self, target: CallPropertyTarget) -> None:
+        """把光标所在调用的参数输入和函数说明固定在右侧。"""
+        self.selection = None
+        self.title.setText(f"调用 · {target.expression.name}")
+        self.call_editor.show_call(target)
+        self.content.setCurrentWidget(self.call_editor)
+        self.hint.setVisible(False)
+        self.set_pending(False)
     def _show_variable(self, variable, kind: str, owner: str) -> None:
         self.display(kind, [("名称", visible_value(variable.name)), ("类型", visible_value(variable.type.name)),
                             ("静态", "是" if variable.is_static else "否"),
@@ -1846,18 +1871,6 @@ class SupportLibraryPage(QWidget):
         )
 
 
-class DiagnosticTextEdit(QPlainTextEdit):
-    location_activated = Signal(str, int)
-
-    def mouseDoubleClickEvent(self, event):
-        cursor = self.cursorForPosition(event.position().toPoint())
-        import re
-        match = re.search(r"([^\s:]+\.(?:cpp|cc|cxx|h|hpp|su)):(\d+)", cursor.block().text())
-        if match:
-            self.location_activated.emit(match.group(1), int(match.group(2)))
-        super().mouseDoubleClickEvent(event)
-
-
 class OutputPanel(QWidget):
     def __init__(self):
         super().__init__()
@@ -1865,20 +1878,46 @@ class OutputPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
-        for title in ("错误列表", "输出", "调用表", "变量表"):
+        self.error_filters = QHBoxLayout()
+        self.error_filter_buttons: dict[str, QToolButton] = {}
+        for kind, label in (("error", "错误"), ("warning", "警告"), ("message", "消息")):
+            button = QToolButton()
+            button.setText(label)
+            button.setObjectName(f"DiagnosticFilter_{kind}")
+            button.setCheckable(True)
+            button.setAutoRaise(True)
+            button.setChecked(True)
+            button.toggled.connect(lambda enabled, key=kind: self.errors.set_filter(key, enabled))
+            self.error_filter_buttons[kind] = button
+            self.error_filters.addWidget(button)
+        self.error_count = QLabel("错误 0 · 警告 0 · 消息 0")
+        self.error_filters.addWidget(self.error_count)
+        self.error_filters.addStretch(1)
+        for title in ("终端", "输出", "调用表", "变量表"):
             if title in {"调用表", "变量表"}:
                 page = QTableWidget()
                 configure_table(page, ["名称", "值", "备注"])
             else:
-                page = DiagnosticTextEdit()
+                page = DiagnosticTextEdit(timestamped=title == "输出")
+                page.setObjectName("OutputLog")
                 page.setReadOnly(True)
                 page.setMaximumBlockCount(5000)
                 page.setPlaceholderText("暂无记录")
             self.tabs.addTab(page, title)
-        self.errors = self._diagnostic_page(0)
-        self.output = self._diagnostic_page(1)
-        self.call_stack = self._table_page(2)
-        self.variables = self._table_page(3)
+        self.errors = DiagnosticListWidget()
+        self.errors.setObjectName("ErrorList")
+        self.error_panel = QWidget()
+        error_layout = QVBoxLayout(self.error_panel)
+        error_layout.setContentsMargins(0, 0, 0, 0)
+        error_layout.addLayout(self.error_filters)
+        error_layout.addWidget(self.errors)
+        self.tabs.insertTab(0, self.error_panel, "错误列表")
+        self.output = self._diagnostic_page(2)
+        self.call_stack = self._table_page(3)
+        self.variables = self._table_page(4)
+        self.terminal = self._diagnostic_page(1)
+        self.terminal.setObjectName("TerminalOutput")
+        self.terminal.setPlaceholderText("终端暂无输出")
         self.breakpoints = BreakpointPanel()
         self.tabs.addTab(self.breakpoints, "断点")
         self.hints = self.tabs.widget(0)
@@ -1895,12 +1934,18 @@ class OutputPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tabs)
         self.setMinimumHeight(110)
+        self.errors.records_changed.connect(self._refresh_error_count)
+        self._refresh_error_count()
 
-    def _diagnostic_page(self, index: int) -> DiagnosticTextEdit:
+    def _diagnostic_page(self, index: int):
         page = self.tabs.widget(index)
-        if not isinstance(page, DiagnosticTextEdit):
+        if not isinstance(page, (DiagnosticTextEdit, DiagnosticListWidget)):
             raise TypeError("输出页类型无效")
         return page
+
+    def _refresh_error_count(self) -> None:
+        counts = self.errors.counts()
+        self.error_count.setText(f"错误 {counts['error']} · 警告 {counts['warning']} · 消息 {counts['message']}")
 
     def _table_page(self, index: int) -> QTableWidget:
         page = self.tabs.widget(index)
@@ -1924,7 +1969,10 @@ class OutputPanel(QWidget):
         page = self.tabs.currentWidget()
         if page is self.breakpoints:
             return
-        if isinstance(page, QPlainTextEdit):
+        if page is self.error_panel:
+            self.errors.clear()
+            return
+        if isinstance(page, (QPlainTextEdit, DiagnosticListWidget)):
             page.clear()
         elif isinstance(page, QTableWidget):
             page.setRowCount(0)

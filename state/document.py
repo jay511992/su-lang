@@ -44,6 +44,7 @@ from storage.source_identity import (
     mask_index_values,
     name_match_key,
     normalize_statement_text,
+    resource_fingerprint,
     resource_match_key,
     statement_match_key,
 )
@@ -740,12 +741,42 @@ class ProjectDocument:
 
     @staticmethod
     def _preserve_resource_ids(old_resources, new_resources) -> None:
-        for old, new in ProjectDocument._match_nodes(
-            old_resources,
-            new_resources,
-            lambda item: resource_match_key(item.name, item.resource_id),
-        ):
-            new.id = old.id
+        matched_old: set[str] = set()
+        for new in new_resources:
+            match = next((old for old in old_resources if old.id not in matched_old and (
+                ProjectDocument._resource_names_match(old, new)
+                or resource_match_key(old.name, old.resource_id)
+                == resource_match_key(new.name, new.resource_id)
+            )), None)
+            if match is None:
+                continue
+            matched_old.add(match.id)
+            new.id = match.id
+            if not new.resource_id:
+                new.resource_id = match.resource_id
+
+        used_ids = {
+            int(resource.resource_id)
+            for resource in new_resources
+            if resource.resource_id.isdecimal()
+        }
+        next_id = 2000
+        for resource in new_resources:
+            if resource.resource_id:
+                continue
+            while next_id in used_ids:
+                next_id += 1
+            resource.resource_id = str(next_id)
+            used_ids.add(next_id)
+            next_id += 1
+
+    @staticmethod
+    def _resource_names_match(old, new) -> bool:
+        """按名称恢复旧资源；清单占位名称使用资源指纹编码。"""
+        encoded = decode_index_value(old.name)
+        if encoded:
+            return encoded == resource_fingerprint(new.name, old.resource_id)
+        return old.name.strip().casefold() == new.name.strip().casefold()
 
     @staticmethod
     def _apply_parsed_code_file(program: Program, code_file_id: str, parsed: Program) -> None:
