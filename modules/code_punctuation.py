@@ -166,7 +166,7 @@ def empty_call_completion(name: str, parameter_count: int) -> tuple[str, int]:
     """生成带空参数槽的调用补全文本及首参数光标偏移。"""
     count = max(0, int(parameter_count))
     if count == 0:
-        return f"{name} ()", 0
+        return f"{name} ()", -1
     arguments = ", ".join("" for _ in range(count))
     return f"{name} ({arguments})", -(len(arguments) + 1)
 

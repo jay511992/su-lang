@@ -129,6 +129,7 @@ class DiagnosticListWidget(QTableWidget):
 
     def __init__(self):
         super().__init__(0, 4)
+        self.setObjectName("ErrorList")
         self.setHorizontalHeaderLabels(("序号", "错误行", "说明", "文件"))
         self.verticalHeader().hide()
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -140,6 +141,12 @@ class DiagnosticListWidget(QTableWidget):
         self.verticalHeader().setMinimumSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         self.verticalHeader().setDefaultSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         self.horizontalHeader().setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
+        # 全局 QHeaderView::section 为普通表格预留 6px 上下内边距，
+        # 错误列表固定 20px 高时会把中文标题的绘制区域压扁；这里只保留
+        # 横向留白，并让文字在紧凑表头内垂直居中。
+        self.horizontalHeader().setStyleSheet(
+            "QHeaderView::section { padding: 0 4px; qproperty-alignment: AlignLeft | AlignVCenter; }"
+        )
         self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -166,7 +173,9 @@ class DiagnosticListWidget(QTableWidget):
         """将日志文本按行拆分为诊断行。"""
         lines = str(text).splitlines() or [""]
         for line in lines:
-            self._append_line(line)
+            self._append_line(line, rebuild=False)
+        # 构建器经常一次写入多行诊断；批量更新避免每行都重建 Qt 表格。
+        self._rebuild()
         self.scrollToBottom()
 
     def set_location_resolver(self, resolver: Callable[[str, int], tuple[str, int] | None] | None) -> None:
@@ -205,7 +214,7 @@ class DiagnosticListWidget(QTableWidget):
         self._rebuild()
         self._document.clear()
 
-    def _append_line(self, text: str) -> None:
+    def _append_line(self, text: str, *, rebuild: bool = True) -> None:
         link = diagnostic_link(text, 0, entire_line=True)
         kind = self._kind(text)
         line_text = str(link.line) if link is not None else ""
@@ -225,7 +234,8 @@ class DiagnosticListWidget(QTableWidget):
         self._records.append({"kind": kind, "line": line_text, "message": message,
                               "file": file_text, "raw": text,
                               "location": location})
-        self._rebuild()
+        if rebuild:
+            self._rebuild()
 
     @staticmethod
     def _kind(text: str) -> str:

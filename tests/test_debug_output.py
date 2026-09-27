@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
@@ -18,6 +22,7 @@ from modules.core_syntax import CORE_SYNTAX
 from modules.syntax_registry import build_syntax_registry
 from ui.debug_mixin import DebugMixin
 from ui.inline_parameters import parse_parameter_invocation
+from ui.panels import OutputPanel
 
 
 def test_debug_text_is_registered_only_as_system_core_function():
@@ -105,7 +110,18 @@ def test_gdb_target_stream_with_token_prefix_is_output_event():
     assert events[0].payload["text"] == "[调试输出] 甲\n"
 
 
-def test_gdb_uses_ide_output_pipe_instead_of_new_console(monkeypatch):
+def test_gdb_routes_raw_inferior_stdout_to_output_events():
+    session = MiDebuggerSession()
+    events = []
+    session._parse_event_line("[调试输出] 甲 乙", events)
+    session._parse_event_line("[调试输出] 1 真 丙", events)
+    assert [(event.kind, event.payload["text"]) for event in events] == [
+        ("output", "[调试输出] 甲 乙"),
+        ("output", "[调试输出] 1 真 丙"),
+    ]
+
+
+def test_gdb_uses_ide_output_pipe_instead_of_new_console(monkeypatch, tmp_path):
     session = MiDebuggerSession()
     commands = []
 
@@ -114,12 +130,10 @@ def test_gdb_uses_ide_output_pipe_instead_of_new_console(monkeypatch):
         return []
 
     monkeypatch.setattr(session, "_command", record)
-    # 直接验证启动配置中的关键命令，避免依赖本机 GDB。
-    setup_commands = ("-gdb-set confirm off", "-gdb-set pagination off",
-                      "-gdb-set debuginfod enabled off",
-                      "-gdb-set new-console off")
-    for command in setup_commands:
-        session._command(command)
+    monkeypatch.setattr("debug.session.subprocess.Popen", Mock())
+    monkeypatch.setattr("debug.session.threading.Thread", Mock())
+    # 通过真实启动入口验证命令，避免测试自行拼装命令而漏掉生产代码回归。
+    session.start(tmp_path / "demo.exe", [], tmp_path, {})
     assert "-gdb-set new-console off" in commands
     assert "-gdb-set new-console on" not in commands
 
@@ -147,14 +161,19 @@ def test_normal_generation_ignores_debug_commands_and_debug_generation_keeps_ord
     assert any(item.relative_path == "eide_debug_output.hpp" for item in debug_project.files)
 
 
-def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path):
+def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot):
     compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
+    debugger = compiler.with_name("gdb.exe")
     if not compiler.is_file():
         import pytest
         pytest.skip("未安装 IDE C++ 工具链")
     program = _program('输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）')
     manager = BuildManager()
     config = BuildConfiguration(compiler=str(compiler), auto_toolchain=False)
+    panel = OutputPanel()
+    qtbot.addWidget(panel)
+    panel.output.clear()
+    host = SimpleNamespace(output=panel.output, show_output_tab=panel.show_tab)
     for debug in (False, True, False):
         result = manager.build(program, tmp_path, config, operation="debug" if debug else "build")
         assert result.success, result.output
@@ -167,5 +186,27 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path):
         if debug:
             assert "[调试输出] 甲 乙" in execution.stdout
             assert "[调试输出] 1 真 丙" in execution.stdout
+            if debugger.is_file():
+                session = MiDebuggerSession(str(debugger))
+                exited = False
+                try:
+                    session.start(executable, [], tmp_path, environment)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        events = session.poll_events()
+                        for event in events:
+                            if event.kind == "output":
+                                DebugMixin._handle_debug_event(host, event)
+                        if any(event.kind == "exited" for event in events):
+                            exited = True
+                            break
+                        time.sleep(0.02)
+                finally:
+                    session.close()
+                assert exited, "调试程序未在规定时间内正常退出"
+                lines = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", line)
+                         for line in panel.output.toPlainText().splitlines()]
+                assert lines == ["[调试输出] 甲 乙", "[调试输出] 1 真 丙"]
+                assert panel.tabs.tabText(panel.tabs.currentIndex()) == "输出"
         else:
             assert "[调试输出]" not in execution.stdout

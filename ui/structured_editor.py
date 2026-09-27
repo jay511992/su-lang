@@ -28,6 +28,7 @@ from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_background_selection import BackgroundTableGesture
 from ui.table_editor import create_section_editor
 from ui.table_view import StructureTableView
+from ui.text_ranges import qt_character_offset
 
 # 声明、参数和局部变量表需要首尾相接，表格边框统一承担分隔线。
 DECLARATION_TABLE_SPACING = 0
@@ -1943,6 +1944,28 @@ class StructuredCodeEditor(QScrollArea):
                 {block.body.source_line_number(line - 1) for line in draft_lines}
             )
         self.shared_line_number_area.update()
+
+    def focus_body_line(self, subroutine_id: str, block_number: int, column: int = 1) -> bool:
+        """按物理文本块定位正文，先展开函数和流程，再滚动外层编辑区域。"""
+        block = self._ensure_routine_block(subroutine_id)
+        if block is None:
+            return False
+        self.set_routine_collapsed(subroutine_id, False)
+        self.activate(subroutine_id)
+        editor = block.body
+        if not editor.reveal_block(block_number):
+            return False
+        self.clear_table_selection()
+        # QTextDocument 的布局行会跳过隐藏行；物理序号必须使用按块查询。
+        text_block = editor.document().findBlockByNumber(block_number)
+        cursor = QTextCursor(text_block)
+        cursor.setPosition(text_block.position() + qt_character_offset(text_block.text(), int(column)))
+        editor.setTextCursor(cursor)
+        editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        editor.ensureCursorVisible()
+        position = editor.viewport().mapTo(self.content, editor.cursorRect().center())
+        self.ensureVisible(position.x(), position.y(), 30, 45)
+        return True
 
     def focus_statement(self, statement_id: str, source_line: int = 0) -> None:
         """Activate the routine and focus the structured body containing a statement."""

@@ -65,12 +65,27 @@ from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, Suppo
 from ui.process_runner import ProcessRunner
 from ui.project_lifecycle import ProjectLifecycleMixin
 from ui.resource_editor import ResourceEditorPage
+from ui.source_line_map import FlowDisplayMode
 from ui.startup_page import StartupPage
 from ui.table_code_page import TableCodePage
+from ui.text_ranges import mapped_character_column, qt_character_offset
 from ui.toolbar_controls import ToolbarComboBox
 
 
 class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, ModuleReferenceMixin):
+    """IDE 主窗口，只负责 Qt 编排并把业务操作转交给服务和文档。"""
+
+    DEFAULT_WINDOW_WIDTH = 1400
+    DEFAULT_WINDOW_HEIGHT = 900
+    MIN_WINDOW_WIDTH = 960
+    MIN_WINDOW_HEIGHT = 580
+    DEFAULT_PROJECT_DOCK_WIDTH = 250
+    DEFAULT_PROPERTY_DOCK_WIDTH = 220
+    DEFAULT_OUTPUT_DOCK_HEIGHT = 165
+    MIN_PROJECT_DOCK_WIDTH = 210
+    MIN_PROPERTY_DOCK_WIDTH = 190
+    MIN_OUTPUT_DOCK_HEIGHT = 140
+
     _pending_debug_configuration: BuildConfiguration | None
     _pending_debug_source_map: SourceMap | None
     _build_worker: _BuildWorker | None
@@ -143,8 +158,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.setObjectName("MainWindow")
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.setWindowTitle("SuLang IDE · 速语言转 C++ - 未打开项目")
-        self.resize(1400, 900)
-        self.setMinimumSize(920, 580)
+        self.resize(self.DEFAULT_WINDOW_WIDTH, self.DEFAULT_WINDOW_HEIGHT)
+        self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
         self.setDockNestingEnabled(True)
         self.setStatusBar(QStatusBar())
         self._create_workspace()
@@ -257,6 +272,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         """把模型校验问题补齐为错误列表可识别的源码位置。"""
         message = str(getattr(issue, "message", issue))
         node_id = str(getattr(issue, "node_id", ""))
+        column = getattr(issue, "column", None)
+        source_text = ""
         if node_id:
             found_subroutine = self.document.program.find_subroutine(node_id)
             if found_subroutine is None:
@@ -278,6 +295,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     local_line = 1
                     for statement in owner.statements:
                         if statement.id == node_id:
+                            source_text = statement.text
                             break
                         # 表格正文按语句显示，一条语句对应一行；不能使用
                         # 易源码序列化后的物理行数，否则多行展开会把表格行号推大。
@@ -287,12 +305,22 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                         structured = getattr(page, "structured", None)
                         block = getattr(structured, "blocks", {}).get(owner.id) if structured is not None else None
                         if block is not None:
-                            return f"{code_file.relative_path}:{block.body.display_line_number(local_line - 1)}: {message}"
+                            column_text = ""
+                            if column is not None:
+                                text_block = block.body.document().findBlockByNumber(local_line - 1)
+                                display_column = mapped_character_column(source_text, text_block.text(), column)
+                                column_text = f":{display_column}"
+                            return f"{code_file.relative_path}:{block.body.display_line_number(local_line - 1)}{column_text}: {message}"
             for code_file in self.document.program.code_files:
                 ranges = self.document.get_statement_line_ranges(code_file.id)
                 source_range = ranges.get(node_id)
                 if source_range is not None:
-                    return f"{code_file.relative_path}:{source_range[0]}: {message}"
+                    column_text = ""
+                    if column is not None:
+                        source_lines = self.document.read_code_file_source(code_file.id).splitlines()
+                        display_column = mapped_character_column(source_text, source_lines[source_range[0] - 1], column)
+                        column_text = f":{display_column}"
+                    return f"{code_file.relative_path}:{source_range[0]}{column_text}: {message}"
         return message
 
     def _make_empty_editor(self) -> QWidget:
@@ -339,6 +367,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def reset_layout(self) -> None:
         self._startup_dock_visibility = None
+        self.project_dock.setMinimumWidth(self.MIN_PROJECT_DOCK_WIDTH)
+        self.property_dock.setMinimumWidth(self.MIN_PROPERTY_DOCK_WIDTH)
+        self.bottom_dock.setMinimumHeight(self.MIN_OUTPUT_DOCK_HEIGHT)
         for dock, area in (
             (self.project_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
             (self.property_dock, Qt.DockWidgetArea.RightDockWidgetArea),
@@ -348,8 +379,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.removeDockWidget(dock)
             self.addDockWidget(area, dock)
             dock.show()
-        self.resizeDocks([self.project_dock, self.property_dock], [250, 220], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.bottom_dock], [165], Qt.Orientation.Vertical)
+        self.resizeDocks(
+            [self.project_dock, self.property_dock],
+            [self.DEFAULT_PROJECT_DOCK_WIDTH, self.DEFAULT_PROPERTY_DOCK_WIDTH],
+            Qt.Orientation.Horizontal,
+        )
+        self.resizeDocks(
+            [self.bottom_dock],
+            [self.DEFAULT_OUTPUT_DOCK_HEIGHT],
+            Qt.Orientation.Vertical,
+        )
         self.bottom_dock.show()
         self.left_tabs.setCurrentIndex(0)
         self.toolbar.show()
@@ -675,14 +714,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.configuration_combo.setToolTip("选择当前构建和调试配置")
         self.configuration_combo.setAccessibleName("活动构建配置")
         self.configuration_combo.currentTextChanged.connect(self._configuration_changed)
-        self.configuration_combo.setToolTip("调试/发布模式")
         self.platform_combo = ToolbarComboBox()
         self.platform_combo.setObjectName("BuildPlatformCombo")
         self.platform_combo.addItems(("32 位", "64 位"))
         self.platform_combo.setToolTip("选择目标平台")
         self.platform_combo.setAccessibleName("目标平台")
         self.platform_combo.currentTextChanged.connect(self._platform_changed)
-        self.platform_combo.setToolTip("目标系统位数")
         self.toolbar.addSeparator()
 
         for action in (self.build_action, self.rebuild_action, self.clean_action, self.check_action):
@@ -1874,14 +1911,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 return
             if page is not None and page.set_mode("e_source"):
                 editor = page.source_editor
+                text_block = editor.document().findBlockByNumber(max(0, line - 1))
+                if not text_block.isValid():
+                    return
                 cursor = editor.textCursor()
-                cursor.movePosition(cursor.MoveOperation.Start)
-                cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, max(0, line - 1))
-                cursor.movePosition(
-                    cursor.MoveOperation.Right,
-                    cursor.MoveMode.MoveAnchor,
-                    max(0, int(column) - 1),
-                )
+                cursor.setPosition(text_block.position() + qt_character_offset(text_block.text(), int(column)))
                 editor.setTextCursor(cursor)
                 editor.ensureCursorVisible()
                 editor.setFocus()
@@ -1902,24 +1936,15 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if body is None:
                 continue
             for block_number in range(body.blockCount()):
+                reference = body.source_line_map.editor_to_source(block_number)
+                # 隐藏的否则/尾部与后续正文可能共享显示编号，不能命中它们。
+                if reference is not None and reference.display_mode == FlowDisplayMode.FLOW_ONLY:
+                    continue
                 if body.display_line_number(block_number) != int(line):
                     continue
                 if page.mode != "table" and not page.set_mode("table"):
                     return False
-                reference = body.source_line_map.editor_to_source(block_number)
-                statement_id = getattr(reference, "statement_id", "") if reference is not None else ""
-                if statement_id:
-                    structured.focus_statement(statement_id)
-                text_block = body.document().findBlockByLineNumber(block_number)
-                if text_block.isValid():
-                    cursor = body.textCursor()
-                    cursor.setPosition(text_block.position() + min(
-                        max(0, int(column) - 1), len(text_block.text()),
-                    ))
-                    body.setTextCursor(cursor)
-                    body.ensureCursorVisible()
-                    body.setFocus(Qt.FocusReason.OtherFocusReason)
-                return True
+                return structured.focus_body_line(block.subroutine_id, block_number, column)
         return False
 
     def open_code_page(self, node_id: str, *, select_table_item: bool = True):

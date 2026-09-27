@@ -89,6 +89,7 @@ from ui.source_line_map import (
     SourceLineMap,
 )
 from ui.text_input import normalize_paste_text, protected_indent_characters
+from ui.text_metrics import mixed_text_height
 from ui.text_ranges import identifier_at
 
 KEYWORDS = [
@@ -141,6 +142,12 @@ class _SpacedPlainTextDocumentLayout(QPlainTextDocumentLayout):
     def __init__(self, document=None):
         super().__init__(document)
         self._line_spacing = 1.0
+        self._row_height = 0.0
+        self.set_row_font(self.document().defaultFont())
+
+    def set_row_font(self, font: QFont) -> None:
+        """按中英文混排字体度量统一行高，不随当前行的文字内容变化。"""
+        self._row_height = mixed_text_height(font)
 
     def set_line_spacing(self, spacing: float) -> None:
         spacing = max(0.8, min(2.0, float(spacing)))
@@ -159,7 +166,7 @@ class _SpacedPlainTextDocumentLayout(QPlainTextDocumentLayout):
 
     def blockBoundingRect(self, block: QTextBlock) -> QRectF:
         rect = super().blockBoundingRect(block)
-        if self._line_spacing == 1.0 or rect.height() <= 0:
+        if rect.height() <= 0 or not block.isVisible():
             return rect
         layout = block.layout()
         if layout is None or not layout.lineCount():
@@ -167,15 +174,15 @@ class _SpacedPlainTextDocumentLayout(QPlainTextDocumentLayout):
         # 原生块高度包含文字的纵向偏移和文档底部边距，先扣除文字
         # 最下沿，避免重复查询布局时把居中偏移再次计入行高。
         bottom_padding = max(0.0, rect.height() - layout.boundingRect().bottom())
+        row_height = self._row_height * self._line_spacing
         top = 0.0
         for index in range(layout.lineCount()):
             line = layout.lineAt(index)
-            height = line.height()
-            offset = max(0.0, height * (self._line_spacing - 1.0) / 2)
+            offset = max(0.0, (row_height - line.height()) / 2)
             position = QPointF(line.x(), top + offset)
             if line.position() != position:
                 line.setPosition(position)
-            top += height * self._line_spacing
+            top += row_height
         # 在 QTextLine 中居中，原生文字、选区、光标和点击命中共享坐标。
         rect.setHeight(top + bottom_padding)
         return rect
@@ -476,7 +483,9 @@ class CodeEditor(QPlainTextEdit):
         self.document().contentsChange.connect(self._document_contents_changed)
         # QPlainTextDocumentLayout 原生忽略块的比例行高；使用可调布局后，
         # 普通正文和表格嵌入正文都会按同一个设置计算实际行高。
-        self.document().setDocumentLayout(_SpacedPlainTextDocumentLayout(self.document()))
+        # 保留 Python 布局实例，避免通过临时包装器更新行高时丢失生命周期。
+        self._spaced_layout = _SpacedPlainTextDocumentLayout(self.document())
+        self.document().setDocumentLayout(self._spaced_layout)
         self._language = language
         self._supports_flow_guides = bool(show_flow_guides)
         self._show_flow_guides = bool(show_flow_guides)
@@ -556,7 +565,9 @@ class CodeEditor(QPlainTextEdit):
         self.setObjectName("CodeEditor")
         # 只收窄并压暗提示外沿，不覆盖系统提示背景和正文控件样式。
         self.setStyleSheet(COMPLETION_TOOLTIP_STYLE)
-        self.setFont(QFont("Consolas", 10))
+        initial_font = QFont("Consolas", 10)
+        self._spaced_layout.set_row_font(initial_font)
+        self.setFont(initial_font)
         self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         # 正文存在视觉重绘时，Qt 原生光标仍按源码缩进绘制，会被重绘覆盖。
@@ -633,7 +644,9 @@ class CodeEditor(QPlainTextEdit):
         self._selection_foreground = settings.selection_foreground
         self._show_flow_guides = self._supports_flow_guides and settings.show_flow_guides
 
-        self.setFont(QFont(settings.font_family, settings.font_size))
+        font = QFont(settings.font_family, settings.font_size)
+        self._spaced_layout.set_row_font(font)
+        self.setFont(font)
         self._cached_gutter_metrics = gutter_metrics(self.fontMetrics().height())
         self._cached_space_width = QFontMetricsF(self.font()).horizontalAdvance(" ")
         palette = self.palette()
@@ -1479,9 +1492,7 @@ class CodeEditor(QPlainTextEdit):
         block = block or self.textCursor().block()
         if not block.isValid() or not block.isVisible():
             return QRect()
-        block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
-        layout = block.layout()
-        top = round(block_rect.top() + (layout.boundingRect().top() if layout else 0))
+        top = self._block_text_top(block)
         return QRect(
             0, top, self.viewport().width(), self._block_text_height(block)
         ).intersected(self.viewport().rect())
@@ -1885,6 +1896,20 @@ class CodeEditor(QPlainTextEdit):
         self._apply_flow_fold_visibility()
         return True
 
+    def reveal_block(self, block_number: int) -> bool:
+        """展开包含目标物理文本块的流程，永久隐藏的结构行仍保持隐藏。"""
+        block = self.document().findBlockByNumber(block_number)
+        if not block.isValid():
+            return False
+        containing = {
+            start for start in self._collapsed_flow_starts
+            if start < block_number <= self._flow_layout.fold_ranges.get(start, start)
+        }
+        if containing:
+            self._collapsed_flow_starts.difference_update(containing)
+            self._apply_flow_fold_visibility()
+        return block.isVisible()
+
     def _apply_flow_fold_visibility(self, *, emit_layout_change: bool = True) -> None:
         """根据全部折叠范围一次性更新文本块，正确处理嵌套折叠。"""
         fold_hidden_rows: set[int] = set()
@@ -2031,8 +2056,7 @@ class CodeEditor(QPlainTextEdit):
             return
         if self._is_hidden_embedded_flow_row(block.blockNumber()):
             return
-        block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
-        top = round(block_rect.top() + block.layout().boundingRect().top())
+        top = self._block_text_top(block)
         bottom = top + self._block_text_height(block)
         border_width = 2
         # 上下线位于文字布局矩形外侧，避免覆盖行首/行尾文字的实际像素。
@@ -2097,10 +2121,28 @@ class CodeEditor(QPlainTextEdit):
         painter.restore()
 
     def _block_text_height(self, block: QTextBlock) -> int:
-        """返回文字布局区域高度，排除块首尾行距留白和文档底部边距。"""
+        """返回固定视觉行高，避免中文回退字体撑开当前行背景。"""
         layout = block.layout()
+        line_count = layout.lineCount() if layout is not None else 0
+        document_layout = self.document().documentLayout()
+        base_height = getattr(document_layout, "_row_height", 0.0)
+        spacing = float(getattr(document_layout, "line_spacing", 1.0))
+        if base_height > 0 and line_count > 0:
+            return max(1, round(base_height * spacing * line_count))
         height = layout.boundingRect().height() if layout is not None else 0.0
         return max(1, round(height or self.fontMetrics().lineSpacing()))
+
+    def _block_text_top(self, block: QTextBlock) -> int:
+        """按首个视觉文字行的中心反推背景顶部，保证文字垂直居中。"""
+        block_rect = self.blockBoundingGeometry(block).translated(self.contentOffset())
+        layout = block.layout()
+        if layout is None or not layout.lineCount():
+            return round(block_rect.top())
+        line = layout.lineAt(0)
+        row_height = max(1, round(self._block_text_height(block) /
+                                   max(1, layout.lineCount())))
+        centered_top = line.y() + line.height() / 2 - row_height / 2
+        return round(block_rect.top() + centered_top)
 
     def _block_line_middle(self, block: QTextBlock, *, last: bool = False) -> int:
         """读取实际文字行中心，行号和流程连接共用居中后的 Qt 布局。"""
@@ -2266,7 +2308,7 @@ class CodeEditor(QPlainTextEdit):
                 ):
                     current_row = QRect(
                         0,
-                        round(block_top + block.layout().boundingRect().top()) + y_offset,
+                        self._block_text_top(block) + y_offset,
                         area_width,
                         self._block_text_height(block),
                     )
@@ -3115,11 +3157,12 @@ class CodeEditor(QPlainTextEdit):
                 # 候选前缀尚未替换为判断命令，旧正文布局会把缩进补回；
                 # 在分支文字插入完成后再执行常规规范化。
         insertion = self._flow_completion_text(flow_command) if flow_command else text
-        if flow_command and flow_pair_tail(flow_command):
+        if flow_command:
             syntax = syntax_by_name(flow_command)
             parameter_count = len(syntax.parameters) if syntax is not None else 0
             # 流程头候选直接插入英文参数槽，骨架生成逻辑只负责正文与尾部。
-            insertion, cursor_offset = empty_call_completion(insertion, parameter_count)
+            if syntax is not None and "（" in syntax.signature:
+                insertion, cursor_offset = empty_call_completion(insertion, parameter_count)
         if flow_command_key(flow_command) != "switch":
             self._prepare_cursor_for_edit()
         cursor = self.textCursor()
@@ -3187,17 +3230,14 @@ class CodeEditor(QPlainTextEdit):
             cursor.setPosition(target)
         self.setTextCursor(cursor)
         if flow_command:
-            # 右侧已有参数括号时只替换名称，但配套结构仍按完整命令头
-            # 生成。临时移至行末，未生成结构时恢复参数区原光标位置。
+            # 配套结构仍生成，但确认候选后应留在命令参数区填写条件。
             existing_arguments = bool(re.fullmatch(r"\s*[（(].*[）)]\s*", right_text))
             original_cursor = QTextCursor(self.textCursor())
-            character_count = self.document().characterCount()
             if existing_arguments:
                 cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
                 self.setTextCursor(cursor)
             self._insert_flow_pair(flow_command, cursor_offset=cursor_offset)
-            if existing_arguments and self.document().characterCount() == character_count:
-                self.setTextCursor(original_cursor)
+            self.setTextCursor(original_cursor)
         self._post_edit_cursor_sync(
             preserve_whitespace=insertion.endswith((" ", "\t")),
         )

@@ -157,7 +157,8 @@ class BuildMixin:
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error(
-                    "文档检查未通过：\n" + "\n".join(self._format_validation_issue(issue) for issue in errors)
+                    "文档检查未通过：",
+                    diagnostics=[self._format_validation_issue(issue) for issue in errors],
                 )
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
@@ -178,7 +179,8 @@ class BuildMixin:
             errors = [issue for issue in self.document.validate() if issue.level == "error"]
             if errors:
                 self._report_execution_error(
-                    "导出前检查失败：\n" + "\n".join(self._format_validation_issue(issue) for issue in errors)
+                    "导出前检查失败：",
+                    diagnostics=[self._format_validation_issue(issue) for issue in errors],
                 )
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
@@ -206,7 +208,8 @@ class BuildMixin:
             # 预检失败时不启动后台 C++ 编译。
             errors = [self._format_validation_issue(issue) for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                raise ValueError("\n".join(errors))
+                self._report_execution_error("C++ 构建失败：", diagnostics=errors)
+                return
             configuration = self._effective_build_configuration()
             if not self._ensure_managed_tool_directory(configuration, require_debugger=False):
                 return

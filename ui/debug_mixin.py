@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -187,7 +188,7 @@ class DebugMixin:
             # 预检失败时不再把可识别的问题交给 C++ 编译器兜底。
             errors = [self._format_validation_issue(issue) for issue in self.document.validate() if issue.level == "error"]
             if errors:
-                self._report_execution_error("调试前检查失败：\n" + "\n".join(errors))
+                self._report_execution_error("调试前检查失败：", diagnostics=errors)
                 return
             if self.current_file is None:
                 self.output.appendPlainText("[提示] 项目尚未保存到文件，将使用当前编辑内容构建。")
@@ -564,7 +565,13 @@ class DebugMixin:
         self.bottom_dock.show()
         self.output_panel.show_tab(title)
 
-    def _report_execution_error(self: MainWindowProtocol, message: str, *, tab: str = "错误列表") -> None:
+    def _report_execution_error(
+        self: MainWindowProtocol,
+        message: str,
+        *,
+        tab: str = "错误列表",
+        diagnostics: Sequence[str] | None = None,
+    ) -> None:
         # 运行/构建失败切换底部停靠页时，优先记住代码编辑器焦点；否则
         # 错误列表会成为活动控件，用户会误以为代码页已被冻结。
         QApplication.beep()
@@ -572,13 +579,17 @@ class DebugMixin:
         self.show_output_tab(tab)
         target = self.output
         text = f"[错误] {message}"
+        if diagnostics:
+            text += "\n" + "\n".join(diagnostics)
         if target.document().lastBlock().text() != text:
             target.appendPlainText(text)
+        # 汇总标题保留在日志和状态栏；错误表只接收调用方提供的具体问题。
+        details = message if diagnostics is None else "\n".join(diagnostics)
         error_text = "\n".join(
             line if line.startswith("[错误]") else f"[错误] {line}"
-            for line in text.splitlines()
+            for line in details.splitlines() if line.strip()
         )
-        if self.output_panel.errors.document().lastBlock().text() != error_text:
+        if error_text and self.output_panel.errors.document().lastBlock().text() != error_text:
             self.output_panel.errors.appendPlainText(error_text)
         if restore_focus is not None:
             def _restore_editor_focus(widget=restore_focus) -> None:

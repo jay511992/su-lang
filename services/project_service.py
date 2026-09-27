@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from model.ast import Program
-from project_formats import is_source_path, project_path
+from project_formats import is_project_path, is_source_path, project_path
 from services.recovery_service import RecoveryService
 from state.document import ProjectDocument
 from storage.source_serializer import SourceSerializer
@@ -40,14 +40,21 @@ class ProjectService:
         返回：
             已加载的项目文档。
         """
-        source_path = Path(path)
+        source_path = Path(path).expanduser()
+        if not source_path.exists():
+            raise FileNotFoundError(f"找不到项目或源码文件：{source_path}")
+        if source_path.is_dir():
+            raise ValueError(f"项目路径不能是目录：{source_path}")
         if is_source_path(source_path):
+            source_path = source_path.resolve()
             document = ProjectDocument(
                 self.serializer.deserialize(source_path.read_text(encoding="utf-8"))
             )
             document.path = project_path(source_path)
             return document
-        return ProjectDocument.load(source_path)
+        if not is_project_path(source_path):
+            raise ValueError("仅支持 .suproj、.eproj、.su 和 .e 文件")
+        return ProjectDocument.load(source_path.resolve())
 
     def save(
         self,

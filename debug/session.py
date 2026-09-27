@@ -231,7 +231,10 @@ class MiDebuggerSession(DebugSession):
         return events
 
     def _parse_event_line(self, line: str, events: list[DebugEvent]) -> None:
-        if "*stopped" in line or "=thread-group-exited" in line:
+        if line.startswith("[调试输出] "):
+            # Windows GDB 也会将被调试程序的 stdout 直接写到 MI 管道。
+            events.append(DebugEvent("output", {"text": line}))
+        elif "*stopped" in line or "=thread-group-exited" in line:
             if "*stopped" in line:
                 payload = {}
                 for key in ("reason", "thread-id", "frame", "fullname", "line", "func", "signal-name"):

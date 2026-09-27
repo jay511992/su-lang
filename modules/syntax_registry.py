@@ -225,12 +225,18 @@ def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[S
             for item in ((*spec.aliases,) if spec else (syntax.english_name,))
             if item and item != name
         ))
+        completion_text, cursor_offset = (
+            empty_call_completion(name, len(syntax.parameters))
+            if syntax.category == "核心函数" else ("", 0)
+        )
         result.append(SyntaxEntry(
             name,
             "builtin_type" if syntax.category == "数据类型" else "system_command",
             aliases,
             syntax.description,
             f"system:{syntax.category}",
+            completion_text,
+            cursor_offset,
         ))
     return tuple(result)
 

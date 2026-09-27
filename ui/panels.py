@@ -1880,8 +1880,8 @@ class OutputPanel(QWidget):
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
         self.error_filters = QHBoxLayout()
-        self.error_filters.setContentsMargins(6, 2, 6, 2)
-        self.error_filters.setSpacing(2)
+        self.error_filters.setContentsMargins(8, 3, 8, 3)
+        self.error_filters.setSpacing(3)
         self.error_filter_buttons: dict[str, QToolButton] = {}
         self.errors: DiagnosticListWidget
         filter_icons = {
@@ -1889,6 +1889,10 @@ class OutputPanel(QWidget):
             "warning": QStyle.StandardPixmap.SP_MessageBoxWarning,
             "message": QStyle.StandardPixmap.SP_MessageBoxInformation,
         }
+        self.error_count = QLabel("错误 0 · 警告 0 · 消息 0")
+        self.error_count.setObjectName("DiagnosticCount")
+        self.error_count.setToolTip("当前错误列表中的诊断数量")
+        self.error_filters.addWidget(self.error_count)
         self.error_filters.addStretch(1)
         for kind, label in (("error", "错误"), ("warning", "警告"), ("message", "消息")):
             button = QToolButton()
@@ -1902,8 +1906,6 @@ class OutputPanel(QWidget):
             button.toggled.connect(lambda enabled, key=kind: self.errors.set_filter(key, enabled))
             self.error_filter_buttons[kind] = button
             self.error_filters.addWidget(button)
-        self.error_count = QLabel("错误 0 · 警告 0 · 消息 0")
-        self.error_filters.addWidget(self.error_count)
         for title in ("终端", "输出", "调用表", "变量表"):
             if title in {"调用表", "变量表"}:
                 page = QTableWidget()
@@ -1916,7 +1918,6 @@ class OutputPanel(QWidget):
                 page.setPlaceholderText("暂无记录")
             self.tabs.addTab(page, title)
         self.errors = DiagnosticListWidget()
-        self.errors.setObjectName("ErrorList")
         self.error_panel = QWidget()
         error_layout = QVBoxLayout(self.error_panel)
         error_layout.setContentsMargins(0, 0, 0, 0)

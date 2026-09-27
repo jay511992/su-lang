@@ -2,6 +2,24 @@
 
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
+
+
+def mapped_character_column(source: str, displayed: str, column: int) -> int:
+    """将源码字符列投影到显示文本，兼容移除缩进和规范化命令前缀。"""
+    offset = min(max(0, column - 1), len(source))
+    for tag, first, last, target_first, _target_last in SequenceMatcher(
+        None, source, displayed, autojunk=False,
+    ).get_opcodes():
+        if first <= offset < last:
+            return target_first + (offset - first if tag == "equal" else 0) + 1
+    return len(displayed) + 1
+
+
+def qt_character_offset(text: str, column: int) -> int:
+    """把 1-based Unicode 字符列转成 Qt UTF-16 偏移，并限制在当前行内。"""
+    prefix = text[:min(max(0, column - 1), len(text))]
+    return len(prefix.encode("utf-16-le")) // 2
 
 _IDENTIFIER = re.compile(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*")
 

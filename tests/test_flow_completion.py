@@ -10,6 +10,42 @@ from model.flow_ast import build_flow_ast
 from ui.table_code_editor import TableCodeEditor
 
 
+@pytest.mark.parametrize("command", ["无参函数", "返回", "结束", "输出调试文本"])
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Tab])
+def test_call_candidates_place_cursor_inside_parentheses(qtbot, command, existing, key):
+    """真实候选确认覆盖无参函数、普通系统命令和已有参数括号。"""
+    from modules.code_punctuation import empty_call_completion
+
+    editor = TableCodeEditor()
+    qtbot.addWidget(editor)
+    editor.resize(800, 300)
+    editor.show()
+    editor.setFocus()
+    if command == "无参函数":
+        insertion, offset = empty_call_completion(command, 0)
+        editor._completer.set_completion_entries([
+            (command, command, "函数", "", (command,), True, "函数", insertion, offset),
+        ])
+    editor.setPlainText(command + (" (123)" if existing else ""))
+    cursor = editor.textCursor()
+    cursor.setPosition(len(command))
+    editor.setTextCursor(cursor)
+    editor._update_completion(force=True)
+    model = editor._completer.completionModel()
+    candidate = next(model.index(row, 0) for row in range(model.rowCount())
+                     if str(model.index(row, 0).data()).lstrip(".") == command)
+    editor._completer.popup().setCurrentIndex(candidate)
+    qtbot.keyClick(editor, key)
+    QApplication.processEvents()
+    text = editor.textCursor().block().text()
+    assert text.count("(") == text.count(")") == 1
+    assert editor.textCursor().positionInBlock() == text.index("(") + 1
+    if existing:
+        assert "123" in text
+    editor.stop_deferred_updates()
+
+
 @pytest.mark.parametrize("command,tail", [
     ("如果", "如果结束"), ("如果真", "如果真结束"), ("判断", "判断结束"),
     ("计次循环首", "计次循环尾"),
@@ -45,7 +81,8 @@ def test_accept_flow_candidate_builds_one_pair(qtbot, command, tail, key, existi
     assert source.count(tail) == 1
     assert len(editor._flow_layout.fold_ranges) == 1
     assert build_flow_ast([Statement(text=line) for line in source.splitlines()]).valid
-    assert editor.textCursor().blockNumber() == 1
+    assert editor.textCursor().blockNumber() == 0
+    assert editor.textCursor().positionInBlock() == editor.textCursor().block().text().index("(") + 1
     assert not editor._completer.popup().isVisible()
     editor.undo()
     assert editor.to_source_text() == before
@@ -95,7 +132,8 @@ def test_judge_candidate_inserts_default_source_skeleton(qtbot, embedded, accept
     assert [line for line in source.splitlines() if line.strip()] == [
         ".判断开始 ()", ".默认", ".判断结束",
     ]
-    assert editor.textCursor().blockNumber() == 1
+    assert editor.textCursor().blockNumber() == 0
+    assert editor.textCursor().positionInBlock() == editor.textCursor().block().text().index("(") + 1
     editor.stop_deferred_updates()
 
 
@@ -168,6 +206,8 @@ def test_judge_in_default_becomes_branch_before_default(qtbot, embedded, candida
     source = editor.to_source_text()
     assert source.count("判断开始") == source.count("判断结束") == source.count("默认") == 1
     assert source.index(".判断 ()") < source.index(".默认") < source.index("KEEP()") < source.index("AFTER()")
+    assert "判断" in editor.textCursor().block().text()
+    assert editor.textCursor().positionInBlock() == editor.textCursor().block().text().index("(") + 1
     flow = build_flow_ast([Statement(text=line) for line in source.splitlines()])
     assert flow.valid, flow.diagnostics
     assert len(flow.nodes[0].branches) == 1

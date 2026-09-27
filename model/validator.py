@@ -34,6 +34,7 @@ class ValidationIssue:
     code: str
     message: str
     node_id: str = ""
+    column: int | None = None
 
 
 class ModelValidator:
@@ -361,6 +362,7 @@ class ModelValidator:
                     issue.code,
                     issue.message,
                     issue.statement_id,
+                    column=issue.column,
                 )
                 for issue in validate_function_calls(program, project_root)
             )

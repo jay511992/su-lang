@@ -2,7 +2,7 @@
 
 import pytest
 from PySide6.QtCore import QPoint
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QImage, QTextLayout
 from PySide6.QtWidgets import QApplication, QWidget
 
 from model.ast import DataType, Parameter, TypeDefinition, Variable
@@ -13,6 +13,30 @@ from ui.declaration_file_page import DeclarationFilePage
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
+
+
+@pytest.mark.parametrize("font_size", [10, 22, 36])
+def test_table_rows_reserve_space_for_chinese_fallback(qtbot, font_size):
+    """声明表的统一行高须容纳中文回退字体以及原有上下内边距。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    routine.parameters = [Parameter(name=name) for name in ("ABC123", "中文参数", "混排ABC")]
+    table = StructureTableView(StructureTableModel(SubroutineEditor(document, routine.id), "parameters"))
+    qtbot.addWidget(table)
+    table.apply_editor_settings(EditorSettings(font_size=font_size))
+    table.show()
+    QApplication.processEvents()
+    heights = []
+    for row, parameter in enumerate(routine.parameters):
+        layout = QTextLayout(parameter.name, table.font())
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLeadingIncluded(True)
+        line.setLineWidth(10000)
+        heights.append(table.rowHeight(row))
+        assert table.rowHeight(row) >= line.height() + 8
+        layout.endLayout()
+    assert len(set(heights)) == 1
 
 
 @pytest.mark.parametrize("state", ["normal", "selected", "editing"])

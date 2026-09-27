@@ -119,6 +119,7 @@ QLabel#PropertyTitle { font-size: 14px; color: #dcdcaa; font-weight: 600; }
 QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel { color: #929298; }
 QLabel#PanelHint { padding: 4px 0; }
 QLabel#PendingNotice { color: #d7ba7d; }
+QLabel#DiagnosticCount { color: #aeb8c6; padding: 0 4px; }
 QPushButton { background: #343438; border: 1px solid #505054; border-radius: 2px; padding: 6px 12px; }
 QPushButton:hover { background: #414147; border-color: #727278; }
 QPushButton#PrimaryButton { background: #0e639c; border-color: #0e639c; color: white; }
@@ -143,5 +144,5 @@ QTableView#StructureTable { background: #1e1e1e; color: #d4d4d4; border: 1px sol
 QTableView#StructureTable QHeaderView::section, QTableView#StructureTable QHeaderView::section:hover, QTableView#StructureTable QHeaderView::section:pressed, QTableView#StructureTable QHeaderView::section:checked { background: #252526; color: #9e9ea2; font-weight: normal; padding: 3px 6px; border-right: 1px solid #515154; border-bottom: 1px solid #515154; }
 QTableView#StructureTable QHeaderView::section:last, QTableView#StructureTable QHeaderView::section:only-one { border-right: 0; }
 QTableView#StructureTable QLineEdit, QTableView#StructureTable QComboBox { background: #1e1e1e; border: 0; border-radius: 0; padding: 0; min-height: 0; }
-QTableView#StructureTable QComboBox::down-arrow { image: url("${UI_ASSETS}/chevron_down.svg"); width: 8px; height: 5px; }
+QTableView#StructureTable QComboBox::down-arrow { image: url("${UI_ASSETS}/table_dropdown.svg"); width: 8px; height: 5px; }
 QLabel#EditorError { color: #f0b5a8; background: #402b29; padding: 6px 10px; }

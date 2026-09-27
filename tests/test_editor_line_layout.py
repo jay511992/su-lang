@@ -1,6 +1,7 @@
 """正文行距、中文垂直居中与真实 Qt 光标命中的定向回归。"""
 
 from dataclasses import replace
+from itertools import pairwise
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
@@ -61,13 +62,77 @@ def test_spacing_reset_and_wrapping_keep_each_visual_line_centered(editor):
         layout = block.layout()
         assert layout.lineCount() > 1
         top = 0.0
+        row_height = height / layout.lineCount()
         for index in range(layout.lineCount()):
             line = layout.lineAt(index)
-            assert line.y() - top == pytest.approx(line.height() * (spacing - 1) / 2)
-            top += line.height() * spacing
+            assert line.y() - top == pytest.approx((row_height - line.height()) / 2)
+            top += row_height
         assert height == pytest.approx(top)
         assert editor.toPlainText() == source
         assert editor.document().availableUndoSteps() == undo_steps
+
+
+@pytest.mark.parametrize("font_size", [10, 22])
+@pytest.mark.parametrize("spacing", [1.0, 1.5])
+def test_mixed_language_rows_keep_height_when_chinese_is_inserted(editor, font_size, spacing):
+    """纯英文、数字、中文及空行等高，插入中文不能挤动后续行。"""
+    editor.apply_editor_settings(replace(editor.editor_settings, font_size=font_size, line_spacing=spacing))
+    editor.setPlainText("DSA\n12332asd\n\n中文测试\nAg中文123\n末行")
+    QApplication.processEvents()
+
+    def row_tops():
+        return [editor.blockBoundingGeometry(editor.document().findBlockByNumber(i)).top()
+                for i in range(editor.blockCount())]
+
+    before = row_tops()
+    steps = [b - a for a, b in pairwise(before)]
+    assert steps == pytest.approx([steps[0]] * len(steps))
+    cursor = QTextCursor(editor.document().firstBlock())
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    editor.setTextCursor(cursor)
+    editor.insertPlainText("调试")
+    QApplication.processEvents()
+    assert row_tops() == pytest.approx(before)
+    for number in range(editor.blockCount()):
+        block = editor.document().findBlockByNumber(number)
+        cursor = QTextCursor(block)
+        editor.setTextCursor(cursor)
+        assert editor.cursorForPosition(editor.cursorRect(cursor).center()).blockNumber() == number
+        line = block.layout().lineAt(0)
+        assert line.height() <= steps[0]
+        assert editor._block_line_middle(block) == round(
+            editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top() + steps[0] / 2
+        )
+
+
+def test_current_line_background_height_does_not_follow_chinese_fallback(editor):
+    """当前行背景不能因英文行插入中文而单独变高。"""
+    editor.setPlainText("ABC123\n中文测试\nAg中文123")
+    QApplication.processEvents()
+    heights = [editor._block_text_height(editor.document().findBlockByNumber(i)) for i in range(3)]
+    assert heights == [heights[0]] * 3
+    editor.setTextCursor(QTextCursor(editor.document().firstBlock()))
+    editor.insertPlainText("调试")
+    QApplication.processEvents()
+    assert editor._block_text_height(editor.document().firstBlock()) == heights[0]
+
+
+def test_current_line_background_centers_english_and_chinese_text(editor):
+    """当前行背景中心与中英文首行文字中心保持一致。"""
+    editor.setPlainText("ABC123\n中文测试")
+    QApplication.processEvents()
+    centers = []
+    for number in range(2):
+        block = editor.document().findBlockByNumber(number)
+        layout = block.layout()
+        line = layout.lineAt(0)
+        block_top = editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top()
+        text_center = block_top + line.y() + line.height() / 2
+        background_top = editor._block_text_top(block)
+        background_center = background_top + editor._block_text_height(block) / 2
+        centers.append((text_center, background_center))
+    assert centers[0][0] == pytest.approx(centers[0][1], abs=0.5)
+    assert centers[1][0] == pytest.approx(centers[1][1], abs=0.5)
 
 
 @pytest.mark.parametrize("editor", [False], indirect=True, ids=["standalone"])

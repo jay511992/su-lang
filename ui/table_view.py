@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
@@ -50,6 +51,7 @@ from modules.syntax_registry import SyntaxRegistry
 from ui.completion import configure_type_combo_completion
 from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
+from ui.text_metrics import mixed_text_height
 
 TABLE_CELL_HORIZONTAL_PADDING = 6
 TABLE_CELL_VERTICAL_PADDING = 3
@@ -242,14 +244,15 @@ class CellDelegate(QStyledItemDelegate):
             arrow = QRectF(cell_option.rect.right() - 16, cell_option.rect.top(), 14, cell_option.rect.height())
             center = arrow.center()
             painter.save()
-            color_role = (QPalette.ColorRole.HighlightedText
-                          if cell_option.state & QStyle.StateFlag.State_Selected
-                          else QPalette.ColorRole.Text)
-            painter.setPen(QPen(cell_option.palette.color(color_role), 1.3))
-            painter.drawLine(QPoint(int(center.x() - 4), int(center.y() - 2)),
-                             QPoint(int(center.x()), int(center.y() + 2)))
-            painter.drawLine(QPoint(int(center.x()), int(center.y() + 2)),
-                             QPoint(int(center.x() + 4), int(center.y() - 2)))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(160, 160, 160, 153))
+            path = QPainterPath()
+            path.moveTo(center.x() - 4, center.y() - 2)
+            path.lineTo(center.x() + 4, center.y() - 2)
+            path.lineTo(center.x(), center.y() + 3)
+            path.closeSubpath()
+            painter.drawPath(path)
             painter.restore()
         if is_boolean and cell_option.checkState == Qt.CheckState.Checked:
             bounds = QRectF(0, 0, 12, 8)
@@ -348,6 +351,15 @@ class CellDelegate(QStyledItemDelegate):
         if column_kind in {"type", "resource_kind"}:
             editor = QComboBox(parent)
             editor.setFrame(False)
+            cell_option = QStyleOptionViewItem(option)
+            self.initStyleOption(cell_option, index)
+            foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
+            # 在创建内部文本框和连接补全前设置组合框文字色。Qt 使用
+            # 组合框样式绘制选中文本，只修改内部文本框调色板仍会变白。
+            editor.setStyleSheet(
+                f"QComboBox {{ color: {foreground}; selection-color: {foreground}; }}"
+            )
+            editor.setProperty("semantic_foreground", foreground)
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             if column_kind == "resource_kind":
@@ -357,6 +369,7 @@ class CellDelegate(QStyledItemDelegate):
                 configure_type_combo_completion(
                     editor,
                     [editor.itemText(row) for row in range(editor.count())],
+                    category="项目资源",
                 )
             else:
                 choices = index.model().available_types(index.column())
@@ -417,6 +430,31 @@ class CellDelegate(QStyledItemDelegate):
         return editor
 
     @staticmethod
+    def _configure_combo_popup(editor: QComboBox) -> None:
+        """按最长候选项撑开原生下拉列表，避免类型名称被省略。"""
+        view = editor.view()
+        if view is None:
+            return
+        view.setFont(editor.font())
+        metrics = editor.fontMetrics()
+        longest = max(
+            (metrics.horizontalAdvance(editor.itemText(row)) for row in range(editor.count())),
+            default=0,
+        )
+        view.setUniformItemSizes(True)
+        foreground = str(editor.property("semantic_foreground") or "#4ec9b0")
+        view.setStyleSheet(
+            f"QAbstractItemView {{ padding: 2px 0; color: {foreground}; selection-color: {foreground}; }}"
+            f" QAbstractItemView::item {{ padding: 3px 8px; min-height: {mixed_text_height(editor.font())}px; }}"
+            f" QAbstractItemView::item:selected {{ color: {foreground}; }}"
+        )
+        # 按实际候选委托测量，并预留滚动条、内边距和外框；使用最终
+        # 编辑字体计算，不能在创建组合框时沿用界面默认的小字号。
+        content_width = max(longest + 16, view.sizeHintForColumn(0))
+        scroll_width = view.verticalScrollBar().sizeHint().width()
+        view.setMinimumWidth(max(editor.width(), content_width + scroll_width + 2 * view.frameWidth() + 4))
+
+    @staticmethod
     def _line_editor(editor: QLineEdit | QComboBox) -> QLineEdit:
         """返回单元格使用的文本编辑器，并防御异常 Qt 状态。"""
         if isinstance(editor, QLineEdit):
@@ -437,6 +475,8 @@ class CellDelegate(QStyledItemDelegate):
         editor.setFont(font)
         line_editor = self._line_editor(editor)
         line_editor.setFont(font)
+        if isinstance(editor, QComboBox):
+            self._configure_combo_popup(editor)
 
     def setEditorData(self, editor, index):
         value = str(index.data(Qt.ItemDataRole.EditRole) or "")
@@ -475,20 +515,38 @@ class CellDelegate(QStyledItemDelegate):
         editor.setGeometry(cell_option.rect)
         line_editor = self._line_editor(editor)
         foreground = cell_option.palette.color(QPalette.ColorRole.Text).name()
-        # 组合框的局部样式表会替换内部 QLineEdit；改用调色板设置文字色，
-        # 保留已安装的首拼候选信号和当前文本框实例。
-        palette = editor.palette()
-        palette.setColor(QPalette.ColorRole.Text, QColor(foreground))
-        editor.setPalette(palette)
-        if not isinstance(editor, QComboBox):
-            editor.setStyleSheet(f"color: {foreground};")
+        table_settings = getattr(table, "_editor_settings", None)
+        background = (
+            QColor(table_settings.table_background)
+            if table_settings is not None else cell_option.palette.color(QPalette.ColorRole.Base)
+        )
+        selection_background = (
+            QColor(table_settings.table_selection_background)
+            if table_settings is not None else cell_option.palette.color(QPalette.ColorRole.Highlight)
+        )
+        selection_foreground = (
+            QColor(table_settings.table_selection_foreground)
+            if table_settings is not None else cell_option.palette.color(QPalette.ColorRole.HighlightedText)
+        )
+        if index.model().column_for_index(index).kind in {"type", "resource_kind"}:
+            # 类型输入时即使全选也保持语义颜色，不使用表格整行选中的白色。
+            selection_foreground = QColor(foreground)
         line_editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         editor.ensurePolished()
         line_editor.ensurePolished()
+        # 表格层的通用文字色优先于 palette；直接为内部文本框设置
+        # 模型提供的语义颜色，保留文本框实例及首拼补全信号。
+        line_editor.setStyleSheet(
+            f"background-color: {background.name()}; color: {foreground};"
+            f" selection-background-color: {selection_background.name()};"
+            f" selection-color: {selection_foreground.name()};"
+        )
         # 样式初始化可能清除编辑器创建阶段设置的显式字体，必须在
         # polished 之后重新应用，确保文本框和类型下拉框都不回退。
         editor.setFont(cell_option.font)
         line_editor.setFont(cell_option.font)
+        if isinstance(editor, QComboBox):
+            self._configure_combo_popup(editor)
         style = cell_option.widget.style() if cell_option.widget else QApplication.style()
         text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, cell_option, cell_option.widget)
         text_margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, cell_option.widget) + 1
@@ -1010,6 +1068,17 @@ class StructureTableView(QTableView):
             f" background: {settings.table_header_background}; color: {settings.table_header_foreground};"
             f" border-right: 1px solid {settings.table_grid}; border-bottom: 1px solid {settings.table_grid};"
             " font-weight: normal; padding: 3px 6px; }"
+            # 在表格层设置编辑控件样式，避免编辑时回退到原生白底，
+            # 同时保留组合框内部文本框及已连接的补全信号。
+            " QTableView#StructureTable QLineEdit, QTableView#StructureTable QComboBox {"
+            f" background: {settings.table_background}; color: {settings.table_foreground};"
+            f" selection-background-color: {settings.table_selection_background};"
+            f" selection-color: {settings.table_selection_foreground};"
+            " border: 0; border-radius: 0; padding: 0; min-height: 0; }"
+            " QTableView#StructureTable QComboBox::drop-down { border: 0; width: 20px; background: transparent; }"
+            " QTableView#StructureTable QComboBox::down-arrow {"
+            f" image: url(\"{Path(__file__).with_name('assets').as_posix()}/table_dropdown.svg\");"
+            " width: 8px; height: 5px; }"
         )
 
     def set_outer_border_sides(
@@ -1040,7 +1109,7 @@ class StructureTableView(QTableView):
         # 参数、变量以及活动输入框中的文字都不会被上下裁切。
         section_height = max(
             24,
-            self.fontMetrics().height() + 2 * TABLE_CELL_VERTICAL_PADDING + 2,
+            mixed_text_height(self.font()) + 2 * TABLE_CELL_VERTICAL_PADDING + 2,
         )
         self.verticalHeader().setDefaultSectionSize(section_height)
         rows = self.model().rowCount()

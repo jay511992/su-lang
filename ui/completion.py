@@ -32,6 +32,7 @@ from modules.pinyin import pinyin_initials, to_pinyin
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from ui.completion_details import COMPLETION_CATEGORY_COLORS, format_completion_detail
 from ui.icons import SolutionIcons
+from ui.text_metrics import mixed_text_height
 
 # 显式保留详情格式化的旧导入入口，调用方无需随内部拆分一起修改。
 __all__ = [
@@ -85,7 +86,8 @@ def avoid_duplicate_call_parentheses(
     match = re.fullmatch(r"(?P<name>.+?)\s*[（(][^\r\n（）()]*[）)]", str(insertion))
     if match is None:
         return insertion, cursor_offset
-    return match.group("name").rstrip(), 0
+    # 保留已有参数，光标越过空白和左括号进入参数区。
+    return match.group("name").rstrip(), len(right_text) - len(right_text.lstrip()) + 1
 
 
 def constant_completion_context(
@@ -108,7 +110,9 @@ def hash_completion_context(text: str, cursor_position: int) -> tuple[str, int, 
     return constant_completion_context(text, cursor_position)
 
 
-def configure_type_combo_completion(combo, names: Collection[str]) -> SmartCompleter:
+def configure_type_combo_completion(
+    combo, names: Collection[str], *, category: str = "数据类型",
+) -> SmartCompleter:
     """为类型及资源类别下拉框提供首拼候选。"""
     line = combo.lineEdit()
     if line is None:
@@ -116,7 +120,7 @@ def configure_type_combo_completion(combo, names: Collection[str]) -> SmartCompl
     completer = SmartCompleter(combo)
     completer.setWidget(line)
     completer.set_completion_entries([
-        (name, name, "数据类型", "", (name.casefold(), to_pinyin(name), pinyin_initials(name)))
+        (name, name, category, "", (name.casefold(), to_pinyin(name), pinyin_initials(name)))
         for name in names
     ])
     combo.setProperty("smart_completer", completer)
@@ -340,6 +344,20 @@ class SmartCompleter(QCompleter):
         self.popup().installEventFilter(self)
         if widget is not None:
             widget.installEventFilter(self)
+            self._sync_popup_font()
+
+    def _sync_popup_font(self) -> None:
+        """候选继承当前输入控件的用户字体，图标随文字等比例调整。"""
+        widget = self.widget()
+        if widget is None:
+            return
+        popup = self.popup()
+        font = widget.font()
+        icon_size = QSize(mixed_text_height(font), mixed_text_height(font))
+        if popup.font() != font or popup.iconSize() != icon_size:
+            popup.setFont(font)
+            popup.setIconSize(icon_size)
+            popup.doItemsLayout()
 
     def _configure_popup(self) -> None:
         """统一设置补全弹窗的视图、委托和配色。"""
@@ -362,6 +380,8 @@ class SmartCompleter(QCompleter):
         self._popup_configured = True
 
     def eventFilter(self, watched, event):
+        if watched is self.widget() and event.type() == QEvent.Type.FontChange:
+            self._sync_popup_font()
         if (
             watched is self.popup()
             and event.type() == QEvent.Type.KeyPress
@@ -472,6 +492,7 @@ class SmartCompleter(QCompleter):
 
     def complete(self, rect=None):
         self._configure_popup()
+        self._sync_popup_font()
         return super().complete(QRect() if rect is None else rect)
 
     def set_completion_entries(self, entries) -> None:
@@ -816,23 +837,26 @@ class _CompletionDelegate(QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         painter.save()
+        painter.setFont(option.font)
         if option.state & QStyle.StateFlag.State_Selected:
             painter.fillRect(option.rect, QColor("#29445a"))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
+        icon_size = mixed_text_height(option.font)
         if icon:
             icon_rect = QRect(
                 option.rect.left() + 7,
-                option.rect.top() + (option.rect.height() - 16) // 2,
-                16,
-                16,
+                option.rect.top() + (option.rect.height() - icon_size) // 2,
+                icon_size,
+                icon_size,
             )
             icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
         name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         # 右侧只显示中文分类，不显示支持库英文模块名或 C++ 别名。
         category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
-        name_rect = option.rect.adjusted(34, 0, -110, 0)
-        parent_rect = option.rect.adjusted(max(40, option.rect.width() - 105), 0, -10, 0)
         metrics = option.fontMetrics
+        category_width = min(metrics.horizontalAdvance(category), option.rect.width() // 3)
+        name_rect = option.rect.adjusted(icon_size + 15, 0, -category_width - 20, 0)
+        parent_rect = option.rect.adjusted(option.rect.width() - category_width - 10, 0, -10, 0)
         name = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(1, name_rect.width()))
         parent = metrics.elidedText(category, Qt.TextElideMode.ElideLeft, max(1, parent_rect.width()))
         name_color = COMPLETION_CATEGORY_COLORS.get(category, "#d7e2ee")
@@ -843,8 +867,8 @@ class _CompletionDelegate(QStyledItemDelegate):
         painter.restore()
 
     def sizeHint(self, option, index):
-        # 名称与来源均在绘制时省略，超长名称不会撑宽或撑高整张列表。
-        return QSize(400, 20)
+        # 宽度继续统一；行高按混排字体统一计算，大字号中文不能被裁切。
+        return QSize(400, max(20, mixed_text_height(option.font) + 4))
 
 
 def configure_line_edit_completion(editor: QLineEdit, registry: SyntaxRegistry | None = None) -> SmartCompleter:
@@ -953,4 +977,4 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     )
     editor.setSelection(start, end - start)
     editor.insert(insertion)
-    editor.setCursorPosition(max(start, min(start + len(insertion), start + len(insertion) + cursor_offset)))
+    editor.setCursorPosition(max(start, min(len(editor.text()), start + len(insertion) + cursor_offset)))

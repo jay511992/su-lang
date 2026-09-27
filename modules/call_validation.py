@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from model.ast import Assembly, DataType, Program, Subroutine
@@ -42,6 +42,8 @@ class CallValidationIssue:
     code: str
     message: str
     statement_id: str
+    # 从语句文本起点计算的 1-based Unicode 字符列，包含源码缩进。
+    column: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +95,7 @@ class CallExpression:
     arguments: tuple[str, ...]
     start: int
     end: int
+    argument_starts: tuple[int, ...] = ()
 
 
 class _FunctionResolver:
@@ -170,38 +173,43 @@ def validate_function_calls(
                 # 识别“调用(...) 多余文本”这类易代码语法错误。此前只校验
                 # 括号内参数，尾随的数字或标识符会原样进入 C++，直到编译阶段才报错。
                 top_call = next((call for call in calls if call.start == 0), None)
+                trailing_issue = None
                 if top_call is not None:
                     trailing = expression_text[top_call.end:].strip()
                     if trailing and re.match(rf"(?:{_IDENTIFIER}|\d|[\"“'])", trailing):
-                        issues.append(CallValidationIssue(
+                        trailing_issue = CallValidationIssue(
                             "syntax_trailing_text",
                             f"调用“{top_call.name}”后存在多余内容：{trailing}",
                             statement.id,
-                        ))
+                            top_call.end + len(expression_text[top_call.end:])
+                            - len(expression_text[top_call.end:].lstrip()) + 1,
+                        )
                 for call in calls:
                     if (
                         call.start + expression_offset == ignored_outer[0]
                         and call.end + expression_offset == ignored_outer[1]
                     ):
-                        continue
-                    if call.name in {DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_ANY}:
-                        issues.extend(_validate_debug_output_call(
+                        call_issues = []
+                    elif call.name in {DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_ANY}:
+                        call_issues = _validate_debug_output_call(
                             call, resolver, symbols, constant_types, statement.id,
-                        ))
-                        continue
-                    specs = resolver.lookup(call.name)
-                    if not specs:
-                        continue
-                    issues.extend(
-                        _validate_call(
-                            call,
-                            specs,
-                            resolver,
-                            symbols,
-                            constant_types,
-                            statement.id,
                         )
-                    )
+                    else:
+                        specs = resolver.lookup(call.name)
+                        call_issues = _validate_call(
+                            call, specs, resolver, symbols, constant_types, statement.id,
+                        ) if specs else []
+                    if call is top_call and trailing_issue is not None:
+                        call_issues.append(trailing_issue)
+                    if call_issues:
+                        # 每次调用只产生一条诊断，保留所有原因并定位最先出错的字符。
+                        first = min(call_issues, key=lambda issue: issue.column)
+                        prefix = f"调用“{call.name}”"
+                        details = dict.fromkeys(issue.message.removeprefix(prefix) for issue in call_issues)
+                        issues.append(replace(
+                            first, message=prefix + "；".join(details),
+                            column=first.column + expression_offset,
+                        ))
     return tuple(issues)
 
 
@@ -216,12 +224,14 @@ def _validate_debug_output_call(
     if not call.arguments:
         return [CallValidationIssue(
             "call_argument_count", f"调用“{call.name}”至少需要 1 个参数", statement_id,
+            call.end,
         )]
     issues: list[CallValidationIssue] = []
     for index, argument in enumerate(call.arguments, 1):
         if not argument.strip():
             issues.append(CallValidationIssue(
                 "call_argument_empty", f"调用“{call.name}”的第 {index} 个参数不能为空", statement_id,
+                call.argument_starts[index - 1] + 1,
             ))
             continue
         if call.name != DEBUG_OUTPUT_TEXT:
@@ -232,6 +242,7 @@ def _validate_debug_output_call(
                 "call_argument_type",
                 f"调用“{call.name}”的第 {index} 个参数需要文本型，实际 {actual.label}",
                 statement_id,
+                call.argument_starts[index - 1] + 1,
             ))
     return issues
 
@@ -251,7 +262,8 @@ def _statement_expression(text: str) -> tuple[str, int]:
         value = remainder.lstrip()
         offset += return_match.end() + spaces
         if value.startswith(("（", "(")) and _matching_bracket(value, 0, len(value)) == len(value) - 1:
-            return value[1:-1].strip(), offset + 1
+            inner = value[1:-1]
+            return inner.strip(), offset + 1 + len(inner) - len(inner.lstrip())
         return value, offset
     assignment = _find_top_level_assignment(value)
     if assignment < 0:
@@ -345,8 +357,12 @@ def extract_calls(text: str) -> tuple[CallExpression, ...]:
                 index = match.end()
                 continue
             argument_text = text[opening_index + 1:closing_index]
-            arguments = tuple(_split_arguments(argument_text)) if argument_text.strip() else ()
-            calls.append(CallExpression(name, arguments, match.start(), closing_index + 1))
+            spans = _argument_spans(argument_text) if argument_text.strip() else []
+            arguments = tuple(argument_text[start:end] for start, end in spans)
+            calls.append(CallExpression(
+                name, arguments, match.start(), closing_index + 1,
+                tuple(opening_index + 1 + start for start, _end in spans),
+            ))
             scan(opening_index + 1, closing_index)
             index = closing_index + 1
 
@@ -378,6 +394,8 @@ def _validate_call(
             "call_argument_count",
             f"调用“{call.name}”的参数数量错误：需要 {' 或 '.join(ranges)} 个，实际 {len(call.arguments)} 个",
             statement_id,
+            call.argument_starts[max(len(spec.parameters) for spec in specs)] + 1
+            if len(call.arguments) > max(len(spec.parameters) for spec in specs) else call.end,
         )]
 
     candidates: list[tuple[int, list[CallValidationIssue]]] = []
@@ -391,6 +409,7 @@ def _validate_call(
                     "call_argument_empty",
                     f"调用“{call.name}”的第 {index + 1} 个参数“{parameter.label}”不能为空",
                     statement_id,
+                    call.argument_starts[index] + 1,
                 ))
                 continue
             if actual is None:
@@ -400,12 +419,14 @@ def _validate_call(
                     "call_argument_null",
                     f"调用“{call.name}”的第 {index + 1} 个参数“{parameter.label}”不允许为空",
                     statement_id,
+                    call.argument_starts[index] + 1,
                 ))
             if parameter.is_by_ref and not actual.is_lvalue:
                 candidate_issues.append(CallValidationIssue(
                     "call_argument_reference",
                     f"调用“{call.name}”的第 {index + 1} 个参数“{parameter.label}”必须传入可写变量",
                     statement_id,
+                    call.argument_starts[index] + 1,
                 ))
             if actual.is_nullable and actual.name == "通用型":
                 continue
@@ -415,6 +436,7 @@ def _validate_call(
                     "call_argument_type",
                     f"调用“{call.name}”的第 {index + 1} 个参数“{parameter.label}”类型不匹配：需要 {expected}，实际 {actual.label}",
                     statement_id,
+                    call.argument_starts[index] + 1,
                 ))
         candidates.append((len(candidate_issues), candidate_issues))
     return min(candidates, key=lambda item: item[0])[1]
@@ -778,8 +800,9 @@ def _matching_bracket(text: str, opening_index: int, end: int) -> int:
     return -1
 
 
-def _split_arguments(value: str) -> list[str]:
-    result: list[str] = []
+def _argument_spans(value: str) -> list[tuple[int, int]]:
+    """保留参数字符范围；空参数定位到其分隔逗号或右括号。"""
+    result: list[tuple[int, int]] = []
     start = 0
     stack: list[str] = []
     quote = ""
@@ -801,10 +824,15 @@ def _split_arguments(value: str) -> list[str]:
         elif character in ")）]】}" and stack and stack[-1] == pairs[character]:
             stack.pop()
         elif character in ",，" and not stack:
-            result.append(value[start:index].strip())
+            result.append((start, index))
             start = index + 1
-    result.append(value[start:].strip())
-    return result
+    result.append((start, len(value)))
+    trimmed = []
+    for start, end in result:
+        argument = value[start:end]
+        first = start + len(argument) - len(argument.lstrip())
+        trimmed.append((first, first + len(argument.strip())))
+    return trimmed
 
 
 def _strip_outer_parentheses(value: str) -> str:

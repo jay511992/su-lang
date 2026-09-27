@@ -2,6 +2,7 @@
 
 import re
 
+import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QWidget
@@ -66,8 +67,13 @@ def test_error_list_uses_number_line_message_columns_and_double_click(qtbot):
     assert panel.errors.item(0, 0).icon().isNull() is False
     hit = []
     panel.errors.location_activated.connect(lambda path, line: hit.append((path, line)))
+    precise_hit = []
+    panel.errors.location_position_activated.connect(
+        lambda path, line, column: precise_hit.append((path, line, column))
+    )
     panel.errors.itemDoubleClicked.emit(panel.errors.item(0, 0))
     assert hit == [("src/main.su", 9)]
+    assert precise_hit == [("src/main.su", 9, 2)]
     panel.errors.set_filter("error", False)
     assert panel.errors.rowCount() == 0
 
@@ -133,7 +139,7 @@ def test_validation_issue_uses_one_table_row_per_statement(qtbot):
 def test_multiline_execution_error_marks_each_error_row(qtbot):
     panel = OutputPanel()
     qtbot.addWidget(panel)
-    text = "[错误] 调试前检查失败：\n[错误] 程序启动.su:9: 调用后存在多余内容：22"
+    text = "[错误] 程序启动.su:9: 调用后存在多余内容：22\n[错误] 程序启动.su:22: 参数不能为空"
     panel.errors.appendPlainText(text)
     assert panel.errors.counts()["error"] == 2
     assert panel.errors.item(1, 0).icon().isNull() is False
@@ -146,6 +152,210 @@ def test_error_filters_use_checkable_buttons(qtbot):
         assert button.isCheckable()
         assert button.isChecked()
         assert not button.icon().isNull()
+
+
+@pytest.mark.parametrize("mode", ["table", "e_source"])
+@pytest.mark.parametrize("folded", [False, True])
+def test_error_double_click_focuses_exact_body_block_after_hidden_flow_rows(qtbot, mode, folded):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text=text) for text in (
+        '.如果 (真)',
+        '    输出调试文本 ("分支一")',
+        '.否则 ()',
+        '    输出调试文本 ("分支二")',
+        '.如果结束 ()',
+        '',
+        '.如果 (真)',
+        '    倒找字节集 (, )',
+        '    输出调试文本 ("下一行")',
+        '.如果结束 ()',
+    )]
+    code_file = document.program.code_files[0]
+    window.open_code_file(code_file.id, show_all=True)
+    window.show()
+    QApplication.processEvents()
+    page = window.current_page()
+    body = page.structured.blocks[routine.id].body
+    target = body.document().find("倒找字节集").block()
+    target_number = target.blockNumber()
+    displayed_line = body.display_line_number(target_number)
+    if folded:
+        assert body.toggle_flow_fold(target_number - 1)
+        assert not target.isVisible()
+    assert page.set_mode(mode)
+    window.output_panel.errors.appendPlainText(f"[错误] {code_file.relative_path}:{displayed_line}:3: 参数不能为空")
+    window.output_panel.errors.itemDoubleClicked.emit(window.output_panel.errors.item(0, 0))
+    QApplication.processEvents()
+
+    assert page.mode == "table"
+    assert body.textCursor().blockNumber() == target_number
+    assert body.display_line_number(body.textCursor().blockNumber()) == displayed_line
+    assert body.textCursor().positionInBlock() == 2
+    assert body.textCursor().block().isVisible()
+    assert body.hasFocus()
+
+
+def test_error_double_click_skips_hidden_tail_sharing_the_target_number(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text=text) for text in (
+        '.如果 (真)', '    输出调试文本 ("分支")', '.如果结束 ()',
+        '倒找字节集 (, )', '输出调试文本 ("下一行")',
+    )]
+    code_file = document.program.code_files[0]
+    window.open_code_file(code_file.id, show_all=True)
+    window.show()
+    QApplication.processEvents()
+    body = window.current_page().structured.blocks[routine.id].body
+    target = body.document().find("倒找字节集").block()
+    line = body.display_line_number(target.blockNumber())
+    assert not target.previous().isVisible()
+    assert body.display_line_number(target.previous().blockNumber()) == line
+    window.output_panel.errors.appendPlainText(f"[错误] {code_file.relative_path}:{line}: 参数不能为空")
+    window.output_panel.errors.itemDoubleClicked.emit(window.output_panel.errors.item(0, 0))
+    QApplication.processEvents()
+
+    assert body.textCursor().blockNumber() == target.blockNumber()
+    assert body.textCursor().block().isVisible()
+
+
+@pytest.mark.parametrize("action, summary", [
+    ("run_project", "调试前检查失败"),
+    ("check_project", "文档检查未通过"),
+    ("build_cpp_project", "C++ 构建失败"),
+    ("export_cpp_project", "导出前检查失败"),
+])
+def test_preflight_summary_stays_in_output_without_extra_error_row(qtbot, monkeypatch, action, summary):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = ProjectDocument.create_default()
+    monkeypatch.setattr(window, "sync_all_pages", lambda **kwargs: None)
+    monkeypatch.setattr(window, "_format_validation_issue", lambda issue: f"程序启动.su:22: {issue.message}")
+    issues = [type("Issue", (), {"level": "error", "message": message})() for message in (
+        "第 1 个参数不能为空", "第 2 个参数不能为空",
+    )]
+    monkeypatch.setattr(window.document, "validate", lambda: issues)
+
+    getattr(window, action)()
+
+    assert window.output_panel.errors.rowCount() == 2
+    assert window.output_panel.errors.counts()["error"] == 2
+    assert [window.output_panel.errors.item(row, 1).text() for row in range(2)] == ["22", "22"]
+    assert summary in window.output.toPlainText()
+    assert summary not in window.output_panel.errors.document().toPlainText()
+
+
+def test_execution_error_without_source_location_remains_in_error_list(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window._report_execution_error("找不到 C++ 编译器")
+    assert window.output_panel.errors.rowCount() == 1
+    assert "找不到 C++ 编译器" in window.output_panel.errors.item(0, 2).text()
+
+
+def test_debug_preflight_and_mouse_double_click_return_to_displayed_line_22(qtbot, monkeypatch):
+    """用真实预检和鼠标双击验证第 22 行及合并后的空参数诊断。"""
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    document.program.module_references.append(
+        window.module_registry.get("sulang-core-support").to_reference()
+    )
+    # 本用例必须在预检阶段结束，任何构建启动都说明走错了被验证的分支。
+    monkeypatch.setattr(window, "_start_build_worker", lambda *args: pytest.fail("预检错误不应启动编译"))
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text=text) for text in (
+        '.如果 (真)', '    输出调试文本 ("分支")', '.如果结束 ()',
+        *([""] * 17), '倒找字节集 (, )', '', '', '', '', '',
+    )]
+    window._refresh_project_syntax_registry()
+    window.open_code_file(document.program.code_files[0].id, show_all=True)
+    window.show()
+    QApplication.processEvents()
+    window.run_project()
+    QApplication.processEvents()
+    errors = window.output_panel.errors
+    assert errors.rowCount() == 1
+    assert errors.item(0, 1).text() == "22"
+    assert "第 1 个参数" in errors.item(0, 2).text()
+    assert "第 2 个参数" in errors.item(0, 2).text()
+    assert "调试前检查失败" not in errors.document().toPlainText()
+    assert window._build_worker is None
+
+    point = errors.visualItemRect(errors.item(0, 2)).center()
+    qtbot.mouseClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    with qtbot.waitSignal(errors.itemDoubleClicked):
+        qtbot.mouseDClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    QApplication.processEvents()
+    page = window.current_page()
+    body = page.structured.blocks[routine.id].body
+    cursor = body.textCursor()
+    assert page.mode == "table"
+    assert "倒找字节集" in cursor.block().text()
+    assert body.display_line_number(cursor.blockNumber()) == 22
+    assert cursor.positionInBlock() == cursor.block().text().index(",")
+    assert body.hasFocus()
+    cursor_point = body.viewport().mapTo(page.structured.viewport(), body.cursorRect().center())
+    assert page.structured.viewport().rect().contains(cursor_point)
+
+
+@pytest.mark.parametrize("text, tokens", [
+    ('    倒找字节集 (, )', [","]),
+    ('    输出调试文本 ("内容") 22', ["22"]),
+    ('    输出调试文本 ("😀,内容", 123)', ["123"]),
+    ('    输出调试文本 (取文本 (123), 456)', ["456"]),
+])
+def test_real_validation_columns_survive_table_projection(qtbot, text, tokens):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    document.program.module_references.append(window.module_registry.get("sulang-core-support").to_reference())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text='.如果 (真)'), Statement(text=text), Statement(text='.如果结束 ()')]
+    window._refresh_project_syntax_registry()
+    window.open_code_file(document.program.code_files[0].id, show_all=True)
+    window.show()
+    QApplication.processEvents()
+    window.run_project()
+    QApplication.processEvents()
+    errors = window.output_panel.errors
+    assert errors.rowCount() == len(tokens)
+    body = window.current_page().structured.blocks[routine.id].body
+    for row, token in enumerate(tokens):
+        errors.itemDoubleClicked.emit(errors.item(row, 0))
+        QApplication.processEvents()
+        cursor = body.textCursor()
+        visible = cursor.block().text()
+        expected = visible.index(token)
+        assert cursor.positionInBlock() == len(visible[:expected].encode("utf-16-le")) // 2
+        assert body.hasFocus()
+
+
+@pytest.mark.parametrize("column", [5, 999])
+def test_source_fallback_column_handles_unicode_and_stops_at_line_end(qtbot, monkeypatch, column):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.document = ProjectDocument.create_default()
+    code_file = window.document.program.code_files[0]
+    window.open_code_file(code_file.id, show_all=True)
+    page = window.current_page()
+    source = '中文😀e\u0301尾\n第二行'
+    monkeypatch.setattr(page, "_serialize_for_mode", lambda mode: source)
+    window._open_diagnostic_location(code_file.relative_path, 1, column)
+    cursor = page.source_editor.textCursor()
+    assert page.mode == "e_source"
+    assert cursor.blockNumber() == 0
+    assert cursor.positionInBlock() == len(source.splitlines()[0][:column - 1].encode("utf-16-le")) // 2
 
 
 def test_source_map_resolves_path_variants_and_nearby_generated_lines():
