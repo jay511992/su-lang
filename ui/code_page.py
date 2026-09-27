@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QInputDialog,
@@ -956,7 +956,12 @@ class CodePage(TableCodePage):
 
     def _after_mode_changed(self) -> None:
         if self.mode == "table":
-            self.structured.focus_subroutine(self.subroutine_id)
+            # 切换视图只恢复当前函数正文，不经过声明表的选行导航入口。
+            block = self.structured.reveal_subroutine(self.subroutine_id)
+            if block is not None:
+                target = self.structured if block.collapsed else block.body
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.structured.clear_table_selection()
         if self.mode != "cpp_source":
             self.set_breakpoint_lines(self._breakpoint_lines)
         self.refresh_navigation()

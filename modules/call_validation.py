@@ -1,8 +1,4 @@
-"""函数调用参数数量、类型及可识别语句校验。
-
-该模块只分析能够可靠识别的源码表达式；无法识别且会被生成器静默转成注释的
-普通语句会在预检阶段报告，其他未知表达式仍交给 C++ 编译器继续判断。
-"""
+"""协调易源码语法与函数签名校验，每次调用合并为一条定位诊断。"""
 
 from __future__ import annotations
 
@@ -16,6 +12,7 @@ from model.resources import resource_reference_names
 from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
 from modules.flow_commands import canonical_flow_command, flow_command_key
 from modules.header_parser import HeaderParser
+from modules.source_syntax import SourceSyntaxValidator
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter
 
 _IDENTIFIER = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
@@ -163,31 +160,29 @@ def validate_function_calls(
         resolver.extend(library_resolver)
         for routine in named_declarations(assembly.subroutines):
             symbols = _routine_symbols(program, assembly, routine)
-            for statement in routine.statements:
-                if statement.kind == "cpp_embed":
-                    continue
-                text = _strip_line_comment(statement.text)
-                syntax_issue = _validate_statement_syntax(text, statement.id)
-                if syntax_issue is not None:
+            syntax_validator = SourceSyntaxValidator()
+            # 先扫描整个子程序，确认块备注是否闭合，再与调用诊断合并。
+            # 这样未结束的备注不会同时触发括号缺失和参数错误。
+            statements = [(statement, syntax_validator.analyze(statement.text, statement.id))
+                          for statement in routine.statements if statement.kind != "cpp_embed"]
+            unfinished_comment = syntax_validator.finish()
+            for statement, syntax in statements:
+                if (unfinished_comment is not None and unfinished_comment[0] == statement.id
+                        and (syntax.issue is None or syntax.issue.code == "syntax_unclosed_bracket")):
+                    syntax = replace(syntax, issue=unfinished_comment[1])
+                text = syntax.text
+                syntax_issue = CallValidationIssue(
+                    syntax.issue.code, syntax.issue.message, statement.id, syntax.issue.column,
+                ) if syntax.issue is not None else None
+                if syntax_issue is not None and (
+                    not syntax.complete or syntax_issue.code == "syntax_unknown_statement"
+                ):
                     issues.append(syntax_issue)
                     continue
                 ignored_outer = _flow_outer_call_key(text)
                 expression_text, expression_offset = _statement_expression(text)
                 calls = extract_calls(expression_text)
-                # 识别“调用(...) 多余文本”这类易代码语法错误。此前只校验
-                # 括号内参数，尾随的数字或标识符会原样进入 C++，直到编译阶段才报错。
-                top_call = next((call for call in calls if call.start == 0), None)
-                trailing_issue = None
-                if top_call is not None:
-                    trailing = expression_text[top_call.end:].strip()
-                    if trailing and re.match(rf"(?:{_IDENTIFIER}|\d|[\"“'])", trailing):
-                        trailing_issue = CallValidationIssue(
-                            "syntax_trailing_text",
-                            f"调用“{top_call.name}”后存在多余内容：{trailing}",
-                            statement.id,
-                            top_call.end + len(expression_text[top_call.end:])
-                            - len(expression_text[top_call.end:].lstrip()) + 1,
-                        )
+                syntax_call = _syntax_issue_call(calls, syntax_issue, expression_offset)
                 for call in calls:
                     if (
                         call.start + expression_offset == ignored_outer[0]
@@ -203,8 +198,16 @@ def validate_function_calls(
                         call_issues = _validate_call(
                             call, specs, resolver, symbols, constant_types, statement.id,
                         ) if specs else []
-                    if call is top_call and trailing_issue is not None:
-                        call_issues.append(trailing_issue)
+                    if call is syntax_call and syntax_issue is not None:
+                        prefix = f"调用“{call.name}”"
+                        message = (
+                            prefix + syntax_issue.message.removeprefix("语句")
+                            if syntax_issue.code == "syntax_trailing_text"
+                            else prefix + "的语法错误：" + syntax_issue.message
+                        )
+                        call_issues.append(replace(
+                            syntax_issue, message=message, column=syntax_issue.column - expression_offset,
+                        ))
                     if call_issues:
                         # 每次调用只产生一条诊断，保留所有原因并定位最先出错的字符。
                         first = min(call_issues, key=lambda issue: issue.column)
@@ -214,48 +217,23 @@ def validate_function_calls(
                             first, message=prefix + "；".join(details),
                             column=first.column + expression_offset,
                         ))
+                if syntax_issue is not None and syntax_call is None:
+                    issues.append(syntax_issue)
     return tuple(issues)
 
 
-def _validate_statement_syntax(text: str, statement_id: str) -> CallValidationIssue | None:
-    """拦截生成器会静默降级为注释的未知语句。
-
-    普通表达式和支持库调用仍交给后续解析及 C++ 编译器处理；这里只报告
-    没有任何可执行语句形态的非空文本，避免拼写错误被当作成功执行的空语句。
-    """
-    value = text.strip()
-    if not value:
+def _syntax_issue_call(
+    calls: tuple[CallExpression, ...], issue: CallValidationIssue | None, offset: int,
+) -> CallExpression | None:
+    """把语法问题归入最内层调用；调用外的尾随内容归入刚结束的调用。"""
+    if issue is None:
         return None
-    command_value = value[1:].lstrip() if value.startswith(".") else value
-    command_match = re.match(rf"(?P<name>{_IDENTIFIER})(?=\s|[（(]|$)", command_value)
-    command = command_match.group("name") if command_match else ""
-    if command and flow_command_key(command):
-        return None
-    if re.match(r"^(?:返回|return)\b", value, re.IGNORECASE):
-        return None
-    if any(_has_statement_command_boundary(value, name) for name in ("打印输出", "输出", "打印", "等待输入")):
-        return None
-    if value.startswith(("#", "//")):
-        return None
-    if _find_top_level_assignment(value) >= 0:
-        return None
-    calls = extract_calls(value)
-    if any(call.start == 0 for call in calls):
-        return None
-    column = len(text) - len(text.lstrip()) + 1
-    return CallValidationIssue(
-        "syntax_unknown_statement",
-        f"无法识别的语句：{value}",
-        statement_id,
-        column,
-    )
-
-
-def _has_statement_command_boundary(value: str, command: str) -> bool:
-    """匹配完整输出命令，避免误把同前缀的函数名当成系统命令。"""
-    if not value.startswith(command):
-        return False
-    return len(value) == len(command) or value[len(command)] in " \t（("
+    position = issue.column - 1 - offset
+    containing = [call for call in calls if call.start <= position < call.end]
+    if containing:
+        return max(containing, key=lambda call: call.start)
+    preceding = [call for call in calls if call.end <= position]
+    return max(preceding, key=lambda call: call.end) if preceding else None
 
 
 def _validate_debug_output_call(
@@ -920,32 +898,6 @@ def _find_top_level_operator(
             if value.startswith(operator, index):
                 return index, operator
     return None
-
-
-def _strip_line_comment(value: str) -> str:
-    quote = ""
-    escaped = False
-    for index, character in enumerate(value):
-        if quote:
-            if escaped:
-                escaped = False
-            elif character == "\\" and quote in {'"', "'"}:
-                escaped = True
-            elif character == quote:
-                quote = ""
-            continue
-        if character == "'" and _starts_apostrophe_comment(value, index):
-            return value[:index]
-        if character in {'"', "'", "“", "‘"}:
-            quote = {"“": "”", "‘": "’"}.get(character, character)
-        elif value.startswith("//", index):
-            return value[:index]
-    return value
-
-
-def _starts_apostrophe_comment(value: str, index: int) -> bool:
-    """识别易源码单引号注释，同时保留 C 风格字符字面量。"""
-    return not value[:index].strip() or value[index - 1].isspace()
 
 
 def _type_key(value: str) -> str:

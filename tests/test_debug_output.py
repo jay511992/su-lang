@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
+from compiler.debug_output_runtime import RUNTIME_HEADER
 from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, MiDebuggerSession
 from model.ast import DataType, Statement, Variable
@@ -167,7 +168,16 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot)
     if not compiler.is_file():
         import pytest
         pytest.skip("未安装 IDE C++ 工具链")
-    program = _program('输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）')
+    program = _program(
+        '输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）',
+        '调试输出("文本"，123)', '调试输出("123", -12, 3.5)',
+    )
+    expected_lines = [
+        '[调试输出] "甲"   |   "乙"',
+        '[调试输出] 1   |   真   |   "丙"',
+        '[调试输出] "文本"   |   123',
+        '[调试输出] "123"   |   -12   |   3.5',
+    ]
     manager = BuildManager()
     config = BuildConfiguration(compiler=str(compiler), auto_toolchain=False)
     panel = OutputPanel()
@@ -184,8 +194,7 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot)
         execution = subprocess.run([str(executable)], check=True, capture_output=True,
                                    text=True, encoding="utf-8", env=environment, timeout=10)
         if debug:
-            assert "[调试输出] 甲 乙" in execution.stdout
-            assert "[调试输出] 1 真 丙" in execution.stdout
+            assert execution.stdout.splitlines() == expected_lines
             if debugger.is_file():
                 session = MiDebuggerSession(str(debugger))
                 exited = False
@@ -206,7 +215,48 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot)
                 assert exited, "调试程序未在规定时间内正常退出"
                 lines = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", line)
                          for line in panel.output.toPlainText().splitlines()]
-                assert lines == ["[调试输出] 甲 乙", "[调试输出] 1 真 丙"]
+                assert lines == expected_lines
                 assert panel.tabs.tabText(panel.tabs.currentIndex()) == "输出"
         else:
             assert "[调试输出]" not in execution.stdout
+
+
+def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path):
+    """实际编译运行适配器，覆盖文本变量、泛型文本、数字和特殊字符。"""
+    compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
+    if not compiler.is_file():
+        import pytest
+        pytest.skip("未安装 IDE C++ 工具链")
+    (tmp_path / "eide_debug_output.hpp").write_text(RUNTIME_HEADER, encoding="utf-8")
+    source = tmp_path / "debug_format.cpp"
+    source.write_text(r'''#include "eide_debug_output.hpp"
+int main() {
+    eide_debug_output::text("", std::string("文本 | 内容"), std::string_view("123"));
+    eide_debug_output::any(std::string("文本"), 123, -12, 3.5, false);
+    eide_debug_output::any(std::any(std::string("泛型文本")), std::any(123),
+                           std::any("文本常量"), std::any(std::string_view("视图")));
+    eide_debug_output::any("单个文本");
+    eide_debug_output::any(123);
+    eide_debug_output::any("含\"引号\"\n换行\t制表\\路径", static_cast<unsigned char>(7));
+}
+''', encoding="utf-8")
+    environment = os.environ.copy()
+    environment["PATH"] = str(compiler.parent) + os.pathsep + environment.get("PATH", "")
+    executable = tmp_path / "debug_format.exe"
+    build = subprocess.run(
+        [str(compiler), "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8", str(source), "-o", str(executable)],
+        check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=45,
+    )
+    assert build.returncode == 0, build.stderr
+    execution = subprocess.run(
+        [str(executable)], check=True, capture_output=True, text=True,
+        encoding="utf-8", env=environment, timeout=10,
+    )
+    assert execution.stdout.splitlines() == [
+        '[调试输出] ""   |   "文本 | 内容"   |   "123"',
+        '[调试输出] "文本"   |   123   |   -12   |   3.5   |   假',
+        '[调试输出] "泛型文本"   |   123   |   "文本常量"   |   "视图"',
+        '[调试输出] "单个文本"',
+        '[调试输出] 123',
+        r'[调试输出] "含\"引号\"\n换行\t制表\\路径"   |   7',
+    ]

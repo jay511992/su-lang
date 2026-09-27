@@ -654,8 +654,8 @@ class StructuredCodeEditor(QScrollArea):
         self._mouse_selection_anchor = None
         self._mouse_selection_managed = False
 
-    def _selection_segment_for_global(self, global_position: QPoint):
-        """返回距离鼠标位置最近的可选表格或正文段。"""
+    def _selection_segment_for_global(self, global_position: QPoint, *, nearest: bool = True):
+        """返回命中的表格或正文段；拖选可按需延伸到距离最近的内容。"""
         segments = self._selection_segments()
         if not segments:
             return None
@@ -666,9 +666,11 @@ class StructuredCodeEditor(QScrollArea):
         for candidate in segments:
             top = candidate.mapToGlobal(QPoint(0, 0)).y()
             bottom = top + candidate.height()
-            distance = 0 if top <= y < bottom else min(abs(y - top), abs(y - bottom))
-            distances.append((distance, candidate))
-        return min(distances, key=lambda item: item[0])[1]
+            if top <= y < bottom:
+                return candidate
+            if nearest:
+                distances.append((min(abs(y - top), abs(y - bottom)), candidate))
+        return min(distances, key=lambda item: item[0])[1] if distances else None
 
     @property
     def _background_mouse_selection_source(self) -> QWidget | None:
@@ -692,10 +694,13 @@ class StructuredCodeEditor(QScrollArea):
         modifiers: Qt.KeyboardModifier,
     ) -> bool:
         """按全局坐标开始一次页面级鼠标选择。"""
-        segment = self._selection_segment_for_global(global_position)
-        if segment is None:
-            return False
+        segment = self._selection_segment_for_global(global_position, nearest=False)
         self._clear_selection_from_background()
+        if segment is None:
+            # 页面底部和块间空白只清除选区；不能把初次按下截断到末行。
+            # 已从正文或表格开始的拖选仍使用最近段，保留拖到边界的行为。
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
         # 清掉正文焦点，避免开始表格/行号栏选择后正文继续显示当前行背景。
         for block in self.blocks.values():
             block.body.clearFocus()
@@ -1634,6 +1639,14 @@ class StructuredCodeEditor(QScrollArea):
             self.activate(subroutine_id)
         self.shared_line_number_area.update()
         self.cursor_changed.emit()
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        """外层滚动也会改变正文命中位置，立即关闭旧名称的悬停提示。"""
+        if dx or dy:
+            for block in getattr(self, "blocks", {}).values():
+                if block.body._completion_hover_key is not None:
+                    block.body._clear_completion_hover()
+        super().scrollContentsBy(dx, dy)
 
     def body_focused(self, subroutine_id: str) -> None:
         self.last_table = None

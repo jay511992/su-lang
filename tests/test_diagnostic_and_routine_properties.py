@@ -261,6 +261,40 @@ def test_execution_error_without_source_location_remains_in_error_list(qtbot):
     assert "找不到 C++ 编译器" in window.output_panel.errors.item(0, 2).text()
 
 
+@pytest.mark.parametrize("action", ["check_project", "build_cpp_project", "run_project", "export_cpp_project"])
+def test_source_syntax_preflight_stops_execution_and_locates_suffix(qtbot, monkeypatch, action):
+    """使用真实项目预检，确认多余顿号不会进入构建并能跳到原文字符。"""
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    document.program.module_references.append(window.module_registry.get("sulang-core-support").to_reference())
+    routine = next(document.program.all_subroutines())
+    routine.statements = [Statement(text='输出调试文本 ("大撒大撒", 取主机名 ())、、')]
+    monkeypatch.setattr(window, "_start_build_worker", lambda *args: pytest.fail("语法错误不应启动编译"))
+    monkeypatch.setattr(window, "_ensure_managed_tool_directory",
+                        lambda *args, **kwargs: pytest.fail("语法错误不应进入工具链检查"))
+    monkeypatch.setattr("ui.build_mixin.QFileDialog.getExistingDirectory",
+                        lambda *args: pytest.fail("语法错误不应进入导出"))
+    window._refresh_project_syntax_registry()
+    window.open_code_file(document.program.code_files[0].id, show_all=True)
+    window.show()
+    QApplication.processEvents()
+
+    getattr(window, action)()
+    QApplication.processEvents()
+
+    errors = window.output_panel.errors
+    assert errors.rowCount() == 1
+    assert "多余内容：、、" in errors.item(0, 2).text()
+    assert window._build_worker is None
+    errors.itemDoubleClicked.emit(errors.item(0, 2))
+    QApplication.processEvents()
+    body = window.current_page().structured.blocks[routine.id].body
+    assert body.textCursor().positionInBlock() == body.textCursor().block().text().index("、")
+    assert window.current_page().mode == "table"
+
+
 def test_debug_preflight_and_mouse_double_click_return_to_displayed_line_22(qtbot, monkeypatch):
     """用真实预检和鼠标双击验证第 22 行及合并后的空参数诊断。"""
     window = MainWindow()
@@ -313,6 +347,7 @@ def test_debug_preflight_and_mouse_double_click_return_to_displayed_line_22(qtbo
     ('    输出调试文本 ("内容") 22', ["22"]),
     ('    输出调试文本 ("😀,内容", 123)', ["123"]),
     ('    输出调试文本 (取文本 (123), 456)', ["456"]),
+    ('    输出调试文本 ("😀大撒大撒", 取主机名 ())、、', ["、"]),
 ])
 def test_real_validation_columns_survive_table_projection(qtbot, text, tokens):
     window = MainWindow()

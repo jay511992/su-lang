@@ -19,6 +19,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QFontMetricsF,
     QGuiApplication,
@@ -34,6 +35,7 @@ from PySide6.QtGui import (
     QTextOption,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QPlainTextDocumentLayout,
     QPlainTextEdit,
     QTextEdit,
@@ -65,6 +67,7 @@ from ui.completion import (
     constant_completion_context,
 )
 from ui.editor_geometry import (
+    CURRENT_LINE_BORDER_WIDTH,
     FLOW_ARROW_ALTITUDE,
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
@@ -76,6 +79,7 @@ from ui.editor_geometry import (
     fold_marker_segments,
     gutter_metrics,
 )
+from ui.editor_hover import completion_hover_target
 from ui.editor_painting import paint_flow_connector
 from ui.flow_guides import (
     FlowGuideLayout,
@@ -449,6 +453,7 @@ class LineNumberArea(QWidget):
         return QSize(self.editor.line_number_width(), 0)
 
     def mousePressEvent(self, event):
+        self.editor._clear_completion_hover()
         if event.button() == Qt.MouseButton.LeftButton:
             block_number = self.editor.block_number_at_y(event.position().y())
             if block_number < 0:
@@ -556,7 +561,6 @@ class CodeEditor(QPlainTextEdit):
         )
         self._completion_hover_key: tuple[int, int, int, str] | None = None
         self._completion_hover_detail = ""
-        self._completion_hover_position = QPoint()
         self._external_line_number_area = False
         self._external_line_number_width = 0
         # 嵌入结构化编辑页的正文由页面级共享栏绘制行号；这种模式不创建
@@ -1216,6 +1220,7 @@ class CodeEditor(QPlainTextEdit):
         return False
 
     def mousePressEvent(self, event):
+        self._clear_completion_hover()
         previous_row = self.textCursor().blockNumber()
         super().mousePressEvent(event)
         self._remap_aligned_mouse_cursor(event, preserve_anchor=bool(
@@ -1240,49 +1245,52 @@ class CodeEditor(QPlainTextEdit):
         self._clear_completion_hover()
         super().leaveEvent(event)
 
+    def hideEvent(self, event):
+        self._clear_completion_hover()
+        super().hideEvent(event)
+
     def _show_completion_detail_at(self, event) -> None:
         """停留在同一符号半秒后显示详情，移动时不重复绘制。"""
-        if self._completer.popup().isVisible():
+        if event.buttons() or self._completer.popup().isVisible():
             self._clear_completion_hover()
             return
-        cursor = self.cursorForPosition(event.position().toPoint())
-        block = cursor.block()
-        if not block.isValid():
+        target = completion_hover_target(self, event.position().toPoint())
+        if target is None:
             self._clear_completion_hover()
             return
-        if (
-            self._completion_hover_key is not None
-            and self._completion_hover_key[0] == block.blockNumber()
-        ):
-            # 同一物理行内移动不重新查找符号，也不重复创建提示；仅更新
-            # 延迟显示坐标，避免仍使用刚进入该行时保存的旧鼠标位置。
-            self._completion_hover_position = (
-                event.globalPosition().toPoint() + QPoint(6, 10)
-            )
+        row, start, length, word = target
+        key = (row, start, length, word.casefold())
+        if self._completion_hover_key == key:
+            # 仅复用同一名称的计时；同行的括号、空白和其他名称独立命中。
             return
-        match = identifier_at(block.text(), cursor.positionInBlock())
-        if match is None:
-            self._clear_completion_hover()
-            return
-        word = block.text()[match.start:match.start + match.length]
         detail = self._completer.detail_html_for_name(word)
         if not detail.strip():
             self._clear_completion_hover()
             return
-        key = (block.blockNumber(), match.start, match.length, word.casefold())
         self._completion_hover_timer.stop()
         QToolTip.hideText()
         self._completion_hover_key = key
         self._completion_hover_detail = detail
-        self._completion_hover_position = event.globalPosition().toPoint() + QPoint(6, 10)
         self._completion_hover_timer.start()
 
     def _show_pending_completion_detail(self) -> None:
         """显示当前仍有效的正文符号详情。"""
         if not self._completion_hover_key or not self._completion_hover_detail:
             return
+        position = QCursor.pos()
+        target = completion_hover_target(self, self.viewport().mapFromGlobal(position))
+        key = (*target[:3], target[3].casefold()) if target is not None else None
+        if (
+            key != self._completion_hover_key
+            or not self.isVisible()
+            or self._completer.popup().isVisible()
+            or QApplication.widgetAt(position) is not self.viewport()
+            or QApplication.mouseButtons()
+        ):
+            self._clear_completion_hover()
+            return
         QToolTip.showText(
-            self._completion_hover_position,
+            position + QPoint(6, 10),
             self._completion_hover_detail,
             self.viewport(),
         )
@@ -1986,8 +1994,7 @@ class CodeEditor(QPlainTextEdit):
             desired_margin = line_width
         margins = self.viewportMargins()
         if margins.left() != desired_margin:
-            # 嵌入式正文会用上下 viewport 边距匹配行距；更新共享行号栏
-            # 时只改变左侧栏位，不能把正文首尾边距重置为零。
+            # 更新共享行号栏时只改变左侧栏位，保留其余方向的布局边距。
             self.setViewportMargins(
                 desired_margin,
                 margins.top(),
@@ -2058,7 +2065,7 @@ class CodeEditor(QPlainTextEdit):
             return
         top = self._block_text_top(block)
         bottom = top + self._block_text_height(block)
-        border_width = 2
+        border_width = CURRENT_LINE_BORDER_WIDTH
         # 上下线位于文字布局矩形外侧，避免覆盖行首/行尾文字的实际像素。
         # 外移后的边框仍可能落在局部刷新区域之外，因此命中判断要把
         # 边框宽度纳入，保证光标切换时外侧横线能够及时擦除和重绘。
@@ -2091,7 +2098,7 @@ class CodeEditor(QPlainTextEdit):
             return
         color = QColor(self._current_line_background)
         color.setAlpha(_CURRENT_LINE_BORDER_ALPHA)
-        width = min(2, row.height(), max(1, row.width()))
+        width = min(CURRENT_LINE_BORDER_WIDTH, row.height(), max(1, row.width()))
         # 上下边框在行矩形外侧，命中检测也要使用扩展后的范围。
         visible = row.adjusted(0, -width, 0, width).intersected(clip)
         if not visible.isValid():

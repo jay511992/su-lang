@@ -309,6 +309,50 @@ def test_blank_click_outside_data_rows_does_not_open_cell(selection_page, positi
     assert table.cell_delegate.active_editor is None
 
 
+@pytest.mark.parametrize("offset", [0, 2, 40, 120])
+@pytest.mark.parametrize("selected", [False, True])
+def test_press_below_all_code_does_not_select_last_line(selection_page, offset, selected):
+    """页面尾部空白在按下阶段也只能清除选区，不能临时选中最近正文行。"""
+    page, first_block = selection_page
+    last_body = page._ordered_routine_blocks()[-1].body
+    cursor = QTextCursor(last_body.document().firstBlock())
+    cursor.setPosition(1)
+    last_body.setTextCursor(cursor)
+    first_block.body.setFocus()
+    if selected:
+        page.select_all_content()
+    point = last_body.mapToGlobal(QPoint(100, last_body.height() + offset))
+    source = QApplication.widgetAt(point)
+    assert source is not None
+    assert page.viewport().rect().contains(page.viewport().mapFromGlobal(point))
+    _mouse(source, QEvent.Type.MouseButtonPress, point)
+    assert all(not block.body.textCursor().hasSelection() for block in page.blocks.values())
+    assert all(not table.selected_rows() for table in page._all_tables())
+    assert all(not table.horizontalHeader()._selection_active for table in page._all_tables())
+    assert not page.has_composite_selection()
+    assert page._mouse_selection_anchor is None
+    if not selected:
+        assert last_body.textCursor().position() == 1
+    _mouse(source, QEvent.Type.MouseMove, point + QPoint(12, 2))
+    assert all(not block.body.textCursor().hasSelection() for block in page.blocks.values())
+    _mouse(source, QEvent.Type.MouseButtonRelease, point)
+    assert not last_body.textCursor().hasSelection()
+    assert QWidget.mouseGrabber() is not page
+
+
+def test_drag_from_code_into_bottom_blank_still_extends_selection(selection_page):
+    """从真实代码开始拖到页尾仍可选至末行，只禁止从空白开始的误选。"""
+    page, _block = selection_page
+    body = page._ordered_routine_blocks()[-1].body
+    start = body.viewport().mapToGlobal(body.cursorRect(QTextCursor(body.document().firstBlock())).center())
+    end = body.mapToGlobal(QPoint(100, body.height() + 40))
+    _mouse(body.viewport(), QEvent.Type.MouseButtonPress, start)
+    _mouse(body.viewport(), QEvent.Type.MouseMove, end)
+    _mouse(body.viewport(), QEvent.Type.MouseButtonRelease, end)
+    assert body.textCursor().hasSelection()
+    assert body.textCursor().selectionEnd() == body.document().characterCount() - 1
+
+
 def test_reverse_drag_only_selects_header_when_pointer_reaches_it(selection_page):
     editor, block = selection_page
     table, body = block.tables["parameters"], block.body

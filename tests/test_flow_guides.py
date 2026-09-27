@@ -328,6 +328,8 @@ def test_hidden_else_tail_dashes_match_continuous_line(flow_editor, style, width
     tail = editor.document().find("如果结束").block()
     last_body = tail.previous()
     top, bottom = _row_bounds(editor, last_body.blockNumber())
+    # 首尾留白会改变虚线相位；至少采样两行，避免窗口恰好只落在实线段。
+    top = _row_bounds(editor, last_body.previous().blockNumber())[0]
     stem_end = round(bottom + FLOW_ARROW_LENGTH // 2 + 1 - FLOW_ARROW_ALTITUDE)
     x = _lane_x(editor, 1 if nested else 0, closing=True)
     actual = _render_guides(editor)

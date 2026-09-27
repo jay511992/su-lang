@@ -30,6 +30,23 @@ RUNTIME_HEADER = r'''#pragma once
 #include <vector>
 
 namespace eide_debug_output {
+inline std::string quote_text(std::string_view value) {
+    // 保留文本类型的双引号，并将控制字符显示为转义，避免拆成多条输出。
+    std::string result = "\"";
+    for (char character : value) {
+        switch (character) {
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
+        case '\n': result += "\\n"; break;
+        case '\r': result += "\\r"; break;
+        case '\t': result += "\\t"; break;
+        case '\0': result += "\\0"; break;
+        default: result += character; break;
+        }
+    }
+    return result + '"';
+}
+
 template <typename T>
 std::string to_text(const T& value) {
     using V = std::remove_cvref_t<T>;
@@ -40,7 +57,10 @@ std::string to_text(const T& value) {
         return std::to_string(static_cast<int>(value));
     } else if constexpr (std::is_same_v<V, std::any>) {
         if (!value.has_value()) return "空";
-        if (value.type() == typeid(std::string)) return std::any_cast<std::string>(value);
+        if (value.type() == typeid(std::string)) return to_text(std::any_cast<std::string>(value));
+        if (value.type() == typeid(std::string_view)) return to_text(std::any_cast<std::string_view>(value));
+        if (value.type() == typeid(const char*)) return to_text(std::any_cast<const char*>(value));
+        if (value.type() == typeid(char*)) return to_text(std::any_cast<char*>(value));
         if (value.type() == typeid(int)) return to_text(std::any_cast<int>(value));
         if (value.type() == typeid(long long)) return to_text(std::any_cast<long long>(value));
         if (value.type() == typeid(double)) return to_text(std::any_cast<double>(value));
@@ -53,7 +73,10 @@ std::string to_text(const T& value) {
         return std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
             value.time_since_epoch()).count());
     } else if constexpr (std::is_convertible_v<T, std::string_view>) {
-        return std::string(std::string_view(value));
+        if constexpr (std::is_pointer_v<V>) {
+            if (value == nullptr) return "空";
+        }
+        return quote_text(std::string_view(value));
     } else if constexpr (requires { std::begin(value); std::end(value); }) {
         std::string result = "[";
         bool first = true;
@@ -76,7 +99,7 @@ template <typename... Args>
 void any(const Args&... values) {
     std::string line;
     bool first = true;
-    ((line += (std::exchange(first, false) ? "" : " ") + to_text(values)), ...);
+    ((line += (std::exchange(first, false) ? "" : "   |   ") + to_text(values)), ...);
     std::cout << "[调试输出] " << line << std::endl;
 }
 

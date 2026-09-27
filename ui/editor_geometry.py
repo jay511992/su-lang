@@ -8,6 +8,9 @@ from math import sqrt
 LineSegment = tuple[int, int, int, int]
 PointF = tuple[float, float]
 
+# 当前行边框画在文字矩形外侧；嵌入布局也必须为这部分像素留出空间。
+CURRENT_LINE_BORDER_WIDTH = 2
+
 # 流程绘制关键参数（单位：px）。修改连接线或留白时，必须同步理解下面的
 # 层级步进：每深入一层，文字向右移动 FLOW_LANE_OFFSET，轨道则对齐上一层文字。
 # 横向连接线长度：从竖向轨道延伸到箭头/文字方向的基础距离。

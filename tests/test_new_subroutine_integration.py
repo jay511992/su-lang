@@ -134,6 +134,20 @@ def test_source_preview_is_generated_on_read_and_stays_current(code_window, monk
     assert page.source_editor.toPlainText() == code_window.document.read_code_file_source(page.code_file_id)
 
 
+def test_main_window_mode_switch_does_not_select_variable_rows(code_window):
+    """完整主窗口的模式及导航信号链也不能重新选中参数或变量行。"""
+    page = code_window.current_page()
+    routine = code_window.document.get_subroutine(page.subroutine_id)
+    routine.variables = [Variable(name="模式切换变量")]
+    page.structured.refresh()
+    table = page.structured.blocks[routine.id].tables["variables"]
+    table.edit_from_end(table.model().index(0, 0))
+    assert page.set_mode("e_source")
+    assert page.set_mode("table")
+    QApplication.processEvents()
+    assert all(not item.selected_rows() for item in page.structured._all_tables())
+
+
 def test_body_pending_projection_cache_handles_load_edit_undo_and_indent(code_window, monkeypatch):
     """缓存覆盖程序化载入、真实输入和格式元数据；不依赖 isModified。"""
     body = next(iter(code_window.current_page().structured.blocks.values())).body

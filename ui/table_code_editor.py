@@ -32,6 +32,7 @@ from modules.flow_commands import (
     is_flow_start,
 )
 from ui.code_editor import CodeEditor
+from ui.editor_geometry import CURRENT_LINE_BORDER_WIDTH
 from ui.flow_guides import build_flow_guides
 from ui.source_line_map import FlowEditPolicy, is_flow_only_text
 
@@ -161,9 +162,8 @@ class TableCodeEditor(CodeEditor):
             self.setStyleSheet(self.styleSheet() + "QPlainTextEdit { padding: 0; }")
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            # 嵌入组合页面时由 viewport 留出流程线位置，文档本身不再
-            # 额外增加四边边距，避免正文首尾出现空白。
-            self.document().setDocumentMargin(0)
+            # 首尾边框画在文字外侧，安全间距必须在可绘制的文档区域内。
+            self._apply_embedded_edge_spacing()
             self.document().documentLayout().documentSizeChanged.connect(
                 self.fit_embedded_content
             )
@@ -236,31 +236,24 @@ class TableCodeEditor(CodeEditor):
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         super().apply_editor_settings(settings)
         if self.embedded:
-            self.document().setDocumentMargin(0)
             self._apply_embedded_edge_spacing()
         self.fit_embedded_content()
 
     def _embedded_edge_spacing(self) -> int:
-        """返回嵌入正文因行间距增加的上下边距。"""
-        if not self.embedded:
-            return 0
-        layout = self.document().documentLayout()
-        spacing = float(
-            getattr(layout, "line_spacing", self.editor_settings.line_spacing)
-        )
-        extra = max(0.0, spacing - 1.0)
-        return max(0, ceil(self.fontMetrics().lineSpacing() * extra))
+        """返回正文首尾边框与相邻内容之间的固定间隔。"""
+        return 2 if self.embedded else 0
 
     def _apply_embedded_edge_spacing(self) -> None:
-        """让正文首尾与相邻表格保持和行距一致的视觉距离。"""
+        """边框外保留 2px 间隔，边框自身也纳入文档可绘制区域。"""
         if not self.embedded:
             return
         edge = self._embedded_edge_spacing()
+        self.document().setDocumentMargin(edge + CURRENT_LINE_BORDER_WIDTH)
         margins = self.viewportMargins()
-        if margins.top() == edge and margins.bottom() == edge:
+        if not margins.top() and not margins.bottom():
             return
         self.setViewportMargins(
-            margins.left(), edge, margins.right(), edge,
+            margins.left(), 0, margins.right(), 0,
         )
 
     def _visible_document_height(self) -> float:
@@ -297,10 +290,12 @@ class TableCodeEditor(CodeEditor):
         try:
             margins = self.contentsMargins()
             viewport_margins = self.viewportMargins()
-            # 整数高度取整时给 Qt 保留一个最小安全像素，避免视口少一像素
-            # 而重新出现内部滚动条；额外空白不能再扩大到两个像素。
+            # 首尾使用固定文档边距；保留 Qt 原生布局需要的一个安全像素，
+            # 避免多行中文在 Windows 上出现一行内部滚动范围。
             target_height = ceil(
                 self._visible_document_height()
+                # 末行块高度已包含文档下边距，顶部偏移需单独计入。
+                + self.document().documentMargin()
                 + margins.top()
                 + margins.bottom()
                 + viewport_margins.top()

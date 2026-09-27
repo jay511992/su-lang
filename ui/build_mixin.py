@@ -162,8 +162,8 @@ class BuildMixin:
                 )
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
-            self.output_message(f"[检查] {self.document.program.name}：结构与函数调用检查通过。")
-            self.output_message("[说明] 已检查参数数量和可推断类型；尚未执行或编译代码。")
+            self.output_message(f"[检查] {self.document.program.name}：结构、语法与函数调用检查通过。")
+            self.output_message("[说明] 已检查易源码语法、参数数量和可推断类型；尚未执行或编译代码。")
             self.statusBar().showMessage("文档检查通过", 5000)
             return True
         except (KeyError, ValueError) as error:
