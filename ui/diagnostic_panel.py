@@ -140,17 +140,16 @@ class DiagnosticListWidget(QTableWidget):
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.verticalHeader().setMinimumSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         self.verticalHeader().setDefaultSectionSize(DIAGNOSTIC_ROW_HEIGHT)
-        self.horizontalHeader().setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
-        # 全局 QHeaderView::section 为普通表格预留 6px 上下内边距，
-        # 错误列表固定 20px 高时会把中文标题的绘制区域压扁；这里只保留
-        # 横向留白，并让文字在紧凑表头内垂直居中。
-        self.horizontalHeader().setStyleSheet(
-            "QHeaderView::section { padding: 0 4px; qproperty-alignment: AlignLeft | AlignVCenter; }"
-        )
-        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header = self.horizontalHeader()
+        header.setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
+        # 对齐直接通过 Qt API 设置；QSS 中的位或表达式会使整个规则失效，
+        # 回退到全局 6px 纵向内边距后，20px 表头仅剩 7px 文字绘制高度。
+        header.setStyleSheet("QHeaderView::section { padding: 0px 4px; }")
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.setMouseTracking(True)
         self._records: list[dict[str, object]] = []
         self._filters = {"error": True, "warning": True, "message": True}

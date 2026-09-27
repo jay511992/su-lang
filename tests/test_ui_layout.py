@@ -1,6 +1,8 @@
 """主窗口和底部输出栏的布局契约。"""
 
-from PySide6.QtCore import Qt
+import pytest
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionHeader
 
 from ui.diagnostic_panel import DiagnosticListWidget
 from ui.main_window import MainWindow
@@ -42,17 +44,28 @@ def test_main_window_default_docks_have_usable_minimums(qtbot):
     assert window.bottom_dock.minimumHeight() >= 140
 
 
-def test_error_list_header_keeps_chinese_title_inside_compact_height(qtbot):
-    """错误列表表头取消纵向内边距，中文标题不能被 20px 高度裁切。"""
-    panel = DiagnosticListWidget()
-    qtbot.addWidget(panel)
-    panel.show()
-    panel.resize(500, 160)
-    from PySide6.QtWidgets import QApplication
+@pytest.mark.parametrize("themed", [False, True])
+def test_error_list_header_keeps_chinese_title_inside_compact_height(qtbot, themed):
+    """检查原生与主窗口主题下的实际绘制区域，避免样式存在但未生效。"""
+    if themed:
+        window = MainWindow()
+        panel = window.output_panel.errors
+    else:
+        window = panel = DiagnosticListWidget()
+    qtbot.addWidget(window)
+    window.resize(1100, 700)
+    window.show()
+    panel.appendPlainText("[错误] 程序启动.su:5:1: 无法识别的语句：12321345来了")
     QApplication.processEvents()
     header = panel.horizontalHeader()
     assert header.height() == 20
-    assert header.fontMetrics().height() <= header.height() - 2
-    assert "padding: 0 4px" in header.styleSheet()
+    assert header.defaultAlignment() == Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
     for column, title in enumerate(("序号", "错误行", "说明", "文件")):
         assert header.model().headerData(column, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) == title
+        option = QStyleOptionHeader()
+        header.initStyleOptionForIndex(option, column)
+        option.rect = QRect(0, 0, header.sectionSize(column), header.height())
+        label = header.style().subElementRect(QStyle.SubElement.SE_HeaderLabel, option, header)
+        assert label.height() >= header.fontMetrics().height()
+        assert label.width() >= header.fontMetrics().horizontalAdvance(title)
+        assert option.rect.contains(label)
