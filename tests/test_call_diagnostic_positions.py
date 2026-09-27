@@ -108,3 +108,22 @@ def test_trailing_text_and_bad_arguments_share_one_call_diagnostic():
     assert "第 1 个参数" in issues[0].message
     assert "第 2 个参数" in issues[0].message
     assert "多余内容：22" in issues[0].message
+
+
+@pytest.mark.parametrize("source", ["12321345来了", "    12321345来了"])
+def test_unknown_plain_statement_is_reported_before_generation(source):
+    """普通文本不能被生成器降级成注释后静默通过。"""
+    program = ProjectDocument.create_default().program
+    statement = Statement(text=source)
+    next(program.all_subroutines()).statements = [statement]
+
+    issues = validate_function_calls(program)
+
+    assert len(issues) == 1
+    assert issues[0].code == "syntax_unknown_statement"
+    assert issues[0].column == len(source) - len(source.lstrip()) + 1
+    assert "12321345来了" in issues[0].message
+    model_issues = ModelValidator().validate(program)
+    assert [(issue.code, issue.column) for issue in model_issues] == [
+        ("syntax_unknown_statement", issues[0].column),
+    ]

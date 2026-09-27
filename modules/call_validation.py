@@ -1,7 +1,7 @@
-"""函数调用参数数量与类型校验。
+"""函数调用参数数量、类型及可识别语句校验。
 
-该模块只分析能够可靠识别的源码表达式。未知表达式交给 C++ 编译器继续判断，
-避免静态分析能力不足时产生误报。
+该模块只分析能够可靠识别的源码表达式；无法识别且会被生成器静默转成注释的
+普通语句会在预检阶段报告，其他未知表达式仍交给 C++ 编译器继续判断。
 """
 
 from __future__ import annotations
@@ -167,6 +167,10 @@ def validate_function_calls(
                 if statement.kind == "cpp_embed":
                     continue
                 text = _strip_line_comment(statement.text)
+                syntax_issue = _validate_statement_syntax(text, statement.id)
+                if syntax_issue is not None:
+                    issues.append(syntax_issue)
+                    continue
                 ignored_outer = _flow_outer_call_key(text)
                 expression_text, expression_offset = _statement_expression(text)
                 calls = extract_calls(expression_text)
@@ -211,6 +215,47 @@ def validate_function_calls(
                             column=first.column + expression_offset,
                         ))
     return tuple(issues)
+
+
+def _validate_statement_syntax(text: str, statement_id: str) -> CallValidationIssue | None:
+    """拦截生成器会静默降级为注释的未知语句。
+
+    普通表达式和支持库调用仍交给后续解析及 C++ 编译器处理；这里只报告
+    没有任何可执行语句形态的非空文本，避免拼写错误被当作成功执行的空语句。
+    """
+    value = text.strip()
+    if not value:
+        return None
+    command_value = value[1:].lstrip() if value.startswith(".") else value
+    command_match = re.match(rf"(?P<name>{_IDENTIFIER})(?=\s|[（(]|$)", command_value)
+    command = command_match.group("name") if command_match else ""
+    if command and flow_command_key(command):
+        return None
+    if re.match(r"^(?:返回|return)\b", value, re.IGNORECASE):
+        return None
+    if any(_has_statement_command_boundary(value, name) for name in ("打印输出", "输出", "打印", "等待输入")):
+        return None
+    if value.startswith(("#", "//")):
+        return None
+    if _find_top_level_assignment(value) >= 0:
+        return None
+    calls = extract_calls(value)
+    if any(call.start == 0 for call in calls):
+        return None
+    column = len(text) - len(text.lstrip()) + 1
+    return CallValidationIssue(
+        "syntax_unknown_statement",
+        f"无法识别的语句：{value}",
+        statement_id,
+        column,
+    )
+
+
+def _has_statement_command_boundary(value: str, command: str) -> bool:
+    """匹配完整输出命令，避免误把同前缀的函数名当成系统命令。"""
+    if not value.startswith(command):
+        return False
+    return len(value) == len(command) or value[len(command)] in " \t（("
 
 
 def _validate_debug_output_call(
