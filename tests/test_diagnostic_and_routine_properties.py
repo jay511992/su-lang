@@ -55,6 +55,33 @@ def test_output_timestamps_stream_fragments_and_location_click(qtbot):
     assert diagnostic_link("src/main.su:12:4: error", 0, entire_line=True).column == 4
 
 
+@pytest.mark.parametrize("action", ["build_cpp_project", "run_project"])
+def test_build_or_debug_start_clears_previous_output_and_error_records(qtbot, monkeypatch, action):
+    """新一轮编译或调试开始时，输出、终端和错误列表不沿用上次任务。"""
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = ProjectDocument.create_default()
+    monkeypatch.setattr(window, "sync_all_pages", lambda **kwargs: None)
+    issue = type("Issue", (), {"level": "error", "message": "本次预检错误"})()
+    monkeypatch.setattr(window.document, "validate", lambda: [issue])
+    monkeypatch.setattr(window, "_format_validation_issue", lambda _issue: "new.su:7:1: 本次预检错误")
+    window.output.appendPlainText("上一次编译日志")
+    window.output_panel.terminal.appendPlainText("上一次终端日志")
+    window.output_panel.errors.appendPlainText("[错误] old.su:3:1: 旧错误")
+    window.output_panel.call_stack.setRowCount(1)
+    window.output_panel.variables.setRowCount(1)
+
+    getattr(window, action)()
+
+    assert "上一次编译日志" not in window.output.toPlainText()
+    assert "上一次终端日志" not in window.output_panel.terminal.toPlainText()
+    assert window.output_panel.errors.rowCount() == 1
+    assert "本次预检错误" in window.output_panel.errors.item(0, 2).text()
+    assert window.output_panel.call_stack.rowCount() == 0
+    assert window.output_panel.variables.rowCount() == 0
+
+
 def test_error_list_uses_number_line_message_columns_and_double_click(qtbot):
     panel = OutputPanel()
     qtbot.addWidget(panel)

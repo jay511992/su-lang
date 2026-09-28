@@ -1316,12 +1316,20 @@ class CppGenerator:
         calls = extract_calls(stripped)
         if calls and calls[0].name in DEBUG_OUTPUT_COMMANDS and calls[0].start == 0:
             call = calls[0]
-            if not stripped[call.end:].strip():
-                return debug_output_statement(
+            trailing_comment = self._debug_output_trailing_comment(stripped[call.end:])
+            # 可选分号和行尾备注属于易源码调用的一部分，不能因此把
+            # 调试命令降级成同名 C++ 调用；否则生成文件缺少运行时头文件。
+            if trailing_comment is not None:
+                if not self.debug_output:
+                    return ""
+                debug_statement = debug_output_statement(
                     call.name, [self._expression({"真": "true", "假": "false"}.get(
                         argument.strip(), argument,
                     )) for argument in call.arguments],
-                ) if self.debug_output else ""
+                )
+                if debug_statement and trailing_comment:
+                    debug_statement += f" {trailing_comment}"
+                return debug_statement
         if self._has_command_boundary(stripped, "返回"):
             value = self._unwrap_parentheses(stripped[len("返回"):].strip())
             return "return;" if not value else f"return {self._expression(value)};"
@@ -1360,6 +1368,47 @@ class CppGenerator:
             return True
         next_character = value[len(command)]
         return next_character.isspace() or next_character in "(（"
+
+    @staticmethod
+    def _debug_output_trailing_comment(value: str) -> str | None:
+        """解析调试命令后的可选分号及易源码行尾备注。"""
+        remaining = value
+        comments: list[str] = []
+        seen_semicolon = False
+        while remaining:
+            has_leading_space = remaining[:1].isspace()
+            remaining = remaining.lstrip()
+            if not remaining:
+                break
+            if remaining.startswith(";") and not seen_semicolon:
+                seen_semicolon = True
+                remaining = remaining[1:]
+                continue
+            if remaining.startswith("//"):
+                comments.append(remaining)
+                remaining = ""
+                break
+            if remaining.startswith("/*"):
+                end = remaining.find("*/", 2)
+                if end < 0:
+                    return None
+                comments.append(remaining[:end + 2])
+                remaining = remaining[end + 2:]
+                continue
+            if remaining[0] not in {"'", "‘"} or not has_leading_space:
+                return None
+            closing = "’" if remaining[0] == "‘" else "'"
+            escaped = False
+            for character in remaining[1:]:
+                if escaped:
+                    escaped = False
+                elif character == "\\" and closing == "'":
+                    escaped = True
+                elif character == closing:
+                    return None
+            comments.append(f"//{remaining[1:]}")
+            remaining = ""
+        return " ".join(comments)
 
     @staticmethod
     def _looks_like_expression_statement(value: str) -> bool:

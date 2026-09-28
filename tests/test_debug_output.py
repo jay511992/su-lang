@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
 from compiler.debug_output_runtime import RUNTIME_HEADER
@@ -162,11 +164,38 @@ def test_normal_generation_ignores_debug_commands_and_debug_generation_keeps_ord
     assert any(item.relative_path == "eide_debug_output.hpp" for item in debug_project.files)
 
 
+@pytest.mark.parametrize(("suffix", "generated_suffix"), [
+    (" //dsadsa", " //dsadsa"),
+    (";", ""),
+    ("; // 尾备注", " // 尾备注"),
+    (" ' 尾备注", " // 尾备注"),
+    (" ‘ 中文尾备注", " // 中文尾备注"),
+    (" /* 块备注 */;", " /* 块备注 */"),
+    (" /* 块备注 */ // 尾备注", " /* 块备注 */ // 尾备注"),
+])
+def test_debug_command_suffix_keeps_runtime_translation(suffix, generated_suffix):
+    """可选分号及行尾备注不能让调试命令退化为未声明的 C++ 函数。"""
+    program = _program(f'输出调试文本 ("文本"){suffix}')
+    ordinary_source = next(
+        item.content for item in CppGenerator().generate(program).files
+        if item.relative_path.endswith(".cpp")
+    )
+    assert "eide_debug_output::" not in ordinary_source
+    assert "输出调试文本" not in ordinary_source
+
+    generator = CppGenerator()
+    generator.debug_output = True
+    project = generator.generate(program)
+    source = next(item.content for item in project.files if item.relative_path.endswith(".cpp"))
+    assert '#include "eide_debug_output.hpp"' in source
+    assert f'eide_debug_output::text("文本");{generated_suffix}' in source
+    assert "输出调试文本" not in source
+
+
 def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot):
     compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
     debugger = compiler.with_name("gdb.exe")
     if not compiler.is_file():
-        import pytest
         pytest.skip("未安装 IDE C++ 工具链")
     program = _program(
         '输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）',
@@ -225,7 +254,6 @@ def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path):
     """实际编译运行适配器，覆盖文本变量、泛型文本、数字和特殊字符。"""
     compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
     if not compiler.is_file():
-        import pytest
         pytest.skip("未安装 IDE C++ 工具链")
     (tmp_path / "eide_debug_output.hpp").write_text(RUNTIME_HEADER, encoding="utf-8")
     source = tmp_path / "debug_format.cpp"

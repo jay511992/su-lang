@@ -201,6 +201,7 @@ class BuildMixin:
         if isinstance(operation, bool):
             operation = "build"
         self.show_output_tab("输出")
+        self.output_panel.clear_execution_records()
         try:
             # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
             self.sync_all_pages(force=True)
@@ -214,7 +215,6 @@ class BuildMixin:
             if not self._ensure_managed_tool_directory(configuration, require_debugger=False):
                 return
             root = self._project_root()
-            self.output.clear()
             label = {"build": "编译", "rebuild": "重新编译", "clean": "清理编译产物"}[operation]
             self.output.appendPlainText(f"[开始] {label}\n[配置] {configuration.name} · {configuration.platform}")
             if self.current_file is None:

@@ -1977,6 +1977,14 @@ class OutputPanel(QWidget):
             for column, value in enumerate(values):
                 self.variables.setItem(row, column, QTableWidgetItem(value))
 
+    def clear_execution_records(self) -> None:
+        """清除一次编译或调试任务产生的全部运行记录。"""
+        self.output.clear()
+        self.terminal.clear()
+        self.errors.clear()
+        self.call_stack.setRowCount(0)
+        self.variables.setRowCount(0)
+
     def clear_current(self) -> None:
         page = self.tabs.currentWidget()
         if page is self.breakpoints:

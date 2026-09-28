@@ -177,10 +177,7 @@ class DebugMixin:
             return
         self._clear_pending_debug()
         self.show_output_tab("输出")
-        if getattr(self, "_preserve_debug_output", False):
-            self._preserve_debug_output = False
-        else:
-            self.output.clear()
+        self.output_panel.clear_execution_records()
         try:
             # 调试与编译使用同一套表格预检，不能遗漏仍处于编辑状态的单元格。
             self.sync_all_pages(force=True)
@@ -243,7 +240,6 @@ class DebugMixin:
         self._pending_debug_configuration = configuration
         self._launch_after_build = False
         self._start_debug_after_build = True
-        self._preserve_debug_output = True
         self._update_debug_actions()
 
     def _clear_pending_debug(self: MainWindowProtocol) -> None:

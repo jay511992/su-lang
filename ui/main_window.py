@@ -132,7 +132,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._build_task_active = False
         self._launch_after_build = False
         self._start_debug_after_build = False
-        self._preserve_debug_output = False
         self._startup_dock_visibility: dict[QDockWidget, bool] | None = None
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()

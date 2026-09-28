@@ -75,7 +75,6 @@ class MainWindowProtocol(Protocol):
     _pending_debug_source_map: SourceMap | None
     _restart_requested: bool
     _last_run_request: Any
-    _preserve_debug_output: bool
 
     # ---- 项目 / 文档方法 ----
     def _project_root(self) -> Path: ...
