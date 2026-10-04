@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 
 from compiler.build_manager import BuildManager, BuildResult
@@ -21,15 +23,26 @@ from compiler.environment import mfc_environment_report as _mfc_environment_repo
 from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
+from compiler.process_executor import CancellationToken
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+
+
+class BuildStatus(str, Enum):
+    """任务的公开状态，终态只在执行线程清理完成后写入。"""
+
+    RUNNING = "running"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    SUCCEEDED = "succeeded"
 
 
 @dataclass(frozen=True, slots=True)
 class BuildTask:
     """记录一次构建任务的状态、耗时和结果。"""
 
-    status: str
+    status: BuildStatus
     started_at: float
     elapsed: float
     result: BuildResult | None = None
@@ -46,9 +59,12 @@ class BuildService:
         """
         self.manager = manager or BuildManager()
         self.task: BuildTask | None = None
+        self._lock = Lock()
+        self._cancellation: CancellationToken | None = None
 
     def build(self, program: Program, root: str | Path, configuration: BuildConfiguration | None = None,
-              dry_run: bool = False, operation: str = "build") -> BuildResult:
+              dry_run: bool = False, operation: str = "build", *,
+              cancellation: CancellationToken | None = None) -> BuildResult:
         """执行构建并记录任务状态。
 
         参数：
@@ -56,18 +72,31 @@ class BuildService:
             root: 项目根目录。
             configuration: 构建配置。
             dry_run: 是否仅返回构建计划。
-            operation: build、rebuild 或 clean。
+            operation: build、rebuild、clean，或宿主内部使用的 debug/check。
         返回：
             构建结果。
         """
         started = monotonic()
-        self.task = BuildTask("running", started, 0.0)
+        token = cancellation or CancellationToken()
+        with self._lock:
+            if self._cancellation is not None:
+                raise ValueError("已有构建任务正在执行")
+            self._cancellation = token
+            self.task = BuildTask(BuildStatus.RUNNING, started, 0.0)
         try:
-            result = self.manager.build(program, root, configuration, dry_run, operation)
-        except Exception:
-            self.task = BuildTask("failed", started, monotonic() - started)
+            result = self.manager.build(program, root, configuration, dry_run, operation, cancellation=token)
+        except BaseException:
+            with self._lock:
+                self.task = BuildTask(BuildStatus.FAILED, started, monotonic() - started)
+                self._cancellation = None
             raise
-        self.task = BuildTask("succeeded" if result.success else "failed", started, monotonic() - started, result)
+        else:
+            status = BuildStatus.CANCELLED if result.cancelled else (
+                BuildStatus.SUCCEEDED if result.success else BuildStatus.FAILED
+            )
+            with self._lock:
+                self.task = BuildTask(status, started, monotonic() - started, result)
+                self._cancellation = None
         return result
 
     def generate(self, program: Program, root: str | Path,
@@ -82,6 +111,23 @@ class BuildService:
             C++ 工程对象和生成文件路径列表。
         """
         return self.manager.generate(program, root, configuration)
+
+    def check(
+        self,
+        program: Program,
+        root: str | Path,
+        configuration: BuildConfiguration | None = None,
+        *,
+        cancellation: CancellationToken | None = None,
+    ) -> BuildResult:
+        """在隔离目录编译检查候选程序，不发布或运行生成产物。"""
+        return self.build(
+            program,
+            root,
+            configuration,
+            operation="check",
+            cancellation=cancellation,
+        )
 
     def executable_path(self, program: Program, root: str | Path,
                         configuration: BuildConfiguration | None = None) -> Path | None:
@@ -146,8 +192,11 @@ class BuildService:
         return True, ""
 
     def cancel(self) -> None:
-        if self.task and self.task.status == "running":
-            self.task = BuildTask("cancelled", self.task.started_at, monotonic() - self.task.started_at)
+        """立即返回；耗时的进程树终止由执行线程处理。"""
+        with self._lock:
+            if self.task and self._cancellation and self._cancellation.request():
+                self.task = BuildTask(BuildStatus.CANCELLING, self.task.started_at,
+                                      monotonic() - self.task.started_at)
 
     def export_log(self, path: str | Path) -> Path:
         if not self.task or not self.task.result:

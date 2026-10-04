@@ -12,6 +12,7 @@ from typing import NoReturn
 
 from modules.code_punctuation import normalize_code_punctuation
 from modules.flow_commands import flow_command_key
+from modules.system_keywords import match_system_keyword
 
 _IDENTIFIER = re.compile(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*")
 _NUMBER = re.compile(r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[fFlLuU]*")
@@ -100,6 +101,14 @@ class SourceSyntaxValidator:
                 tokens.append(_Token("literal", value[index:end], index, end))
                 index = end
                 continue
+            keyword = match_system_keyword(value, index)
+            if keyword is not None and not _starts_keyword_call(
+                tokens, value, index + len(keyword.name), keyword.kind,
+            ):
+                kind = "literal" if keyword.kind == "literal" else "symbol"
+                tokens.append(_Token(kind, keyword.cpp, index, index + len(keyword.name)))
+                index += len(keyword.name)
+                continue
             match = _NUMBER.match(value, index) or _IDENTIFIER.match(value, index)
             if match is not None:
                 kind = "identifier" if _IDENTIFIER.fullmatch(match.group()) else "literal"
@@ -168,6 +177,25 @@ def _is_remark(value: str, index: int) -> bool:
     if not value[:index].strip():
         return True
     return value[index - 1].isspace() and _quote_end(value, index) < 0
+
+
+def _starts_keyword_call(
+    tokens: list[_Token],
+    value: str,
+    end: int,
+    kind: str,
+) -> bool:
+    """保留“等于 (a, b)”函数式系统命令及用户同名函数。"""
+    if kind != "binary":
+        return False
+    following = end
+    while following < len(value) and value[following].isspace():
+        following += 1
+    if following >= len(value) or value[following] != "(":
+        return False
+    if not tokens:
+        return True
+    return tokens[-1].value in _BINARY | _PREFIX | {"(", "[", "{", ",", "?", ":"}
 
 
 class _StatementParser:

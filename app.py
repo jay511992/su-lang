@@ -3,9 +3,22 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ui.main_window import CodeEditor, CodePage, MainWindow
-from ui.startup_page import StartupWindow
+if TYPE_CHECKING:
+    from ui.main_window import CodeEditor, CodePage, MainWindow
+    from ui.startup_page import StartupWindow
+
+
+def __getattr__(name: str):
+    """旧导入入口保持兼容；启动页不提前导入整个工作区。"""
+    if name == "StartupWindow":
+        from ui.startup_page import StartupWindow
+        return StartupWindow
+    if name in {"CodeEditor", "CodePage", "MainWindow"}:
+        from ui import main_window
+        return getattr(main_window, name)
+    raise AttributeError(name)
 
 
 def _parse_startup_args(argv: list[str]) -> argparse.Namespace:
@@ -60,8 +73,10 @@ def main():
     arguments = _parse_startup_args(sys.argv)
     target = _resolve_open_path(arguments.path)
     if target is None:
+        from ui.startup_page import StartupWindow
         window = StartupWindow()
     else:
+        from ui.main_window import MainWindow
         # 有启动目标时直接进入工作区，适配资源管理器/文件关联双击打开。
         window = MainWindow(project_root=target.parent)
         from PySide6.QtCore import QTimer

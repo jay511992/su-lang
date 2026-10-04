@@ -71,7 +71,7 @@ $Files = "app.py", "logging_config.py", "project_formats.py", "requirements.txt"
     foreach ($Item in $Files) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath
     }
-    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "docs", "templates", "lib", "tools"
+    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "docs", "templates", "lib", "tools"
     foreach ($Item in $Directories) {
         # 不把开发缓存带进发布包；robocopy 的目录排除也能避开工具目录中的受保护缓存。
         $SourcePath = Join-Path $ProjectRoot $Item

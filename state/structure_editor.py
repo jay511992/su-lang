@@ -14,6 +14,7 @@ from state.document import ProjectDocument
 
 SECTION_FIELDS = {
     "assembly": ("name", "remark"),
+    "assembly_variables": ("name", "type", "is_static", "is_array", "remark"),
     "global_variables": ("name", "type", "is_static", "is_array", "remark"),
     "declaration": ("name", "return_type", "is_public", "remark"),
     "parameters": ("name", "type", "is_by_ref", "is_nullable", "is_array", "remark"),
@@ -24,8 +25,8 @@ SECTION_FIELDS = {
     "resources": ("name", "kind", "resource_id", "path", "is_public", "remark"),
 }
 DECLARATION_DIRECTIVES = {
-    ".版本", ".项目", ".说明", ".程序集", ".子程序", ".参数", ".局部变量",
-    ".全局变量", ".数据类型", ".成员", ".资源",
+    ".版本", ".项目", ".说明", ".程序集", ".程序集变量", ".类模块", ".类成员",
+    ".全局变量", ".子程序", ".参数", ".局部变量", ".数据类型", ".成员", ".资源",
     *(f".{name}" for name in RESOURCE_DIRECTIVE_KINDS),
 }
 
@@ -51,7 +52,7 @@ class StructureEditor(ABC):
                 raise ValueError("资源表必须属于项目")
             return routine.resources
         if isinstance(routine, Assembly):
-            allowed = {"assembly", "global_variables", "type_definitions"}
+            allowed = {"assembly", "assembly_variables", "global_variables", "type_definitions"}
         elif isinstance(routine, TypeDefinition):
             allowed = {"type_definitions", "members"}
         else:
@@ -93,7 +94,10 @@ class StructureEditor(ABC):
         if section == "assembly" and field == "name" and node.name != value:
             prefix = node.name + "."
             for assembly in program.assemblies:
-                nodes: list[Subroutine | Parameter | Variable] = list(assembly.global_variables)
+                nodes: list[Subroutine | Parameter | Variable] = [
+                    *assembly.global_variables,
+                    *assembly.assembly_variables,
+                ]
                 for definition in assembly.type_definitions:
                     nodes.extend(definition.members)
                 for routine in assembly.subroutines:
@@ -101,6 +105,8 @@ class StructureEditor(ABC):
                 for reference in nodes:
                     type_field = "return_type" if isinstance(reference, Subroutine) else "type"
                     data_type = getattr(reference, type_field)
+                    if node.is_class and (data_type.qualified_name or data_type.name) == node.name:
+                        setattr(reference, type_field, DataType(value, value, True))
                     if data_type.is_custom and data_type.qualified_name.startswith(prefix):
                         setattr(reference, type_field, DataType(data_type.name, value + "." + data_type.qualified_name[len(prefix):], True))
         setattr(node, field, value)
@@ -159,7 +165,7 @@ class StructureEditor(ABC):
                 name="" if blank_name else f"数据类型{suffix}",
                 kind="" if blank_name else "struct",
             )
-        if section not in {"parameters", "variables", "global_variables", "members"}:
+        if section not in {"parameters", "variables", "assembly_variables", "global_variables", "members"}:
             raise ValueError("不能插入子程序声明行")
         name_nodes: Sequence[Parameter | Variable]
         if section == "members":
@@ -167,7 +173,7 @@ class StructureEditor(ABC):
                 raise ValueError("成员表必须属于数据类型")
             name_nodes = routine.members
         elif isinstance(routine, Assembly):
-            name_nodes = routine.global_variables
+            name_nodes = getattr(routine, section)
         elif isinstance(routine, Subroutine):
             name_nodes = (*routine.parameters, *routine.variables)
         else:
@@ -176,6 +182,7 @@ class StructureEditor(ABC):
         prefix = {
             "parameters": "参数",
             "members": "成员",
+            "assembly_variables": "类成员" if isinstance(routine, Assembly) and routine.is_class else "程序集变量",
             "global_variables": "全局变量",
         }.get(section, "变量")
         suffix = 1
@@ -275,7 +282,8 @@ class StructureEditor(ABC):
 
     def serialize_rows(self, section: str, node_ids: Sequence[str]) -> str:
         """按当前表格顺序把指定行导出为易源码。"""
-        rows = self._rows(self.snapshot(), section)
+        scope = self.snapshot()
+        rows = self._rows(scope, section)
         requested = set(node_ids)
         if not requested:
             return ""
@@ -284,6 +292,7 @@ class StructureEditor(ABC):
         return self.document.serializer.serialize_table_rows(
             section,
             [node for node in rows if node.id in requested],
+            is_class=isinstance(scope, Assembly) and scope.is_class,
         )
 
     def move_row(self, section: str, node_id: str, direction: int) -> bool:
@@ -350,7 +359,12 @@ class StructureEditor(ABC):
             pasted_type_name = type_rows[0].name
             parsed = list(type_rows[0].members)
         else:
-            parsed = list(self.document.serializer.deserialize_table_rows(section, source))
+            scope = self.snapshot()
+            parsed = list(self.document.serializer.deserialize_table_rows(
+                section,
+                source,
+                is_class=isinstance(scope, Assembly) and scope.is_class,
+            ))
         inserted_ids: list[str] = []
 
         def operation(program: Program) -> None:

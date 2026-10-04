@@ -44,6 +44,7 @@ from model.resources import resource_reference_names
 from modules.call_validation import extract_calls
 from modules.debug_output import DEBUG_OUTPUT_COMMANDS
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
+from modules.system_keywords import translate_system_keywords
 from storage.source_serializer import SourceSerializer
 
 
@@ -358,6 +359,7 @@ class CppGenerator:
     ) -> tuple[Path | None, Path | None]:
         """初始化生成上下文，并按用途选择可读或哈希符号。"""
         program.ensure_code_files()
+        self._program = program
         self._flow_ast_cache = {}
         self._library_diagnostics = []
         self._shared_header_library_includes = set()
@@ -377,7 +379,11 @@ class CppGenerator:
         self._assembly_symbol_maps = {
             assembly.id: {
                 variable.name: self._symbol(variable)
-                for variable in named_declarations(assembly.global_variables)
+                for variable in named_declarations(
+                    assembly.assembly_variables
+                    if assembly.is_class
+                    else (*assembly.global_variables, *assembly.assembly_variables)
+                )
             }
             for assembly in program.assemblies
         }
@@ -391,6 +397,7 @@ class CppGenerator:
         self._qualified_subroutine_symbols = {
             f"{assembly.name}.{subroutine.name}": f"{self._assembly_symbol(assembly)}::{self._symbol(subroutine)}"
             for assembly in program.assemblies
+            if not assembly.is_class
             for subroutine in named_declarations(assembly.subroutines)
         }
         root = Path(project_root).resolve() if project_root else None
@@ -402,7 +409,7 @@ class CppGenerator:
         self._shared_header_name = (
             "eide_generated_types.hpp"
             if self._target_kind != "executable" or len(program.assemblies) > 1
-            or any(assembly.type_definitions for assembly in program.assemblies)
+            or any(assembly.type_definitions or assembly.is_class for assembly in program.assemblies)
             else ""
         )
         return root, output_root
@@ -421,6 +428,7 @@ class CppGenerator:
             namespace_scope: set[str] = set()
             namespace_nodes: list[_NamedNode] = [
                 *assembly.global_variables,
+                *assembly.assembly_variables,
                 *assembly.type_definitions,
                 *assembly.subroutines,
             ]
@@ -464,11 +472,15 @@ class CppGenerator:
         for assembly in program.assemblies:
             namespace_nodes: list[_NamedNode] = [
                 *assembly.global_variables,
+                *assembly.assembly_variables,
                 *assembly.type_definitions,
                 *assembly.subroutines,
             ]
             for node in named_declarations(namespace_nodes):
                 self._symbol_names[node.id] = self._short_symbol(node.id, used_symbols)
+            for type_definition in named_declarations(assembly.type_definitions):
+                for member in named_declarations(type_definition.members):
+                    self._symbol_names[member.id] = self._short_symbol(member.id, used_symbols)
             for subroutine in named_declarations(assembly.subroutines):
                 for parameter in named_declarations(subroutine.parameters):
                     self._symbol_names[parameter.id] = self._short_symbol(parameter.id, used_symbols)
@@ -814,6 +826,8 @@ class CppGenerator:
         return cls._cmake_path(path if path is not None else value)
 
     def _render_shared_header(self, program: Program) -> str:
+        from model.class_symbols import class_dependency_order
+
         lines = [
             "#pragma once",
             "#include <any>",
@@ -837,8 +851,11 @@ class CppGenerator:
                 "#endif",
                 "",
             ])
+        classes = class_dependency_order(program)
+        for assembly in classes:
+            lines.append(f"class {self._assembly_symbol(assembly)};")
         for assembly in program.assemblies:
-            if not assembly.type_definitions:
+            if not assembly.type_definitions or assembly.is_class:
                 continue
             namespace = self._assembly_symbol(assembly)
             lines.extend([f"namespace {namespace} {{", ""])
@@ -846,11 +863,19 @@ class CppGenerator:
                 lines.extend(self._render_type_definition(type_definition))
                 lines.append("")
             lines.extend([f"}}  // namespace {namespace}", ""])
+        for assembly in classes:
+            lines.extend(self._render_class_declaration(assembly))
         for assembly in program.assemblies:
-            if not assembly.subroutines:
+            if assembly.is_class:
                 continue
             namespace = self._assembly_symbol(assembly)
             lines.extend([f"namespace {namespace} {{", ""])
+            for variable in named_declarations((
+                *assembly.global_variables,
+                *assembly.assembly_variables,
+            )):
+                if not variable.is_static:
+                    lines.append(f"extern {self._variable_type(variable)} {self._symbol(variable)};")
             for subroutine in named_declarations(assembly.subroutines):
                 lines.append(self._render_subroutine_declaration(subroutine))
             if assembly.subroutines:
@@ -881,19 +906,30 @@ class CppGenerator:
         return f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {self._symbol(subroutine)}({params});"
 
     def _render_assembly(self, assembly: Assembly, include_types: bool = True) -> list[str]:
+        if assembly.is_class:
+            lines: list[str] = []
+            for variable in named_declarations(assembly.assembly_variables):
+                if variable.is_static:
+                    lines.append(f"{self._variable_type(variable)} {self._assembly_symbol(assembly)}::"
+                                 f"{self._symbol(variable)}{self._declaration_initializer(variable)};")
+            for routine in named_declarations(assembly.subroutines):
+                lines.extend(self._render_subroutine(assembly, routine))
+                lines.append("")
+            return lines
         namespace = self._assembly_symbol(assembly)
         lines = [f"namespace {namespace} {{", ""]
         if include_types:
             for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
                 lines.append("")
-        for variable in named_declarations(assembly.global_variables):
+        variables = (*assembly.global_variables, *assembly.assembly_variables)
+        for variable in named_declarations(variables):
             storage = "static " if variable.is_static else ""
             lines.append(
                 f"{storage}{self._variable_type(variable)} {self._symbol(variable)}"
                 f"{self._declaration_initializer(variable)};"
             )
-        if assembly.global_variables:
+        if any(named_declarations(variables)):
             lines.append("")
         for subroutine in named_declarations(assembly.subroutines):
             lines.extend(self._render_subroutine(assembly, subroutine))
@@ -933,7 +969,12 @@ class CppGenerator:
         }
         params = ", ".join(self._parameter_type(parameter) + " " + self._symbol(parameter) for parameter in named_declarations(subroutine.parameters))
         name = self._symbol(subroutine)
-        lines = [f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {name}({params}) {{"]
+        self._add_object_expression_symbols(assembly, subroutine)
+        if assembly.is_class:
+            signature = self._class_method_signature(assembly, subroutine, qualified=True)
+        else:
+            signature = f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {name}({params})"
+        lines = [signature + " {"]
         for variable in named_declarations(subroutine.variables):
             storage = "static " if variable.is_static else ""
             lines.append(
@@ -953,6 +994,65 @@ class CppGenerator:
         lines.append("}")
         self._current_expression_symbols = {}
         return lines
+
+    def _class_method_signature(self, assembly: Assembly, routine: Subroutine, *, qualified: bool = False) -> str:
+        owner = self._assembly_symbol(assembly)
+        prefix = owner + "::" if qualified else ""
+        if routine.name == "_初始化":
+            return f"{prefix}{owner}()"
+        if routine.name == "_销毁":
+            return f"{prefix}~{owner}()"
+        params = ", ".join(self._parameter_type(item) + " " + self._symbol(item)
+                           for item in named_declarations(routine.parameters))
+        return f"{self._return_type(routine.return_type)} {prefix}{self._symbol(routine)}({params})"
+
+    def _render_class_declaration(self, assembly: Assembly) -> list[str]:
+        """类字段按值持有，生命周期声明与普通方法共享稳定符号。"""
+        export = f"{self._api_macro} " if self._target_kind in {"shared", "module"} else ""
+        lines = [f"class {export}{self._assembly_symbol(assembly)} {{", "public:"]
+        for definition in named_declarations(assembly.type_definitions):
+            lines.extend("    " + line for line in self._render_type_definition(definition))
+        for variable in named_declarations(assembly.assembly_variables):
+            storage = "static " if variable.is_static else ""
+            initializer = "" if variable.is_static else self._declaration_initializer(variable)
+            lines.append(f"    {storage}{self._variable_type(variable)} {self._symbol(variable)}{initializer};")
+        for routine in named_declarations(assembly.subroutines):
+            lines.append("    " + self._class_method_signature(assembly, routine) + ";")
+        lines.extend(["};", ""])
+        return lines
+
+    def _add_object_expression_symbols(self, assembly: Assembly, routine: Subroutine) -> None:
+        """按当前函数的对象类型展开成员路径，避免同名方法串到其他类。"""
+        from model.class_symbols import LIFECYCLE_METHODS, class_for_type, scope_variables
+
+        def expand(path: str, cpp: str, target: Assembly, seen: frozenset[str]) -> None:
+            if target.id in seen:
+                return
+            for method in named_declarations(target.subroutines):
+                if method.name not in LIFECYCLE_METHODS:
+                    self._current_expression_symbols[f"{path}.{method.name}"] = f"{cpp}.{self._symbol(method)}"
+            for member in named_declarations(target.assembly_variables):
+                field_path, field_cpp = f"{path}.{member.name}", f"{cpp}.{self._symbol(member)}"
+                self._current_expression_symbols[field_path] = field_cpp
+                nested = class_for_type(self._program, member.type)
+                if nested is not None and not member.is_array:
+                    expand(field_path, field_cpp, nested, seen | {target.id})
+
+        for path, variable in scope_variables(self._program, assembly, routine).items():
+            cpp = self._symbol(variable)
+            owner = next((item for item in self._program.assemblies
+                          if not item.is_class and any(
+                              field.id == variable.id
+                              for field in (*item.global_variables, *item.assembly_variables)
+                          )), None)
+            if owner is not None:
+                cpp = f"{self._assembly_symbol(owner)}::{cpp}"
+                if owner.id != assembly.id and isinstance(variable, Variable) and variable.is_static:
+                    continue
+            self._current_expression_symbols[path] = cpp
+            target = class_for_type(self._program, variable.type)
+            if target is not None and not variable.is_array:
+                expand(path, cpp, target, frozenset())
 
     def _render_flow_nodes(self, nodes: Iterable[FlowNode], indent: int = 1) -> list[str]:
         """渲染结构化流程，并在内存中记录源码行映射。"""
@@ -1323,9 +1423,7 @@ class CppGenerator:
                 if not self.debug_output:
                     return ""
                 debug_statement = debug_output_statement(
-                    call.name, [self._expression({"真": "true", "假": "false"}.get(
-                        argument.strip(), argument,
-                    )) for argument in call.arguments],
+                    call.name, [self._expression(argument) for argument in call.arguments],
                 )
                 if debug_statement and trailing_comment:
                     debug_statement += f" {trailing_comment}"
@@ -1441,6 +1539,7 @@ class CppGenerator:
         # “相加”“取整”等同名函数被提前改写为 C++ 运算表达式。
         converted = self._replace_expression_symbols(converted)
         converted = self._translate_system_calls(converted)
+        converted = translate_system_keywords(converted)
         if condition:
             # 易源码条件使用单个“＝”表示比较；赋值语句仍由调用方单独处理。
             converted = self._normalize_condition_equality(converted)
@@ -1629,13 +1728,9 @@ class CppGenerator:
             if not buffer:
                 return
             segment = "".join(buffer)
-            for name in sorted(replacements, key=len, reverse=True):
-                segment = re.sub(
-                    rf"(?<![\w]){re.escape(name)}(?![\w])",
-                    replacements[name],
-                    segment,
-                    flags=re.UNICODE,
-                )
+            pattern = "|".join(re.escape(name) for name in sorted(replacements, key=len, reverse=True))
+            segment = re.sub(rf"(?<![\w.])(?:{pattern})(?![\w])",
+                             lambda match: replacements[match.group()], segment)
             parts.append(segment)
             buffer.clear()
 
@@ -1813,6 +1908,8 @@ class CppGenerator:
         result: dict[str, str] = {}
         for assembly in program.assemblies:
             namespace = self._assembly_symbol(assembly)
+            if assembly.is_class:
+                result[assembly.name] = namespace
             for definition in named_declarations(assembly.type_definitions):
                 name = self._symbol(definition)
                 result[f"{assembly.name}.{definition.name}"] = f"{namespace}::{name}"
@@ -1836,6 +1933,7 @@ class CppGenerator:
         return [
             (assembly, subroutine)
             for assembly in program.assemblies
+            if not assembly.is_class
             for subroutine in named_declarations(assembly.subroutines)
             if subroutine.name in cls._startup_names(program)
         ]

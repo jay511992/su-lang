@@ -660,6 +660,9 @@ def _is_branch(command: str, frame: _Frame, indent: int) -> bool:
 
 
 def _without_comments(text: str, in_comment: bool) -> tuple[str, bool]:
+    # 常见代码行无需逐字符复制；字符串内的标记仍交给完整扫描器。
+    if not in_comment and "//" not in text and "/*" not in text and "'" not in text:
+        return text, False
     result = []
     quote = ""
     escaped = False

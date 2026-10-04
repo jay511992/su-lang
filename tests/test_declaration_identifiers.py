@@ -232,6 +232,22 @@ def test_new_declarations_use_valid_unique_defaults():
     assert [parameter.name for parameter in routine.snapshot().parameters] == ["参数1", "参数2"]
 
 
+def test_editing_return_type_allows_body_to_be_completed_later():
+    """设置返回类型时允许正文暂时没有返回语句，最终检查仍需返回值。"""
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    editor = SubroutineEditor(document, routine.id)
+
+    assert editor.update_field("declaration", routine.id, "return_type", "整数型")
+    assert document.get_subroutine(routine.id).return_type.name == "整数型"
+    assert editor.replace_body('输出调试文本 ("正在编辑")')
+    assert not document.validate(validate_calls=False, validate_return_values=False)
+    assert any(
+        issue.code == "missing_return_value"
+        for issue in document.validate(validate_calls=False)
+    )
+
+
 def test_generated_event_names_are_legal_and_parameters_do_not_collide(monkeypatch):
     definition = COMPONENT_DEFINITION_BY_KEY["button"]
     monkeypatch.setitem(COMPONENT_DEFINITION_BY_KEY, "button", replace(definition, events=("clicked",)))

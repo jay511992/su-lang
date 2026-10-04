@@ -14,6 +14,7 @@ from modules.flow_commands import canonical_flow_command, flow_command_key
 from modules.header_parser import HeaderParser
 from modules.source_syntax import SourceSyntaxValidator
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter
+from modules.system_keywords import translate_system_keywords
 
 _IDENTIFIER = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
 _QUALIFIED_IDENTIFIER = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})*")
@@ -143,22 +144,34 @@ def validate_function_calls(
     project_root: str | Path | None = None,
 ) -> tuple[CallValidationIssue, ...]:
     """校验项目函数及已启用支持库函数的调用参数。"""
+    from model.class_symbols import LIFECYCLE_METHODS, object_class, resolve_method
+
     library_resolver, constant_types = _library_symbols(program, project_root)
     qualified_project = _FunctionResolver()
     for assembly in program.assemblies:
+        if assembly.is_class:
+            continue
         for routine in named_declarations(assembly.subroutines):
             spec = _project_function_spec(routine)
             qualified_project.register((f"{assembly.name}.{routine.name}",), spec)
 
     issues: list[CallValidationIssue] = []
     for assembly in program.assemblies:
-        resolver = _FunctionResolver()
+        assembly_resolver = _FunctionResolver()
+        if not assembly.is_class:
+            for routine in named_declarations(assembly.subroutines):
+                spec = _project_function_spec(routine)
+                assembly_resolver.register((routine.name, f"{assembly.name}.{routine.name}"), spec)
+        assembly_resolver.extend(qualified_project)
+        assembly_resolver.extend(library_resolver)
         for routine in named_declarations(assembly.subroutines):
-            spec = _project_function_spec(routine)
-            resolver.register((routine.name, f"{assembly.name}.{routine.name}"), spec)
-        resolver.extend(qualified_project)
-        resolver.extend(library_resolver)
-        for routine in named_declarations(assembly.subroutines):
+            resolver = _FunctionResolver()
+            resolver.extend(assembly_resolver)
+            for statement in routine.statements:
+                for call in extract_calls(statement.text):
+                    resolved = resolve_method(program, assembly, routine, call.name)
+                    if resolved is not None:
+                        resolver.register((call.name,), _project_function_spec(resolved[1]))
             symbols = _routine_symbols(program, assembly, routine)
             syntax_validator = SourceSyntaxValidator()
             # 先扫描整个子程序，确认块备注是否闭合，再与调用诊断合并。
@@ -198,6 +211,20 @@ def validate_function_calls(
                         call_issues = _validate_call(
                             call, specs, resolver, symbols, constant_types, statement.id,
                         ) if specs else []
+                        owner, dot, member = call.name.rpartition(".")
+                        target = object_class(program, assembly, routine, owner) if dot else None
+                        static_class = next((item for item in program.assemblies if item.is_class and item.name == owner), None)
+                        local_class_method = (
+                            not dot and assembly.is_class
+                            and any(item.name == call.name for item in assembly.subroutines)
+                        )
+                        if not specs and (target is not None or static_class is not None
+                                          or local_class_method
+                                          or (assembly.is_class and call.name in LIFECYCLE_METHODS)):
+                            reason = "生命周期方法由对象自动调用" if (member or call.name) in LIFECYCLE_METHODS else (
+                                "类方法必须通过对象调用" if target is None and (static_class is not None or local_class_method)
+                                else "类中不存在此方法")
+                            call_issues = [CallValidationIssue("class_method_call", reason, statement.id, call.start + 1)]
                     if call is syntax_call and syntax_issue is not None:
                         prefix = f"调用“{call.name}”"
                         message = (
@@ -422,11 +449,14 @@ def _validate_call(
         )]
 
     candidates: list[tuple[int, list[CallValidationIssue]]] = []
+    # 同一次调用的实参类型与候选签名无关，只推断一遍。
+    actual_types = [_infer_expression_type(argument, resolver, symbols, constant_types)
+                    for argument in call.arguments]
     for spec in matching_counts:
         candidate_issues: list[CallValidationIssue] = []
         for index, argument in enumerate(call.arguments):
             parameter = spec.parameters[index]
-            actual = _infer_expression_type(argument, resolver, symbols, constant_types)
+            actual = actual_types[index]
             if not argument.strip():
                 candidate_issues.append(CallValidationIssue(
                     "call_argument_empty",
@@ -474,6 +504,7 @@ def _infer_expression_type(
     value = _strip_outer_parentheses(expression.strip())
     if not value:
         return None
+    value = translate_system_keywords(value)
     if value in {"空", "空指针", "nullptr", "NULL", "null"}:
         return ValueType("通用型", is_nullable=True)
     if (
@@ -484,7 +515,7 @@ def _infer_expression_type(
         return ValueType("文本型")
     if len(value) >= 3 and value[0] == "'" and value[-1] == "'":
         return ValueType("字节型")
-    if value.casefold() in {"true", "false"} or value in {"真", "假"}:
+    if value.casefold() in {"true", "false"}:
         return ValueType("逻辑型")
     if _INTEGER_LITERAL.fullmatch(value):
         return ValueType(_integer_literal_type(value))
@@ -508,6 +539,9 @@ def _infer_expression_type(
             return ValueType(name, is_array=is_array)
     comparison = _find_top_level_operator(value, ("!=", "<=", ">=", "==", "＝", "<", ">"))
     if comparison is not None:
+        return ValueType("逻辑型")
+    logical = _find_top_level_operator(value, ("&&", "||"))
+    if logical is not None or value.startswith("!"):
         return ValueType("逻辑型")
     arithmetic = _find_top_level_operator(value, ("+", "-", "*", "/", "%"))
     if arithmetic is not None:
@@ -602,8 +636,16 @@ def _routine_symbols(
         )
 
     for owner in program.assemblies:
-        for variable in named_declarations(owner.global_variables):
-            register(f"{owner.name}.{variable.name}", variable.type, variable.is_array)
+        if owner.is_class and owner.id != assembly.id:
+            continue
+        variables = (
+            owner.assembly_variables
+            if owner.is_class
+            else (*owner.global_variables, *owner.assembly_variables)
+        )
+        for variable in named_declarations(variables):
+            if not owner.is_class:
+                register(f"{owner.name}.{variable.name}", variable.type, variable.is_array)
             if owner.id == assembly.id:
                 register(variable.name, variable.type, variable.is_array)
     for parameter in named_declarations(routine.parameters):
@@ -615,6 +657,14 @@ def _routine_symbols(
         )
     for variable in named_declarations(routine.variables):
         register(variable.name, variable.type, variable.is_array)
+    from model.class_symbols import class_for_type, scope_variables
+
+    for name, scoped_variable in scope_variables(program, assembly, routine).items():
+        register(name, scoped_variable.type, scoped_variable.is_array)
+        target = class_for_type(program, scoped_variable.type)
+        if target is not None and not scoped_variable.is_array:
+            for field in named_declarations(target.assembly_variables):
+                register(f"{name}.{field.name}", field.type, field.is_array)
     return result
 
 

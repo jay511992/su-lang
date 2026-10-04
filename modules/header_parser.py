@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 from modules.symbols import (
@@ -197,8 +199,9 @@ class HeaderParser:
 
     def parse_file(self, path: str | Path) -> LibrarySymbolSet:
         """解析单个头文件并返回符号集合。"""
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-        return self.parse_text(text)
+        target = Path(path).resolve()
+        stat = target.stat()
+        return deepcopy(_parse_header_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
 
     def parse_text(self, text: str) -> LibrarySymbolSet:
         """解析头文件文本并返回符号集合。"""
@@ -210,9 +213,10 @@ class HeaderParser:
         buffer = ""
         type_buffer = ""
         type_brace_depth = 0
+        declaration_line = 1
 
         lines = text.splitlines()
-        for line in lines:
+        for line_number, line in enumerate(lines, 1):
             stripped = line.strip()
 
             if type_buffer:
@@ -222,6 +226,8 @@ class HeaderParser:
                     typ = self._try_parse_type(type_buffer, pending_meta)
                     if typ is not None:
                         symbols.types.append(typ)
+                    elif pending_meta:
+                        symbols.diagnostics.append(f"第 {declaration_line} 行：不支持的类型声明，请提供 symbol_index。")
                     type_buffer = ""
                     pending_meta = {}
                     pending_params = {}
@@ -230,6 +236,7 @@ class HeaderParser:
                 continue
 
             if _TYPE_DECLARATION_START_RE.match(stripped):
+                declaration_line = line_number
                 type_buffer = stripped
                 type_brace_depth = stripped.count("{") - stripped.count("}")
                 complete = (
@@ -240,6 +247,8 @@ class HeaderParser:
                     typ = self._try_parse_type(type_buffer, pending_meta)
                     if typ is not None:
                         symbols.types.append(typ)
+                    elif pending_meta:
+                        symbols.diagnostics.append(f"第 {declaration_line} 行：不支持的类型声明，请提供 symbol_index。")
                     type_buffer = ""
                     pending_meta = {}
                     pending_params = {}
@@ -313,6 +322,8 @@ class HeaderParser:
                 continue
 
             # 累积多行声明
+            if not buffer:
+                declaration_line = line_number
             buffer = (buffer + " " + stripped).strip() if buffer else stripped
             if not buffer.endswith(";") and not _has_top_level_brace(buffer):
                 continue
@@ -338,14 +349,22 @@ class HeaderParser:
                 buffer = ""
                 continue
 
+            if pending_meta or pending_params:
+                symbols.diagnostics.append(f"第 {declaration_line} 行：无法解析带注解的声明，请提供 symbol_index。")
+            pending_meta = {}
+            pending_params = {}
+            pending_param_names = {}
             buffer = ""
 
+        if (buffer or type_buffer) and (pending_meta or pending_params):
+            symbols.diagnostics.append(f"第 {declaration_line} 行：声明未结束或语法不受支持，请提供 symbol_index。")
         return symbols
 
     def parse_component_file(self, path: str | Path) -> tuple[LibraryComponent, ...]:
         """从组件头文件读取类、属性、方法和事件的中文接口名称。"""
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-        return self.parse_component_text(text)
+        target = Path(path).resolve()
+        stat = target.stat()
+        return deepcopy(_parse_component_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
 
     def parse_component_text(self, text: str) -> tuple[LibraryComponent, ...]:
         """解析组件类及紧贴声明宏的属性、方法和事件元数据。"""
@@ -675,3 +694,19 @@ class HeaderParser:
             if member:
                 members.append(LibraryParameter(name=member.group(2), type=member.group(1).strip()))
         return tuple(members)
+
+
+@lru_cache(maxsize=128)
+def _parse_header_file_cached(path: str, modified: int, changed: int, size: int) -> LibrarySymbolSet:
+    """共享所有调用入口的文件状态缓存，诊断保留完整文件位置。"""
+    del modified, changed, size
+    result = HeaderParser().parse_text(Path(path).read_text(encoding="utf-8", errors="replace"))
+    result.diagnostics = [f"{path}：{message}" for message in result.diagnostics]
+    return result
+
+
+@lru_cache(maxsize=128)
+def _parse_component_file_cached(path: str, modified: int, changed: int, size: int) -> tuple[LibraryComponent, ...]:
+    """组件与函数使用各自有限缓存，避免切换项目反复扫描。"""
+    del modified, changed, size
+    return HeaderParser().parse_component_text(Path(path).read_text(encoding="utf-8", errors="replace"))

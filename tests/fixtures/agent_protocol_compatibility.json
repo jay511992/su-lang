@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "description": "仅含合成内容的 Chat Completions 脱敏协议夹具，不含项目源码、地址、模型或密钥。",
+  "cases": [
+    {
+      "id": "json_text",
+      "covers": ["json_text"],
+      "request": {
+        "method": "POST",
+        "path": "/chat/completions",
+        "json": {
+          "model": "<MODEL>",
+          "messages": [{"role": "user", "content": "Reply with OK."}],
+          "stream": false
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "json": {
+          "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}]
+        }
+      }
+    },
+    {
+      "id": "sse_text",
+      "covers": ["sse_text"],
+      "request": {
+        "method": "POST",
+        "path": "/chat/completions",
+        "json": {"model": "<MODEL>", "messages": [], "stream": true}
+      },
+      "response": {
+        "status": 200,
+        "content_type": "text/event-stream",
+        "events": [
+          {"choices": [{"index": 0, "delta": {"content": "O"}, "finish_reason": null}]},
+          {"choices": [{"index": 0, "delta": {"content": "K"}, "finish_reason": null}]},
+          {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+          "[DONE]"
+        ]
+      }
+    },
+    {
+      "id": "json_tool_call",
+      "covers": ["json_tool_call"],
+      "request": {
+        "method": "POST",
+        "path": "/chat/completions",
+        "json": {
+          "model": "<MODEL>",
+          "messages": [],
+          "tools": ["<SYNTHETIC_TOOL_SCHEMA>"],
+          "tool_choice": "auto",
+          "stream": false
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json",
+        "json": {
+          "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [{
+                "id": "call_fixture",
+                "type": "function",
+                "function": {"name": "compatibility_echo", "arguments": "{\"value\":\"probe\"}"}
+              }]
+            }
+          }]
+        }
+      }
+    },
+    {
+      "id": "sse_fragmented_tool_call",
+      "covers": ["sse_tool_call", "fragmented_tool_arguments"],
+      "request": {
+        "method": "POST",
+        "path": "/chat/completions",
+        "json": {"model": "<MODEL>", "messages": [], "tools": ["<SYNTHETIC_TOOL_SCHEMA>"], "stream": true}
+      },
+      "response": {
+        "status": 200,
+        "content_type": "text/event-stream",
+        "events": [
+          {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_fixture", "type": "function", "function": {"name": "compatibility_echo", "arguments": "{\"val"}}]}, "finish_reason": null}]},
+          {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "ue\":\"probe\"}"}}]}, "finish_reason": null}]},
+          {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+          "[DONE]"
+        ]
+      }
+    },
+    {
+      "id": "models_optional",
+      "covers": ["models"],
+      "request": {"method": "GET", "path": "/models"},
+      "responses": [
+        {"status": 200, "content_type": "application/json", "json": {"data": [{"id": "<MODEL>"}]}},
+        {"status": 404, "content_type": "application/json", "json": {"error": "<REDACTED>"}}
+      ]
+    },
+    {
+      "id": "cancel_pending_response",
+      "covers": ["cancel"],
+      "request": {"method": "POST", "path": "/chat/completions", "json": {"stream": true}},
+      "action": "Close the active socket after setting the shared cancellation event.",
+      "expected": "CancelledError"
+    },
+    {
+      "id": "sanitized_http_errors",
+      "covers": ["http_401", "http_429", "http_502", "http_503", "http_504"],
+      "responses": [
+        {"status": 401, "retry_after": ""},
+        {"status": 429, "retry_after": "1"},
+        {"status": 502, "retry_after": ""},
+        {"status": 503, "retry_after": ""},
+        {"status": 504, "retry_after": ""}
+      ],
+      "expected": "Only the HTTP status and stable error category may enter reports."
+    }
+  ]
+}

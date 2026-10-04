@@ -8,12 +8,13 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QWidget
 
 from debug.source_map import SourceMap, SourceMapEntry
-from model.ast import ModuleReference, Statement
+from model.ast import ModuleReference, Statement, Subroutine
 from state.document import ProjectDocument
+from ui.call_property_editor import _display_type_name, _ParameterRow
 from ui.diagnostic_links import diagnostic_link
-from ui.inline_parameters import call_expression_at
+from ui.inline_parameters import ParameterField, call_expression_at
 from ui.main_window import MainWindow
-from ui.panels import OutputPanel
+from ui.panels import NODE_ROLE, OutputPanel
 
 
 def test_diagnostic_rows_default_to_20_pixels(qtbot):
@@ -48,6 +49,8 @@ def test_output_timestamps_stream_fragments_and_location_click(qtbot):
     errors.location_activated.connect(lambda path, line: hit.append((path, line)))
     point = errors.cursorRect(QTextCursor(errors.document().firstBlock())).center()
     qtbot.mouseClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    assert hit == []
+    qtbot.mouseDClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
     assert hit == [("src/main.su", 12)]
     assert diagnostic_link("文件：C:/work/run.log", 0) is None
     assert diagnostic_link("文件：C:/work/run.log", 7).path == "C:/work/run.log"
@@ -179,6 +182,96 @@ def test_error_filters_use_checkable_buttons(qtbot):
         assert button.isCheckable()
         assert button.isChecked()
         assert not button.icon().isNull()
+
+
+@pytest.mark.parametrize("target_state", ["current", "background", "closed", "source", "collapsed"])
+def test_error_double_click_selects_only_target_tree_node(qtbot, monkeypatch, target_state):
+    """跨文件、源码回退及重复定位只同步最终节点，项目树不来回滚动。"""
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = ProjectDocument.create_default()
+    other_file_id = document.create_code_file("另一个文件")
+    routines = [Subroutine(name=f"函数{index:02d}", statements=[Statement(text="调试输出 (1)")])
+                for index in range(32)]
+    document.program.assemblies[0].subroutines = routines
+    window.document = document
+    window.refresh_project_tree()
+    code_file = document.program.code_files[0]
+    window.open_code_file(code_file.id, show_all=True)
+    page = window.current_page()
+    body = page.structured.blocks[routines[-1].id].body
+    line = body.display_line_number(0)
+    if target_state == "source":
+        assert page.set_mode("e_source")
+    elif target_state in {"background", "closed"}:
+        window.open_code_file(other_file_id)
+        if target_state == "closed":
+            # 未创建目标函数块时沿用源码行诊断和源码回退，不强制展开整份文件。
+            line = document.get_statement_line_ranges(code_file.id)[routines[-1].statements[0].id][0]
+            window.code_tabs.removeTab(window.code_tabs.indexOf(page))
+            page.shutdown()
+            page.deleteLater()
+    window.project_tree.expandAll()
+    window.resize(1100, 700)
+    window.show()
+    errors = window.output_panel.errors
+    errors.appendPlainText(f"[错误] {code_file.relative_path}:{line}:2: 参数错误")
+    window.show_output_tab("错误列表")
+    QApplication.processEvents()
+    tree = window.project_tree
+    if target_state == "collapsed":
+        window.project_panel._nodes[("code_file", code_file.id)].setExpanded(False)
+        QApplication.processEvents()
+    expanded = window.project_panel._expanded_state()
+    scroll_targets = []
+    scroll_values = []
+    activations = []
+    scroll_to_item = tree.scrollToItem
+
+    def track_scroll(item, *args):
+        scroll_targets.append(item.data(0, NODE_ROLE))
+        scroll_to_item(item, *args)
+
+    monkeypatch.setattr(tree, "scrollToItem", track_scroll)
+    tree.verticalScrollBar().valueChanged.connect(scroll_values.append)
+    errors.location_position_activated.connect(lambda *location: activations.append(location))
+    for attempt in range(3):
+        scroll_targets.clear()
+        scroll_values.clear()
+        activations.clear()
+        point = errors.visualItemRect(errors.item(0, 2)).center()
+        qtbot.mouseClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        assert activations == []
+        assert scroll_targets == []
+        with qtbot.waitSignal(errors.itemDoubleClicked):
+            qtbot.mouseDClick(errors.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        QApplication.processEvents()
+
+        assert activations == [(code_file.relative_path, line, 2)]
+        expected_node = (("code_file", code_file.id) if target_state == "closed"
+                         else ("subroutine", routines[-1].id))
+        assert scroll_targets == ([] if target_state == "collapsed" else [expected_node])
+        assert tree.currentItem().data(0, NODE_ROLE) == expected_node
+        assert window.project_panel._expanded_state() == expanded
+        if target_state == "closed" and attempt == 0:
+            page = window.current_page()
+        else:
+            assert window.current_page() is page
+        if attempt:
+            assert scroll_values == []
+        target_editor = page.source_editor if target_state == "closed" else body
+        assert page.mode == ("e_source" if target_state == "closed" else "table")
+        assert target_editor.textCursor().blockNumber() == (line - 1 if target_state == "closed" else 0)
+        assert target_editor.textCursor().positionInBlock() == 1
+        assert target_editor.hasFocus()
+        assert tree.hasAutoScroll()
+
+    if target_state == "collapsed":
+        # 显式定位仍展开目录；只限制诊断导航的隐式展开。
+        window.project_panel.select_node("subroutine", routines[-1].id, reveal=True)
+        assert window.project_panel._nodes[("code_file", code_file.id)].isExpanded()
+        assert tree.viewport().rect().intersects(tree.visualItemRect(tree.currentItem()))
 
 
 @pytest.mark.parametrize("mode", ["table", "e_source"])
@@ -436,6 +529,24 @@ def test_call_parser_ignores_quoted_text_and_targets_nested_name():
     assert call_expression_at('"信息框 (1)"', 2) is None
 
 
+@pytest.mark.parametrize(("source", "display"), [
+    ("文本型（std::string）", "文本型"),
+    ("通用型（all）", "通用型"),
+    ("整数型(int)", "整数型"),
+    ("自定义类型", "自定义类型"),
+])
+def test_call_parameter_type_hides_english_aliases(qtbot, source, display):
+    """调用参数栏只显示中文类型名，底层字段仍保留原始类型描述。"""
+    assert _display_type_name(source) == display
+    row = _ParameterRow(0)
+    qtbot.addWidget(row)
+    field = ParameterField("参数", source, "说明")
+    row.set_field(field)
+    assert row.field == field
+    assert row.type_label.text() == display
+    assert source not in row.type_label.text() or source == display
+
+
 def test_clicked_call_edits_arguments_and_preserves_function_declaration(qapp, qtbot):
     window = MainWindow()
     window.autosave_timer.stop()
@@ -464,12 +575,32 @@ def test_clicked_call_edits_arguments_and_preserves_function_declaration(qapp, q
         qapp.processEvents()
         editor = window.property_panel.call_editor
         assert window.property_panel.content.currentWidget() is editor
-        assert editor._editors[0].text() == '"原消息"'
+        assert editor._editors[0].text() == "原消息"
         assert "函数信息" in editor.info_heading.text()
-        editor._editors[0].setText('"新消息"')
-        editor._editors[0].textEdited.emit('"新消息"')
+        editor._editors[0].setText("新消息")
+        editor._editors[0].textEdited.emit("新消息")
         qapp.processEvents()
-        assert "新消息" in body.toPlainText()
+        assert call_expression_at(body.toPlainText(), 1).arguments == ('"新消息"', "0", '"标题"')
+        argument = editor._editors[0]
+        argument.setFocus()
+        qapp.processEvents()
+        argument.selectAll()
+        argument.insert('"新😀文本"')
+        argument.editingFinished.emit()
+        qapp.processEvents()
+        assert argument.text() == "新😀文本"
+        assert "重新" not in window.statusBar().currentMessage(), (
+            window.statusBar().currentMessage(), editor.target.expression, body.toPlainText()
+        )
+        assert call_expression_at(body.toPlainText(), 1).arguments == ('"新😀文本"', "0", '"标题"')
+        argument.insert("继续")
+        qapp.processEvents()
+        assert argument.text() == "新😀文本继续"
+        assert call_expression_at(body.toPlainText(), 1).arguments == ('"新😀文本继续"', "0", '"标题"')
+        assert argument.hasFocus()
+        page.sync()
+        assert '"新😀文本继续"' in document.get_subroutine(routine.id).statements[0].text
+        assert window.output_panel.errors.rowCount() == 0
         assert document.get_subroutine(routine.id).name == routine.name
         assert not document.get_subroutine(routine.id).parameters
         window._open_diagnostic_location(document.program.code_files[0].relative_path, 2)

@@ -15,6 +15,7 @@ _DETAIL_TYPE_COLOR = "#4ec9b0"
 # 候选列表与详情标题复用语义配色，修改颜色只需维护这一处。
 COMPLETION_CATEGORY_COLORS = {
     "系统语法": "#dcdcaa",
+    "系统关键词": "#dcdcaa",
     "内置类型": "#4ec9b0",
     "数据类型": "#4ec9b0",
     "支持库函数": "#7fc98d",
@@ -30,6 +31,8 @@ COMPLETION_CATEGORY_COLORS = {
     "成员变量": "#8cc7ea",
     "组件实例": "#e4b179",
     "组件方法": "#7fc98d",
+    "类方法": "#c3a0e8",
+    "类成员": "#8cc7ea",
     "组件属性": "#8cc7ea",
 }
 

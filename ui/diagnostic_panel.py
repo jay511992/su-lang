@@ -154,8 +154,7 @@ class DiagnosticListWidget(QTableWidget):
         self._records: list[dict[str, object]] = []
         self._filters = {"error": True, "warning": True, "message": True}
         self._location_resolver: Callable[[str, int], tuple[str, int] | None] | None = None
-        # 单击保留旧版快捷定位，双击同样触发，方便连续检查错误。
-        self.itemClicked.connect(lambda item, *_args: self._activate_item(item))
+        # 单击仅选中诊断；双击只跳转一次，避免先选文件再选函数时反复滚动项目树。
         self.itemDoubleClicked.connect(lambda item, *_args: self._activate_item(item))
         self._document = QTextDocument(self)
 

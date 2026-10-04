@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,6 +19,7 @@ from compiler.environment import (
 )
 from compiler.mfc_generator import MfcProjectGenerator
 from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
+from compiler.process_executor import BuildCancelled, CancellationToken, ProcessExecutor
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.declarations import named_declarations
@@ -52,14 +53,16 @@ class BuildResult:
     output_path: Path | None = None
     source_files: list[Path] = field(default_factory=list)
     generated_project: CppProject | None = None
+    cancelled: bool = False
 
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
     DIRECT_BUILD_RECIPE_VERSION = 4
 
-    def __init__(self, generator: CppGenerator | None = None):
+    def __init__(self, generator: CppGenerator | None = None, executor: ProcessExecutor | None = None):
         self.generator = generator or CppGenerator()
+        self.executor = executor or ProcessExecutor()
 
     def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
                  *, debug_output: bool = False) -> tuple[CppProject, list[Path]]:
@@ -157,7 +160,8 @@ class BuildManager:
         return BuildPlan(commands, source_dir, build_dir, environment)
 
     def build(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
-              dry_run: bool = False, operation: str = "build") -> BuildResult:
+              dry_run: bool = False, operation: str = "build", *,
+              cancellation: CancellationToken | None = None) -> BuildResult:
         """构建项目或返回预演计划。
 
         参数：
@@ -165,26 +169,69 @@ class BuildManager:
             project_root: 项目根目录。
             configuration: 构建配置；为空时使用默认配置。
             dry_run: 仅生成构建计划，不写入文件、不删除产物、不启动编译器。
-            operation: build、rebuild、clean 或仅 IDE 使用的 debug。
+            operation: build、rebuild、clean，或仅 IDE 使用的 debug/check。
         返回：
             包含命令、生成文件和输出目标的构建结果。
         """
+        token = cancellation or CancellationToken()
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         root = Path(project_root).resolve()
-        if operation not in {"build", "rebuild", "clean", "debug"}:
+        if operation not in {"build", "rebuild", "clean", "debug", "check"}:
             raise ValueError(f"不支持的构建操作：{operation}")
         if dry_run:
-            plan = self.plan(root, config, operation)
+            if token.requested:
+                return BuildResult(False, True, output="构建已取消。", cancelled=True)
+            plan = self.plan(root, config, "build" if operation == "check" else operation)
+            try:
+                token.seal()
+            except BuildCancelled:
+                return BuildResult(False, True, output="构建已取消。", cancelled=True)
             return BuildResult(True, True, plan.commands[-1] if plan.commands else [],
                                "预演模式：未写入、删除或编译任何文件。", [], plan.commands,
                                output_path=plan.build_dir, source_files=[])
-        if operation == "clean":
-            return self._clean(root, config)
-        return self._compile(
-            program, root, config,
-            force_rebuild=operation == "rebuild",
-            debug_output=operation == "debug",
-        )
+        try:
+            token.check()
+            if operation == "clean":
+                token.seal()
+                return self._clean(root, config)
+            if operation == "check":
+                return self._check(program, root, config, token)
+            return self._compile(
+                program, root, config,
+                force_rebuild=operation == "rebuild",
+                debug_output=operation == "debug",
+                cancellation=token,
+            )
+        except BuildCancelled:
+            return BuildResult(False, False, output="构建已取消。", cancelled=True)
+
+    def _check(
+        self,
+        program: Program,
+        root: Path,
+        config: BuildConfiguration,
+        cancellation: CancellationToken,
+    ) -> BuildResult:
+        """在一次性目录编译候选程序，不复用或发布可运行产物。"""
+        relative_root = Path(BuildConfiguration.IDE_DIRECTORY) / "agent-check" / uuid4().hex
+        check_root = root / relative_root
+        check_config = replace(config, output_dir=(relative_root / "generated").as_posix())
+        try:
+            return self._compile(
+                program,
+                root,
+                check_config,
+                force_rebuild=True,
+                cancellation=cancellation,
+                build_dir_override=check_root / "build",
+                publish_output=False,
+            )
+        finally:
+            shutil.rmtree(check_root, ignore_errors=True)
+            try:
+                check_root.parent.rmdir()
+            except OSError:
+                pass
 
     def _clean(self, root: Path, config: BuildConfiguration) -> BuildResult:
         """清理构建产物目录和缓存目录。"""
@@ -206,10 +253,15 @@ class BuildManager:
         *,
         force_rebuild: bool = False,
         debug_output: bool = False,
+        cancellation: CancellationToken | None = None,
+        build_dir_override: Path | None = None,
+        publish_output: bool = True,
     ) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
         # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
         # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
+        token = cancellation or CancellationToken()
+        token.check()
         program, reference_messages = refresh_references_from_paths(program, root)
         resource_error = self._resource_input_error(program, root)
         if resource_error:
@@ -248,8 +300,11 @@ class BuildManager:
                 output_path=self.executable_path(program, root, config),
                 source_files=[],
             )
+        token.check()
         project, generated = self.generate(program, root, config, debug_output=debug_output)
-        source_dir, build_dir = config.resolve_directories(root)
+        token.check()
+        source_dir, resolved_build_dir = config.resolve_directories(root)
+        build_dir = build_dir_override or resolved_build_dir
         if project.diagnostics:
             # 派生流程 AST 报告语法损坏或不支持的命令时不能发布二进制；否则把
             # 流程命令退化成注释会得到行为不同却显示成功的误导性构建结果。
@@ -300,12 +355,14 @@ class BuildManager:
             root,
             debug_output=debug_output,
         )
-        if not force_rebuild and self._can_reuse_build(
+        token.check()
+        if publish_output and not force_rebuild and self._can_reuse_build(
             build_dir,
             output_path,
             runtime_files,
             fingerprint,
         ):
+            token.seal()
             return BuildResult(
                 True,
                 False,
@@ -320,48 +377,54 @@ class BuildManager:
         compile_root, compile_sources = self._prepare_compile_workspace(
             program, config, root, build_dir, generated, sources,
         )
-        compile_output = compile_root / output_path.name
-        commands = self._build_commands(
-            program, root, config, source_dir, compiler, target_kind, compile_root,
-            compile_sources, compile_output, definitions, environment,
-        )
-        if not compiler:
+        try:
+            compile_output = compile_root / output_path.name
+            commands = self._build_commands(
+                program, root, config, source_dir, compiler, target_kind, compile_root,
+                compile_sources, compile_output, definitions, environment,
+            )
+            if not compiler:
+                shutil.rmtree(compile_root, ignore_errors=True)
+                return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
+            object_cache = None
+            if publish_output and msvc is None and target_kind != "static" and len(compile_sources) > 1 and len(commands) == 1:
+                # 源码支持库仍按用户源码编译，单文件修改时仅复用依赖未变化的
+                # 目标文件。缓存按项目、平台和配置存放，清理构建时一并删除。
+                mapping = dict(zip(compile_sources, sources, strict=True))
+                mapping.update({
+                    compile_root / path.relative_to(source_dir): path
+                    for path in generated if path.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}
+                })
+                object_cache = ObjectBuildCache(compile_root.parent / "objects", compile_root, mapping)
+                commands = object_cache.plan(commands[0], compile_sources, environment, rebuild=force_rebuild)
+            result = self._run_compile(
+                config,
+                root,
+                build_dir,
+                compile_root,
+                commands,
+                generated,
+                output_path,
+                compile_output,
+                sources,
+                runtime_files,
+                environment=environment,
+                object_cache=object_cache,
+                cancellation=token,
+                publish_output=publish_output,
+            )
+            if object_cache is not None:
+                result.output = (f"[增量] 编译 {object_cache.compiled} 个源文件，复用 {object_cache.reused} 个目标文件。\n"
+                                 + result.output).strip()
+            if reference_messages:
+                result.output = "\n".join((*reference_messages, result.output)).strip()
+            if result.success and publish_output:
+                self._write_build_state(build_dir, fingerprint, object_cache)
+            result.generated_project = project
+            return result
+        finally:
+            # 命令规划、对象缓存或发布异常也必须回收本次工作区。
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
-        object_cache = None
-        if msvc is None and target_kind != "static" and len(compile_sources) > 1 and len(commands) == 1:
-            # 源码支持库仍按用户源码编译，单文件修改时仅复用依赖未变化的
-            # 目标文件。缓存按项目、平台和配置存放，清理构建时一并删除。
-            mapping = dict(zip(compile_sources, sources, strict=True))
-            mapping.update({
-                compile_root / path.relative_to(source_dir): path
-                for path in generated if path.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}
-            })
-            object_cache = ObjectBuildCache(compile_root.parent / "objects", compile_root, mapping)
-            commands = object_cache.plan(commands[0], compile_sources, environment, rebuild=force_rebuild)
-        result = self._run_compile(
-            config,
-            root,
-            build_dir,
-            compile_root,
-            commands,
-            generated,
-            output_path,
-            compile_output,
-            sources,
-            runtime_files,
-            environment=environment,
-            object_cache=object_cache,
-        )
-        if object_cache is not None:
-            result.output = (f"[增量] 编译 {object_cache.compiled} 个源文件，复用 {object_cache.reused} 个目标文件。\n"
-                             + result.output).strip()
-        if reference_messages:
-            result.output = "\n".join((*reference_messages, result.output)).strip()
-        if result.success:
-            self._write_build_state(build_dir, fingerprint, object_cache)
-        result.generated_project = project
-        return result
 
     @staticmethod
     def _resource_input_error(program: Program, root: Path) -> str:
@@ -559,43 +622,47 @@ class BuildManager:
         if compile_root.exists():
             shutil.rmtree(compile_root, ignore_errors=True)
         compile_root.mkdir(parents=True, exist_ok=True)
-        source_dir, _resolved_build_dir = config.resolve_directories(root)
-        compile_sources: list[Path] = []
-        used_targets: set[str] = set()
-        for source in sources:
-            resolved_source = source.resolve()
-            try:
-                relative = resolved_source.relative_to(source_dir)
-            except ValueError:
-                relative = Path("_external") / source.name
-            normalized = relative.as_posix().casefold()
-            if normalized in used_targets:
-                digest = hashlib.sha1(
-                    str(resolved_source).encode("utf-8", "surrogatepass")
-                ).hexdigest()[:8]
-                relative = relative.with_name(f"{relative.stem}_{digest}{relative.suffix}")
+        try:
+            source_dir, _resolved_build_dir = config.resolve_directories(root)
+            compile_sources: list[Path] = []
+            used_targets: set[str] = set()
+            for source in sources:
+                resolved_source = source.resolve()
+                try:
+                    relative = resolved_source.relative_to(source_dir)
+                except ValueError:
+                    relative = Path("_external") / source.name
                 normalized = relative.as_posix().casefold()
-            used_targets.add(normalized)
-            target = compile_root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not self._same_file_state(source, target):
-                shutil.copy2(source, target)
-            compile_sources.append(target)
-        for generated_file in generated:
-            if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
-                generated_target = compile_root / generated_file.relative_to(source_dir)
-                generated_target.parent.mkdir(parents=True, exist_ok=True)
-                if not self._same_file_state(generated_file, generated_target):
-                    shutil.copy2(generated_file, generated_target)
-        for resource in getattr(program, "resources", []):
-            source = resource.source_path(root)
-            if not source.is_file():
-                continue
-            target = compile_root / Path(resource.path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not self._same_file_state(source, target):
-                shutil.copy2(source, target)
-        return compile_root, compile_sources
+                if normalized in used_targets:
+                    digest = hashlib.sha1(
+                        str(resolved_source).encode("utf-8", "surrogatepass")
+                    ).hexdigest()[:8]
+                    relative = relative.with_name(f"{relative.stem}_{digest}{relative.suffix}")
+                    normalized = relative.as_posix().casefold()
+                used_targets.add(normalized)
+                target = compile_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not self._same_file_state(source, target):
+                    shutil.copy2(source, target)
+                compile_sources.append(target)
+            for generated_file in generated:
+                if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
+                    generated_target = compile_root / generated_file.relative_to(source_dir)
+                    generated_target.parent.mkdir(parents=True, exist_ok=True)
+                    if not self._same_file_state(generated_file, generated_target):
+                        shutil.copy2(generated_file, generated_target)
+            for resource in getattr(program, "resources", []):
+                source = resource.source_path(root)
+                if not source.is_file():
+                    continue
+                target = compile_root / Path(resource.path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not self._same_file_state(source, target):
+                    shutil.copy2(source, target)
+            return compile_root, compile_sources
+        except BaseException:
+            shutil.rmtree(compile_root, ignore_errors=True)
+            raise
 
     @staticmethod
     def _same_file_state(source: Path, target: Path) -> bool:
@@ -788,7 +855,9 @@ class BuildManager:
                      compile_output: Path, sources: list[Path],
                      runtime_files: list[tuple[Path, str]] | None = None,
                      environment: dict[str, str] | None = None,
-                     object_cache: ObjectBuildCache | None = None) -> BuildResult:
+                     object_cache: ObjectBuildCache | None = None,
+                     cancellation: CancellationToken | None = None,
+                     publish_output: bool = True) -> BuildResult:
         """顺序执行编译命令并处理超时、启动失败与产物发布。"""
         environment = environment or tool_environment(root, process_environment(config.environment))
         if not commands:
@@ -797,26 +866,39 @@ class BuildManager:
                 False, False, [], "没有可执行的编译命令。", generated, [],
                 output_path=output_path, source_files=sources,
             )
+        token = cancellation or CancellationToken()
         active_command = commands[0]
         outputs: list[str] = []
         try:
             completed = None
             for command in commands:
+                token.check()
                 active_command = command
-                completed = subprocess.run(command, cwd=compile_root, env=environment, capture_output=True,
-                                           text=True, encoding="utf-8", errors="replace", timeout=config.process_timeout,
-                                           check=False)
-                command_output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+                completed = self.executor.run(
+                    command, cwd=compile_root, env=environment,
+                    timeout=config.process_timeout, cancellation=token,
+                )
+                command_output = (completed.stdout or "").strip()
                 if command_output:
                     outputs.append(command_output)
+                token.check()
                 if completed.returncode != 0:
                     break
                 if object_cache is not None:
                     object_cache.record_success(command)
             assert completed is not None
-        except subprocess.TimeoutExpired:
+            token.seal()
+        except BuildCancelled:
             shutil.rmtree(compile_root, ignore_errors=True)
-            return BuildResult(False, False, active_command, f"直接编译超过 {config.process_timeout} 秒。", generated, commands, output_path=output_path, source_files=sources)
+            return BuildResult(
+                False, False, active_command, "\n".join((*outputs, "构建已取消。")),
+                generated, commands, output_path=output_path, source_files=sources, cancelled=True,
+            )
+        except subprocess.TimeoutExpired as error:
+            shutil.rmtree(compile_root, ignore_errors=True)
+            partial = error.output.decode("utf-8", errors="replace") if isinstance(error.output, bytes) else error.output
+            message = "\n".join(part for part in (*outputs, partial, f"直接编译超过 {config.process_timeout} 秒。") if part)
+            return BuildResult(False, False, active_command, message, generated, commands, output_path=output_path, source_files=sources)
         except OSError as error:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, active_command, f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
@@ -826,7 +908,7 @@ class BuildManager:
             success = False
             missing_message = f"编译器返回成功，但未生成预期产物：{compile_output.name}"
             build_output = "\n".join(item for item in (build_output, missing_message) if item)
-        elif success:
+        elif success and publish_output:
             try:
                 publish_files = [
                     (compile_output, output_path),

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Agent</title>
+  <link rel="stylesheet" href="agent.css">
+</head>
+<body>
+  <main class="agent-shell">
+    <header class="topbar" aria-label="Agent 工具栏">
+      <span class="connection" id="status-indicator" title="就绪"><i id="status-dot"></i></span>
+      <select id="session-list" aria-label="Agent 会话"></select>
+      <button class="icon-button" id="new-session" title="新会话" aria-label="新会话">＋</button>
+      <button class="icon-button muted" id="delete-session" title="删除当前会话" aria-label="删除当前会话">×</button>
+      <span class="toolbar-divider"></span>
+      <button class="icon-button" id="open-settings" title="模型设置" aria-label="模型设置">⚙</button>
+    </header>
+
+    <nav class="tabs" aria-label="Agent 页面">
+      <button class="tab active" data-tab="chat">对话</button>
+      <button class="tab" data-tab="review">审阅 <span id="review-count"></span></button>
+    </nav>
+
+    <section class="content-area">
+      <div id="chat-page" class="page active">
+        <div id="welcome" class="welcome">
+          <div class="welcome-mark">✦</div>
+          <h1>从一个想法开始</h1>
+          <p>阅读项目、修复问题，或生成新的易代码。</p>
+          <button class="suggestion" data-prompt="请阅读当前项目，说明项目结构、主要功能和代码入口。">⌕ <span>了解当前项目</span></button>
+          <button class="suggestion" data-prompt="请检查当前项目的易代码，说明发现的问题并给出修复建议。">✓ <span>检查代码问题</span></button>
+          <button class="suggestion" data-prompt="请帮我在当前项目中实现以下功能：\n">＋ <span>帮我实现功能</span></button>
+        </div>
+        <div id="messages" class="messages" hidden></div>
+      </div>
+      <div id="review-page" class="page" hidden>
+        <div class="review-layout">
+          <div id="change-list" class="change-list"></div>
+          <pre id="diff-view" class="diff-view">任务生成源码变更后，在这里查看差异。</pre>
+          <div id="review-summary" class="review-summary">暂无待应用变更</div>
+          <div class="review-actions">
+            <button class="primary" id="apply-change">应用变更</button>
+            <button id="discard-change">放弃变更</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="composer">
+      <textarea id="prompt" rows="2" placeholder="描述你希望完成的功能，Agent 会先分析再生成易代码…"></textarea>
+      <div class="composer-bar">
+        <div class="composer-options">
+          <label class="select-control approval-control" title="选择源码变更的审批方式">
+            <span class="control-icon">◇</span>
+            <select id="approval-mode" class="composer-select" aria-label="审批模式">
+              <option value="manual">手动审批</option>
+              <option value="auto">自动审阅</option>
+              <option value="full">自动应用</option>
+            </select>
+          </label>
+          <label class="select-control model-control" title="选择模型">
+            <span class="control-icon">@</span>
+            <select id="model-select" class="composer-select model-select" aria-label="模型选择"></select>
+          </label>
+        </div>
+        <div class="composer-actions">
+          <button id="retry" class="action-button" title="重试上次任务" aria-label="重试上次任务" hidden>↻</button>
+          <button id="stop" class="action-button danger" title="停止任务" aria-label="停止任务" hidden>■</button>
+          <button id="send" class="action-button primary" title="运行任务（Ctrl+Enter）" aria-label="运行任务">↑</button>
+        </div>
+      </div>
+      <span id="input-hint" class="sr-only">Ctrl+Enter 发送</span>
+    </section>
+  </main>
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="agent.js"></script>
+</body>
+</html>

@@ -57,6 +57,7 @@ TABLE_CELL_HORIZONTAL_PADDING = 6
 TABLE_CELL_VERTICAL_PADDING = 3
 
 DECLARATION_CONTEXT_LABELS = {
+    "assembly_variables": "新建程序集变量",
     "global_variables": "新建全局变量",
     "type_definitions": "新建数据类型",
     "members": "新建成员",
@@ -88,22 +89,16 @@ class StructureHeaderView(QHeaderView):
         self.initStyleOptionForIndex(option, logical_index)
         option.rect = rect
         style = self.style() if self.style() is not None else QApplication.style()
+        table = self.parent()
+        configured_grid = getattr(
+            getattr(table, "_editor_settings", None),
+            "table_grid",
+            "#515154",
+        )
+        grid_color = QColor(configured_grid)
         # 通过原生 paintSection 进入 Qt 的表头样式表绘制路径，避免直接
         # 调用 CE_Header 退回平台立体边框，产生颜色和线宽不一致。
         super().paintSection(painter, rect, logical_index)
-        # 样式表不再为最后一列额外绘制右边线；内部列分隔线在这里统一
-        # 绘制，避免“表头右边线 + 表格外框”相邻叠成两像素。
-        if logical_index < self.count() - 1:
-            table = self.parent()
-            configured_grid = getattr(
-                getattr(table, "_editor_settings", None),
-                "table_grid",
-                "#515154",
-            )
-            grid_color = QColor(configured_grid)
-            painter.save()
-            painter.fillRect(rect.right(), rect.top(), 1, rect.height(), grid_color)
-            painter.restore()
         if self._selection_active:
             # 样式表会覆盖 QHeaderView 的 Button 调色板角色，直接改 palette
             # 无法显示选中背景。先复用原生布局完成普通标题绘制，再覆盖
@@ -112,9 +107,9 @@ class StructureHeaderView(QHeaderView):
             # 内部列保留一像素分隔线；最后一列右侧直接贴表格外框，
             # 不再露出原生表头背景形成深色竖线。
             right_inset = 1 if logical_index < self.count() - 1 else 0
-            # 选中背景覆盖完整表头高度，避免表格接缝露出原生底线。
-            selected_rect = rect.adjusted(0, 0, -right_inset, 0)
-            table = self.parent()
+            # 最后一行像素留给表头底部网格线；多选只改变内容背景，
+            # 不能覆盖横向分隔线后让表格看起来断开。
+            selected_rect = rect.adjusted(0, 0, -right_inset, -1)
             settings = getattr(table, "_editor_settings", None)
             selection_color = QColor(settings.table_selection_background) if settings else self.palette().color(
                 QPalette.ColorRole.Highlight
@@ -144,6 +139,14 @@ class StructureHeaderView(QHeaderView):
                 QPalette.ColorRole.HighlightedText,
             )
             painter.restore()
+        # 选中背景绘制完成后统一补回表头网格。这样内部列线和底线不会
+        # 因整行多选被高亮背景覆盖，且最后一列仍由表格外框承担右边线。
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        if logical_index < self.count() - 1:
+            painter.fillRect(rect.right(), rect.top(), 1, rect.height(), grid_color)
+        painter.fillRect(rect.left(), rect.bottom(), rect.width(), 1, grid_color)
+        painter.restore()
 
 
 class DeclarationNameValidator(QValidator):
@@ -269,10 +272,20 @@ class CellDelegate(QStyledItemDelegate):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
             painter.restore()
-        grid_color = QColor.fromRgba(style.styleHint(QStyle.StyleHint.SH_Table_GridLineColor,
-                                                    None, cell_option.widget) & 0xffffffff)
-        # 单元格和表头统一使用一像素网格线；选中、点击只改变颜色，
-        # 不再额外叠加焦点框或改变几何尺寸。
+        settings = getattr(table, "_editor_settings", None)
+        grid_color = (
+            QColor(settings.table_grid)
+            if settings is not None
+            else QColor.fromRgba(
+                style.styleHint(
+                    QStyle.StyleHint.SH_Table_GridLineColor,
+                    None,
+                    cell_option.widget,
+                ) & 0xffffffff
+            )
+        )
+        # 单元格和表头统一使用配置中的一像素网格线；选中、点击只改变
+        # 内容背景，不能依赖平台样式返回的颜色，否则多选时可能融入背景。
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         if index.column() < index.model().columnCount() - 1:
@@ -733,14 +746,16 @@ class StructureTableView(QTableView):
         self._editor_settings: EditorSettings | None = None
         self._uniform_width: int | None = None
         self._uniform_width_guard = False
-        # 部分声明表需要保留一个可点击的空白占位行；数据类型的成员表
-        # 在没有成员时只显示表头，避免新建类型凭空多出一行成员。
-        self._show_empty_row = True
+        # 空表只绘制表头。新增声明统一通过右键菜单、快捷键或关联结构
+        # 的回车入口完成，不能用一行虚拟数据撑高表格，否则表头下方会
+        # 出现无法定位到真实节点的空白行。
+        self._show_empty_row = False
         self.setModel(model)
         self.setHorizontalHeader(StructureHeaderView(self))
         self.setObjectName("StructureTable")
         self.setAccessibleName({
             "assembly": "程序集声明表",
+            "assembly_variables": "程序集变量或类成员表",
             "global_variables": "全局变量表",
             "type_definitions": "数据类型声明表",
             "members": "数据类型成员表",
@@ -1040,11 +1055,10 @@ class StructureTableView(QTableView):
         self._update_header_selection()
 
     def _apply_table_stylesheet(self, settings: EditorSettings) -> None:
-        """同步表头选中状态和相接表格末行背景对应的外框颜色。"""
-        top_color = (
-            settings.table_selection_background
-            if self.horizontalHeader()._selection_active else settings.table_grid
-        )
+        """同步固定网格外框和相接表格末行背景。"""
+        # 顶部外框始终属于表格网格。表头参与多选时若改为选中背景色，
+        # 外框会和高亮区域融为一体，视觉上就像表格线消失。
+        top_color = settings.table_grid
         # 相接的表格即使关闭底边，Qt 仍为框架预留一像素。将这一像素
         # 绘成相邻单元格的背景，避免选中“子程序名”后出现深色横线。
         bottom_color = (
@@ -1116,10 +1130,13 @@ class StructureTableView(QTableView):
         if rows == 0 and self._show_empty_row:
             rows = 1
         self.horizontalHeader().setFixedHeight(section_height)
+        # 有数据时上下外框各占一像素；空表的表头底线已经占用最后一行，
+        # 只再保留顶部外框，避免表头底线和表格底框相邻叠成粗线。
+        frame_count = 1 if rows == 0 else 2
         target_height = (
             section_height
             + rows * self.verticalHeader().defaultSectionSize()
-            + 2 * self.frameWidth()
+            + frame_count * self.frameWidth()
         )
         content_width = (
             sum(self.columnWidth(column) for column in range(self.model().columnCount()))
@@ -2189,6 +2206,9 @@ class StructureTableView(QTableView):
         menu = QMenu(self)
         if is_declaration_file:
             add_label = DECLARATION_CONTEXT_LABELS[section]
+            if section == "assembly_variables":
+                scope = self.model().commands.snapshot()
+                add_label = "新建类成员" if getattr(scope, "is_class", False) else "新建程序集变量"
             add_callback = self._context_add_callback
             if not callable(add_callback):
                 add_callback = lambda: self.add_row(

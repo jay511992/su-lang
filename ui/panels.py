@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from time import monotonic
@@ -94,6 +95,8 @@ class ProjectPanel(QWidget):
         self._configuration = BuildConfiguration()
         self._program_id: str | None = None
         self._nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
+        self._selection_defer_depth = 0
+        self._pending_selection: tuple[str, str, bool] | None = None
         self._last_activation: tuple[str, str, float] | None = None
         self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
         self._support_library_has_project = False
@@ -228,6 +231,7 @@ class ProjectPanel(QWidget):
     def _build_core_syntax(self) -> None:
         category_icons = {
             "流程控制": "flow_control",
+            "系统关键词": "syntax_command",
             "数据类型": "type_definition",
             "核心函数": "syntax_command",
         }
@@ -251,7 +255,11 @@ class ProjectPanel(QWidget):
             item = QTreeWidgetItem([syntax.name])
             icon_name = "type_definition" if syntax.category == "数据类型" else "syntax_command"
             item.setIcon(0, self.icons.icon(icon_name))
-            english_label = "C++ 类型" if syntax.category == "数据类型" else "英文名称"
+            english_label = (
+                "C++ 类型" if syntax.category == "数据类型"
+                else "C++ 转换" if syntax.category == "系统关键词"
+                else "英文名称"
+            )
             item.setToolTip(0, f"{english_label}：{syntax.english_name}\n{syntax.signature}")
             item.setData(0, NODE_ROLE, syntax.name)
             category.addChild(item)
@@ -699,6 +707,7 @@ class ProjectPanel(QWidget):
 
         if kind == "program":
             request("new_code_file", "新建代码文件", "code_file")
+            request("new_class", "新建类", "type")
             request("new_source_folder", "新建文件夹", "source_folder")
             request("new_subroutine", "新建子程序", "subroutine")
             if is_mfc:
@@ -720,6 +729,7 @@ class ProjectPanel(QWidget):
 
         if kind in {"sources_root", "source_folder"}:
             request("new_code_file", "新建代码文件", "code_file")
+            request("new_class", "新建类", "type")
             request("new_source_folder", "新建文件夹", "source_folder")
             if kind == "source_folder":
                 separator()
@@ -790,7 +800,13 @@ class ProjectPanel(QWidget):
             request("open_code_page", "打开代码页", "subroutine" if kind == "subroutine" else "assembly")
             if kind == "assembly":
                 request("new_subroutine", "新建子程序", "subroutine")
-                request("add_global_variable", "添加全局变量", "global_variable")
+                assembly = next((item for item in (program.assemblies if program else ()) if item.id == node_id), None)
+                if assembly is not None:
+                    request(
+                        "add_assembly_variable",
+                        "添加类成员" if assembly.is_class else "添加程序集变量",
+                        "variable",
+                    )
             else:
                 request("new_subroutine", "在此后新建子程序", "subroutine")
                 request("add_parameter", "添加参数", "parameter")
@@ -802,15 +818,22 @@ class ProjectPanel(QWidget):
         if kind == "subroutines":
             request("new_subroutine", "新建子程序", "subroutine")
 
-        if kind in {"globals", "parameters", "variables"}:
+        if kind in {"globals", "assembly_variables", "class_members", "parameters", "variables"}:
             if kind == "globals":
                 request("add_global_variable", "添加全局变量", "global_variable")
+            elif kind in {"assembly_variables", "class_members"}:
+                request(
+                    "add_assembly_variable",
+                    "新建类成员" if kind == "class_members" else "新建程序集变量",
+                    "variable",
+                )
             else:
                 request("add_parameter" if kind == "parameters" else "add_variable",
                         "添加参数" if kind == "parameters" else "添加局部变量",
                         "parameter" if kind == "parameters" else "variable")
 
-        if kind in {"global_variable", "type_definition", "type_member", "parameter", "variable"}:
+        if kind in {"global_variable", "assembly_variable", "class_member",
+                    "type_definition", "type_member", "parameter", "variable"}:
             request("open_symbol", "定位到声明", kind)
             if kind == "type_definition":
                 request("add_type_member", "新建成员", "type_member")
@@ -936,7 +959,23 @@ class ProjectPanel(QWidget):
         for key, item in self._nodes.items():
             item.setExpanded(state.get(key, bool(item.data(0, DEFAULT_EXPANDED_ROLE))))
 
+    @contextmanager
+    def defer_selection(self) -> Iterator[None]:
+        """复合导航只应用最终节点，避免打开文件与定位函数分别滚动项目树。"""
+        self._selection_defer_depth += 1
+        try:
+            yield
+        finally:
+            self._selection_defer_depth -= 1
+            if self._selection_defer_depth == 0 and self._pending_selection is not None:
+                kind, node_id, reveal = self._pending_selection
+                self._pending_selection = None
+                self.select_node(kind, node_id, reveal=reveal)
+
     def select_node(self, kind: str, node_id: str, *, reveal: bool = False) -> None:
+        if self._selection_defer_depth:
+            self._pending_selection = (kind, node_id, reveal)
+            return
         item = self._nodes.get((kind, node_id))
         if item is None:
             return
@@ -951,7 +990,13 @@ class ProjectPanel(QWidget):
                     ancestor.setExpanded(True)
                 visible = visible and ancestor.isExpanded() and not ancestor.isHidden()
                 ancestor = ancestor.parent()
-            self.tree.setCurrentItem(item)
+            # Qt 的隐式滚动会展开折叠父节点；可见性与滚动由这里统一决定。
+            auto_scroll = self.tree.hasAutoScroll()
+            self.tree.setAutoScroll(False)
+            try:
+                self.tree.setCurrentItem(item)
+            finally:
+                self.tree.setAutoScroll(auto_scroll)
             if visible:
                 self.tree.scrollToItem(item)
 
@@ -1145,10 +1190,21 @@ class PropertyPanel(QWidget):
                 return
         for assembly in program.assemblies:
             if node_id == assembly.id:
-                self.display("程序集", [("名称", visible_value(assembly.name)), ("子程序", len(assembly.subroutines)),
+                label = "类模块" if assembly.is_class else "程序集"
+                variable_label = "类成员" if assembly.is_class else "程序集变量"
+                self.display(label, [("名称", visible_value(assembly.name)), ("子程序", len(assembly.subroutines)),
+                                       (variable_label, len(assembly.assembly_variables)),
                                        ("全局变量", len(assembly.global_variables)),
                                        ("数据类型", len(assembly.type_definitions)), ("备注", assembly.remark)])
                 return
+            for variable in assembly.assembly_variables:
+                if variable.id == node_id:
+                    self._show_variable(
+                        variable,
+                        "类成员" if assembly.is_class else "程序集变量",
+                        assembly.name,
+                    )
+                    return
             for variable in assembly.global_variables:
                 if variable.id == node_id:
                     self._show_variable(variable, "全局变量", assembly.name)
@@ -1187,7 +1243,7 @@ class PropertyPanel(QWidget):
     def show_call(self, target: CallPropertyTarget) -> None:
         """把光标所在调用的参数输入和函数说明固定在右侧。"""
         self.selection = None
-        self.title.setText(f"调用 · {target.expression.name}")
+        self.title.setText(target.expression.name)
         self.call_editor.show_call(target)
         self.content.setCurrentWidget(self.call_editor)
         self.hint.setVisible(False)
@@ -1345,6 +1401,7 @@ class SupportLibraryPage(QWidget):
             self.show_empty()
             return
         is_data_type = syntax.category == "数据类型"
+        is_keyword = syntax.category == "系统关键词"
         params = "".join(
             f"<tr><td>{escape(name)}</td><td>{escape(type_name)}</td><td>{escape(description)}</td></tr>"
             for name, type_name, description in syntax.parameters
@@ -1352,11 +1409,11 @@ class SupportLibraryPage(QWidget):
         parameter_table = (f"<table class='symbols'><tr><th>参数名称</th><th>参数类型</th><th>说明</th></tr>{params}</table>"
                            if params else "<p class='muted'>无参数。</p>")
         paired = f"<p><b>对应命令：</b>{escape(syntax.paired)}</p>" if syntax.paired else ""
-        name_label = "类型名称" if is_data_type else "调用格式"
-        english_label = "C++ 类型" if is_data_type else "英文名称"
-        status_label = "类型状态" if is_data_type else "命令状态"
-        description_title = "类型说明" if is_data_type else "命令说明"
-        parameters = "" if is_data_type else f"<h2>参数说明</h2>{parameter_table}"
+        name_label = "类型名称" if is_data_type else "使用格式" if is_keyword else "调用格式"
+        english_label = "C++ 类型" if is_data_type else "C++ 转换" if is_keyword else "英文名称"
+        status_label = "类型状态" if is_data_type else "关键词状态" if is_keyword else "命令状态"
+        description_title = "类型说明" if is_data_type else "关键词说明" if is_keyword else "命令说明"
+        parameters = "" if is_data_type or is_keyword else f"<h2>参数说明</h2>{parameter_table}"
         html = (f"<style>{self._theme_css()}</style><div class='hero'><div><h1>{escape(syntax.name)}</h1>"
                 f"<div class='subtitle'>系统固定语法 · {escape(syntax.category)}</div></div>"
                 f"<span class='badge'>{escape(syntax.english_name)}</span></div>"
@@ -1879,9 +1936,11 @@ class OutputPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
-        self.error_filters = QHBoxLayout()
-        self.error_filters.setContentsMargins(8, 3, 8, 3)
-        self.error_filters.setSpacing(3)
+        self.tab_actions = QWidget()
+        self.tab_actions.setObjectName("OutputTabActions")
+        self.error_filters = QHBoxLayout(self.tab_actions)
+        self.error_filters.setContentsMargins(4, 0, 4, 0)
+        self.error_filters.setSpacing(2)
         self.error_filter_buttons: dict[str, QToolButton] = {}
         self.errors: DiagnosticListWidget
         filter_icons = {
@@ -1893,7 +1952,6 @@ class OutputPanel(QWidget):
         self.error_count.setObjectName("DiagnosticCount")
         self.error_count.setToolTip("当前错误列表中的诊断数量")
         self.error_filters.addWidget(self.error_count)
-        self.error_filters.addStretch(1)
         for kind, label in (("error", "错误"), ("warning", "警告"), ("message", "消息")):
             button = QToolButton()
             button.setText(label)
@@ -1921,7 +1979,6 @@ class OutputPanel(QWidget):
         self.error_panel = QWidget()
         error_layout = QVBoxLayout(self.error_panel)
         error_layout.setContentsMargins(0, 0, 0, 0)
-        error_layout.addLayout(self.error_filters)
         error_layout.addWidget(self.errors)
         self.tabs.insertTab(0, self.error_panel, "错误列表")
         self.output = self._diagnostic_page(2)
@@ -1938,9 +1995,12 @@ class OutputPanel(QWidget):
             table.setToolTip("调试适配器尚未接入，无运行时数据；不会用 AST 声明值模拟调试结果")
         self.clear_button = QToolButton()
         self.clear_button.setText("清空")
+        self.clear_button.setObjectName("OutputClearButton")
+        self.clear_button.setAutoRaise(True)
         self.clear_button.setToolTip("清空当前面板记录（不修改项目代码）")
         self.clear_button.clicked.connect(self.clear_current)
-        self.tabs.setCornerWidget(self.clear_button, Qt.Corner.TopRightCorner)
+        self.error_filters.addWidget(self.clear_button)
+        self.tabs.setCornerWidget(self.tab_actions, Qt.Corner.TopRightCorner)
         self.tabs.currentChanged.connect(self._update_clear_button)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1948,6 +2008,7 @@ class OutputPanel(QWidget):
         self.setMinimumHeight(110)
         self.errors.records_changed.connect(self._refresh_error_count)
         self._refresh_error_count()
+        self._update_clear_button(self.tabs.currentIndex())
 
     def _diagnostic_page(self, index: int):
         page = self.tabs.widget(index)
@@ -1998,7 +2059,13 @@ class OutputPanel(QWidget):
             page.setRowCount(0)
 
     def _update_clear_button(self, _index: int) -> None:
-        is_breakpoints = self.tabs.currentWidget() is self.breakpoints
+        current = self.tabs.currentWidget()
+        is_errors = current is self.error_panel
+        self.error_count.setVisible(is_errors)
+        for button in self.error_filter_buttons.values():
+            button.setVisible(is_errors)
+        self.tab_actions.updateGeometry()
+        is_breakpoints = current is self.breakpoints
         self.clear_button.setEnabled(not is_breakpoints)
         self.clear_button.setToolTip("请通过“调试 → 删除所有断点”清除断点" if is_breakpoints
                                     else "清空当前面板记录（不修改项目代码）")

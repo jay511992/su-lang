@@ -72,7 +72,15 @@ def _variable_node(variable: Parameter | Variable, kind: str) -> SolutionNode:
 def _assembly_node(assembly: Assembly) -> SolutionNode:
     assembly_name = visible_value(assembly.name)
     node = SolutionNode(assembly_name, "assembly", assembly.id,
-                        tooltip=f"程序集：{assembly_name}\n{assembly.remark}")
+                        tooltip=f"{'类模块' if assembly.is_class else '程序集'}：{assembly_name}\n{assembly.remark}")
+    assembly_variables = _named_items(assembly.assembly_variables)
+    if assembly_variables:
+        label = "类成员" if assembly.is_class else "程序集变量"
+        kind = "class_members" if assembly.is_class else "assembly_variables"
+        item_kind = "class_member" if assembly.is_class else "assembly_variable"
+        node.children.append(_group(label, kind, assembly.id, [
+            _variable_node(variable, item_kind) for variable in assembly_variables
+        ]))
     global_variables = _named_items(assembly.global_variables)
     if global_variables:
         node.children.append(_group("全局变量", "globals", assembly.id, [
@@ -226,6 +234,11 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
         code_file = program.find_code_file(node.node_id)
         if code_file is None:
             continue
+        class_names = [assemblies[item].name for item in code_file.assembly_ids
+                       if item in assemblies and assemblies[item].is_class]
+        if class_names:
+            node.icon = "class"
+            node.tooltip = "类：" + "、".join(class_names) + "\n双击编辑成员与方法。"
         node.children = [
             _subroutine_node(routine)
             for assembly_id in code_file.assembly_ids

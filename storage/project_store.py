@@ -52,7 +52,12 @@ class ProjectStore:
 
     @classmethod
     def _validate_manifest_assembly(cls, item: dict) -> None:
-        for key, label in (("global_variables", "全局变量"), ("type_definitions", "数据类型"), ("subroutines", "子程序")):
+        for key, label in (
+            ("global_variables", "全局变量"),
+            ("assembly_variables", "程序集变量或类成员"),
+            ("type_definitions", "数据类型"),
+            ("subroutines", "子程序"),
+        ):
             cls._object_list(item.get(key, []), label)
         for type_definition in cls._object_list(item.get("type_definitions", []), "数据类型"):
             cls._object_list(type_definition.get("members", []), "数据类型成员")
@@ -215,9 +220,14 @@ class ProjectStore:
         return {
             "id": assembly.id,
             "fingerprint": name_fingerprint(assembly.name),
+            "is_class": assembly.is_class,
             "global_variables": [
                 {"id": variable.id, "fingerprint": name_fingerprint(variable.name)}
                 for variable in assembly.global_variables
+            ],
+            "assembly_variables": [
+                {"id": variable.id, "fingerprint": name_fingerprint(variable.name)}
+                for variable in assembly.assembly_variables
             ],
             "type_definitions": [
                 {
@@ -297,9 +307,14 @@ class ProjectStore:
         return Assembly(
             id=str(item.get("id") or ""),
             name=placeholder(item),
+            is_class=bool(item.get("is_class", False)),
             global_variables=[
                 Variable(id=str(variable.get("id") or ""), name=placeholder(variable))
                 for variable in item.get("global_variables", [])
+            ],
+            assembly_variables=[
+                Variable(id=str(variable.get("id") or ""), name=placeholder(variable))
+                for variable in item.get("assembly_variables", [])
             ],
             type_definitions=[
                 TypeDefinition(

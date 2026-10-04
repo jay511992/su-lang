@@ -1,5 +1,33 @@
 # IDE 便携构建与调试工具
 
+## Agent 互联网 API 兼容探测
+
+探测器仅发送合成消息，结果不保存 URL、模型名、提示词、响应正文、项目源码或密钥：
+
+```powershell
+$env:EIDE_AGENT_COMPAT_REMOTE_URL = "https://服务地址/v1"
+$env:EIDE_AGENT_COMPAT_REMOTE_MODEL = "模型名"
+$env:EIDE_AGENT_COMPAT_REMOTE_KEY = "独立测试密钥"
+.venv\Scripts\python.exe -X utf8 tools\probe_agent_compatibility.py
+```
+
+也可显式传入 `--use-agent-settings` 读取当前 Agent 设置与 Windows 凭据。默认输出为
+`docs/agent_compatibility_results.json`；确定性协议夹具位于 `tests/fixtures/agent_protocol_compatibility.json`。
+该工具不安装、发现或启动本地推理服务，也不属于默认 pytest。
+
+## 性能基准
+
+在项目根目录使用已有 Python 3.14 虚拟环境执行：
+
+```powershell
+.venv\Scripts\python.exe -X utf8 tools\benchmark_performance.py --samples 3 --editor-lines 5000 --output docs/performance.json
+.venv\Scripts\python.exe -X utf8 tools\benchmark_editing.py --output docs/performance_editing.json
+```
+
+第一组在独立进程分别测量工作区、欢迎页和 5,000 行编辑器；启用 `tracemalloc`，仅适合同配置趋势比较。
+第二组覆盖提交、脏状态检查的不同位置、历史备份、保存、100 个类型、3,000 个候选、宽表达式和嵌套调用，
+报告 P50/P95；计时与内存采样分开，P95 是小样本经验分位数。保存基准创建的临时项目会自动清理。
+
 ## 支持库校验
 
 `validate_support_library.py` 可在第三方 `.sulib` 导入 IDE 前检查清单、依赖版本范围、文件、符号索引、

@@ -147,6 +147,7 @@ class FlowCommandRegistry:
     def __init__(self, specs: Iterable[FlowCommandSpec] = DEFAULT_FLOW_COMMANDS) -> None:
         self._by_key: dict[str, FlowCommandSpec] = {}
         self._by_name: dict[str, str] = {}
+        self._lookup_cache: dict[str, FlowCommandSpec | None] = {}
         self._revision = 0
         for spec in specs:
             self.register(spec, replace=True)
@@ -183,6 +184,7 @@ class FlowCommandRegistry:
         return self._revision
 
     def _rebuild_names(self) -> None:
+        self._lookup_cache.clear()
         self._by_name.clear()
         for spec in self._by_key.values():
             for name in (spec.canonical_name, *spec.aliases):
@@ -192,10 +194,16 @@ class FlowCommandRegistry:
 
     def spec(self, value: str) -> FlowCommandSpec | None:
         key = str(value)
+        if key in self._lookup_cache:
+            return self._lookup_cache[key]
         if key in self._by_key:
             return self._by_key[key]
-        key = self._by_name.get(self._normalize(value), "")
-        return self._by_key.get(key)
+        result = self._by_key.get(self._by_name.get(self._normalize(value), ""))
+        # 普通函数名也会查询此入口；限制负缓存，命令注册时统一失效。
+        if len(self._lookup_cache) >= 512:
+            self._lookup_cache.clear()
+        self._lookup_cache[key] = result
+        return result
 
     def by_key(self, key: str) -> FlowCommandSpec | None:
         return self._by_key.get(str(key))

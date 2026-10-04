@@ -30,6 +30,8 @@ def effective_return_type(data_type: DataType) -> DataType:
 def type_choices(program: Program, allow_void: bool = False) -> list[str]:
     names = (["无返回值"] if allow_void else []) + list(BUILTIN_TYPE_NAMES)
     for assembly in program.assemblies:
+        if assembly.is_class:
+            names.append(assembly.name)
         for definition in named_declarations(assembly.type_definitions):
             names.append(f"{assembly.name}.{definition.name}")
     return list(dict.fromkeys(names))
@@ -51,6 +53,8 @@ def resolve_type(program: Program, value: str, current: DataType, allow_void: bo
         raise ValueError("参数和变量不能使用无返回值类型")
     if name == "通用型":
         raise ValueError("通用型仅供内部使用，请选择具体类型")
+    if any(item.is_class and item.name == name for item in program.assemblies):
+        return DataType(name, name, True)
     matches = [
         (assembly, definition)
         for assembly in program.assemblies

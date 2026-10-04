@@ -43,6 +43,7 @@ class DeclarationSelectionController:
         return table, table._row_at_global_position(position)
 
     def clear(self) -> None:
+        self.page._type_viewport.clear_selection()
         for table in self.page.tables:
             if table.selectedIndexes():
                 table.selectionModel().clearSelection()
@@ -53,6 +54,7 @@ class DeclarationSelectionController:
         self._suppress_native_drag = False
 
     def _apply(self, anchor: tuple[StructureTableView, int], target: tuple[StructureTableView, int]) -> None:
+        self.page._type_viewport.ensure_range(anchor[0], target[0])
         tables = self._tables()
         if anchor[0] not in tables or target[0] not in tables:
             return
@@ -87,6 +89,7 @@ class DeclarationSelectionController:
         self.anchor = None
         self.selection_range = None
         self.mouse_anchor = None
+        self.page._type_viewport.clear_selection()
 
     def selection_mouse_press(self, _table, position: QPoint, modifiers) -> None:
         point = self._point(position)
@@ -126,6 +129,8 @@ class DeclarationSelectionController:
         return self.selection_range is not None
 
     def select_all_content(self) -> None:
+        self.page._type_viewport.all_selected = True
+        self.page._type_viewport.refresh()
         tables = self._tables()
         if tables and all(table.submit() for table in tables):
             self._apply((tables[0], -1), (tables[-1], tables[-1].model().rowCount() - 1))
@@ -138,8 +143,12 @@ class DeclarationSelectionController:
         self.select_all_content()
 
     def copy_composite_selection(self) -> bool:
+        definitions = {table.model().node_id(row) for table in self._tables()
+                       if table.model().section == "type_definitions" for row in table.selected_rows()}
         parts = [table.model().serialize_rows(table.selected_rows())
-                 for table in self._tables() if table.selected_rows()]
+                 for table in self._tables() if table.selected_rows() and not (
+                     table.model().section == "members" and table.model().commands.node_id in definitions
+                 )]
         if not parts:
             return False
         QApplication.clipboard().setText("\n".join(filter(None, parts)))

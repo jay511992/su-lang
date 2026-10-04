@@ -29,7 +29,7 @@ def _python_peak_mib() -> float:
     return round(peak / (1024 * 1024), 3)
 
 
-def _startup_sample() -> dict[str, object]:
+def _startup_sample(*, welcome: bool = False) -> dict[str, object]:
     """在当前新进程中测量导入、应用创建、控件数量和 Python 堆峰值。"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     tracemalloc.start()
@@ -40,10 +40,13 @@ def _startup_sample() -> dict[str, object]:
     qt_imported = time.perf_counter()
     application = QApplication.instance() or QApplication([])
     application_created = time.perf_counter()
-    from ui.main_window import MainWindow
+    if welcome:
+        from app import StartupWindow as Window
+    else:
+        from ui.main_window import MainWindow as Window
 
     application_imported = time.perf_counter()
-    window = MainWindow()
+    window = Window()
     window.show()
     application.processEvents()
     window_created = time.perf_counter()
@@ -174,6 +177,8 @@ def _build_sample() -> dict[str, object]:
 
 
 def _child_sample(kind: str, editor_lines: int) -> dict[str, object]:
+    if kind == "welcome":
+        return _startup_sample(welcome=True)
     if kind == "startup":
         return _startup_sample()
     if kind == "editor":
@@ -377,6 +382,7 @@ def collect_report(samples: int, editor_lines: int, *, include_build: bool = Fal
         raise ValueError("编辑器行数必须在 10 到 100000 之间")
     startup_samples = [_run_child("startup", editor_lines) for _index in range(samples)]
     editor_samples = [_run_child("editor", editor_lines) for _index in range(samples)]
+    welcome_samples = [_run_child("welcome", editor_lines) for _index in range(samples)]
     build_samples = [_run_child("build", editor_lines) for _index in range(samples)] if include_build else []
     environment = {
         key: startup_samples[0][key]
@@ -395,6 +401,7 @@ def collect_report(samples: int, editor_lines: int, *, include_build: bool = Fal
         },
         "startup": {"median": _median_metrics(startup_samples), "samples": startup_samples},
         "editor": {"median": _median_metrics(editor_samples), "samples": editor_samples},
+        "welcome": {"median": _median_metrics(welcome_samples), "samples": welcome_samples},
     }
     if build_samples:
         report["build"] = {"median": _median_metrics(build_samples), "samples": build_samples}
@@ -407,7 +414,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--editor-lines", type=int, default=5000, help="大型编辑器源码行数")
     parser.add_argument("--output", type=Path, help="可选 JSON 报告路径")
     parser.add_argument("--include-build", action="store_true", help="使用随附 GCC 采集真实首次构建")
-    parser.add_argument("--child", choices=("startup", "editor", "build"), help=argparse.SUPPRESS)
+    parser.add_argument("--child", choices=("startup", "welcome", "editor", "build"), help=argparse.SUPPRESS)
     return parser
 
 

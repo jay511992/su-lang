@@ -49,17 +49,18 @@ def collect_editor_symbols(
         if selected_routines is None or routine.id in selected_routines
     ]
     return EditorSymbolSet(
-        assemblies=_names(assembly.name for assembly in program.assemblies),
+        assemblies=_names(assembly.name for assembly in program.assemblies if not assembly.is_class),
         user_functions=_names(
             routine.name
             for assembly in program.assemblies
+            if not assembly.is_class
             for routine in assembly.subroutines
         ),
-        user_types=_names(
+        user_types=_names([
             type_definition.name
             for assembly in program.assemblies
             for type_definition in named_declarations(assembly.type_definitions)
-        ),
+        ]),
         parameters=_names(
             parameter.name
             for routine in routines
@@ -73,7 +74,8 @@ def collect_editor_symbols(
         global_variables=_names(
             variable.name
             for assembly in program.assemblies
-            for variable in assembly.global_variables
+            if not assembly.is_class
+            for variable in (*assembly.global_variables, *assembly.assembly_variables)
         ),
         member_variables=_names(
             member.name

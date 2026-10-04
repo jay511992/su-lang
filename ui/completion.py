@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 from collections.abc import Collection
+from functools import lru_cache
 from typing import TypedDict
 
 from PySide6.QtCore import (
@@ -69,10 +70,16 @@ _COMPLETION_IDENTIFIER_PATTERN = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
 _HASH_REFERENCE_PATTERN = rf"(?:{_COMPLETION_IDENTIFIER_PATTERN}|\d+)"
 _COMPLETION_MODEL_CACHE: OrderedDict[
     tuple,
-    tuple[QStandardItemModel, dict[str, str], dict[str, str]],
+    tuple[QStandardItemModel, dict[str, str], dict[str, tuple[str, str, str, str]]],
 ] = OrderedDict()
 # 最多保留 32 组候选模型；增加容量会降低重建次数，但占用更多 Qt 对象内存。
 _COMPLETION_MODEL_CACHE_LIMIT = 32
+
+
+@lru_cache(maxsize=256)
+def _detail_html(detail: str, title: str, category: str, parent: str) -> str:
+    """详情仅在悬停时生成；别名共享同一张卡片并限制缓存大小。"""
+    return format_completion_detail(detail, title=title, category=category, parent=parent)
 
 
 def avoid_duplicate_call_parentheses(
@@ -318,7 +325,7 @@ class SmartCompleter(QCompleter):
         self._popup_configured = False
         self._entries_signature: tuple | None = None
         self._detail_by_name: dict[str, str] = {}
-        self._detail_html_by_name: dict[str, str] = {}
+        self._detail_html_by_name: dict[str, tuple[str, str, str, str]] = {}
         self._pending_detail_index = QModelIndex()
         self._pending_detail_position = QPoint()
         self._detail_timer = QTimer(self)
@@ -596,6 +603,7 @@ class SmartCompleter(QCompleter):
             icon_factory = SolutionIcons()
             icon_names = {
                 "系统语法": "syntax_command",
+                "系统关键词": "syntax_command",
                 "内置类型": "type_definition",
                 "数据类型": "type_definition",
                 "支持库函数": "library_function",
@@ -644,15 +652,10 @@ class SmartCompleter(QCompleter):
                     insert_match = re.match(_COMPLETION_IDENTIFIER_PATTERN, name)
                     if insert_match is not None:
                         lookup_names.add(insert_match.group(0).casefold())
-                    detail_html = format_completion_detail(
-                        detail,
-                        title=display,
-                        category=category,
-                        parent=str(current["parent"]),
-                    )
+                    detail_payload = (detail, display, category, str(current["parent"]))
                     for lookup_name in lookup_names:
                         self._detail_by_name[str(lookup_name).casefold()] = detail
-                        self._detail_html_by_name[str(lookup_name).casefold()] = detail_html
+                        self._detail_html_by_name[str(lookup_name).casefold()] = detail_payload
                 item.setData(search_keys, Qt.ItemDataRole.UserRole + 2)
                 item.setData(True, Qt.ItemDataRole.UserRole + 3)
                 # 排序会多次比较同一候选；拼音必须按中文显示名计算，
@@ -688,7 +691,8 @@ class SmartCompleter(QCompleter):
 
     def detail_html_for_name(self, name: str) -> str:
         """返回适合正文悬停显示的彩色候选详情卡片。"""
-        return self._detail_html_by_name.get(str(name).strip().casefold(), "")
+        payload = self._detail_html_by_name.get(str(name).strip().casefold())
+        return _detail_html(*payload) if payload is not None else ""
 
     def setCompletionPrefix(self, prefix: str) -> None:
         """设置普通查询；普通查询不检索支持库常量。"""

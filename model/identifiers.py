@@ -65,7 +65,7 @@ def migrate_legacy_default_names(program: Program) -> bool:
 
     for assembly in program.assemblies:
         rename(assembly)
-        for variable in assembly.global_variables:
+        for variable in (*assembly.global_variables, *assembly.assembly_variables):
             rename(variable)
         for definition in assembly.type_definitions:
             rename(definition)
@@ -110,7 +110,8 @@ def invalid_declaration_names(program: Program) -> dict[str, str]:
     """记录旧声明的非法名称，让用户可以逐个修正而不会被其他旧名称阻塞。"""
     result = {}
     for assembly in program.assemblies:
-        nodes = [assembly, *assembly.global_variables, *assembly.type_definitions]
+        nodes = [assembly, *assembly.global_variables, *assembly.assembly_variables,
+                 *assembly.type_definitions]
         for definition in assembly.type_definitions:
             nodes.extend(definition.members)
         for routine in assembly.subroutines:

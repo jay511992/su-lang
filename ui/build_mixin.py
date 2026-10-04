@@ -15,6 +15,7 @@ from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
+from compiler.process_executor import CancellationToken
 from debug.source_map import SourceMap
 from services.build_service import BuildService
 from ui.build_environment_dialog import BuildConfigurationDialog
@@ -45,12 +46,21 @@ class _BuildWorker(QThread):
         self.root = Path(root)
         self.configuration = type(configuration).from_dict(configuration.to_dict())
         self.operation = operation
+        self.cancellation = CancellationToken()
+        self.stop_requested = False
+
+    def requestInterruption(self) -> None:
+        """保留 Qt 接口，同时覆盖线程尚未启动时的取消竞态。"""
+        self.stop_requested = True
+        self.cancellation.request()
+        self.service.cancel()
+        super().requestInterruption()
 
     def run(self) -> None:
         """在线程中执行构建并发出成功或失败信号。"""
         try:
             result = self.service.build(self.program, self.root, self.configuration,
-                                        dry_run=False, operation=self.operation)
+                                        dry_run=False, operation=self.operation, cancellation=self.cancellation)
         except Exception as error:  # noqa: BLE001 - 线程边界必须把未知异常转换为 Qt 信号
             self.failed.emit(str(error))
         else:
@@ -278,6 +288,12 @@ class BuildMixin:
             QTimer.singleShot(0, self._start_debug_session)
 
     def _finish_build(self: MainWindowProtocol, result, operation: str) -> None:
+        if getattr(result, "cancelled", False):
+            self._launch_after_build = False
+            self._start_debug_after_build = False
+            self.output.appendPlainText(result.output or "构建已取消。")
+            self.statusBar().showMessage("编译已取消", 5000)
+            return
         generated_project = getattr(result, "generated_project", None)
         if generated_project is not None:
             source_positions = {}

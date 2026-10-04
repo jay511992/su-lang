@@ -169,6 +169,7 @@ class SyntaxRegistry:
         result: list[tuple[str, str, str, str, tuple[str, ...], bool, str, str, int]] = []
         labels = {
             "system_command": "系统语法", "builtin_type": "内置类型",
+            "system_keyword": "系统关键词",
             "library_function": "支持库函数", "library_type": "支持库类型",
             "library_constant": "支持库常量",
         }
@@ -220,7 +221,7 @@ def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[S
     for syntax in syntaxes:
         spec = flow_command_spec(syntax.name) if syntax.category == "流程控制" else None
         name = spec.canonical_name if spec else syntax.name
-        aliases = tuple(dict.fromkeys(
+        aliases = () if syntax.category == "系统关键词" else tuple(dict.fromkeys(
             item
             for item in ((*spec.aliases,) if spec else (syntax.english_name,))
             if item and item != name
@@ -231,7 +232,11 @@ def core_syntax_entries(syntaxes: Iterable[CoreSyntax] = CORE_SYNTAX) -> tuple[S
         )
         result.append(SyntaxEntry(
             name,
-            "builtin_type" if syntax.category == "数据类型" else "system_command",
+            (
+                "builtin_type" if syntax.category == "数据类型"
+                else "system_keyword" if syntax.category == "系统关键词"
+                else "system_command"
+            ),
             aliases,
             syntax.description,
             f"system:{syntax.category}",

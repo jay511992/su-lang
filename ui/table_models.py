@@ -21,6 +21,7 @@ from storage.source_identity import visible_value
 _INVALID_INDEX = QModelIndex()
 _NAME_LABELS = {
     "assembly": "程序集",
+    "assembly_variables": "程序集变量",
     "global_variables": "全局变量",
     "declaration": "子程序",
     "parameters": "参数",
@@ -75,6 +76,7 @@ TABLE_COLUMNS = {
 }
 
 TABLE_COLUMNS["global_variables"] = TABLE_COLUMNS["variables"]
+TABLE_COLUMNS["assembly_variables"] = TABLE_COLUMNS["variables"]
 TABLE_COLUMNS["resources"] = (
     TableColumn("名称", "name", width=180),
     TableColumn("类型", "kind", "resource_kind", 110),
@@ -102,6 +104,10 @@ class StructureTableModel(QAbstractTableModel):
         self.columns = TABLE_COLUMNS[section]
         self.syntax_registry = syntax_registry
         self._rows = self._read_rows()
+        scope = commands.snapshot()
+        if isinstance(scope, Assembly) and scope.is_class and section in {"assembly", "assembly_variables"}:
+            self.columns = (TableColumn("类名" if section == "assembly" else "类成员", "name",
+                                        width=self.columns[0].width), *self.columns[1:])
         self.before_edit = lambda: True
         self.last_error = ""
         self.navigation_changed = True
@@ -253,6 +259,10 @@ class StructureTableModel(QAbstractTableModel):
             return self.fail(ValueError("名称必须是文本"))
         name = value
         label = _NAME_LABELS.get(self.section, "声明")
+        if self.section == "assembly_variables":
+            scope = self.commands.snapshot()
+            if isinstance(scope, Assembly) and scope.is_class:
+                label = "类成员"
         if is_blank_name(name):
             return True
         if not is_identifier(name):

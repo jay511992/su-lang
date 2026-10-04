@@ -44,8 +44,9 @@ class ModelValidator:
         project_root: str | Path | None = None,
         *,
         validate_calls: bool = True,
+        validate_return_values: bool = True,
     ) -> list[ValidationIssue]:
-        """校验项目结构，并可在完整检查阶段校验函数调用。"""
+        """校验项目结构，并按阶段检查调用参数和返回值完整性。"""
         issues: list[ValidationIssue] = []
         ids: set[str] = set()
 
@@ -292,6 +293,27 @@ class ModelValidator:
             ):
                 issues.append(ValidationIssue("error", "unassigned_assembly", f"程序集未归属代码文件：{assembly.name}", assembly.id))
             self._validate_variables(assembly.global_variables, "全局变量", ids, issues)
+            self._validate_variables(
+                assembly.assembly_variables,
+                "类成员" if assembly.is_class else "程序集变量",
+                ids,
+                issues,
+            )
+            if assembly.is_class:
+                from model.class_symbols import LIFECYCLE_METHODS
+                from model.data_types import BUILTIN_TYPE_NAMES
+
+                if assembly.name in {*BUILTIN_TYPE_NAMES, "无返回值", "通用型"}:
+                    issues.append(ValidationIssue("error", "class_name_conflict", "类名不能与内置类型相同", assembly.id))
+                field_names = {item.name for item in named_declarations(assembly.assembly_variables)}
+                for method in named_declarations(assembly.subroutines):
+                    if method.name in field_names or method.name == assembly.name:
+                        issues.append(ValidationIssue("error", "class_member_conflict", "方法名不能与字段或类名相同", method.id))
+                    if method.name in LIFECYCLE_METHODS and (
+                        list(named_declarations(method.parameters))
+                        or type_label(effective_return_type(method.return_type)) != "无返回值"
+                    ):
+                        issues.append(ValidationIssue("error", "class_lifecycle_signature", "生命周期方法不能声明参数或返回值", method.id))
             type_names: set[str] = set()
             for type_definition in named_declarations(assembly.type_definitions):
                 check_id(type_definition.id, "数据类型")
@@ -328,6 +350,8 @@ class ModelValidator:
                     node for node in flow.walk() if isinstance(node, FlowReturn)
                 ]
                 if return_type == "无返回值":
+                    # 编辑阶段也保留明确的“无返回值却返回值”错误，避免把
+                    # 已经写出的语义冲突误认为只是暂未完成的正文。
                     for node in return_nodes:
                         if node.value.strip():
                             issues.append(ValidationIssue(
@@ -336,7 +360,7 @@ class ModelValidator:
                                 f"无返回值函数“{subroutine.name}”不能返回一个值",
                                 node.statement_id or subroutine.id,
                             ))
-                else:
+                elif validate_return_values:
                     valued_returns = [
                         node for node in return_nodes if node.value.strip()
                     ]
@@ -355,6 +379,12 @@ class ModelValidator:
                                 f"函数“{subroutine.name}”的返回语句必须提供 {return_type} 值",
                                 node.statement_id or subroutine.id,
                             ))
+        from model.class_symbols import class_dependency_order
+
+        try:
+            class_dependency_order(program)
+        except ValueError as error:
+            issues.append(ValidationIssue("error", "class_value_cycle", str(error), program.id))
         if validate_calls:
             issues.extend(
                 ValidationIssue(

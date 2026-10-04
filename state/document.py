@@ -37,6 +37,7 @@ from state.breakpoint_binding import BreakpointBinding
 from state.history import History
 from storage.atomic_file import atomic_write_text
 from storage.project_store import ProjectStore
+from storage.source_file_cache import SourceFileCache
 from storage.source_file_store import SourceFileStore
 from storage.source_identity import (
     cpp_embed_match_key,
@@ -72,6 +73,7 @@ class ProjectDocument:
         self.store = ProjectStore()
         self.source_store = SourceFileStore()
         self.serializer = SourceSerializer()
+        self._source_file_cache = SourceFileCache()
         self.validator = ModelValidator()
         self.breakpoint_binding = BreakpointBinding(self.serializer)
         self.dirty = False
@@ -79,7 +81,7 @@ class ProjectDocument:
         self.load_diagnostics: list[str] = []
         self._migrate_debug_breakpoints()
         # 保存检查点独立于撤销栈；撤销回该状态时应恢复“已保存”标记。
-        self._clean_state = deepcopy(self.program.to_dict())
+        self._clean_program = self.snapshot()
 
     def _append_load_diagnostic(self, message: str) -> None:
         """按文件载入批次去重诊断，避免同一错误在界面重复刷屏。"""
@@ -117,12 +119,12 @@ class ProjectDocument:
 
     def _mark_clean(self) -> None:
         """把当前项目记为磁盘一致状态。"""
-        self._clean_state = deepcopy(self.program.to_dict())
+        self._clean_program = self.snapshot()
         self.dirty = False
 
     def _refresh_dirty_state(self) -> None:
         """根据保存检查点刷新修改标记。"""
-        self.dirty = self.program.to_dict() != self._clean_state
+        self.dirty = self.program != self._clean_program
 
     def autosave_path(self) -> Path | None:
         """Return a sidecar used for crash recovery, when the project has a path."""
@@ -172,8 +174,7 @@ class ProjectDocument:
 
     def commit(self, description: str, operation: Callable[[Program], None]) -> bool:
         self._migrate_debug_breakpoints()
-        # 当前对象作为旧状态交给历史记录；只复制一份工作副本执行操作，
-        # 这样下一次编辑不会改写上一条记录，同时避免 before/after 双快照。
+        # 只复制一份工作 AST 执行操作；序列化结果由历史接管并共享未变子树。
         before = self.program
         before_data = before.to_dict()
         working = Program.from_dict(before_data)
@@ -189,13 +190,12 @@ class ProjectDocument:
         if after_data == before_data:
             self.program = before
             return False
-        # after 本身就是操作完成后的独立快照，直接作为当前文档和历史
-        # 记录使用，避免再次序列化复制大型项目。
-        self.history.record_owned(before, after, description)
+        # 历史不持有可变 AST，避免工作区会话等直接修改污染旧记录。
+        self.history.record_data(before_data, after_data, description)
         self.program = after
         self.program.ensure_code_files()
-        # 比较修改和更新脏标记共用事务快照，避免每次按键重复序列化项目。
-        self.dirty = after_data != self._clean_state
+        # 直接比较独立保存检查点，保留修改回原值即恢复干净状态的语义。
+        self.dirty = after != self._clean_program
         return True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
@@ -212,6 +212,9 @@ class ProjectDocument:
                     program,
                     project_root,
                     validate_calls=False,
+                    # 编辑声明或正文时允许用户暂时还没有写完返回语句；
+                    # 文档检查、构建和导出仍使用严格的默认校验。
+                    validate_return_values=False,
                 )
                 if issue.level == "error" and not (
                     issue.code == "invalid_name"
@@ -357,7 +360,11 @@ class ProjectDocument:
         if found is None:
             raise KeyError(f"找不到子程序：{subroutine_id}")
         assembly, subroutine = found
-        return self.serializer.serialize_subroutine(subroutine, assembly.name)
+        return self.serializer.serialize_subroutine(
+            subroutine,
+            assembly.name,
+            is_class=assembly.is_class,
+        )
 
     def write_subroutine_source(self, subroutine_id: str, source: str) -> None:
         self.write_subroutine_sources({subroutine_id: source})
@@ -464,8 +471,8 @@ class ProjectDocument:
         preserve_transaction = False
         try:
             temporary_project = temporary_root / target.name
-            stored_program = deepcopy(self.program)
-            self._save_code_file_sidecars(temporary_project, stored_program)
+            stored_program = self.snapshot()
+            self._save_code_file_sidecars(temporary_project, stored_program, existing_root=root)
             # 汇总源码只由“导出源码”显式生成；普通项目保存仅发布清单和
             # code_files 中列出的单文件源码。该参数仅保留给兼容调用方。
             if write_source_sidecar:
@@ -687,7 +694,7 @@ class ProjectDocument:
         referenced = [
             assembly
             for assembly in program.assemblies
-            if assembly.id in set(code_file.assembly_ids)
+            if assembly.id in set(code_file.assembly_ids) and not assembly.is_class
         ]
         attribute = "global_variables" if code_file.file_kind == "globals" else "type_definitions"
         incoming = [
@@ -707,8 +714,13 @@ class ProjectDocument:
         target = next((assembly for assembly in referenced if getattr(assembly, attribute)), None)
         target = target or next(iter(referenced), None)
         if target is None and incoming:
-            target = program.assemblies[0] if program.assemblies else Assembly()
-            if not program.assemblies:
+            target = next((item for item in program.assemblies if not item.is_class), None)
+            if target is None:
+                names = {item.name for item in program.assemblies}
+                index = 1
+                while f"程序集{index}" in names:
+                    index += 1
+                target = Assembly(name=f"程序集{index}")
                 program.assemblies.append(target)
             if target.id not in code_file.assembly_ids:
                 code_file.assembly_ids.append(target.id)
@@ -803,7 +815,7 @@ class ProjectDocument:
                 old_assemblies[index] if index < len(old_assemblies) else None,
             )
             if old_assembly is not None:
-                if program.metadata.get("split_declaration_files"):
+                if program.metadata.get("split_declaration_files") and not new_assembly.is_class:
                     # 函数文件不再重复保存全局变量和数据类型；载入函数文件
                     # 时保留清单索引或已载入声明文件中的对应节点。
                     new_assembly.global_variables = deepcopy(old_assembly.global_variables)
@@ -828,7 +840,10 @@ class ProjectDocument:
     @staticmethod
     def _resolve_program_types(program: Program) -> None:
         for assembly in program.assemblies:
-            for variable in named_declarations(assembly.global_variables):
+            for variable in named_declarations((
+                *assembly.global_variables,
+                *assembly.assembly_variables,
+            )):
                 if (
                     decode_index_value(variable.name) is not None
                     or type_label(variable.type) in {"", "通用型"}
@@ -877,12 +892,16 @@ class ProjectDocument:
     @staticmethod
     def _preserve_assembly_ids(old: Assembly, new: Assembly) -> None:
         new.id = old.id
-        for old_variable, new_variable in ProjectDocument._match_nodes(
-            old.global_variables, new.global_variables, lambda item: name_match_key(item.name)
+        for old_variables, new_variables in (
+            (old.global_variables, new.global_variables),
+            (old.assembly_variables, new.assembly_variables),
         ):
-            new_variable.id = old_variable.id
-            if new_variable.type.name == old_variable.type.name:
-                new_variable.type = old_variable.type
+            for old_variable, new_variable in ProjectDocument._match_nodes(
+                old_variables, new_variables, lambda item: name_match_key(item.name)
+            ):
+                new_variable.id = old_variable.id
+                if new_variable.type.name == old_variable.type.name:
+                    new_variable.type = old_variable.type
         for old_type, new_type in ProjectDocument._match_nodes(
             old.type_definitions, new.type_definitions, lambda item: name_match_key(item.name)
         ):
@@ -895,6 +914,31 @@ class ProjectDocument:
             old.subroutines, new.subroutines, lambda item: name_match_key(item.name)
         ):
             ProjectDocument._preserve_subroutine_ids(old_subroutine, new_subroutine)
+
+    def parse_code_file_sources(
+        self, sources: dict[str, str], new_sources: dict[str, str] | None = None,
+    ) -> Program:
+        """在隔离快照中合并多份易代码，最后统一解析跨文件类型；不提交历史。"""
+        candidate = self.snapshot()
+        for file_id, source in sources.items():
+            self.parse_code_file_source(
+                file_id, source, validate=False, base_program=candidate, resolve_types=False,
+            )
+        for path, source in (new_sources or {}).items():
+            normalized = self._normalized_code_file_path(path)
+            if normalized.as_posix() != path:
+                raise ValueError("新建源码必须使用规范的 .su 相对路径")
+            self._ensure_unique_code_file_path(candidate, normalized)
+            if not any(line.startswith((".程序集 ", ".类模块 ")) for line in source.splitlines()):
+                raise ValueError("新建源码必须显式声明程序集或类模块")
+            parsed = self.serializer.deserialize_code_file(source, normalized.stem)
+            if len(parsed.assemblies) != 1:
+                raise ValueError("新建代码文件必须包含一个程序集或类模块")
+            code_file = CodeFile(name=normalized.stem, relative_path=path)
+            candidate.code_files.append(code_file)
+            self._apply_parsed_code_file(candidate, code_file.id, parsed)
+        self._resolve_program_types(candidate)
+        return candidate
 
     def write_code_file_source(self, code_file_id: str, source: str, *, validate: bool = True) -> bool:
         candidate = self.parse_code_file_source(code_file_id, source, validate=validate)
@@ -1046,6 +1090,8 @@ class ProjectDocument:
         name: str | None = None,
         relative_path: str | None = None,
         assembly_id: str | None = None,
+        *,
+        is_class: bool = False,
     ) -> str:
         """创建函数源码文件，可选择复用已有的声明程序集。"""
         names = {item.name.casefold() for item in self.program.code_files}
@@ -1053,7 +1099,7 @@ class ProjectDocument:
         if requested_path is not None:
             self._ensure_unique_code_file_path(self.program, requested_path)
 
-        base_name = self._normalize_code_file_name(name or (requested_path.stem if requested_path else "代码文件"))
+        base_name = self._normalize_code_file_name(name or (requested_path.stem if requested_path else ("类" if is_class else "代码文件")))
         candidate_name = base_name
         number = 1 if name is None and requested_path is None else 2
         while candidate_name.casefold() in names:
@@ -1071,7 +1117,12 @@ class ProjectDocument:
             if assembly is None:
                 raise KeyError(f"找不到程序集：{assembly_id}")
         else:
-            assembly = Assembly(name=self._next_assembly_name())
+            assembly = Assembly(name=candidate_name if is_class else self._next_assembly_name(), is_class=is_class)
+            if is_class:
+                assembly.subroutines = [
+                    Subroutine(name="_初始化", return_type=DataType(""), remark="当基于本类的对象被创建后，此方法会被自动调用"),
+                    Subroutine(name="_销毁", return_type=DataType(""), remark="当基于本类的对象被销毁前，此方法会被自动调用"),
+                ]
         code_file = CodeFile(
             name=candidate_name,
             relative_path=normalized_path.as_posix(),
@@ -1083,7 +1134,7 @@ class ProjectDocument:
                 program.assemblies.append(assembly)
             program.code_files.append(code_file)
 
-        self.commit_validated("新建代码文件", operation)
+        self.commit_validated("新建类" if is_class else "新建代码文件", operation)
         return code_file.id
 
     def create_source_folder(self, relative_path: str) -> str:
@@ -1159,7 +1210,7 @@ class ProjectDocument:
         for assembly in self.program.assemblies:
             if is_placeholder(assembly.name):
                 return True
-            for variable in assembly.global_variables:
+            for variable in (*assembly.global_variables, *assembly.assembly_variables):
                 if is_placeholder(variable.name):
                     return True
             for definition in assembly.type_definitions:
@@ -1508,9 +1559,11 @@ class ProjectDocument:
             number += 1
         return f"Assembly{number}"
 
-    def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None) -> None:
+    def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None,
+                               *, existing_root: Path | None = None) -> None:
         root = project_path.parent.resolve()
         program = program or self.program
+        self._source_file_cache.prune(program)
         for code_file in program.code_files:
             relative = Path(code_file.relative_path)
             if relative.is_absolute() or ".." in relative.parts:
@@ -1519,11 +1572,19 @@ class ProjectDocument:
             targets = [relative.with_suffix(suffix)]
             if suffix == LEGACY_SOURCE_SUFFIX:
                 targets.append(relative.with_suffix(SOURCE_SUFFIX))
-            source = self.serializer.serialize_code_file(program, code_file.id)
+            source = (self._source_file_cache.serialize(self.serializer, program, code_file)
+                      if existing_root is not None else self.serializer.serialize_code_file(program, code_file.id))
             for relative_target in targets:
                 target = (root / relative_target).resolve()
                 if root not in target.parents:
                     raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+                if existing_root is not None:
+                    existing = existing_root / relative_target
+                    if existing_root not in existing.resolve(strict=False).parents:
+                        raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+                    # 比较实际内容而非时间戳，外部修改/删除后仍会正确恢复文件。
+                    if existing.is_file() and existing.read_bytes().replace(b"\r\n", b"\n") == source.encode("utf-8"):
+                        continue
                 self._atomic_write(target, source)
 
     @staticmethod
@@ -1571,11 +1632,17 @@ class ProjectDocument:
         project_root: str | Path | None = None,
         *,
         validate_calls: bool = True,
+        validate_return_values: bool = True,
     ) -> list[ValidationIssue]:
         root = project_root
         if root is None and self.path is not None:
             root = self.path.parent
-        return self.validator.validate(self.program, root, validate_calls=validate_calls)
+        return self.validator.validate(
+            self.program,
+            root,
+            validate_calls=validate_calls,
+            validate_return_values=validate_return_values,
+        )
 
     def get_subroutine(self, subroutine_id: str) -> Subroutine:
         found = self.program.find_subroutine(subroutine_id)
@@ -1613,10 +1680,14 @@ class ProjectDocument:
         for old_assembly, new_assembly in assembly_pairs:
             new_assembly.id = old_assembly.id
             assembly_id_map[old_assembly.id] = new_assembly.id
-            for old_variable, new_variable in ProjectDocument._match_nodes(
-                old_assembly.global_variables, new_assembly.global_variables, lambda item: name_match_key(item.name)
+            for old_variables, new_variables in (
+                (old_assembly.global_variables, new_assembly.global_variables),
+                (old_assembly.assembly_variables, new_assembly.assembly_variables),
             ):
-                new_variable.id = old_variable.id
+                for old_variable, new_variable in ProjectDocument._match_nodes(
+                    old_variables, new_variables, lambda item: name_match_key(item.name)
+                ):
+                    new_variable.id = old_variable.id
             for old_type, new_type in ProjectDocument._match_nodes(
                 old_assembly.type_definitions, new_assembly.type_definitions, lambda item: name_match_key(item.name)
             ):

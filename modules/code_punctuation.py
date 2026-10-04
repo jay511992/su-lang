@@ -8,6 +8,12 @@ from __future__ import annotations
 
 import re
 
+from modules.system_keywords import (
+    BINARY_SYSTEM_KEYWORDS,
+    PREFIX_SYSTEM_KEYWORDS,
+    match_system_keyword,
+)
+
 _CODE_PUNCTUATION = str.maketrans({
     "（": "(",
     "）": ")",
@@ -313,6 +319,12 @@ def _tokenize_code_line(line: str) -> tuple[list[str], list[str]]:
             index = marker.end()
             whitespace_start = index
             continue
+        keyword = match_system_keyword(line, index)
+        if keyword is not None:
+            tokens.append(keyword.name)
+            index += len(keyword.name)
+            whitespace_start = index
+            continue
         operator = next((item for item in _MULTI_OPERATORS if line.startswith(item, index)), "")
         if operator:
             tokens.append(operator)
@@ -356,7 +368,7 @@ def _is_callable_token(token: str) -> bool:
 
 def _is_binary_operator(tokens: list[str], index: int, token: str) -> bool:
     """判断运算符在当前位置是否为二元形式。"""
-    if token in _ALWAYS_BINARY_OPERATORS:
+    if token in _ALWAYS_BINARY_OPERATORS or token in BINARY_SYSTEM_KEYWORDS:
         return True
     if token not in _AMBIGUOUS_BINARY_OPERATORS or index == 0 or index + 1 >= len(tokens):
         return False
@@ -369,9 +381,13 @@ def _is_binary_operator(tokens: list[str], index: int, token: str) -> bool:
 
 def _is_operator_token(token: str) -> bool:
     """判断符号是否属于一元或二元运算符。"""
-    return token in _ALWAYS_BINARY_OPERATORS or token in _AMBIGUOUS_BINARY_OPERATORS or token in {
-        "!", "~", "++", "--",
-    }
+    return (
+        token in _ALWAYS_BINARY_OPERATORS
+        or token in _AMBIGUOUS_BINARY_OPERATORS
+        or token in BINARY_SYSTEM_KEYWORDS
+        or token in PREFIX_SYSTEM_KEYWORDS
+        or token in {"!", "~", "++", "--"}
+    )
 
 
 def _comma_starts_empty_slot(tokens: list[str], index: int) -> bool:

@@ -31,10 +31,12 @@ test_output.txt
 !/tools/README.md
 !/tools/package_windows.ps1
 !/tools/benchmark_performance.py
+!/tools/benchmark_editing.py
 !/tools/benchmark_new_subroutine.py
 !/tools/collect_msvc_environment.py
 !/tools/generate_release_manifest.py
 !/tools/validate_support_library.py
+!/tools/probe_agent_compatibility.py
 # 开发工具的个人状态；共享 .vscode/settings.json 保留在版本控制中。
 .idea/
 .docs/

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QSizePolicy,
+    QSpacerItem,
     QVBoxLayout,
     QWidget,
 )
@@ -30,8 +31,10 @@ from ui.table_editor import create_section_editor
 from ui.table_view import StructureTableView
 from ui.text_ranges import qt_character_offset
 
-# 声明、参数和局部变量表需要首尾相接，表格边框统一承担分隔线。
-DECLARATION_TABLE_SPACING = 0
+# 程序集/类成员、函数名/参数保持相接；局部变量属于独立声明区，
+# 只在变量表前保留纵向间距。
+ASSEMBLY_TABLE_SPACING = 0
+ROUTINE_VARIABLE_TOP_SPACING = 4
 ROUTINE_COLLAPSED_BOTTOM_SPACING = 8
 
 
@@ -289,8 +292,15 @@ class RoutineBlock(QWidget):
         declarations_layout = QVBoxLayout(declarations)
         self.declarations_layout = declarations_layout
         declarations_layout.setContentsMargins(36, 0, 0, 0)
-        declarations_layout.setSpacing(DECLARATION_TABLE_SPACING)
+        declarations_layout.setSpacing(0)
+        self._variable_spacing = QSpacerItem(
+            0, 0,
+            QSizePolicy.Policy.Minimum,
+            QSizePolicy.Policy.Fixed,
+        )
         for section in owner.table_sections:
+            if section == "variables":
+                declarations_layout.addSpacerItem(self._variable_spacing)
             table = create_section_editor(
                 section, self.commands, declarations, owner.syntax_registry,
                 owner.editor_settings, owner, model_parent=self,
@@ -378,6 +388,13 @@ class RoutineBlock(QWidget):
         )
         self.tables["parameters"].setVisible(parameters_visible)
         self.tables["variables"].setVisible(variables_visible)
+        self._variable_spacing.changeSize(
+            0,
+            ROUTINE_VARIABLE_TOP_SPACING if variables_visible else 0,
+            QSizePolicy.Policy.Minimum,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.declarations_layout.invalidate()
         self._update_table_seams(parameters_visible, variables_visible)
         self.body.setVisible(not self._collapsed)
 
@@ -386,13 +403,14 @@ class RoutineBlock(QWidget):
         parameters_visible: bool,
         variables_visible: bool,
     ) -> None:
-        """让后一张表的顶边承担相邻表格的唯一接缝。"""
+        """函数名与参数共享接缝，变量表在间距后保留完整外框。"""
+        del variables_visible
         self.tables["declaration"].set_outer_border_sides(
-            bottom=not parameters_visible
+            top=True,
+            bottom=not parameters_visible,
         )
-        self.tables["parameters"].set_outer_border_sides(
-            bottom=not variables_visible
-        )
+        self.tables["parameters"].set_outer_border_sides(top=True, bottom=True)
+        self.tables["variables"].set_outer_border_sides(top=True, bottom=True)
 
     def refresh(self) -> None:
         for table in self.tables.values():
@@ -452,10 +470,10 @@ class StructuredCodeEditor(QScrollArea):
         self.editor_settings = (editor_settings or EditorSettings.defaults()).normalized()
         self.assembly_id = assembly_id
         self.source_file_id = str(source_file_id)
+        self.commands = AssemblyEditor(document, assembly_id)
         self.table_sections = tuple(section for section in sections if section in {
             "declaration", "parameters", "variables",
         })
-        self.commands = AssemblyEditor(document, assembly_id)
         self.active_id = str(active_subroutine_id)
         self._lazy_routines = bool(lazy_routines)
         self._show_all_routines = False
@@ -531,15 +549,19 @@ class StructuredCodeEditor(QScrollArea):
         header_layout = QVBoxLayout(assembly_header)
         self.header_layout = header_layout
         header_layout.setContentsMargins(36, 0, 0, 14)
-        header_layout.setSpacing(DECLARATION_TABLE_SPACING)
+        header_layout.setSpacing(ASSEMBLY_TABLE_SPACING)
         self.tables: dict[str, StructureTableView] = {}
-        for section in (item for item in sections if item == "assembly"):
+        header_sections = [item for item in sections if item == "assembly"]
+        header_sections.append("assembly_variables")
+        for section in header_sections:
             table = create_section_editor(
                 section, self.commands, assembly_header, self.syntax_registry,
                 self.editor_settings, self, model_parent=self,
             )
             model = table.model()
             model.before_edit = self.try_sync_bodies
+            if section == "assembly_variables" and self.commands.snapshot().is_class:
+                table.setAccessibleName("类成员表")
             table.draft_changed.connect(self.draft_changed)
             table.focused.connect(lambda table_ref: self.table_focused(table_ref))
             model.changed.connect(self._assembly_changed)
@@ -547,6 +569,12 @@ class StructuredCodeEditor(QScrollArea):
             table.position_changed.connect(lambda table_ref=table: self._assembly_selected(table_ref))
             self.tables[section] = table
             header_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
+        assembly_table = self.tables.get("assembly")
+        if assembly_table is not None:
+            assembly_table.set_enter_add_callback(
+                lambda _target, _row: self._add_assembly_variable()
+            )
+        self._update_header_table_seams()
         self.content_layout.addWidget(assembly_header)
         # 末尾的弹性空间吸收外层视口的多余高度，避免 RoutineBlock 被拉伸后
         # 其声明表格在块内居中，导致正文首尾出现不对称的空白行。
@@ -814,6 +842,9 @@ class StructuredCodeEditor(QScrollArea):
         assembly = self.tables.get("assembly")
         if assembly is not None and assembly.isVisible() and assembly.model().rowCount():
             segments.append(assembly)
+        members = self.tables.get("assembly_variables")
+        if members is not None and members.isVisible() and members.model().rowCount():
+            segments.append(members)
         for block in self._ordered_routine_blocks():
             for section in ("declaration", "parameters", "variables"):
                 table = block.tables[section]
@@ -1631,7 +1662,37 @@ class StructuredCodeEditor(QScrollArea):
             self.cursor_changed.emit()
 
     def _assembly_changed(self) -> None:
+        self._update_header_table_seams()
         self.document_changed.emit()
+
+    def _update_header_table_seams(self) -> None:
+        """按内容显示变量/成员表，并保持与程序集表的单线接缝。"""
+        assembly = self.tables.get("assembly")
+        variables = self.tables.get("assembly_variables")
+        if assembly is None or variables is None:
+            return
+        variables_visible = variables.model().rowCount() > 0
+        variables.setVisible(variables_visible)
+        # 没有类成员或程序集变量时连同表头隐藏；存在数据时只由后一张
+        # 表的顶边绘制接缝，与函数名和参数表的布局规则一致。
+        assembly.set_outer_border_sides(bottom=not variables_visible)
+        variables.set_outer_border_sides(top=True, bottom=True)
+
+    def _add_assembly_variable(self) -> None:
+        """从类名或程序集名回车新增首个/下一个变量并进入名称编辑。"""
+        table = self.tables.get("assembly_variables")
+        if table is None:
+            return
+        # 空表平时隐藏；先让 Qt 提交可见几何，再创建并编辑首行，避免
+        # 隐藏控件在同一按键事件中刚显示时偶发无法创建单元格编辑器。
+        if not table.isVisible():
+            table.show()
+            self.header_layout.invalidate()
+            self.header_layout.activate()
+        table.add_row(blank_name=True)
+        if table.model().rowCount() == 0:
+            self._update_header_table_seams()
+        self.ensureWidgetVisible(table, 20, 30)
 
     def table_focused(self, table: StructureTableView, subroutine_id: str = "") -> None:
         self.last_table = table
@@ -1842,8 +1903,10 @@ class StructuredCodeEditor(QScrollArea):
         ordered_blocks = self._ordered_routine_blocks()
         segments: list[tuple[str, StructureTableView | CodeEditor, int, int]] = []
         # 全局变量由独立声明文件维护，普通函数代码页只显示程序集信息。
-        for section in ("assembly",):
-            table = self.tables[section]
+        for section in ("assembly", "assembly_variables"):
+            table = self.tables.get(section)
+            if table is None:
+                continue
             if table.model().rowCount() > 0:
                 count = table.model().rowCount()
                 segments.append(("table", table, count, count))
@@ -2078,6 +2141,7 @@ class StructuredCodeEditor(QScrollArea):
             self._show_routine_block(active_block.subroutine_id)
         for table in self.tables.values():
             table.refresh_from_document()
+        self._update_header_table_seams()
         self.refresh_line_numbers()
 
     def add_row(self, section: str, position: int | None = None) -> None:

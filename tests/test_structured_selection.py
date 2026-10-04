@@ -1,7 +1,5 @@
 """结构化编辑器跨表格拖选的交互回归测试。"""
 
-from itertools import pairwise
-
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextCursor
@@ -160,25 +158,21 @@ def test_small_mouse_movement_during_cell_click_does_not_select_row(selection_pa
     assert not table._mouse_press_active
 
 
-def test_routine_declaration_tables_are_contiguous(selection_page):
-    """函数名、参数和局部变量表之间不保留额外纵向空白。"""
+def test_routine_name_and_parameters_are_contiguous(selection_page):
+    """函数名与参数表保持贴合，不插入额外纵向空白。"""
     _editor, block = selection_page
-    tables = [
-        block.tables[section]
-        for section in ("declaration", "parameters", "variables")
-        if block.tables[section].isVisible()
-    ]
+    declaration = block.tables["declaration"]
+    parameters = block.tables["parameters"]
     assert block.declarations_layout.spacing() == 0
-    for previous, current in pairwise(tables):
-        assert current.geometry().top() == previous.geometry().bottom() + 1
+    assert parameters.geometry().top() == declaration.geometry().bottom() + 1
 
 
 def test_routine_tables_keep_bottom_borders(selection_page):
-    """连续函数表由后一张表的顶边承担接缝，末张表保留底边。"""
+    """函数名与参数共享接缝，变量表保留完整上下边框。"""
     _editor, block = selection_page
-    visible = [table for table in block.tables.values() if table.isVisible()]
-    assert visible
-    assert all(table._show_bottom_border is (table is visible[-1]) for table in visible)
+    assert not block.tables["declaration"]._show_bottom_border
+    assert block.tables["parameters"]._show_bottom_border
+    assert block.tables["variables"]._show_bottom_border
 
 
 def test_context_menu_does_not_select_right_clicked_row(selection_page):
@@ -559,6 +553,50 @@ def test_routine_declaration_enter_adds_parameter(selection_page, qtbot, editing
     qtbot.keyClick(target, Qt.Key.Key_Return)
     assert block.tables["parameters"].model().rowCount() == before + 1
     assert block.tables["parameters"].cell_delegate.active_editor is not None
+
+
+@pytest.mark.parametrize("is_class", [False, True])
+@pytest.mark.parametrize("editing", [False, True])
+def test_assembly_name_enter_reveals_first_variable(qtbot, is_class, editing):
+    """空类成员/程序集变量表隐藏，名称回车后新增首行并进入编辑。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.is_class = is_class
+    assembly.name = "类1" if is_class else "程序集1"
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show()
+    QApplication.processEvents()
+
+    declaration = editor.tables["assembly"]
+    variables = editor.tables["assembly_variables"]
+    assert variables.model().rowCount() == 0
+    assert not variables.isVisible()
+    assert declaration._show_bottom_border
+
+    declaration.setCurrentIndex(declaration.model().index(0, 0))
+    target = declaration
+    if editing:
+        assert declaration.edit_from_end(declaration.currentIndex())
+        target = declaration.cell_delegate._line_editor(
+            declaration.cell_delegate.active_editor
+        )
+    qtbot.keyClick(target, Qt.Key.Key_Return)
+    QApplication.processEvents()
+
+    assert variables.model().rowCount() == 1
+    assert variables.isVisible()
+    assert not declaration._show_bottom_border
+    assert variables.cell_delegate.active_editor is not None
+    assert document.program.assemblies[0].assembly_variables[0].name == ""
+
+    assert variables.submit()
+    variables.select_rows([0])
+    variables.delete_selected()
+    QApplication.processEvents()
+    assert variables.model().rowCount() == 0
+    assert not variables.isVisible()
+    assert declaration._show_bottom_border
 
 
 def test_add_subroutine_does_not_refresh_existing_blocks(selection_page, monkeypatch):

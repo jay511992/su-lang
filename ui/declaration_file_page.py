@@ -19,6 +19,7 @@ from ui.table_background_selection import BackgroundTableGesture
 from ui.table_code_page import TableCodePage
 from ui.table_editor import create_section_editor
 from ui.table_view import StructureTableView
+from ui.type_block_viewport import TypeBlockViewport
 
 TYPE_DEFINITION_BLOCK_SPACING = 8
 
@@ -81,6 +82,7 @@ class DeclarationFilePage(TableCodePage):
         self._table_layout_key: tuple | None = None
         self._synchronizing_type_table_widths = False
         self._navigation_refresh_needed = False
+        self._type_viewport = TypeBlockViewport(self)
         self._document_change_timer = QTimer(self)
         self._document_change_timer.setSingleShot(True)
         self._document_change_timer.timeout.connect(self._flush_document_change)
@@ -189,6 +191,7 @@ class DeclarationFilePage(TableCodePage):
                 raise ValueError(table.model().last_error or "请修正未完成的声明编辑")
 
     def _shutdown_table_content(self) -> None:
+        self._type_viewport.timer.stop()
         self._document_change_timer.stop()
         self._background_gesture.finish()
         for table in self.tables:
@@ -200,7 +203,7 @@ class DeclarationFilePage(TableCodePage):
         assembly_ids = set(self.code_file.assembly_ids)
         layout_key = tuple(
             (assembly.id, tuple(
-                (item.id, bool(item.members)) for item in assembly.type_definitions
+                (item.id, len(item.members)) for item in assembly.type_definitions
             )
              if self.file_kind == "types" else ())
             for assembly in self.document.program.assemblies if assembly.id in assembly_ids
@@ -280,7 +283,7 @@ class DeclarationFilePage(TableCodePage):
                     line.setSelection(selection_start, selection_length)
         self._register_context_menu_descendants(self)
 
-    def _reconcile_tables(self, assembly_ids: set[str]) -> None:
+    def _reconcile_tables(self, assembly_ids: set[str], *, refresh_tables: bool = True) -> None:
         """只增删发生变化的类型块，避免回车后重建全部表格。"""
         existing: dict[tuple[str, str, bool], list[StructureTableView]] = {}
         for table in self.tables:
@@ -301,9 +304,23 @@ class DeclarationFilePage(TableCodePage):
 
         ordered_tables: list[StructureTableView] = []
         ordered_widgets: list[QWidget] = []
+        wanted = self._type_viewport.wanted(desired, existing)
         for key, has_members in desired:
             assembly_id, _scope_id, is_type = key
             group = existing.pop(key, [])
+            if is_type and key not in wanted:
+                block = group[0].parentWidget() if group else None
+                ordered_widgets.append(self._type_viewport.placeholder(
+                    key, block.height() if block else None, block.width() if block else None,
+                ))
+                if block is not None:
+                    self.content_layout.removeWidget(block)
+                    for table in group:
+                        self._remove_table(table)
+                    block.hide()
+                    block.deleteLater()
+                continue
+            self._type_viewport.remove_placeholder(key)
             if not group:
                 if is_type:
                     group = self._add_type_definition_block(
@@ -338,12 +355,16 @@ class DeclarationFilePage(TableCodePage):
             item = self.content_layout.itemAt(position)
             if item is None or item.widget() is not widget:
                 self.content_layout.insertWidget(position, widget, 0, Qt.AlignmentFlag.AlignLeft)
+            widget.show()
         trailing = self.content_layout.itemAt(len(ordered_widgets))
         if trailing is None or trailing.spacerItem() is None:
             self.content_layout.addStretch(1)
         for table in self.tables:
-            table.refresh_from_document()
+            if refresh_tables:
+                table.refresh_from_document()
+            table.show()
         self._synchronize_type_table_widths()
+        self.content_layout.activate()
 
     def _remove_table(self, table: StructureTableView) -> None:
         """移除失效表格，同时清理选择锚点和活动位置。"""
@@ -493,7 +514,7 @@ class DeclarationFilePage(TableCodePage):
         if section in {"global_variables", "members"}:
             table.set_enter_insert_target(
                 section,
-                lambda node_id, _position, target=table:  # type: ignore[misc]
+                lambda node_id, _position, target=table:
                 self._reveal_inserted_row(target, node_id),
             )
         table.selectionModel().currentChanged.connect(
@@ -600,6 +621,7 @@ class DeclarationFilePage(TableCodePage):
 
     def select_node(self, node_id: str, *, edit_name_at_end: bool = False) -> None:
         """定位声明或成员；新建入口可直接编辑名称末尾。"""
+        self._type_viewport.ensure_node(node_id)
         for table in self.tables:
             for row in range(table.model().rowCount()):
                 if table.model().node_id(row) == node_id:
@@ -611,6 +633,8 @@ class DeclarationFilePage(TableCodePage):
                         table.setFocus()
                     self._set_active_table(table)
                     table.scrollTo(index)
+                    self.content_scroll.ensureWidgetVisible(table, 20, 30)
+                    self._type_viewport.forced.clear()
                     return
 
     def active_table(self) -> StructureTableView | None:
@@ -698,6 +722,7 @@ class DeclarationFilePage(TableCodePage):
         blank_name: bool = False,
     ) -> None:
         """向指定类型的当前成员下一行新增，并进入名称编辑。"""
+        self._type_viewport.ensure_node(definition_id)
         table = self.active_table()
         position = None
         if table is not None and table.model().commands.node_id == definition_id:
@@ -739,6 +764,11 @@ class DeclarationFilePage(TableCodePage):
 
     def _table_settings_targets(self) -> list[QWidget]:
         return list(self.tables)
+
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        super().apply_editor_settings(settings)
+        if hasattr(self, "_type_viewport"):
+            self._type_viewport.schedule()
 
     def _syntax_registry_changed(self) -> None:
         for table in self.tables:

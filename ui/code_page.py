@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from compiler.cpp_generator import CppGenerator
 from model.ast import Assembly, Subroutine
+from model.class_symbols import class_for_type
 from model.declarations import named_declarations
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
@@ -25,6 +26,7 @@ from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from storage.source_identity import visible_value
 from storage.source_serializer import SourceSerializer
+from ui.class_completion import class_completion_entries
 from ui.code_editor import CodeEditor
 from ui.completion import PROJECT_RESOURCE_CATEGORY
 from ui.structured_editor import StructuredCodeEditor
@@ -234,6 +236,7 @@ class CodePage(TableCodePage):
         self._navigation_refresh_timer.setSingleShot(True)
         self._navigation_refresh_timer.timeout.connect(self.refresh_navigation)
         self._completion_source_key: tuple | None = None
+        self._source_class_scope: str | None = None
         self._breakpoint_lines: set[int] = set()
         self._saved_assembly = assembly.to_dict()
         self._saved_source = self.source_baseline
@@ -278,8 +281,9 @@ class CodePage(TableCodePage):
         # 导航下拉框会在光标移动、表格选中等高频路径触发刷新。只有
         # 程序符号集合实际变化时才重建补全模型，避免反复解析头文件。
         symbol_key = tuple(
-            (assembly.id, visible_value(assembly.name),
-             tuple((item.id, visible_value(item.name)) for item in assembly.global_variables),
+            (assembly.id, visible_value(assembly.name), assembly.is_class,
+             tuple((item.id, visible_value(item.name), item.type.name, item.type.qualified_name, item.remark) for item in assembly.global_variables),
+             tuple((item.id, visible_value(item.name), item.type.name, item.type.qualified_name, item.remark) for item in assembly.assembly_variables),
              tuple(
                  (
                      item.id,
@@ -288,9 +292,9 @@ class CodePage(TableCodePage):
                  )
                  for item in assembly.type_definitions
              ),
-             tuple((routine.id, visible_value(routine.name),
-                    tuple((item.id, visible_value(item.name)) for item in routine.parameters),
-                    tuple((item.id, visible_value(item.name)) for item in routine.variables))
+             tuple((routine.id, visible_value(routine.name), routine.return_type.name, routine.remark,
+                    tuple((item.id, visible_value(item.name), item.type.name, item.type.qualified_name, item.remark, item.is_array, item.is_by_ref) for item in routine.parameters),
+                    tuple((item.id, visible_value(item.name), item.type.name, item.type.qualified_name, item.is_array) for item in routine.variables))
                    for routine in assembly.subroutines))
             for assembly in self.document.program.assemblies
         ), tuple(
@@ -402,6 +406,7 @@ class CodePage(TableCodePage):
                 self.document.program,
                 routine_ids=(routine_id,),
             )
+            scope = self.document.program.find_subroutine(routine_id)
             entries = (
                 *table_entries,
                 *header_entries,
@@ -412,6 +417,7 @@ class CodePage(TableCodePage):
                     routine_id=routine_id,
                     shared_entries=shared_project_entries,
                 ),
+                *(class_completion_entries(self.document.program, *scope) if scope is not None else ()),
             )
             result = replace(symbols, **external_symbols), entries
             routine_entries[routine_id] = result
@@ -422,7 +428,45 @@ class CodePage(TableCodePage):
         self.source_editor.set_completion_entries(
             [*source_entries, *header_entries, *component_entries, *source_project_entries]
         )
+        self._source_base_entries = [*source_entries, *header_entries, *component_entries, *source_project_entries]
+        self._source_class_scope = None
+        if not getattr(self, "_class_cursor_connected", False):
+            self.source_editor.cursorPositionChanged.connect(self._refresh_source_class_completion)
+            self._class_cursor_connected = True
+        self._refresh_source_class_completion()
         self.structured.set_completion_provider(completion_for_routine)
+
+    def routine_for_editor(self, editor) -> tuple[Assembly, Subroutine] | None:
+        """按正文控件或源码光标确定调用归属，避免不同函数的同名对象串用类型。"""
+        for routine_id, block in self.structured.blocks.items():
+            if block.body is editor:
+                return self.document.program.find_subroutine(routine_id)
+        if editor is self.source_editor:
+            cursor = editor.textCursor()
+            block = cursor.block()
+            routine_name = ""
+            while block.isValid():
+                text = block.text().strip()
+                if not routine_name and text.startswith(".子程序 "):
+                    routine_name = text[len(".子程序 "):].split(",", 1)[0].split("//", 1)[0].strip()
+                if text.startswith(".程序集 "):
+                    name = text[len(".程序集 "):].split(",", 1)[0].split("//", 1)[0].strip()
+                    assembly = next((item for item in self.document.program.assemblies if item.name == name), None)
+                    if assembly is not None:
+                        routine = next((item for item in assembly.subroutines if item.name == routine_name), None)
+                        return (assembly, routine) if routine is not None else None
+                    return None
+                block = block.previous()
+        return None
+
+    def _refresh_source_class_completion(self) -> None:
+        scope = self.routine_for_editor(self.source_editor)
+        key = scope[1].id if scope is not None else ""
+        if key == getattr(self, "_source_class_scope", None):
+            return
+        self._source_class_scope = key
+        entries = class_completion_entries(self.document.program, *scope) if scope is not None else []
+        self.source_editor.set_completion_entries([*self._source_base_entries, *entries])
 
     @classmethod
     def _header_completion_entries(
@@ -623,7 +667,7 @@ class CodePage(TableCodePage):
         entries: list[tuple] = list(shared_entries or ())
         seen: set[tuple[str, str]] = set()
         details = cls._project_symbol_completion_details(program, routine_id, local_only=local_only)
-        variable_types = cls._project_variable_completion_types(program, routine_id, local_only=local_only)
+        variable_info = cls._project_variable_completion_info(program, routine_id, local_only=local_only)
         functions_by_name: dict[str, Subroutine] = {}
         if program is not None and not local_only:
             for routine in program.all_subroutines():
@@ -643,8 +687,10 @@ class CodePage(TableCodePage):
                         count = len(named_declarations(routine.parameters))
                         insert_text, cursor_offset = empty_call_completion(value, count)
                 elif category in {"局部变量", "全局变量", "成员变量"}:
-                    type_name = variable_types.get((category, value), "")
-                    if type_name == "文本型":
+                    type_name, is_class_type = variable_info.get((category, value), ("", False))
+                    if is_class_type:
+                        insert_text = value
+                    elif type_name == "文本型":
                         insert_text = f'{value} = ""'
                         cursor_offset = -1
                     else:
@@ -666,24 +712,31 @@ class CodePage(TableCodePage):
         return entries
 
     @staticmethod
-    def _project_variable_completion_types(
+    def _project_variable_completion_info(
         program,
         routine_id: str,
         *, local_only: bool = False,
-    ) -> dict[tuple[str, str], str]:
-        """收集变量候选的声明类型；同名异型时按未知类型处理。"""
+    ) -> dict[tuple[str, str], tuple[str, bool]]:
+        """收集变量候选类型及类对象标记；同名冲突时使用保守模板。"""
         if program is None:
             return {}
-        candidates: dict[tuple[str, str], set[str]] = {}
+        candidates: dict[tuple[str, str], list[tuple[str, str | None]]] = {}
 
         def register(category: str, variable) -> None:
             key = category, str(variable.name)
             type_name = str(variable.type.qualified_name or variable.type.name)
-            candidates.setdefault(key, set()).add(type_name)
+            target_class = class_for_type(program, variable.type)
+            candidates.setdefault(key, []).append((
+                type_name,
+                target_class.id if target_class is not None else None,
+            ))
 
         for assembly in (() if local_only else program.assemblies):
             for variable in assembly.global_variables:
                 register("全局变量", variable)
+            if not assembly.is_class:
+                for variable in assembly.assembly_variables:
+                    register("全局变量", variable)
             for definition in assembly.type_definitions:
                 for member in definition.members:
                     register("成员变量", member)
@@ -695,10 +748,14 @@ class CodePage(TableCodePage):
         for routine in routines:
             for variable in routine.variables:
                 register("局部变量", variable)
-        return {
-            key: next(iter(type_names)) if len(type_names) == 1 else ""
-            for key, type_names in candidates.items()
-        }
+        result: dict[tuple[str, str], tuple[str, bool]] = {}
+        for key, declarations in candidates.items():
+            type_names = {type_name for type_name, _class_id in declarations}
+            class_ids = {class_id for _type_name, class_id in declarations}
+            type_name = next(iter(type_names)) if len(type_names) == 1 else ""
+            is_class_type = len(class_ids) == 1 and None not in class_ids
+            result[key] = type_name, is_class_type
+        return result
 
     @staticmethod
     def _project_symbol_completion_details(
@@ -731,6 +788,14 @@ class CodePage(TableCodePage):
                     f"{'数组' if variable.is_array else ''}"
                     f"\n所属程序集：{assembly.name}\n说明：{variable.remark or '未填写'}"
                 )
+            if not assembly.is_class:
+                for variable in assembly.assembly_variables:
+                    type_name = variable.type.qualified_name or variable.type.name
+                    details[("全局变量", variable.name)] = (
+                        f"程序集变量：{variable.name}\n类型：{type_name}"
+                        f"{'数组' if variable.is_array else ''}"
+                        f"\n所属程序集：{assembly.name}\n说明：{variable.remark or '未填写'}"
+                    )
             for definition in assembly.type_definitions:
                 details[("类型", definition.name)] = (
                     f"数据类型：{definition.name}\n类型类别：{definition.kind}"

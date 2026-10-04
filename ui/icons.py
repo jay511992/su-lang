@@ -83,6 +83,10 @@ _GLYPHS = {
     "collapse": ('#c5c5cc', '<path d="M4 3V1.5h10.5V12H13"/><rect x="1.5" y="4" width="10.5" height="10.5" rx="1"/><path d="M4 9.2h5.5"/>'),
     "locate": ('#9cdcfe', '<circle cx="8" cy="8" r="4.5"/><circle cx="8" cy="8" r="1.5"/><path d="M8 1v2.5M8 12.5V15M1 8h2.5M12.5 8H15"/>'),
     "search": ('#9d9da5', '<circle cx="6.5" cy="6.5" r="4.5"/><path d="m10 10 4 4"/>'),
+    "new_session": ('#79c0ff', '<path d="M3 2.5h7l3 3v8H3zM10 2.5v3h3M8 8v4M6 10h4"/>'),
+    "agent": ('#79c0ff', '<path d="m8 1 1.7 5.3L15 8l-5.3 1.7L8 15l-1.7-5.3L1 8l5.3-1.7z"/>'),
+    "send": ('#ffffff', '<path fill="#ffffff" d="m2 2 12 6-12 6 2.4-5.1L9 8 4.4 7.1z"/>'),
+    "trash": ('#f2a6a6', '<path d="M3 4h10M6 4V2h4v2M5 6v7h6V6M7 7.5v4M9 7.5v4"/>'),
 }
 
 _ALIASES = {

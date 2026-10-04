@@ -13,6 +13,7 @@ from compiler.environment import (
     resolve_toolchain_configuration,
     tool_environment,
 )
+from compiler.process_executor import BuildCancelled, CancellationToken, ProcessExecutor
 from model.build_configuration import BuildConfiguration
 
 
@@ -44,6 +45,7 @@ class ConnectorRequest:
     cmake_executable: str = ""
     validated: bool = False
     runner: Callable[..., Any] | None = None
+    cancellation: CancellationToken | None = None
 
 
 @dataclass(slots=True)
@@ -144,10 +146,13 @@ class CompilerConnector:
         if not isinstance(cmake, str) or any(character in cmake for character in "\0\r\n"):
             diagnostic = ConnectorDiagnostic("error", "invalid_cmake", "CMake 可执行程序路径无效")
             return ConnectorResult(False, commands, diagnostics=[diagnostic])
-        runner = request.runner or subprocess.run
+        executor = ProcessExecutor()
         for command in commands:
             actual = [cmake, *command[1:]]
             try:
+                if request.cancellation is not None:
+                    request.cancellation.check()
+                runner = request.runner
                 completed = runner(
                     actual,
                     cwd=request.project_root,
@@ -158,7 +163,13 @@ class CompilerConnector:
                     errors="replace",
                     timeout=configuration.process_timeout,
                     check=False,
+                ) if runner is not None else executor.run(
+                    actual, cwd=request.project_root, env=environment,
+                    timeout=configuration.process_timeout, cancellation=request.cancellation,
                 )
+            except BuildCancelled:
+                diagnostic = ConnectorDiagnostic("info", "cancelled", "构建已取消。", tuple(actual))
+                return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
             except subprocess.TimeoutExpired:
                 diagnostic = ConnectorDiagnostic(
                     "error",
@@ -179,6 +190,9 @@ class CompilerConnector:
             ).strip()
             if text:
                 output.append(text)
+            if request.cancellation is not None and request.cancellation.requested:
+                diagnostic = ConnectorDiagnostic("info", "cancelled", "构建已取消。", tuple(actual))
+                return ConnectorResult(False, commands, "\n".join(output), [*diagnostics, diagnostic])
             for line in text.splitlines():
                 location = self._parse_location(line, actual)
                 if location:

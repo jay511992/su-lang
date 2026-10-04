@@ -8,6 +8,23 @@ from PySide6.QtGui import QColor, QPainter, QPolygonF
 from ui.editor_geometry import FlowConnectorGeometry
 
 
+def paint_flow_arrows(
+    painter: QPainter,
+    arrows: tuple[tuple[tuple[float, float], ...], ...],
+    color: QColor,
+) -> None:
+    """按流程线颜色绘制一组抗锯齿实心箭头。"""
+    if not arrows:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+    for arrow in arrows:
+        painter.drawPolygon(QPolygonF([QPointF(*point) for point in arrow]))
+    painter.restore()
+
+
 def paint_flow_connector(
     painter: QPainter,
     geometry: FlowConnectorGeometry,
@@ -24,12 +41,8 @@ def paint_flow_connector(
     if not geometry.arrow and not geometry.down_arrow:
         return
 
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(arrow_color)
-    if geometry.arrow:
-        painter.drawPolygon(QPolygonF([QPointF(*point) for point in geometry.arrow]))
-    if geometry.down_arrow:
-        painter.drawPolygon(QPolygonF([QPointF(*point) for point in geometry.down_arrow]))
-    painter.restore()
+    paint_flow_arrows(
+        painter,
+        tuple(arrow for arrow in (geometry.arrow, geometry.down_arrow) if arrow),
+        arrow_color,
+    )

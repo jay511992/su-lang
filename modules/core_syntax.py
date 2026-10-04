@@ -9,6 +9,7 @@ from modules.flow_commands import FLOW_COMMAND_REGISTRY
 from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
 from modules.flow_commands import flow_command_source_name as _registry_flow_command_source_name
 from modules.flow_commands import flow_command_table_name as _registry_flow_command_table_name
+from modules.system_keywords import SYSTEM_KEYWORDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +26,7 @@ class CoreSyntax:
     systems: tuple[str, ...] = ("Windows", "Linux", "Unix")
 
 
-CORE_SYNTAX_CATEGORIES = ("流程控制", "数据类型", "核心函数")
+CORE_SYNTAX_CATEGORIES = ("流程控制", "系统关键词", "数据类型", "核心函数")
 
 
 _FLOW_SYNTAX: tuple[CoreSyntax, ...] = (
@@ -68,6 +69,20 @@ _DATA_TYPE_SYNTAX: tuple[CoreSyntax, ...] = (
     CoreSyntax("字节集", "std::vector<std::uint8_t>", "字节集（std::vector<std::uint8_t>）", "保存可变长度的字节序列。", cpp="std::vector<std::uint8_t>", category="数据类型"),
     CoreSyntax("子程序指针", "std::function<void()>", "子程序指针（std::function<void()>）", "保存可调用的无参数子程序。", cpp="std::function<void()>", category="数据类型"),
     CoreSyntax("通用型", "std::any", "通用型（std::any）", "供系统接口保存类型不固定的值。", cpp="std::any", category="数据类型"),
+)
+
+_SYSTEM_KEYWORD_SYNTAX: tuple[CoreSyntax, ...] = tuple(
+    CoreSyntax(
+        item.name,
+        item.cpp,
+        item.name if item.kind == "literal" else (
+            f"{item.name} 条件" if item.kind == "prefix" else f"左值 {item.name} 右值"
+        ),
+        item.description,
+        cpp=item.cpp,
+        category="系统关键词",
+    )
+    for item in SYSTEM_KEYWORDS
 )
 
 FLOW_COMMAND_NAMES = frozenset(
@@ -170,10 +185,13 @@ _CORE_FUNCTION_SYNTAX: tuple[CoreSyntax, ...] = (
                cpp="仅 IDE 调试构建启用；普通构建不生成调用。", category="核心函数"),
 )
 
-CORE_SYNTAX: tuple[CoreSyntax, ...] = _FLOW_SYNTAX + _DATA_TYPE_SYNTAX + _CORE_FUNCTION_SYNTAX
+CORE_SYNTAX: tuple[CoreSyntax, ...] = (
+    _FLOW_SYNTAX + _SYSTEM_KEYWORD_SYNTAX + _DATA_TYPE_SYNTAX + _CORE_FUNCTION_SYNTAX
+)
 
 
 def syntax_by_name(name: str) -> CoreSyntax | None:
     normalized = name.strip().lstrip(".").casefold()
     return next((item for item in CORE_SYNTAX
-                 if item.name.casefold() == normalized or item.english_name.casefold() == normalized), None)
+                 if item.name.casefold() == normalized
+                 or item.category != "系统关键词" and item.english_name.casefold() == normalized), None)

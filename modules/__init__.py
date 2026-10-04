@@ -31,6 +31,14 @@ from modules.symbols import (
     LibraryType,
 )
 from modules.syntax_registry import SyntaxEntry, SyntaxRegistry, build_syntax_registry, core_syntax_entries
+from modules.system_keywords import (
+    SYSTEM_KEYWORD_BY_NAME,
+    SYSTEM_KEYWORD_NAMES,
+    SYSTEM_KEYWORDS,
+    SystemKeyword,
+    match_system_keyword,
+    translate_system_keywords,
+)
 
 __all__ = [
     "ComponentHeaderResult",
@@ -48,6 +56,10 @@ __all__ = [
     "load_component_headers",
 ]
 __all__ += ["SyntaxEntry", "SyntaxRegistry", "build_syntax_registry", "core_syntax_entries"]
+__all__ += [
+    "SYSTEM_KEYWORDS", "SYSTEM_KEYWORD_BY_NAME", "SYSTEM_KEYWORD_NAMES", "SystemKeyword",
+    "match_system_keyword", "translate_system_keywords",
+]
 __all__ += [
     "FormatOptions", "format_code", "format_lines", "is_sulang_source",
     "newline_indent", "normalize_blank_line", "normalize_line_indent",

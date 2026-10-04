@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "probe_version": "1",
+  "generated_at": "2026-10-04T16:10:09+00:00",
+  "data_policy": {
+    "remote_api_only": true,
+    "synthetic_messages_only": true,
+    "project_source_sent": false,
+    "credentials_stored": false,
+    "response_content_stored": false,
+    "endpoint_or_model_stored": false
+  },
+  "protocol_fixture": {
+    "status": "verified",
+    "schema_version": 1,
+    "case_count": 7,
+    "capabilities": [
+      "cancel",
+      "fragmented_tool_arguments",
+      "http_401",
+      "http_429",
+      "http_502",
+      "http_503",
+      "http_504",
+      "json_text",
+      "json_tool_call",
+      "models",
+      "sse_text",
+      "sse_tool_call"
+    ]
+  },
+  "targets": [
+    {
+      "kind": "remote",
+      "service": "DeepSeek",
+      "status": "passed",
+      "transport": "https",
+      "capabilities": {
+        "json_text": {
+          "status": "passed",
+          "duration_ms": 6047,
+          "response_format": "json",
+          "sse_events": 0
+        },
+        "sse_text": {
+          "status": "passed",
+          "duration_ms": 6316,
+          "response_format": "sse",
+          "sse_events": 38
+        },
+        "json_tool_call": {
+          "status": "passed",
+          "duration_ms": 6154,
+          "response_format": "json",
+          "sse_events": 0,
+          "tool_argument_fragments": 0
+        },
+        "sse_tool_call": {
+          "status": "passed",
+          "duration_ms": 5818,
+          "response_format": "sse",
+          "sse_events": 44,
+          "tool_argument_fragments": 10
+        },
+        "models": {
+          "status": "passed",
+          "duration_ms": 253,
+          "response_format": "json",
+          "model_count": 2
+        },
+        "cancel": {
+          "status": "passed",
+          "duration_ms": 138
+        },
+        "fragmented_tool_arguments": {
+          "status": "passed",
+          "observed_fragments": 10
+        },
+        "http_401": {
+          "status": "passed",
+          "duration_ms": 240,
+          "http_status": 401,
+          "error_category": "authentication"
+        },
+        "http_429": {
+          "status": "fixture_only",
+          "error_category": "cannot_safely_induce_on_live_service"
+        },
+        "http_502": {
+          "status": "fixture_only",
+          "error_category": "cannot_safely_induce_on_live_service"
+        },
+        "http_503": {
+          "status": "fixture_only",
+          "error_category": "cannot_safely_induce_on_live_service"
+        },
+        "http_504": {
+          "status": "fixture_only",
+          "error_category": "cannot_safely_induce_on_live_service"
+        }
+      }
+    }
+  ]
+}

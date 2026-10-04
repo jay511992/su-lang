@@ -39,3 +39,26 @@ def test_failed_commit_keeps_document_and_history():
     assert document.program is before
     assert document.dirty == dirty
     assert not document.history.past
+
+
+def test_history_isolated_from_direct_metadata_and_snapshot_mutations():
+    document = ProjectDocument.create_default()
+    document.commit("名称", lambda program: setattr(program, "name", "changed"))
+    document.program.metadata["nested"] = {"items": [1]}
+    entry = document.history.past[-1]
+    exposed = entry.after
+    exposed.name = "corrupted"
+    assert entry.after.name == "changed"
+    assert document.undo()
+    assert "nested" not in document.program.metadata
+    assert document.redo()
+    assert document.program.metadata["nested"] == {"items": [1]}
+
+
+def test_history_shares_only_unchanged_serialized_subtrees():
+    document = ProjectDocument.create_default()
+    document.commit("名称", lambda program: setattr(program, "name", "changed"))
+    document.commit("描述", lambda program: setattr(program, "description", "description"))
+    first, second = document.history.past
+    assert first._after is second._before
+    assert first._before["assemblies"] is second._after["assemblies"]

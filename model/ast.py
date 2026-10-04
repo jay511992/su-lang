@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -48,7 +48,7 @@ class DataType:
     is_custom: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"name": self.name, "qualified_name": self.qualified_name, "is_custom": self.is_custom}
 
     @classmethod
     def from_dict(cls, data: Any) -> DataType:
@@ -95,9 +95,9 @@ class Parameter:
     remark: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["type"] = self.type.to_dict()
-        return data
+        return {"id": self.id, "name": self.name, "type": self.type.to_dict(),
+                "is_by_ref": self.is_by_ref, "is_nullable": self.is_nullable,
+                "is_array": self.is_array, "remark": self.remark}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Parameter:
@@ -123,9 +123,8 @@ class Variable:
     remark: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["type"] = self.type.to_dict()
-        return data
+        return {"id": self.id, "name": self.name, "type": self.type.to_dict(),
+                "is_static": self.is_static, "is_array": self.is_array, "remark": self.remark}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Variable:
@@ -317,9 +316,10 @@ class Statement:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["source_position"] = self.source_position.to_dict() if self.source_position else None
-        return data
+        # 标量字段直接复制；只隔离可变元数据，避免 asdict 递归遍历每条语句。
+        return {"id": self.id, "kind": self.kind, "text": self.text,
+                "source_position": self.source_position.to_dict() if self.source_position else None,
+                "metadata": deepcopy(self.metadata) if self.metadata else {}}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Statement:
@@ -379,30 +379,48 @@ class Assembly:
     id: str = field(default_factory=lambda: new_id("asm"))
     name: str = "Assembly1"
     remark: str = ""
+    assembly_variables: list[Variable] = field(default_factory=list)
     global_variables: list[Variable] = field(default_factory=list)
     type_definitions: list[TypeDefinition] = field(default_factory=list)
     subroutines: list[Subroutine] = field(default_factory=list)
+    is_class: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "remark": self.remark,
+            "assembly_variables": [item.to_dict() for item in self.assembly_variables],
             "global_variables": [item.to_dict() for item in self.global_variables],
             "type_definitions": [item.to_dict() for item in self.type_definitions],
             "subroutines": [item.to_dict() for item in self.subroutines],
+            "is_class": self.is_class,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Assembly:
         data = _mapping(data, "程序集")
+        is_class = bool(data.get("is_class", False))
+        assembly_variables = [
+            Variable.from_dict(item)
+            for item in _mapping_list(data, "assembly_variables", "程序集变量")
+        ]
+        global_variables = [
+            Variable.from_dict(item)
+            for item in _mapping_list(data, "global_variables", "全局变量")
+        ]
+        # 兼容类功能初版：当时类成员暂存在 global_variables 中。
+        if is_class and "assembly_variables" not in data:
+            assembly_variables, global_variables = global_variables, []
         return cls(
             id=str(data.get("id") or new_id("asm")),
             name=str(data.get("name", "Assembly1")),
             remark=str(data.get("remark", "")),
-            global_variables=[Variable.from_dict(item) for item in _mapping_list(data, "global_variables", "全局变量")],
+            assembly_variables=assembly_variables,
+            global_variables=global_variables,
             type_definitions=[TypeDefinition.from_dict(item) for item in _mapping_list(data, "type_definitions", "数据类型")],
             subroutines=[Subroutine.from_dict(item) for item in _mapping_list(data, "subroutines", "子程序")],
+            is_class=is_class,
         )
 
 
@@ -542,7 +560,7 @@ class Program:
             ]
         files = self.normalize_code_files()
         if self.metadata.get("split_declaration_files"):
-            assembly_ids = [assembly.id for assembly in self.assemblies]
+            assembly_ids = [assembly.id for assembly in self.assemblies if not assembly.is_class]
             declarations = (
                 ("globals", "全局变量.su"),
                 ("types", "数据类型.su"),
@@ -597,6 +615,7 @@ class Program:
                 # 这样空白项目录入全局变量或数据类型不会生成无意义的空代码页。
                 declaration_only = (
                     self.metadata.get("split_declaration_files")
+                    and not assembly.is_class
                     and not assembly.subroutines
                     and any(
                         assembly.id in item.assembly_ids

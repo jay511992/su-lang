@@ -74,13 +74,14 @@ from ui.editor_geometry import (
     FLOW_LANE_OFFSET,
     FLOW_TEXT_GAP,
     LINE_NUMBER_TRAILING_PADDING,
+    collapsed_flow_arrow_geometry,
     connector_geometry,
     flow_lane_x_for_level,
     fold_marker_segments,
     gutter_metrics,
 )
 from ui.editor_hover import completion_hover_target
-from ui.editor_painting import paint_flow_connector
+from ui.editor_painting import paint_flow_arrows, paint_flow_connector
 from ui.flow_guides import (
     FlowGuideLayout,
     FlowGuideRow,
@@ -296,6 +297,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         else:
             categories = (
                 (KEYWORDS, self.keyword_format),
+                (self.syntax_registry.names("system_keyword"), self.keyword_format),
                 (self.project_symbols.assemblies, self.assembly_format),
                 (self.project_symbols.global_variables, self.global_variable_format),
                 (self.project_symbols.member_variables, self.member_variable_format),
@@ -530,6 +532,7 @@ class CodeEditor(QPlainTextEdit):
         self._minimum_line_number_width = 36
         self._breakpoint_lines: set[int] = set()
         self._flow_layout = FlowGuideLayout()
+        self._flow_tail_heads: dict[int, int] = {}
         self._source_line_map = SourceLineMap()
         self._source_file_id = ""
         self._source_statement_ids: dict[int, str] = {}
@@ -695,6 +698,7 @@ class CodeEditor(QPlainTextEdit):
             if not self._flow_layout.rows:
                 lines = self.toPlainText().split("\n")
                 self._flow_layout = build_flow_guides(lines)
+                self._flow_tail_heads = {end: start for start, end in self._flow_layout.fold_ranges.items()}
                 self._last_flow_row = max(
                     (index for index, line in enumerate(lines) if line.strip()),
                     default=-1,
@@ -748,6 +752,7 @@ class CodeEditor(QPlainTextEdit):
             self._pending_flow_text = None
             self._pending_flow_rows = None
             self._flow_layout = FlowGuideLayout()
+            self._flow_tail_heads = {}
             return
         # 即使关闭流程线，自动缩进和删除边界仍依赖同一份布局；批量载入
         # 后立即同步一次，后续按键只读取缓存，不在热路径重复解析全文。
@@ -1854,6 +1859,7 @@ class CodeEditor(QPlainTextEdit):
         self._force_full_flow_refresh = False
         if not reused_layout:
             self._flow_layout = build_flow_guides(lines)
+            self._flow_tail_heads = {end: start for start, end in self._flow_layout.fold_ranges.items()}
         self._flow_text = text
         if reused_layout:
             return
@@ -2367,7 +2373,7 @@ class CodeEditor(QPlainTextEdit):
         # 一帧内顺序建立块坐标，避免 Qt 为每个流程段从文档开头重复累加。
         # 使用浮点高度，不能逐行取整，否则 1.5 倍行距会累积偏差。
         geometry_cache: dict[int, QRectF] = {}
-        geometry_block = self.firstVisibleBlock()
+        geometry_block = self._first_painted_block(rect.top())
         geometry_top = self.blockBoundingGeometry(geometry_block).translated(self.contentOffset()).top()
 
         def geometry(target: QTextBlock) -> QRectF:
@@ -2481,17 +2487,16 @@ class CodeEditor(QPlainTextEdit):
         # 半行范围内的结构节点，否则滚动/选区刷新时出口箭头会消失。
         # 条件尾投影到可见正文时仍需知道对应头部，结束连接的横线应
         # 锚定在“如果”头部，而不是随着隐藏尾部落到最后一行。
-        flow_tail_heads = {
-            end: start for start, end in self._flow_layout.fold_ranges.items()
-        }
+        flow_tail_heads = self._flow_tail_heads
         while block.isValid() and top <= rect.bottom() + font_height:
             # 流程线绘制步骤 1：定位当前可见源码块，并计算该行的屏幕
             # 顶部、底部和垂直中心；所有后续线段都使用同一个 middle，
             # 确保横线与当前行文字基线稳定对齐。
             # 隐藏块的布局高度为零，不能人为加一，否则折叠后的后续
             # 流程线会逐行向下漂移。
-            top = round(geometry(block).top())
-            height = max(0, round(self.blockBoundingRect(block).height()))
+            bounds = geometry(block)
+            top = round(bounds.top())
+            height = max(0, round(bounds.height()))
             bottom = top + height
             number = block.blockNumber()
             if (
@@ -2916,6 +2921,19 @@ class CodeEditor(QPlainTextEdit):
                                 else None
                             ),
                         )
+                if collapsed and row.lane >= 0 and self._flow_show_arrows:
+                    # 收起后正文和尾节点均不可见，用双右箭头明确表示该
+                    # 流程仍包含隐藏内容。偶数像素高度有上下两个中心像素，
+                    # 固定取上方中心，避免箭头视觉重心落到代码行底部。
+                    collapsed_middle = top + max(0, height - 1) // 2
+                    paint_flow_arrows(
+                        painter,
+                        collapsed_flow_arrow_geometry(
+                            lane_x(row.lane, row),
+                            collapsed_middle,
+                        ),
+                        pen.color(),
+                    )
                 painter.restore()
             top = bottom
             block = block.next()
@@ -3105,7 +3123,7 @@ class CodeEditor(QPlainTextEdit):
         elif member_context is not None:
             self._completer.set_completion_query(
                 f"{member_context[0]}.{member_context[1]}",
-                only_categories=("组件方法", "组件属性"),
+                only_categories=("组件方法", "组件属性", "类方法", "类成员"),
             )
         else:
             self._completer.set_completion_query(
@@ -3114,6 +3132,8 @@ class CodeEditor(QPlainTextEdit):
                     *HASH_REFERENCE_CATEGORIES,
                     "组件方法",
                     "组件属性",
+                    "类方法",
+                    "类成员",
                 ),
             )
         visible_count = self._completer.proxy_model.rowCount()
@@ -3132,9 +3152,9 @@ class CodeEditor(QPlainTextEdit):
         cursor = self.textCursor()
         block_text = cursor.block().text()
         position = cursor.positionInBlock()
-        prefix = block_text[:position]
+        prefix = block_text.encode("utf-16-le")[:position * 2].decode("utf-16-le")
         match = re.search(
-            r"(?P<owner>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\.(?P<member>[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)?$",
+            r"(?P<owner>[^\W\d]\w*(?:\.[^\W\d]\w*)*)\.(?P<member>[^\W\d]\w*)?$",
             prefix,
         )
         return (match.group("owner"), match.group("member") or "") if match else None

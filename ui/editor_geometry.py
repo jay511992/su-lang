@@ -159,6 +159,24 @@ def connector_geometry(
     return FlowConnectorGeometry((x, y, shaft_tip, y), points, stem, down_points)
 
 
+def collapsed_flow_arrow_geometry(x: int, y: int) -> tuple[tuple[PointF, ...], ...]:
+    """返回流程收起状态的双右箭头几何。"""
+    arrow_tips = (
+        x + FLOW_CONNECTOR_LENGTH // 2,
+        x + FLOW_CONNECTOR_LENGTH,
+    )
+    arrows = []
+    for tip_x in arrow_tips:
+        arrow_tip = tip_x + 1.0
+        base_x = arrow_tip - FLOW_ARROW_ALTITUDE
+        arrows.append((
+            (arrow_tip, y + 0.5),
+            (base_x, y + 0.5 - FLOW_ARROW_HALF_HEIGHT),
+            (base_x, y + 0.5 + FLOW_ARROW_HALF_HEIGHT),
+        ))
+    return tuple(arrows)
+
+
 def fold_marker_segments(
     right: int,
     middle: int,

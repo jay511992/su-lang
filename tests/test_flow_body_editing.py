@@ -951,6 +951,8 @@ def test_third_if_in_second_else_keeps_all_branch_pairs(body_editor, input_prefi
     editor = body_editor
     _load(editor, [""])
     editor._insert_completion("如果")
+    # 补全现在停留在参数括号内；进入正文后再创建嵌套流程。
+    _cursor(editor, 1, end=True)
     editor._insert_completion("如果")
     second_else = next(i for i, row in enumerate(editor._flow_layout.rows)
                        if row.role == "branch" and row.lane == 1)
@@ -979,7 +981,8 @@ def test_third_if_in_second_else_keeps_all_branch_pairs(body_editor, input_prefi
         assert rows[start].lane == rows[end].lane
         assert rows[start].source_indent == rows[end].source_indent
         assert editor.document().findBlockByNumber(end).isVisible() == (not editor.embedded)
-    assert editor.textCursor().blockNumber() == max(editor._flow_layout.fold_ranges) + 1
+    assert editor.textCursor().blockNumber() == max(editor._flow_layout.fold_ranges)
+    assert editor.textCursor().positionInBlock() == editor.textCursor().block().text().index("(") + 1
     editor.undo()
     assert editor.to_source_text() == before
     editor.redo()
@@ -995,6 +998,7 @@ def test_nested_same_command_completion_does_not_reuse_parent_tail(body_editor, 
     editor = body_editor
     _load(editor, [""])
     editor._insert_completion(command)
+    _cursor(editor, 1, end=True)
     editor._insert_completion(command)
     rows = editor._flow_layout.rows
     assert len(editor._flow_layout.fold_ranges) == 2
@@ -1030,6 +1034,7 @@ def test_nested_else_completion_commits_and_generates_three_separate_ifs(qtbot):
     qtbot.addWidget(editor)
     try:
         editor._insert_completion("如果")
+        _cursor(editor, 1, end=True)
         editor._insert_completion("如果")
         assert editor.sync()
         second_else = next(i for i, row in enumerate(editor._flow_layout.rows)

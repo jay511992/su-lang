@@ -26,6 +26,8 @@ QToolButton:hover, QToolButton:checked { background: #3a3d41; border-color: #535
 QToolButton[objectName^="DiagnosticFilter_"] { padding: 2px 8px; border: 1px solid transparent; border-radius: 2px; }
 QToolButton[objectName^="DiagnosticFilter_"]:checked { background: #094771; color: #ffffff; border-color: #1677b7; }
 QToolButton[objectName^="DiagnosticFilter_"]:unchecked { color: #929298; }
+QWidget#OutputTabActions { background: #252526; }
+QWidget#OutputTabActions QToolButton { padding-top: 2px; padding-bottom: 2px; }
 QToolButton:disabled { color: #707070; }
 QToolBar QComboBox { padding: 2px 6px; min-height: 20px; border-radius: 1px; }
 QToolBar QLabel { padding: 0 5px; }
@@ -116,6 +118,18 @@ QLabel#ProjectTemplateInfoKind { color: #62b9e8; font-size: 12px; }
 QLabel#ProjectTemplateInfoDescription { color: #aeb8c6; font-size: 13px; line-height: 1.5; }
 QLabel#EmptyTitle { font-size: 19px; color: #d4d4d4; }
 QLabel#PropertyTitle { font-size: 14px; color: #dcdcaa; font-weight: 600; }
+/* 调用属性使用纵向表单，名称、类型、说明和可编辑值按语义着色。 */
+QScrollArea#CallPropertyScrollArea, QWidget#CallPropertyContent { background: #252526; border: 0; }
+QLabel#CallSectionHeading { color: #e4e7eb; font-size: 13px; font-weight: 600; padding: 2px 0; }
+QLabel#CallParameterName { color: #9cdcfe; font-weight: 600; }
+QLabel#CallParameterType { color: #4ec9b0; font-size: 11px; }
+QLabel#CallParameterHelp, QLabel#CallInfoCaption { color: #a0a6b1; font-size: 11px; }
+QLineEdit#CallArgumentInput { background: #1e1e1e; color: #e4e7eb; border: 1px solid #494e57; border-radius: 4px; padding: 6px 8px; min-height: 20px; }
+QLineEdit#CallArgumentInput:hover { border-color: #697383; }
+QLineEdit#CallArgumentInput:focus { background: #20252c; border-color: #569cd6; }
+QFrame#CallInfoCard { background: #202024; border: 1px solid #3c4149; border-radius: 5px; }
+QLabel#CallSource { color: #4ec9b0; }
+QLabel#CallDescription { color: #cbd2dc; }
 QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel { color: #929298; }
 QLabel#PanelHint { padding: 4px 0; }
 QLabel#PendingNotice { color: #d7ba7d; }

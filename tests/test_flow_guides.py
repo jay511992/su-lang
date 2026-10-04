@@ -13,6 +13,7 @@ from ui.editor_geometry import (
     FLOW_ARROW_LENGTH,
     FLOW_CONNECTOR_LENGTH,
     FLOW_LANE_OFFSET,
+    collapsed_flow_arrow_geometry,
     flow_lane_x_for_level,
 )
 from ui.flow_guides import build_flow_guides, refresh_flow_guide_rows
@@ -188,6 +189,13 @@ def _text_middle(editor, block):
     return round(top + line.y() + line.height() / 2)
 
 
+def _row_pixel_middle(editor, block):
+    """返回代码行像素区域的上方中心，避免偶数高度向底部偏一像素。"""
+    top = round(editor.blockBoundingGeometry(block).translated(editor.contentOffset()).top())
+    height = max(1, round(editor.blockBoundingRect(block).height()))
+    return top + (height - 1) // 2
+
+
 def _lane_x(editor, level, *, closing=False):
     origin = editor.cursorRect(QTextCursor(editor.document().firstBlock())).left()
     if editor._external_line_number_area:
@@ -200,6 +208,55 @@ def _lane_x(editor, level, *, closing=False):
 def _has_line(image, x, y):
     assert image.rect().contains(x, y)
     return image.pixelColor(x, y) != QColor("white")
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize("font_size", [9, 14, 24])
+@pytest.mark.parametrize("spacing", [1.0, 1.5, 2.0])
+def test_collapsed_flow_draws_two_centered_right_arrows(
+    flow_editor,
+    embedded,
+    font_size,
+    spacing,
+):
+    """流程收起双箭头在不同字号和行距下始终位于整行中心。"""
+    editor = flow_editor([
+        "如果(a)", "    A()", "否则()", "    B()", "如果结束()", "C()",
+    ], embedded=embedded)
+    editor.apply_editor_settings(replace(
+        editor.editor_settings,
+        font_size=font_size,
+        line_spacing=spacing,
+    ))
+    assert editor.toggle_flow_fold(0)
+    QApplication.processEvents()
+
+    image = _render_guides(editor)
+    block = editor.document().firstBlock()
+    middle = _row_pixel_middle(editor, block)
+    x = _lane_x(editor, 0)
+    arrows = collapsed_flow_arrow_geometry(x, middle)
+    assert len(arrows) == 2
+    for arrow in arrows:
+        tip_x = round(arrow[0][0] - 1)
+        base_x = round(arrow[1][0] + 1)
+        assert _has_line(image, tip_x, middle)
+        assert _has_line(image, base_x, middle - 2)
+        assert _has_line(image, base_x, middle + 2)
+
+
+def test_collapsed_flow_respects_hidden_arrow_setting(flow_editor):
+    editor = flow_editor(["如果(a)", "    A()", "如果结束()"])
+    editor.apply_editor_settings(replace(editor.editor_settings, flow_show_arrows=False))
+    assert editor.toggle_flow_fold(0)
+    QApplication.processEvents()
+
+    image = _render_guides(editor)
+    middle = _row_pixel_middle(editor, editor.document().firstBlock())
+    x = _lane_x(editor, 0)
+    for arrow in collapsed_flow_arrow_geometry(x, middle):
+        tip_x = round(arrow[0][0] - 1)
+        assert not _has_line(image, tip_x, middle)
 
 
 @pytest.mark.parametrize("embedded", [False, True])

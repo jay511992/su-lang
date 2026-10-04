@@ -4,7 +4,6 @@ import json
 import platform as platform_module
 import re
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
 
 from model.ast import ModuleReference
@@ -18,13 +17,12 @@ from modules.header_parser import HeaderParser
 from modules.symbols import LibrarySymbolSet
 
 
-@lru_cache(maxsize=128)
 def _parse_header_cached(
     path_text: str,
     modified_ns: int,
     size: int,
 ) -> tuple[tuple, tuple, tuple, tuple[str, ...]]:
-    """按路径和文件状态缓存头文件解析结果，避免界面刷新反复解析。"""
+    """保留清单内部接口，缓存由 HeaderParser 统一负责。"""
     del modified_ns, size
     parsed = HeaderParser().parse_file(Path(path_text))
     return (

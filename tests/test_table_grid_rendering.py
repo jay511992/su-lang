@@ -82,21 +82,13 @@ def test_table_grid_is_one_pixel_in_all_states(qtbot, state, font_size):
     for row in range(model.rowCount() - 1):
         y = origin.y() + table.rowViewportPosition(row + 1) - 1
         check_line(origin.x() + 3, y, 0, 1)
-    if state == "selected":
-        x = origin.x() + 3
-        assert image.pixelColor(x, origin.y() - 1) == image.pixelColor(x, origin.y() - 2)
-    else:
-        check_line(origin.x() + 3, origin.y() - 1, 0, 1)
+    check_line(origin.x() + 3, origin.y() - 1, 0, 1)
     # 外框邻接的内部像素不应再画一次网格。
     for edge, inside in [(0, 1), (image.width() - 1, image.width() - 2)]:
         assert image.pixelColor(edge, origin.y() + 3) == grid
         assert image.pixelColor(inside, origin.y() + 3) != grid
     for edge, inside in [(0, 1), (image.height() - 1, image.height() - 2)]:
-        expected = (
-            QColor(settings.table_selection_background)
-            if edge == 0 and state == "selected" else grid
-        )
-        assert image.pixelColor(origin.x() + 3, edge) == expected
+        assert image.pixelColor(origin.x() + 3, edge) == grid
         assert image.pixelColor(origin.x() + 3, inside) != grid
 
 
@@ -152,16 +144,15 @@ def test_selected_header_last_column_fills_to_outer_border(qtbot):
     assert image.pixelColor(right, y) == QColor(settings.table_selection_background)
     assert image.pixelColor(right + 1, y) == QColor(settings.table_grid)
     top = header.mapTo(table, QPoint(0, 0)).y()
+    grid = QColor(settings.table_grid)
+    selected = QColor(settings.table_selection_background)
     for column in range(table.model().columnCount()):
         x = header.mapTo(table, QPoint(table.columnViewportPosition(column) + 12, 0)).x()
-        assert image.pixelColor(x, top) == image.pixelColor(x, top + 1), (
-            column, [image.pixelColor(x, top + offset).name() for offset in range(-1, 4)]
-        )
-        assert image.pixelColor(x, top - 1) == image.pixelColor(x, top), [
-            image.pixelColor(x, top + offset).name() for offset in range(-2, 5)
-        ]
+        assert image.pixelColor(x, top - 1) == grid
+        assert image.pixelColor(x, top) == selected
         bottom = top + header.height() - 1
-        assert image.pixelColor(x, bottom) == image.pixelColor(x, bottom - 1)
+        assert image.pixelColor(x, bottom) == grid
+        assert image.pixelColor(x, bottom - 1) == selected
 
 
 @pytest.mark.parametrize("section", ["parameters", "global_variables", "members"])
@@ -249,8 +240,8 @@ def test_type_tables_keep_bottom_borders(qtbot):
     assert members._show_bottom_border is True
 
 
-def test_contiguous_tables_share_one_seam_border(qtbot):
-    """参数表和成员表接缝只绘制一条边线，不叠加成粗线。"""
+def test_routine_name_and_parameters_share_seam(qtbot):
+    """函数名与参数表贴合，由参数表顶边绘制唯一接缝。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     routine_id = AssemblyEditor(document, assembly.id).add_subroutine("SeamRoutine")
@@ -269,12 +260,12 @@ def test_contiguous_tables_share_one_seam_border(qtbot):
     declaration = block.tables["declaration"]
     parameters = block.tables["parameters"]
     assert parameters._show_top_border is True
-    # 接缝由参数表顶边绘制；前一张表不再重复绘制底边。
     assert declaration._show_bottom_border is False
+    assert parameters.geometry().top() == declaration.geometry().bottom() + 1
 
 
 def test_selected_routine_declaration_has_no_dark_seam_before_parameters(qtbot):
-    """子程序名行选中后，底部残留框架像素不能形成深色横线。"""
+    """跨表多选后，函数名与参数表之间仍保留清晰网格线。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     routine_id = AssemblyEditor(document, assembly.id).add_subroutine("SelectedSeam")
@@ -297,11 +288,14 @@ def test_selected_routine_declaration_has_no_dark_seam_before_parameters(qtbot):
     x = declaration.geometry().left() + 12
     seam = declaration.geometry().bottom()
     assert image.pixelColor(x, seam) == image.pixelColor(x, seam - 1)
-    assert image.pixelColor(x, seam + 1) == image.pixelColor(x, seam + 2)
+    assert image.pixelColor(x, seam + 1) == QColor(editor.editor_settings.table_grid)
+    assert image.pixelColor(x, seam + 2) == QColor(
+        editor.editor_settings.table_selection_background
+    )
 
 
-def test_unselected_last_row_keeps_normal_table_seam(qtbot):
-    """只选中前面的参数行时，底部接缝仍保持未选中底色。"""
+def test_parameter_table_keeps_complete_bottom_border(qtbot):
+    """参数表与变量表分开后，参数表始终保留完整底边。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     routine_id = AssemblyEditor(document, assembly.id).add_subroutine("PartialSeam")
@@ -316,15 +310,40 @@ def test_unselected_last_row_keeps_normal_table_seam(qtbot):
     editor.show()
     QApplication.processEvents()
     parameters = editor.blocks[routine_id].tables["parameters"]
-    assert not parameters._show_bottom_border
+    assert parameters._show_bottom_border
     parameters.select_rows([0])
     QApplication.processEvents()
     image = QImage(parameters.size(), QImage.Format.Format_ARGB32)
     image.fill(QColor("white"))
     parameters.render(image)
     assert image.pixelColor(12, parameters.height() - 1) == QColor(
-        editor.editor_settings.table_background
+        editor.editor_settings.table_grid
     )
+
+
+@pytest.mark.parametrize("with_parameters", [False, True])
+def test_variable_table_keeps_top_spacing(qtbot, with_parameters):
+    """无论是否有参数，局部变量表前都保留固定纵向间距。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine_id = AssemblyEditor(document, assembly.id).add_subroutine("VariableGap")
+    routine = document.get_subroutine(routine_id)
+    if with_parameters:
+        routine.parameters = [Parameter(name="parameter")]
+    routine.variables = [Variable(name="local")]
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show_all_subroutines()
+    editor.show()
+    QApplication.processEvents()
+    block = editor.blocks[routine_id]
+    previous = (
+        block.tables["parameters"] if with_parameters
+        else block.tables["declaration"]
+    )
+    variables = block.tables["variables"]
+    assert variables.geometry().top() == previous.geometry().bottom() + 1 + 4
+    assert variables._show_top_border and variables._show_bottom_border
 
 
 def test_function_tables_share_width_and_stretch_last_column(qtbot):
@@ -407,7 +426,7 @@ def test_type_table_width_stays_synced_after_member_growth(qtbot):
 
 
 def test_empty_type_member_table_has_no_virtual_data_row(qtbot):
-    """新建数据类型的空成员表只显示表头，不伪造一行成员。"""
+    """空成员表默认只显示表头，不伪造一行成员。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     definition_id = AssemblyEditor(document, assembly.id).add_type_definition()
@@ -417,12 +436,64 @@ def test_empty_type_member_table_has_no_virtual_data_row(qtbot):
             "members",
         )
     )
-    table.set_empty_row_visible(False)
     qtbot.addWidget(table)
     table.show()
     QApplication.processEvents()
     assert table.model().rowCount() == 0
-    assert table.height() == table.horizontalHeader().height() + 2 * table.frameWidth()
+    assert not table._show_empty_row
+    assert table.height() == table.horizontalHeader().height() + table.frameWidth()
+
+
+@pytest.mark.parametrize("section", ["assembly_variables", "global_variables"])
+def test_empty_variable_tables_only_render_header(qtbot, section):
+    """程序集变量、类成员和全局变量空表不保留无法定位的空白数据行。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    if section == "assembly_variables":
+        commands = AssemblyEditor(document, assembly.id)
+    else:
+        commands = AssemblyEditor(document, assembly.id)
+    table = StructureTableView(StructureTableModel(commands, section))
+    qtbot.addWidget(table)
+    table.show()
+    QApplication.processEvents()
+    assert table.model().rowCount() == 0
+    assert table.height() == table.horizontalHeader().height() + table.frameWidth()
+    assert table.viewport().height() == 0
+
+
+def test_empty_routine_variable_table_is_hidden_without_extra_gap(qtbot):
+    """函数未声明参数或局部变量时，表格隐藏且函数名表保持连续布局。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine_id = AssemblyEditor(document, assembly.id).add_subroutine("EmptyRoutine")
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show_all_subroutines()
+    editor.show()
+    QApplication.processEvents()
+    block = editor.blocks[routine_id]
+    declaration = block.tables["declaration"]
+    assert declaration.isVisible()
+    assert not block.tables["parameters"].isVisible()
+    assert not block.tables["variables"].isVisible()
+    assert declaration._show_bottom_border
+
+
+@pytest.mark.parametrize("is_class", [False, True])
+def test_structured_header_hides_empty_assembly_variable_table(qtbot, is_class):
+    """类或程序集没有成员变量时，名称下方不显示空表头。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.is_class = is_class
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show()
+    QApplication.processEvents()
+    declaration = editor.tables["assembly"]
+    variables = editor.tables["assembly_variables"]
+    assert not variables.isVisible()
+    assert declaration._show_bottom_border
 
 
 def test_type_tables_are_contiguous_and_resize_with_members(qtbot):

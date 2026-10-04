@@ -26,12 +26,30 @@ def test_diagnostic_append_batches_table_rebuilds(qtbot, monkeypatch):
     assert panel.rowCount() == 3
 
 
-def test_output_diagnostic_toolbar_keeps_summary_before_filters(qtbot):
+def test_output_diagnostic_actions_share_tab_bar_corner(qtbot):
     panel = OutputPanel()
     qtbot.addWidget(panel)
+    panel.show()
+    QApplication.processEvents()
 
+    assert panel.tabs.cornerWidget(Qt.Corner.TopRightCorner) is panel.tab_actions
+    assert panel.error_panel.layout().count() == 1
     assert panel.error_filters.itemAt(0).widget() is panel.error_count
     assert list(panel.error_filter_buttons) == ["error", "warning", "message"]
+    assert panel.error_filters.itemAt(panel.error_filters.count() - 1).widget() is panel.clear_button
+
+    panel.show_tab("错误列表")
+    assert not panel.error_count.isHidden()
+    assert all(not button.isHidden() for button in panel.error_filter_buttons.values())
+
+    panel.show_tab("输出")
+    assert panel.error_count.isHidden()
+    assert all(button.isHidden() for button in panel.error_filter_buttons.values())
+    assert not panel.clear_button.isHidden()
+    assert panel.clear_button.isEnabled()
+
+    panel.show_tab("断点")
+    assert not panel.clear_button.isEnabled()
 
 
 def test_main_window_default_docks_have_usable_minimums(qtbot):

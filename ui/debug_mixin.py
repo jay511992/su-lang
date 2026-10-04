@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QTableWidgetItem
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
 from debug.source_map import SourceMap
+from services.build_service import BuildStatus
 from ui.code_page import CodePage
 
 if TYPE_CHECKING:
@@ -37,9 +38,14 @@ class DebugMixin:
                 self.debug_session.state not in {DebugState.IDLE, DebugState.EXITED, DebugState.FAILED})
 
     def _execution_active(self: MainWindowProtocol) -> bool:
-        """Build/run and native debugging share the same project and tools."""
+        """构建、运行和原生调试共享同一项目及工具链。"""
+        task = getattr(getattr(self, "build_service", None), "task", None)
+        service_active = task is not None and task.status in {
+            BuildStatus.RUNNING,
+            BuildStatus.CANCELLING,
+        }
         return (self.process_runner.active or self._debug_session_active() or
-                bool(getattr(self, "_build_task_active", False)))
+                bool(getattr(self, "_build_task_active", False)) or service_active)
 
     def _on_breakpoint_requested(self: MainWindowProtocol, file_id: str, line: int) -> None:
         try:
@@ -210,6 +216,20 @@ class DebugMixin:
             self._report_execution_error(f"调试启动失败：{error}")
 
     def _finish_debug_build(self: MainWindowProtocol, result) -> None:
+        if getattr(result, "cancelled", False):
+            self._launch_after_build = False
+            self._start_debug_after_build = False
+            self._clear_pending_debug()
+            self.output_message("[调试] 编译已取消。")
+            return
+        worker = getattr(self, "_build_worker", None)
+        if worker is not None and getattr(worker, "stop_requested", False):
+            # 发布边界之后不能撤回已成功产物，但用户停止仍必须阻止自动启动。
+            self._launch_after_build = False
+            self._start_debug_after_build = False
+            self._clear_pending_debug()
+            self.output_message("[调试] 已停止自动启动。")
+            return
         self.output.appendPlainText(str(result.output or ""))
         self.output_message("[调试] 后台编译成功，准备启动程序。" if result.success else "[调试] 后台编译失败。")
         if not result.success:
@@ -314,9 +334,9 @@ class DebugMixin:
         self._clear_pending_debug()
         worker = getattr(self, "_build_worker", None)
         if worker is not None and worker.isRunning():
-            # The worker owns only the build task; request a cooperative stop
-            # and keep the UI responsive while the compiler process exits.
+            # 取消令牌由工作线程消费，界面线程不等待 taskkill 或编译器退出。
             self._launch_after_build = False
+            self._start_debug_after_build = False
             worker.requestInterruption()
             self.statusBar().showMessage("正在停止后台编译…", 3000)
         self._close_debug_session()

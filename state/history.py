@@ -1,16 +1,61 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass
+from typing import Any
 
 from model.ast import Program
 
 
-@dataclass(slots=True)
+def _share_snapshot(previous: Any, current: Any) -> Any:
+    """只在私有序列化快照间共享未变节点，不向可变 AST 暴露引用。"""
+    if previous == current:
+        return previous
+    if isinstance(previous, dict) and isinstance(current, dict):
+        return {key: _share_snapshot(previous.get(key), value) for key, value in current.items()}
+    if isinstance(previous, list) and isinstance(current, list):
+        # 稳定 ID 保证插入/移动一行后，后续未修改节点仍能复用。
+        by_id = {item["id"]: item for item in previous if isinstance(item, dict) and "id" in item}
+        return [_share_snapshot(by_id.get(item.get("id")), item)
+                if isinstance(item, dict) and "id" in item else
+                _share_snapshot(previous[index] if index < len(previous) else None, item)
+                for index, item in enumerate(current)]
+    return current
+
+
+@dataclass(slots=True, init=False)
 class HistoryEntry:
-    before: Program
-    after: Program
+    _before: dict[str, Any]
+    _after: dict[str, Any]
     description: str
+
+    def __init__(self, before: Program, after: Program, description: str):
+        self._before = before.to_dict()
+        self._after = _share_snapshot(self._before, after.to_dict())
+        self.description = description
+
+    @classmethod
+    def from_data(cls, before: dict[str, Any], after: dict[str, Any], description: str) -> HistoryEntry:
+        """接管独立快照；调用方之后不得修改传入字典。"""
+        entry = cls.__new__(cls)
+        entry._before = before
+        entry._after = _share_snapshot(before, after)
+        entry.description = description
+        return entry
+
+    @property
+    def before(self) -> Program:
+        return Program.from_dict(self._before)
+
+    @property
+    def after(self) -> Program:
+        return Program.from_dict(self._after)
+
+    def __deepcopy__(self, memo):
+        # 私有快照只读，界面事务备份撤销栈时无需复制整棵项目。
+        entry = type(self).__new__(type(self))
+        entry._before, entry._after, entry.description = self._before, self._after, self.description
+        memo[id(self)] = entry
+        return entry
 
 
 class History:
@@ -22,19 +67,17 @@ class History:
         self.future: list[HistoryEntry] = []
 
     def record(self, before: Program, after: Program, description: str) -> None:
-        self.past.append(HistoryEntry(deepcopy(before), deepcopy(after), description))
-        if len(self.past) > self.limit:
-            self.past.pop(0)
-        self.future.clear()
+        self.record_data(before.to_dict(), after.to_dict(), description)
 
     def record_owned(self, before: Program, after: Program, description: str) -> None:
-        """记录调用方已隔离的快照，避免编辑事务再次深拷贝大型项目。
+        """保留兼容入口，历史仅持有与外部 AST 隔离的数据。"""
+        self.record(before, after, description)
 
-        ``ProjectDocument.commit`` 会在调用此方法前分别生成 before/after
-        快照，并且之后不再修改这两个对象；撤销和重做仍会在取出记录时
-        深拷贝，保证历史记录不会把可变 AST 暴露给界面代码。
-        """
-        self.past.append(HistoryEntry(before, after, description))
+    def record_data(self, before: dict[str, Any], after: dict[str, Any], description: str) -> None:
+        """复用事务已产生的字典，连续记录共享未修改的子树。"""
+        if self.past:
+            before = _share_snapshot(self.past[-1]._after, before)
+        self.past.append(HistoryEntry.from_data(before, after, description))
         if len(self.past) > self.limit:
             self.past.pop(0)
         self.future.clear()
@@ -43,15 +86,15 @@ class History:
         if not self.past:
             return None
         entry = self.past.pop()
-        self.future.append(HistoryEntry(deepcopy(entry.before), deepcopy(current), entry.description))
-        return deepcopy(entry.before)
+        self.future.append(HistoryEntry.from_data(entry._before, current.to_dict(), entry.description))
+        return entry.before
 
     def redo(self, current: Program) -> Program | None:
         if not self.future:
             return None
         entry = self.future.pop()
-        self.past.append(HistoryEntry(deepcopy(current), deepcopy(entry.after), entry.description))
-        return deepcopy(entry.after)
+        self.past.append(HistoryEntry.from_data(current.to_dict(), entry._after, entry.description))
+        return entry.after
 
     @property
     def can_undo(self) -> bool:
