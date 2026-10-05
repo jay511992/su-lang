@@ -14,6 +14,8 @@ from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import SplitResult, urlsplit
 
+from plugins.ai_agent.usage import UsageSummary
+
 MAX_RESPONSE_BYTES = 4_000_000
 
 
@@ -324,7 +326,8 @@ class CompatibleProvider:
             raise TypeError("模型文本响应格式不受支持")
         if not content and not message.get("tool_calls"):
             raise ValueError("模型返回了空响应，请检查模型是否支持工具调用")
-        return {"role": "assistant", "content": content, **(
+        usage = UsageSummary.from_mapping(data.get("usage", {}))
+        return {"role": "assistant", "content": content, "_usage": usage.to_dict(), **(
             {"tool_calls": message["tool_calls"]} if message.get("tool_calls") else {}
         )}
 
@@ -335,6 +338,7 @@ class CompatibleProvider:
         finished = False
         events = 0
         argument_fragments = 0
+        usage: dict = {}
         deadline = monotonic() + self.config.timeout
         while not stop.is_set():
             if monotonic() >= deadline:
@@ -351,6 +355,8 @@ class CompatibleProvider:
             if value == b"[DONE]":
                 break
             data = json.loads(value)
+            if isinstance(data.get("usage"), dict):
+                usage = data["usage"]
             events += 1
             if data.get("error"):
                 raise ValueError("模型服务在生成期间返回错误，请重试")
@@ -389,7 +395,7 @@ class CompatibleProvider:
             raise ValueError("模型流意外中断，未生成可应用的变更")
         if not content and not calls:
             raise ValueError("模型返回了空响应，请检查模型是否支持工具调用")
-        message = {"role": "assistant", "content": "".join(content), **(
+        message = {"role": "assistant", "content": "".join(content), "_usage": UsageSummary.from_mapping(usage).to_dict(), **(
             {"tool_calls": [calls[i] for i in sorted(calls)]} if calls else {}
         )}
         return message, events, argument_fragments

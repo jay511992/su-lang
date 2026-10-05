@@ -4,8 +4,11 @@ from ide_api.contracts import (
     API_VERSION,
     BuildCheckResult,
     BuildCheckWorkspace,
+    ChangeHunk,
+    ChangeReview,
     ChangeSet,
     Diagnostic,
+    MergeConflict,
     ProjectInstruction,
     ProjectInstructionWorkspace,
     SessionHost,
@@ -16,6 +19,6 @@ from ide_api.contracts import (
 )
 
 __all__ = [
-    "API_VERSION", "BuildCheckResult", "BuildCheckWorkspace", "ChangeSet", "Diagnostic", "ProjectInstruction",
+    "API_VERSION", "BuildCheckResult", "BuildCheckWorkspace", "ChangeHunk", "ChangeReview", "ChangeSet", "Diagnostic", "MergeConflict", "ProjectInstruction",
     "ProjectInstructionWorkspace", "SessionHost", "SourceChange", "SourceFile", "SourceWorkspace", "WorkspaceHost",
 ]

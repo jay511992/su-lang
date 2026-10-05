@@ -17,6 +17,7 @@ TOOL_LABELS = {
     "language_help": "查询语法与支持库", "write_source": "生成源码修改", "replace_source": "替换源码片段",
     "create_source": "新建源码文件", "diagnostics": "校验项目",
     "check_build": "检查项目构建",
+    "update_plan": "更新任务计划",
 }
 
 PHASE_PLANNING = "planning"
@@ -28,7 +29,7 @@ PHASE_TITLES = {
     PHASE_EDITING: "编辑",
 }
 
-_PLANNING_TOOLS = {"list_files", "read_source", "search_source", "language_help"}
+_PLANNING_TOOLS = {"update_plan", "list_files", "read_source", "search_source", "language_help"}
 _EDITING_TOOLS = {"write_source", "replace_source", "create_source"}
 
 
@@ -52,6 +53,8 @@ class PhaseStats:
     validation_summary: str = ""
     context_compactions: int = 0
     instruction_sources: tuple[str, ...] = ()
+    plan_items: tuple[dict[str, str], ...] = ()
+    plan_explanation: str = ""
 
     def record_instruction_sources(self, sources: tuple[str, ...]) -> None:
         self.instruction_sources = tuple(dict.fromkeys(sources))
@@ -61,6 +64,10 @@ class PhaseStats:
             self.rounds = max(self.rounds, int(value.split("/", 1)[0]))
         except ValueError:
             self.rounds += 1
+
+    def record_plan(self, items: list[dict[str, str]], explanation: str = "") -> None:
+        self.plan_items = tuple(dict(item) for item in items)
+        self.plan_explanation = explanation[:500]
 
     def record_tool(self, name: str, title: str, state: str, detail: str) -> None:
         phase = tool_phase(name)
@@ -104,6 +111,13 @@ class PhaseStats:
 
     def _planning_parts(self) -> list[str]:
         parts: list[str] = []
+        if self.plan_items:
+            symbols = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
+            plan = "\n".join(
+                f"{symbols.get(item['status'], '[ ]')} {item['title']}"
+                for item in self.plan_items
+            )
+            parts.append((self.plan_explanation + "\n" if self.plan_explanation else "") + plan)
         if self.instruction_sources:
             parts.append("项目指令：" + "、".join(self.instruction_sources))
         files = len(self.targets.get("read_source", set()))

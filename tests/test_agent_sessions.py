@@ -6,7 +6,7 @@ from dataclasses import asdict
 import pytest
 
 from ide_api import ChangeSet, Diagnostic, SourceChange
-from plugins.ai_agent.sessions import AgentSession, SessionStore
+from plugins.ai_agent.sessions import AgentSession, SessionStore, redacted_markdown, retain_sessions, session_matches
 
 
 def session():
@@ -83,3 +83,56 @@ def test_session_id_cannot_escape_store(tmp_path):
     with pytest.raises(ValueError, match="标识"):
         SessionStore(tmp_path).save("project", AgentSession(id="../escape"))
     assert not list(tmp_path.iterdir())
+
+
+def test_version_one_session_migrates_on_next_save(tmp_path):
+    store = SessionStore(tmp_path)
+    legacy = session()
+    directory = store._directory("project")
+    directory.mkdir(parents=True)
+    path = directory / f"{legacy.id}.json"
+    path.write_text(json.dumps({"version": 1, **asdict(legacy)}), encoding="utf-8")
+
+    restored = store.load("project")[0]
+    assert not restored.pinned
+    restored.pinned = True
+    store.save("project", restored)
+
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 2
+    assert store.load("project")[0].pinned
+
+
+def test_search_pin_pending_and_retention_policy(tmp_path):
+    sessions = [AgentSession(title=f"会话 {index}", transcript=f"正文 {index}", updated=float(index))
+                for index in range(8)]
+    sessions[0].pinned = True
+    sessions[1].proposal = session().proposal
+    kept = retain_sessions(sessions, 5)
+
+    assert sessions[0] in kept and sessions[1] in kept
+    assert len(kept) == 5
+    assert session_matches(sessions[4], "正文 4")
+    assert not session_matches(sessions[4], "不存在")
+
+    store = SessionStore(tmp_path, retention=5)
+    for item in sessions:
+        store.save("project", item)
+    loaded = store.load("project")
+    assert sessions[0].id in {item.id for item in loaded}
+    assert sessions[1].id in {item.id for item in loaded}
+    assert len(loaded) == 5
+
+
+def test_markdown_export_redacts_secrets_and_local_paths(tmp_path):
+    record = AgentSession(title="排查连接", entries=[{
+        "kind": "assistant", "text": "Bearer secret-token C:\\Users\\demo\\project\\main.su sk-1234567890abcdef",
+    }])
+    content = redacted_markdown(record, ("secret-token",))
+    assert "secret-token" not in content
+    assert "C:\\Users" not in content
+    assert "sk-1234567890abcdef" not in content
+    assert "[密钥已隐藏]" in content and "[本机路径]" in content
+
+    target = SessionStore(tmp_path).export_markdown(record, tmp_path / "会话")
+    assert target.suffix == ".md"
+    assert target.read_text(encoding="utf-8").startswith("# 排查连接")

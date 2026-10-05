@@ -19,8 +19,9 @@ from plugins.ai_agent.provider_registry import ProviderRegistry
 from plugins.ai_agent.sessions import SessionStore
 from plugins.ai_agent.settings import AgentSettings, AgentSettingsDialog
 from plugins.ai_agent.transcript import ChatTranscript
+from plugins.ai_agent.usage import UsageSummary
 from plugins.ai_agent.web_panel import AgentWebPanel
-from services.source_workspace import SourceWorkspaceService, apply_source_changes
+from services.source_workspace import SourceWorkspaceService, apply_source_changes, review_source_changes
 from state.document import ProjectDocument
 from ui.main_window import MainWindow
 from ui.plugin_host import IdePluginHost
@@ -203,6 +204,22 @@ def test_web_review_can_select_each_changed_file(qtbot, tmp_path):
     web_panel.shutdown()
 
 
+def test_web_state_exposes_real_usage_and_character_context(qtbot, tmp_path):
+    web_panel = AgentWebPanel(Host(), settings=settings(tmp_path))
+    qtbot.addWidget(web_panel)
+    usage = UsageSummary(2, 120, 30, 150, 80, 0.0015)
+
+    web_panel.backend._finish(AgentResult("完成", ChangeSet("project", "revision", ()), usage=usage,
+                                                context_characters=4200))
+    state = web_panel._state()
+
+    assert state["usage"]["total_tokens"] == 150
+    assert state["usage"]["cached_tokens"] == 80
+    assert state["usage"]["cost"] == 0.0015
+    assert state["usage"]["contextCharacters"] == 4200
+    web_panel.shutdown()
+
+
 def test_web_panel_shutdown_before_deferred_engine_start_is_safe(qtbot, tmp_path):
     web_panel = AgentWebPanel(Host(), settings=settings(tmp_path))
     qtbot.addWidget(web_panel)
@@ -224,6 +241,48 @@ def test_web_panel_load_failure_uses_qt_fallback(qtbot, tmp_path):
     assert web_panel.backend.isVisibleTo(web_panel)
     assert "兼容界面" in web_panel.backend.progress.text()
     web_panel.shutdown()
+
+
+def test_web_panel_keeps_dark_loading_surface_until_page_is_ready(qtbot, tmp_path):
+    web_panel = AgentWebPanel(Host(), settings=settings(tmp_path))
+    qtbot.addWidget(web_panel)
+
+    web_panel._initialize_webview()
+
+    assert web_panel.view is not None
+    assert web_panel._stack.currentWidget() is web_panel.loading
+    assert web_panel.view.page().backgroundColor().name() == "#161a1f"
+
+    web_panel._on_loaded(True)
+
+    assert web_panel._stack.currentWidget() is web_panel.view
+    web_panel.shutdown()
+
+
+def test_restored_review_keeps_current_conflict_details(qtbot, tmp_path):
+    class ReviewHost(Host):
+        def review_changes(self, changes, selected_hunks=None):
+            return review_source_changes(self.document, changes, selected_hunks)
+
+        def apply_changes(self, changes, selected_hunks=None):
+            return apply_source_changes(self.document, changes, selected_hunks)
+
+    host = ReviewHost()
+    panel = AgentPanel(host, settings=settings(tmp_path))
+    qtbot.addWidget(panel)
+    pending = proposal(host)
+    panel._finish(AgentResult("已生成", pending))
+
+    manual = host.capture_workspace()
+    path = pending.changes[0].path
+    manual.stage_source(path, manual.read_source(path) + '\n打印输出 ("人工")\n')
+    assert apply_source_changes(host.document, manual.changes())
+
+    panel._restore_session(panel._session)
+
+    assert "已恢复待审阅源码" in panel.review_status.text()
+    assert "需要人工处理三方冲突" in panel.review_status.text()
+    panel.shutdown()
 
 
 def test_pending_manual_body_edit_blocks_agent_apply(qtbot):
@@ -410,7 +469,7 @@ def test_sessions_preserve_draft_pending_diff_and_restore_after_restart(qtbot, t
     restored.shutdown()
 
 
-def test_restored_proposal_still_checks_manual_source_changes(qtbot, tmp_path):
+def test_restored_proposal_three_way_merges_non_overlapping_manual_change(qtbot, tmp_path):
     host = SavedHost()
     config = settings(tmp_path)
     panel = AgentPanel(host, settings=config)
@@ -421,9 +480,9 @@ def test_restored_proposal_still_checks_manual_source_changes(qtbot, tmp_path):
     restored = AgentPanel(host, settings=config)
     qtbot.addWidget(restored)
     restored.apply_proposal()
-    assert "项目已发生变化" in restored.review_status.text()
-    assert "AI" not in host.document.read_source()
-    assert restored._proposal is not None
+    assert "人工修改" in host.document.read_source()
+    assert "AI" in host.document.read_source()
+    assert restored._proposal is None
     restored.shutdown()
 
 

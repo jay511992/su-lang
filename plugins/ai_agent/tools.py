@@ -2,9 +2,13 @@
 
 from dataclasses import asdict
 from threading import Event
+from typing import TYPE_CHECKING
 
 from ide_api import BuildCheckWorkspace, SourceWorkspace
 from plugins.ai_agent.provider import CancelledError
+
+if TYPE_CHECKING:
+    from plugins.ai_agent.external_tools import ExternalToolRegistry
 
 
 def _tool(name: str, description: str, fields: dict) -> dict:
@@ -18,6 +22,27 @@ def _text(description: str) -> dict:
 
 
 TOOLS = [
+    {"type": "function", "function": {
+        "name": "update_plan",
+        "description": "复杂任务开始时创建计划，并在当前项或完成状态变化时更新同一份计划",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": _text("简短计划项"),
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                    },
+                    "required": ["title", "status"],
+                    "additionalProperties": False,
+                }},
+                "explanation": _text("本次更新原因，可为空文本"),
+            },
+            "required": ["items", "explanation"],
+            "additionalProperties": False,
+        },
+    }},
     _tool("list_files", "列出项目易代码文件", {}),
     _tool("read_source", "读取完整易代码（读取过的文件才可替换）", {"path": _text("项目相对路径")}),
     _tool("search_source", "按字面文本检索易代码，最多返回 80 处命中", {"text": _text("检索文本")}),
@@ -42,24 +67,36 @@ BUILD_CHECK_TOOL = _tool(
 
 
 class AgentTools:
-    def __init__(self, workspace: SourceWorkspace, cancellation: Event | None = None):
+    def __init__(self, workspace: SourceWorkspace, cancellation: Event | None = None,
+                 external_registry: "ExternalToolRegistry | None" = None):
         self.workspace = workspace
         self.cancellation = cancellation or Event()
         self._read_paths: set[str] = set()
         self.build_check_state = "not_run"
+        self.plan: tuple[dict[str, str], ...] = ()
+        self.external_registry = external_registry
 
     def definitions(self) -> list[dict]:
         tools = list(TOOLS)
         if isinstance(self.workspace, BuildCheckWorkspace) and self.workspace.supports_build_check():
             tools.append(BUILD_CHECK_TOOL)
+        if self.external_registry is not None:
+            tools.extend(self.external_registry.definitions())
         return tools
 
     def execute(self, name: str, arguments: dict):
+        if name.startswith("external__"):
+            if self.external_registry is None or not isinstance(arguments, dict):
+                raise ValueError(f"外部工具未开放：{name}")
+            external_result = self.external_registry.invoke(name, arguments)
+            return {"output": external_result.output, "truncated": external_result.truncated}
         definition = next(
             (tool["function"] for tool in self.definitions() if tool["function"]["name"] == name), None,
         )
         if definition is None:
             raise ValueError(f"工具未开放：{name}")
+        if name == "update_plan":
+            return self._update_plan(arguments)
         fields = definition["parameters"]["properties"]
         if not isinstance(arguments, dict) or set(arguments) != set(fields):
             raise ValueError("工具参数名称或数量不正确")
@@ -114,3 +151,27 @@ class AgentTools:
         if self.build_check_state != "not_run":
             self.build_check_state = "stale"
         return {"staged": path, "status": "仅暂存，尚未应用到项目"}
+
+    def _update_plan(self, arguments: dict) -> dict:
+        if not isinstance(arguments, dict) or set(arguments) != {"items", "explanation"}:
+            raise ValueError("计划参数名称或数量不正确")
+        items = arguments["items"]
+        explanation = arguments["explanation"]
+        if not isinstance(items, list) or not 1 <= len(items) <= 20 or not isinstance(explanation, str):
+            raise ValueError("计划须包含 1～20 个项目和文本说明")
+        normalized: list[dict[str, str]] = []
+        active = 0
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"title", "status"}:
+                raise ValueError("计划项格式不正确")
+            title, status = item["title"], item["status"]
+            if not isinstance(title, str) or not title.strip() or len(title) > 120:
+                raise ValueError("计划项标题须为 1～120 个字符")
+            if status not in {"pending", "in_progress", "completed"}:
+                raise ValueError("计划项状态无效")
+            active += status == "in_progress"
+            normalized.append({"title": " ".join(title.split()), "status": status})
+        if active > 1:
+            raise ValueError("任务计划同时只能有一个当前项")
+        self.plan = tuple(normalized)
+        return {"plan": normalized, "explanation": explanation[:500]}

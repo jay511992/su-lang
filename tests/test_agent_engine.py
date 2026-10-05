@@ -74,6 +74,39 @@ def test_tool_requires_read_and_unique_replacement():
         tools.execute("edit_table", {})
 
 
+def test_plan_tool_updates_one_structured_plan_record():
+    current = workspace()
+    provider = ScriptedProvider([
+        tool("update_plan", {"items": [
+            {"title": "读取项目", "status": "in_progress"},
+            {"title": "应用修改", "status": "pending"},
+        ], "explanation": "先确认结构"}),
+        tool("update_plan", {"items": [
+            {"title": "读取项目", "status": "completed"},
+            {"title": "应用修改", "status": "completed"},
+        ], "explanation": "任务已完成"}),
+        {"role": "assistant", "content": "完成"},
+    ])
+    events = []
+
+    AgentEngine(provider).run("复杂任务", current, [], Event(), lambda *event: events.append(event))
+
+    plans = [payload for kind, payload in events if kind == "plan"]
+    assert len(plans) == 2
+    assert plans[-1]["plan"][1]["status"] == "completed"
+    assert not [payload for kind, payload in events if kind == "activity"
+                and getattr(payload, "title", "") == "更新任务计划"]
+
+
+def test_plan_tool_rejects_multiple_current_items():
+    tools = AgentTools(workspace())
+    with pytest.raises(ValueError, match="只能有一个当前项"):
+        tools.execute("update_plan", {"items": [
+            {"title": "一", "status": "in_progress"},
+            {"title": "二", "status": "in_progress"},
+        ], "explanation": ""})
+
+
 def test_validation_errors_return_to_model_for_repair():
     current = workspace()
     path = next(item.path for item in current.list_files() if item.kind == "code")

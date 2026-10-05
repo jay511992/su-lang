@@ -84,6 +84,47 @@ def test_compatible_json_http_request_and_tool_protocol(server):
     assert "private-key" not in repr(provider.config)
 
 
+def test_json_usage_uses_only_provider_returned_metadata(server):
+    url, state, *_ = server
+    state["body"] = json.dumps({
+        "choices": [{"finish_reason": "stop", "message": {"content": "完成"}}],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 80},
+            "total_cost": 0.0015,
+        },
+    }).encode()
+
+    result = CompatibleProvider(ProviderConfig(url, "test", stream=False)).complete(
+        [], [], Event(), lambda _: None,
+    )
+
+    assert result["_usage"] == {
+        "requests": 1,
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "total_tokens": 150,
+        "cached_tokens": 80,
+        "cost": 0.0015,
+    }
+
+
+def test_missing_provider_usage_remains_unknown(server):
+    url, state, *_ = server
+    state["body"] = json.dumps({"choices": [{"message": {"content": "完成"}}]}).encode()
+
+    usage = CompatibleProvider(ProviderConfig(url, "test", stream=False)).complete(
+        [], [], Event(), lambda _: None,
+    )["_usage"]
+
+    assert usage["requests"] == 1
+    assert usage["total_tokens"] is None
+    assert usage["cached_tokens"] is None
+    assert usage["cost"] is None
+
+
 def test_sse_assembles_fragmented_tool_arguments(server):
     url, state, *_ = server
     state["type"] = "text/event-stream"

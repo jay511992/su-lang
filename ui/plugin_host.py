@@ -1,10 +1,17 @@
 """把主窗口用例适配为插件宿主，插件本身不依赖主窗口或表格实现。"""
 
-from ide_api import ChangeSet, SourceWorkspace
+from ide_api import ChangeReview, ChangeSet, SourceWorkspace
 from modules.core_syntax import CORE_SYNTAX
 from modules.flow_commands import FLOW_COMMAND_REGISTRY
+from plugins.ai_agent.settings import AgentSettings
+from plugins.ai_agent.skills import SkillPackageManager
 from services.agent_build import AgentBuildChecker
-from services.source_workspace import SourceWorkspaceService, apply_source_changes, load_project_instructions
+from services.source_workspace import (
+    SourceWorkspaceService,
+    apply_source_changes,
+    load_project_instructions,
+    review_source_changes,
+)
 
 
 class IdePluginHost:
@@ -39,7 +46,10 @@ class IdePluginHost:
         for entries in window.syntax_registry.entries.values():
             for entry in entries:
                 help_lines.append(f"{entry.category} | {entry.name} | {entry.description.replace(chr(10), ' ')}")
-        instructions = load_project_instructions(window.document.path)
+        instructions = (
+            *load_project_instructions(window.document.path),
+            *SkillPackageManager(AgentSettings().skill_directory).project_instructions(window.document.path),
+        )
         build_checker = None
         if window.document.path is not None:
             build_checker = AgentBuildChecker(window.build_service, window.document.path.parent)
@@ -47,14 +57,25 @@ class IdePluginHost:
             window.document, active_file_id, "\n".join(help_lines), instructions, build_checker,
         )
 
-    def apply_changes(self, changes: ChangeSet) -> bool:
+    def review_changes(self, changes: ChangeSet,
+                       selected_hunks: tuple[str, ...] | None = None) -> ChangeReview:
+        window = self._window
+        if not window.has_open_project:
+            raise ValueError("项目已关闭")
+        if window._execution_active():
+            raise ValueError("请等待构建或调试结束后审阅源码变更")
+        window.sync_all_pages(force=True)
+        return review_source_changes(window.document, changes, selected_hunks)
+
+    def apply_changes(self, changes: ChangeSet,
+                      selected_hunks: tuple[str, ...] | None = None) -> bool:
         window = self._window
         if not window.has_open_project:
             raise ValueError("项目已关闭")
         if window._execution_active():
             raise ValueError("请等待构建或调试结束后应用源码变更")
         window.sync_all_pages(force=True)
-        changed = apply_source_changes(window.document, changes)
+        changed = apply_source_changes(window.document, changes, selected_hunks)
         if changed:
             window._on_document_changed()
             if changes.changes:

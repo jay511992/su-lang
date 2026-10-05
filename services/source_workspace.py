@@ -4,18 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from threading import Event
 
-from ide_api import BuildCheckResult, ChangeSet, Diagnostic, ProjectInstruction, SourceChange, SourceFile
+from ide_api import (
+    BuildCheckResult,
+    ChangeHunk,
+    ChangeReview,
+    ChangeSet,
+    Diagnostic,
+    MergeConflict,
+    ProjectInstruction,
+    SourceChange,
+    SourceFile,
+)
 from model.ast import Program
+from services.source_merge import apply_hunk_selection, source_hunks, three_way_merge
 from state.document import ProjectDocument
 
 MAX_SOURCE_CHARS = 256_000
 MAX_CHANGE_CHARS = 1_000_000
 MAX_PROJECT_INSTRUCTION_BYTES = 32_768
 PROJECT_INSTRUCTION_FILE = "AGENTS.md"
+_DECLARATION_NAME = re.compile(
+    r"^\s*\.(?:子程序|类模块|数据类型|全局变量|程序集变量)\s+([^,\s]+)",
+)
 
 
 def revision_of(document: ProjectDocument) -> str:
@@ -184,29 +200,177 @@ class SourceWorkspaceService:
         return ChangeSet(self.project_id, self.revision, tuple(changes), self.diagnostics())
 
 
-def apply_source_changes(document: ProjectDocument, proposal: ChangeSet) -> bool:
-    """重新验证变更并一次提交，任何错误均不修改文档和撤销栈。"""
-    if document.program.id != proposal.project_id or revision_of(document) != proposal.revision:
-        raise ValueError("项目已发生变化，请重新生成变更，避免覆盖人工修改")
+def _prepare_source_changes(
+    document: ProjectDocument,
+    proposal: ChangeSet,
+    selected_hunks: tuple[str, ...] | None,
+) -> tuple[Program | None, ChangeReview]:
+    """在当前项目副本上合并并校验选择，不接触活动文档和历史。"""
+    if document.program.id != proposal.project_id:
+        raise ValueError("项目已发生变化或已切换，不能应用其他项目的 Agent 变更")
+    current_revision = revision_of(document)
+    all_hunks = tuple(
+        hunk
+        for change in proposal.changes
+        for hunk in source_hunks(change.path, change.before, change.after)
+    )
+    all_ids = {item.id for item in all_hunks}
+    selected = all_ids if selected_hunks is None else set(selected_hunks)
+    if selected - all_ids:
+        raise ValueError("变更块标识已失效，请重新生成 Agent 方案")
+
     workspace = SourceWorkspaceService(document)
+    conflicts: list[MergeConflict] = []
+    changed_files: list[str] = []
     seen: set[str] = set()
+    current_files = {item.path.casefold(): item for item in workspace.list_files()}
     for change in proposal.changes:
         path = source_path(change.path)
-        if path.casefold() in seen:
+        folded = path.casefold()
+        if folded in seen:
             raise ValueError(f"重复变更：{path}")
-        seen.add(path.casefold())
+        seen.add(folded)
+        file_hunks = source_hunks(path, change.before, change.after)
+        file_ids = {item.id for item in file_hunks}
+        chosen = selected & file_ids
+        if not chosen:
+            continue
+        selected_source, _hunks = apply_hunk_selection(path, change.before, change.after, chosen)
         if change.file_id:
-            item = document.get_code_file(change.file_id)
-            if item.relative_path != path or workspace.read_source(path) != change.before:
-                raise ValueError(f"源码版本不一致：{path}")
-            workspace.stage_source(path, change.after)
+            try:
+                item = document.get_code_file(change.file_id)
+                current = workspace.read_source(item.relative_path)
+            except (KeyError, ValueError):
+                conflicts.append(MergeConflict(
+                    path, change.before, "", selected_source, "人工已删除或移动 Agent 修改的源码文件",
+                ))
+                continue
+            if item.relative_path != path:
+                conflicts.append(MergeConflict(
+                    path, change.before, current, selected_source, "人工已重命名 Agent 修改的源码文件",
+                ))
+                continue
+            if current_revision == proposal.revision and current != change.before:
+                raise ValueError(f"源码版本不一致（基线与项目摘要不匹配）：{path}")
+            merged, file_conflicts = three_way_merge(change.before, current, selected_source, path)
+            conflicts.extend(file_conflicts)
+            if not file_conflicts and merged != current:
+                workspace.stage_source(path, merged)
+                changed_files.append(path)
         else:
             if change.before:
                 raise ValueError("新文件不能含有旧源码")
-            workspace.create_source(path, change.after)
-    candidate = workspace._candidate()
-    root = document.path.parent if document.path else None
-    errors = [i.message for i in document.validator.validate(candidate, root) if i.level == "error"]
+            occupied = current_files.get(folded)
+            if occupied is not None:
+                current = workspace.read_source(occupied.path)
+                conflicts.append(MergeConflict(
+                    path, "", current, selected_source, "人工已创建同路径源码文件",
+                ))
+                continue
+            workspace.create_source(path, selected_source)
+            changed_files.append(path)
+
+    diagnostics: tuple[Diagnostic, ...] = ()
+    candidate: Program | None = None
+    if not conflicts:
+        try:
+            candidate = workspace._candidate()
+            root = document.path.parent if document.path else None
+            diagnostics = tuple(
+                Diagnostic(item.level, item.message, item.code, item.node_id)
+                for item in document.validator.validate(candidate, root)
+            )
+            diagnostics += _selection_dependency_diagnostics(proposal, all_hunks, selected)
+        except (ValueError, KeyError, TypeError) as error:
+            diagnostics = (Diagnostic("error", str(error), "source_parse"),)
+    review = ChangeReview(
+        all_hunks,
+        tuple(conflicts),
+        diagnostics,
+        tuple(item.id for item in all_hunks if item.id in selected),
+        tuple(changed_files),
+    )
+    return candidate, review
+
+
+def _selection_dependency_diagnostics(
+    proposal: ChangeSet,
+    all_hunks: tuple[ChangeHunk, ...],
+    selected: set[str],
+) -> tuple[Diagnostic, ...]:
+    """识别引用了未选中新增声明的变更，补足语法校验无法判断的组合依赖。"""
+    if not all_hunks or len(selected) == len(all_hunks):
+        return ()
+    hunk_by_path = {
+        change.path: source_hunks(change.path, change.before, change.after)
+        for change in proposal.changes
+    }
+    selected_additions: list[str] = []
+    missing: dict[str, str] = {}
+    for change in proposal.changes:
+        before_lines = change.before.splitlines()
+        after_lines = change.after.splitlines()
+        before_names = {
+            match.group(1).casefold()
+            for line in before_lines
+            if (match := _DECLARATION_NAME.match(line)) is not None
+        }
+        hunks = hunk_by_path[change.path]
+        for line_number, line in enumerate(after_lines, 1):
+            match = _DECLARATION_NAME.match(line)
+            if match is None or match.group(1).casefold() in before_names:
+                continue
+            owner = next((item for item in hunks if (
+                item.after_count > 0
+                and item.after_start <= line_number < item.after_start + item.after_count
+            )), None)
+            if owner is not None and owner.id not in selected:
+                missing[match.group(1).casefold()] = match.group(1)
+        matcher = SequenceMatcher(None, before_lines, after_lines, autojunk=False)
+        for tag, _start, _end, new_start, new_end in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            owner = next((item for item in hunks if (
+                item.after_start - 1 <= new_start
+                and new_end <= item.after_start - 1 + item.after_count
+            )), None)
+            if owner is not None and owner.id in selected:
+                selected_additions.extend(after_lines[new_start:new_end])
+    added_text = "\n".join(selected_additions)
+    dependencies = [name for folded, name in missing.items()
+                    if re.search(rf"(?<![\w\u4e00-\u9fff]){re.escape(name)}(?![\w\u4e00-\u9fff])", added_text,
+                                 re.IGNORECASE)]
+    if not dependencies:
+        return ()
+    return (Diagnostic(
+        "error",
+        "所选变更引用了未选中的新增声明：" + "、".join(sorted(dependencies)),
+        "partial_selection_dependency",
+    ),)
+
+
+def review_source_changes(
+    document: ProjectDocument,
+    proposal: ChangeSet,
+    selected_hunks: tuple[str, ...] | None = None,
+) -> ChangeReview:
+    """三方合并所选变更块并返回完整项目诊断，供审阅界面即时预检。"""
+    return _prepare_source_changes(document, proposal, selected_hunks)[1]
+
+
+def apply_source_changes(
+    document: ProjectDocument,
+    proposal: ChangeSet,
+    selected_hunks: tuple[str, ...] | None = None,
+) -> bool:
+    """重新合并、验证并一次提交；失败时项目和撤销栈保持不变。"""
+    candidate, review = _prepare_source_changes(document, proposal, selected_hunks)
+    if review.conflicts:
+        details = "\n".join(f"{item.path}：{item.message}" for item in review.conflicts[:30])
+        raise ValueError("项目已发生变化，发现需要人工处理的三方合并冲突：\n" + details)
+    errors = [item.message for item in review.diagnostics if item.level == "error"]
     if errors:
-        raise ValueError("\n".join(errors[:30]))
+        raise ValueError("所选变更无法构成有效项目：\n" + "\n".join(errors[:30]))
+    if candidate is None or not review.changed_files:
+        return False
     return document.replace_program(candidate, "应用 Agent 易代码变更")

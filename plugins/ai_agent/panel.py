@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from difflib import unified_diff
+from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic, time
@@ -12,9 +13,11 @@ from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QPlainTextEdit,
     QPushButton,
@@ -26,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ide_api import ChangeSet, ProjectInstructionWorkspace, WorkspaceHost
+from ide_api import ChangeReview, ChangeSet, Diagnostic, ProjectInstructionWorkspace, WorkspaceHost
 from plugins.ai_agent.activity import (
     PHASE_EDITING,
     PHASE_EXECUTION,
@@ -39,11 +42,20 @@ from plugins.ai_agent.activity import (
 from plugins.ai_agent.engine import AgentEngine, AgentResult
 from plugins.ai_agent.provider import CancelledError, ChatProvider, ProviderConfig
 from plugins.ai_agent.provider_registry import DEFAULT_PROVIDER_REGISTRY, ProviderRegistry
-from plugins.ai_agent.sessions import MAX_SESSIONS, MAX_TRANSCRIPT_CHARS, AgentSession, SessionStore
+from plugins.ai_agent.sessions import (
+    MAX_SESSIONS,
+    MAX_TRANSCRIPT_CHARS,
+    AgentSession,
+    SessionStore,
+    retain_sessions,
+    session_matches,
+)
 from plugins.ai_agent.settings import AgentSettings, AgentSettingsDialog
 from plugins.ai_agent.theme import PANEL_QSS
 from plugins.ai_agent.transcript import ChatTranscript
+from plugins.ai_agent.usage import UsageSummary
 from plugins.ai_agent.widgets import AgentWelcome, ElidedLabel
+from services.source_merge import source_hunks
 from ui.icons import SolutionIcons
 
 
@@ -61,7 +73,8 @@ class DiffHighlighter(QSyntaxHighlighter):
 class AgentPanel(QWidget):
     def __init__(self, host: WorkspaceHost, parent=None, *, settings: AgentSettings | None = None,
                  session_store: SessionStore | None = None,
-                 provider_registry: ProviderRegistry = DEFAULT_PROVIDER_REGISTRY):
+                 provider_registry: ProviderRegistry = DEFAULT_PROVIDER_REGISTRY,
+                 external_registry=None):
         super().__init__(parent)
         self.setObjectName("AgentPanel")
         self.setMinimumWidth(340)
@@ -72,6 +85,8 @@ class AgentPanel(QWidget):
         self._project = host.project_key()
         self._history: list[dict] = []
         self._proposal: ChangeSet | None = None
+        self._review: ChangeReview | None = None
+        self._selected_hunks: set[str] = set()
         self._queue: Queue | None = None
         self._stop: Event | None = None
         self._provider: ChatProvider | None = None
@@ -79,7 +94,9 @@ class AgentPanel(QWidget):
         self._prompt = ""
         self._reply_text = ""
         self._closed = False
-        self.session_store = session_store or SessionStore(self.settings.session_directory)
+        self.session_store = session_store or SessionStore(
+            self.settings.session_directory, self.settings.session_retention,
+        )
         self._scope = self._session_scope()
         self._sessions: list[AgentSession] = []
         self._project_sessions: dict[str, list[AgentSession]] = {}
@@ -100,7 +117,11 @@ class AgentPanel(QWidget):
         self._elapsed = -1
         self._status = "就绪"
         self._loading_session = False
+        self._session_query = ""
+        self._usage = UsageSummary()
+        self._context_characters = 0
         self.provider_registry = provider_registry
+        self.external_registry = external_registry
         self.provider_factory = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -169,9 +190,27 @@ class AgentPanel(QWidget):
         self.delete_button.setToolTip("删除当前会话及未应用变更，不修改项目源码")
         self.delete_button.clicked.connect(self.delete_session)
         self.session_combo.currentIndexChanged.connect(self._switch_session)
+        self.session_search = QLineEdit()
+        self.session_search.setPlaceholderText("搜索会话…")
+        self.session_search.setClearButtonEnabled(True)
+        self.session_search.addAction(self._icons.icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        self.session_search.textChanged.connect(self.set_session_query)
+        self.pin_button = QPushButton()
+        self.pin_button.setIcon(self._icons.icon("lock"))
+        self.pin_button.setAccessibleName("固定当前会话")
+        self.pin_button.setToolTip("固定当前会话，使保留策略不会清理它")
+        self.pin_button.clicked.connect(self.toggle_session_pin)
+        self.export_button = QPushButton()
+        self.export_button.setIcon(self._icons.icon("save"))
+        self.export_button.setAccessibleName("导出当前会话")
+        self.export_button.setToolTip("导出脱敏 Markdown")
+        self.export_button.clicked.connect(self.export_session)
         session_row.addWidget(self.session_combo, 1)
+        session_row.addWidget(self.pin_button)
+        session_row.addWidget(self.export_button)
         session_row.addWidget(self.delete_button)
         layout.addLayout(session_row)
+        layout.addWidget(self.session_search)
         # 仅在会话保存或项目切换出现异常时显示；正常状态不占用侧栏空间。
         self.progress = QLabel()
         self.progress.setObjectName("MutedLabel")
@@ -207,6 +246,7 @@ class AgentPanel(QWidget):
         split.addWidget(self.diff)
         review_layout.addWidget(split)
         self.files.currentRowChanged.connect(self._show_diff)
+        self.files.itemChanged.connect(self._file_selection_changed)
         self.review_status = QLabel("暂无待应用变更")
         self.review_status.setObjectName("AgentReviewSummary")
         self.review_status.setWordWrap(True)
@@ -317,6 +357,11 @@ class AgentPanel(QWidget):
     def configure(self) -> None:
         dialog = AgentSettingsDialog(self.settings, self, provider_registry=self.provider_registry)
         dialog.exec()
+        self.session_store.retention = self.settings.session_retention
+        self.session_store.prune(self._scope)
+        keep = {item.id for item in retain_sessions(self._sessions, self.settings.session_retention)}
+        self._sessions[:] = [item for item in self._sessions if item.id in keep]
+        self._refresh_sessions()
         self._refresh_model_hint()
 
     def _refresh_model_hint(self) -> None:
@@ -452,6 +497,9 @@ class AgentPanel(QWidget):
         session.draft = self.input.toPlainText()
         session.last_prompt = self._prompt
         session.proposal = self._proposal
+        session.selected_hunks = sorted(self._selected_hunks)
+        session.usage = self._usage.to_dict()
+        session.context_characters = self._context_characters
         session.status = "上次任务中断，可重试" if self._busy else self._status
         session.retryable = self._retryable or self._busy
         session.updated = time()
@@ -462,16 +510,22 @@ class AgentPanel(QWidget):
         except (OSError, ValueError) as error:
             self.progress.setText(f"会话保存在内存，磁盘保存失败：{error}")
             self.progress.show()
+        keep = {item.id for item in retain_sessions(self._sessions, self.session_store.retention)}
+        self._sessions[:] = [item for item in self._sessions if item.id in keep]
         self._refresh_sessions()
 
     def _refresh_sessions(self) -> None:
         with QSignalBlocker(self.session_combo):
             self.session_combo.clear()
             for session in self._sessions:
+                if not session_matches(session, self._session_query):
+                    continue
                 marker = " · 待应用" if session.proposal is not None else ""
-                self.session_combo.addItem(session.title + marker, session.id)
-            self.session_combo.setCurrentIndex(next((i for i, s in enumerate(self._sessions)
-                                                     if s.id == self._session.id), -1))
+                pinned = "★ " if session.pinned else ""
+                self.session_combo.addItem(pinned + session.title + marker, session.id)
+            self.session_combo.setCurrentIndex(self.session_combo.findData(self._session.id))
+        self.pin_button.setIcon(self._icons.icon("unlock" if self._session.pinned else "lock"))
+        self.pin_button.setToolTip("取消固定当前会话" if self._session.pinned else "固定当前会话，使保留策略不会清理它")
 
     def _load_sessions(self) -> None:
         group = self._scope or self._project
@@ -486,6 +540,8 @@ class AgentPanel(QWidget):
             self._history = list(session.history)
             self._prompt = session.last_prompt
             self._retryable = session.retryable
+            self._usage = UsageSummary.from_mapping(session.usage)
+            self._context_characters = session.context_characters
             self.chat.restore(session.entries, session.transcript)
             self._reply_text = ""
             self._active_activity = self._round_key = ""
@@ -496,7 +552,15 @@ class AgentPanel(QWidget):
             self._clear_proposal()
             if session.proposal is not None:
                 self._show_proposal(session.proposal)
-                self.review_status.setText("已恢复待审阅源码；应用时将重新检查当前项目版本与诊断")
+                if session.selected_hunks is not None:
+                    valid = {item.id for change in session.proposal.changes
+                             for item in source_hunks(change.path, change.before, change.after)}
+                    self._selected_hunks = set(session.selected_hunks) & valid
+                    self._sync_file_checks()
+                    self._refresh_review()
+                self.review_status.setText(
+                    "已恢复待审阅源码；应用时会再次检查当前项目。\n" + self.review_status.text(),
+                )
             else:
                 self.tabs.setCurrentIndex(0)
             self._set_status(session.status)
@@ -508,11 +572,14 @@ class AgentPanel(QWidget):
             self._loading_session = False
 
     def _switch_session(self, index: int) -> None:
-        if self._loading_session or not 0 <= index < len(self._sessions):
+        if self._loading_session or index < 0:
             return
         if self._ensure_project():
             return
-        target = self._sessions[index]
+        session_id = self.session_combo.itemData(index)
+        target = next((item for item in self._sessions if item.id == session_id), None)
+        if target is None:
+            return
         if target.id == self._session.id:
             return
         self.cancel()
@@ -521,14 +588,19 @@ class AgentPanel(QWidget):
 
     def _update_controls(self) -> None:
         pending = self._proposal is not None and bool(self._proposal.changes)
-        errors = self._proposal is not None and any(item.level == "error" for item in self._proposal.diagnostics)
+        review = self._review
+        errors = review is not None and (
+            bool(review.conflicts) or any(item.level == "error" for item in review.diagnostics)
+        )
         self.send_button.setEnabled(not self._busy and not pending)
         self.settings_button.setEnabled(not self._busy)
         self.stop_button.setEnabled(self._busy)
         self.stop_button.setVisible(self._busy)
         self.send_button.setVisible(not self._busy)
         self.discard_button.setEnabled(pending and not self._busy)
-        self.apply_button.setEnabled(pending and not self._busy and not errors)
+        self.apply_button.setEnabled(
+            pending and not self._busy and not errors and bool(review and review.changed_files),
+        )
         self.retry_button.setEnabled(self._retryable and not self._busy and not pending)
         self.retry_button.setVisible(self._retryable)
 
@@ -585,7 +657,12 @@ class AgentPanel(QWidget):
         def run() -> None:
             # 线程闭包仅使用快照、网络客户端和队列，不访问任何 Qt 对象。
             try:
-                result = AgentEngine(provider, max_rounds=config.max_rounds, context_limit=config.context_limit).run(
+                result = AgentEngine(
+                    provider,
+                    max_rounds=config.max_rounds,
+                    context_limit=config.context_limit,
+                    external_registry=self.external_registry,
+                ).run(
                     prompt, workspace, history, stop, lambda kind, text: queue.put((kind, text)))
                 if not stop.is_set():
                     queue.put(("result", result))
@@ -647,6 +724,13 @@ class AgentPanel(QWidget):
                 fragments.clear()
             if kind == "activity":
                 self._record_activity_event(payload)
+            elif kind == "plan":
+                items = payload.get("plan", []) if isinstance(payload, dict) else []
+                explanation = payload.get("explanation", "") if isinstance(payload, dict) else ""
+                self._phase_stats.record_plan(items, explanation)
+                self._set_phase(PHASE_PLANNING, "running" if any(
+                    item.get("status") != "completed" for item in items
+                ) else "done")
             elif kind == "tool":
                 self._pending_tool = payload
             elif kind == "status":
@@ -684,6 +768,8 @@ class AgentPanel(QWidget):
             self._append("".join(fragments))
 
     def _finish(self, result: AgentResult) -> None:
+        self._usage = self._usage.add(result.usage)
+        self._context_characters = result.context_characters
         if self._current_phase:
             if result.changes.changes:
                 self._begin_phase(PHASE_EDITING)
@@ -733,11 +819,23 @@ class AgentPanel(QWidget):
         self._save_session()
 
     def _show_proposal(self, proposal: ChangeSet) -> None:
-        self.files.clear()
+        with QSignalBlocker(self.files):
+            self.files.clear()
+        self._review = None
+        self._selected_hunks = {
+            hunk.id
+            for change in proposal.changes
+            for hunk in source_hunks(change.path, change.before, change.after)
+        }
         if proposal.changes:
             self._proposal = proposal
-            self.files.addItems([("新增 · " if not item.file_id else "修改 · ") + item.path
-                                 for item in proposal.changes])
+            with QSignalBlocker(self.files):
+                self.files.addItems([("新增 · " if not item.file_id else "修改 · ") + item.path
+                                     for item in proposal.changes])
+                for index in range(self.files.count()):
+                    item = self.files.item(index)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.Checked)
             self.tabs.setTabText(1, f"审阅变更 ({len(proposal.changes)})")
             self.files.setCurrentRow(0)
             errors = [item.message for item in proposal.diagnostics if item.level == "error"]
@@ -746,8 +844,85 @@ class AgentPanel(QWidget):
                 f"校验通过 · {len(proposal.changes)} 个文件，应用后可整批撤销", *warnings[:5],
             ]))
             self._set_status("请审阅源码差异，再应用或放弃变更")
+            self._refresh_review()
         else:
+            self._selected_hunks.clear()
             self._set_status("任务完成，未产生源码变更")
+        self._update_controls()
+
+    def _file_hunk_ids(self, index: int) -> set[str]:
+        if self._proposal is None or not 0 <= index < len(self._proposal.changes):
+            return set()
+        change = self._proposal.changes[index]
+        return {item.id for item in source_hunks(change.path, change.before, change.after)}
+
+    def _sync_file_checks(self) -> None:
+        with QSignalBlocker(self.files):
+            for index in range(self.files.count()):
+                ids = self._file_hunk_ids(index)
+                selected = len(ids & self._selected_hunks)
+                state = Qt.CheckState.Unchecked if selected == 0 else (
+                    Qt.CheckState.Checked if selected == len(ids) else Qt.CheckState.PartiallyChecked
+                )
+                self.files.item(index).setCheckState(state)
+
+    def _file_selection_changed(self, item) -> None:
+        index = self.files.row(item)
+        ids = self._file_hunk_ids(index)
+        if item.checkState() == Qt.CheckState.Unchecked:
+            self._selected_hunks.difference_update(ids)
+        else:
+            self._selected_hunks.update(ids)
+        self._refresh_review()
+        self._show_diff(index)
+        self._schedule_save()
+
+    def set_hunk_selected(self, hunk_id: str, selected: bool) -> None:
+        valid = {item.id for change in self._proposal.changes for item in source_hunks(
+            change.path, change.before, change.after,
+        )} if self._proposal is not None else set()
+        if hunk_id not in valid:
+            return
+        if selected:
+            self._selected_hunks.add(hunk_id)
+        else:
+            self._selected_hunks.discard(hunk_id)
+        self._sync_file_checks()
+        self._refresh_review()
+        self._show_diff(self.files.currentRow())
+        self._schedule_save()
+
+    def _refresh_review(self) -> None:
+        """按当前勾选的变更块重建完整项目，避免仅凭局部 diff 判断可用性。"""
+        if self._proposal is None:
+            self._review = None
+            return
+        reviewer = getattr(self.host, "review_changes", None)
+        if reviewer is None:
+            self._review = ChangeReview(
+                tuple(hunk for change in self._proposal.changes
+                      for hunk in source_hunks(change.path, change.before, change.after)),
+                diagnostics=self._proposal.diagnostics,
+                selected_hunks=tuple(self._selected_hunks),
+                changed_files=tuple(change.path for change in self._proposal.changes),
+            )
+            return
+        try:
+            self._review = reviewer(self._proposal, tuple(sorted(self._selected_hunks)))
+        except (ValueError, KeyError, OSError) as error:
+            self._review = ChangeReview(
+                diagnostics=(Diagnostic("error", str(error), "review"),),
+            )
+        if self._review.conflicts:
+            details = "\n".join(f"{item.path}：{item.message}" for item in self._review.conflicts[:8])
+            self.review_status.setText("需要人工处理三方冲突：\n" + details)
+        elif any(item.level == "error" for item in self._review.diagnostics):
+            self.review_status.setText("所选变更无法构成有效项目：\n" + "\n".join(
+                item.message for item in self._review.diagnostics if item.level == "error"
+            )[:3000])
+        else:
+            count = len(self._review.changed_files)
+            self.review_status.setText(f"校验通过 · 将应用 {count} 个文件，确认后只产生一条撤销记录")
         self._update_controls()
 
     def _show_diff(self, row: int) -> None:
@@ -755,15 +930,37 @@ class AgentPanel(QWidget):
             self.diff.clear()
             return
         change = self._proposal.changes[row]
+        conflict = next((item for item in (self._review.conflicts if self._review else ())
+                         if item.path == change.path), None)
+        if conflict is not None:
+            self.diff.setPlainText(
+                f"===== 基线：{change.path} =====\n{conflict.base}\n"
+                f"===== 人工当前版本 =====\n{conflict.current}\n"
+                f"===== Agent 版本 =====\n{conflict.agent}",
+            )
+            return
         text = "\n".join(unified_diff(change.before.splitlines(), change.after.splitlines(), lineterm="",
                                        fromfile=change.path + "（修改前）", tofile=change.path + "（修改后）"))
+        hunks = source_hunks(change.path, change.before, change.after)
+        selection = "\n".join(
+            f"[{'x' if item.id in self._selected_hunks else ' '}] 变更块 {index + 1} · "
+            f"原 {item.before_start} 行 / 新 {item.after_start} 行"
+            for index, item in enumerate(hunks)
+        )
+        if selection:
+            text = selection + "\n\n" + text
         self.diff.setPlainText(text)
 
     def apply_proposal(self) -> None:
         if self._ensure_project() or self._proposal is None or self._busy:
             return
+        self._refresh_review()
+        selected = tuple(sorted(self._selected_hunks))
         try:
-            self.host.apply_changes(self._proposal)
+            if getattr(self.host, "review_changes", None) is not None:
+                self.host.apply_changes(self._proposal, selected)
+            else:
+                self.host.apply_changes(self._proposal)
         except (ValueError, KeyError, OSError) as error:
             self.review_status.setText(str(error))
             self._activity("", "应用失败，项目中的现有代码保留", "error", str(error))
@@ -787,6 +984,8 @@ class AgentPanel(QWidget):
 
     def _clear_proposal(self) -> None:
         self._proposal = None
+        self._review = None
+        self._selected_hunks.clear()
         self.files.clear()
         self.diff.clear()
         self.tabs.setTabText(1, "审阅变更 (0)")
@@ -816,10 +1015,42 @@ class AgentPanel(QWidget):
             self.input.setPlainText(self._prompt)
         self.start()
 
+    def set_session_query(self, query: str) -> None:
+        self._session_query = query
+        self._refresh_sessions()
+
+    def toggle_session_pin(self) -> None:
+        if self._ensure_project():
+            return
+        self._session.pinned = not self._session.pinned
+        self._session.updated = time()
+        self._save_session()
+
+    def export_session(self) -> None:
+        if self._ensure_project():
+            return
+        suggested = "".join(
+            character if character not in '<>:"/\\|?*' else "_"
+            for character in self._session.title
+        ).strip() or "Agent会话"
+        selected, _filter = QFileDialog.getSaveFileName(
+            self, "导出 Agent 会话", suggested + ".md", "Markdown 文档 (*.md)",
+        )
+        if not selected:
+            return
+        try:
+            target = self.session_store.export_markdown(
+                self._session, Path(selected), (self.settings.load().api_key,),
+            )
+        except OSError as error:
+            self._activity("", "会话导出失败", "error", str(error))
+            return
+        self._set_status(f"会话已导出：{target.name}")
+
     def new_session(self) -> None:
         self._ensure_project()
         if len(self._sessions) >= MAX_SESSIONS:
-            self._activity("", "每个项目最多保留 20 个会话，请先删除不需要的记录")
+            self._activity("", f"每个项目最多保留 {MAX_SESSIONS} 个会话，请先删除不需要的记录")
             return
         self.cancel()
         self._save_session()

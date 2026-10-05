@@ -78,9 +78,10 @@
     const key = item.key, state = item.state || "info";
     const icons = {running: "◌", done: "✓", error: "!", stopped: "■", pending: "◇", info: "·"};
     const detail = item.detail ? `<button data-detail="${esc(key)}">${expanded.has(key) ? "收起" : "详情"}</button>` : "";
+    const adjust = item.text === "任务规划" && state !== "running" ? `<button data-adjust-plan="${esc(key)}">调整</button>` : "";
     const body = expanded.has(key) && item.detail ? `<div class="activity-detail">${markdown(item.detail)}</div>` : "";
     const review = item.kind === "review" && state === "pending" ? `<a class="review-link" data-review="${esc(key)}">审阅变更 →</a>` : "";
-    return `<div class="activity ${esc(state)}"><span class="state">${icons[state] || "·"}</span><span>${esc(item.text)}</span>${detail}</div>${body}${review}`;
+    return `<div class="activity ${esc(state)}"><span class="state">${icons[state] || "·"}</span><span>${esc(item.text)}</span>${detail}${adjust}</div>${body}${review}`;
   }
 
   function renderMessages(entries, force = false) {
@@ -104,7 +105,15 @@
     const signature = JSON.stringify(proposal);
     if (signature === proposalSignature) return;
     $("review-count").textContent = proposal.count ? `(${proposal.count})` : "";
-    $("change-list").innerHTML = (proposal.changes || []).map((item, index) => `<button class="change-item${index === proposal.selected ? " active" : ""}" data-change="${index}">${esc(item.kind)} · ${esc(item.path)}</button>`).join("");
+    $("change-list").innerHTML = (proposal.changes || []).map((item, index) => `
+      <div class="change-group${index === proposal.selected ? " active" : ""}">
+        <label class="change-item">
+          <input type="checkbox" data-file-select="${index}" ${item.selected ? "checked" : ""} ${item.partial ? 'data-partial="true"' : ""}>
+          <button data-change="${index}">${esc(item.kind)} · ${esc(item.path)}</button>
+        </label>
+        <div class="hunk-list">${(item.hunks || []).map((hunk) => `<label><input type="checkbox" data-hunk="${esc(hunk.id)}" ${hunk.selected ? "checked" : ""}> <span>${esc(hunk.label)}</span></label>`).join("")}</div>
+      </div>`).join("");
+    $("change-list").querySelectorAll('[data-partial="true"]').forEach((item) => { item.indeterminate = true; });
     $("diff-view").textContent = proposal.diff || "任务生成源码变更后，在这里查看差异。";
     $("review-summary").textContent = proposal.summary || "暂无待应用变更";
     $("apply-change").disabled = !proposal.canApply;
@@ -136,6 +145,16 @@
     $("open-settings").disabled = busy;
   }
 
+  function renderUsage(usage) {
+    const root = $("usage-summary");
+    const known = (value) => value === null || value === undefined ? "未知" : String(value);
+    root.hidden = !usage || !usage.requests;
+    if (root.hidden) return;
+    const cost = usage.cost === null || usage.cost === undefined ? "未知" : Number(usage.cost).toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+    root.textContent = `Token ${known(usage.total_tokens)} · 缓存 ${known(usage.cached_tokens)} · 费用 ${cost} · 上下文 ${known(usage.contextCharacters)} / ${known(usage.contextLimit)} 字符`;
+    root.title = `输入 Token：${known(usage.prompt_tokens)}；输出 Token：${known(usage.completion_tokens)}；请求：${known(usage.requests)}`;
+  }
+
   function updateState(state) {
     const previous = current;
     current = state;
@@ -145,8 +164,10 @@
     statusIndicator.classList.toggle("busy", !!state.busy);
     statusIndicator.classList.toggle("error", /失败|错误|停止/.test(state.status || ""));
     const select = $("session-list"), old = select.value;
-    select.innerHTML = (state.sessions || []).map((item) => `<option value="${esc(item.id)}">${esc(item.title)}${item.pending ? " · 待应用" : ""}</option>`).join("");
+    select.innerHTML = (state.sessions || []).map((item) => `<option value="${esc(item.id)}">${item.pinned ? "★ " : ""}${esc(item.title)}${item.pending ? " · 待应用" : ""}</option>`).join("");
     select.value = state.currentSession || old;
+    $("pin-session").textContent = state.sessionPinned ? "◆" : "◇";
+    $("pin-session").title = state.sessionPinned ? "取消固定会话" : "固定会话";
     const modelSelect = $("model-select"), currentModel = state.modelValue || "";
     const models = [...new Set([currentModel, ...(state.models || [])].filter(Boolean))];
     modelSelect.innerHTML = `${currentModel ? "" : '<option value="">未配置模型</option>'}${models.map((model) => `<option value="${esc(model)}">${esc(model)}</option>`).join("")}`;
@@ -162,6 +183,7 @@
     $("retry").hidden = !state.retryable || !!state.busy || !!state.proposal.count;
     renderMessages(state.entries || []);
     renderReview(state.proposal || {count: 0, changes: [], summary: "暂无待应用变更", selected: -1});
+    renderUsage(state.usage);
     showPage(state.activePage || "chat");
     updateComposerControls();
   }
@@ -176,9 +198,17 @@
   }
   new QWebChannel(qt.webChannelTransport, (channel) => { bridge = channel.objects.bridge; });
   $("new-session").onclick = () => invoke("newSession");
+  $("search-session").onclick = () => {
+    const row = $("session-search-row");
+    row.hidden = !row.hidden;
+    if (!row.hidden) $("session-search-input").focus();
+  };
+  $("pin-session").onclick = () => invoke("toggleSessionPin");
+  $("export-session").onclick = () => invoke("exportSession");
   $("open-settings").onclick = () => invoke("configure");
   $("delete-session").onclick = () => invoke("deleteSession");
   $("session-list").onchange = (event) => invoke("switchSession", event.target.value);
+  $("session-search-input").oninput = (event) => invoke("searchSessions", event.target.value);
   $("approval-mode").onchange = (event) => invoke("setApprovalMode", event.target.value);
   $("model-select").onchange = (event) => invoke("setModel", event.target.value);
   $("send").onclick = submitPrompt;
@@ -190,12 +220,29 @@
   $("prompt").onkeydown = (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); submitPrompt(); } };
   document.querySelectorAll(".suggestion").forEach((button) => button.onclick = () => { const value = (button.dataset.prompt || "").replace(/\\n/g, "\n"); $("prompt").value = value; invoke("updateDraft", value); resizePrompt(); updateComposerControls(); $("prompt").focus(); });
   document.querySelectorAll(".tab").forEach((tab) => tab.onclick = () => showPage(tab.dataset.tab, true));
-  $("change-list").onclick = (event) => { const item = event.target.closest("[data-change]"); if (item) invoke("selectChange", Number(item.dataset.change)); };
+  $("change-list").onclick = (event) => {
+    const item = event.target.closest("[data-change]");
+    if (item) invoke("selectChange", Number(item.dataset.change));
+  };
+  $("change-list").onchange = (event) => {
+    const hunk = event.target.closest("[data-hunk]");
+    if (hunk) { invoke("setHunkSelected", hunk.dataset.hunk, hunk.checked); return; }
+    const file = event.target.closest("[data-file-select]");
+    if (file) invoke("setFileSelected", Number(file.dataset.fileSelect), file.checked);
+  };
   $("messages").onclick = (event) => {
     const detail = event.target.closest("[data-detail]");
     if (detail) { const key = detail.dataset.detail; if (expanded.has(key)) expanded.delete(key); else expanded.add(key); renderMessages(current?.entries || [], true); }
     const review = event.target.closest("[data-review]");
     if (review) { invoke("openReview"); showPage("review", true); }
+    const adjust = event.target.closest("[data-adjust-plan]");
+    if (adjust) {
+      const item = (current?.entries || []).find((entry) => entry.key === adjust.dataset.adjustPlan);
+      const task = item?.detail ? `请根据以下已有计划继续调整并执行：\n${item.detail}` : "请重新规划并继续执行当前任务。";
+      $("prompt").value = task;
+      invoke("updateDraft", task);
+      resizePrompt(); updateComposerControls(); $("prompt").focus();
+    }
   };
   resizePrompt();
   updateComposerControls();

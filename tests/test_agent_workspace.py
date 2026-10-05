@@ -7,11 +7,13 @@ import pytest
 
 from ide_api import BuildCheckResult, SourceChange
 from model.ast import Assembly, Program, Subroutine
+from services.source_merge import source_hunks
 from services.source_workspace import (
     MAX_PROJECT_INSTRUCTION_BYTES,
     SourceWorkspaceService,
     apply_source_changes,
     load_project_instructions,
+    review_source_changes,
 )
 from state.document import ProjectDocument
 
@@ -82,7 +84,7 @@ def test_invalid_second_file_does_not_partially_apply(document):
     assert not document.history.past
 
 
-def test_manual_change_and_project_switch_reject_stale_proposal(document):
+def test_overlapping_manual_change_conflicts_and_project_switch_is_rejected(document):
     workspace = SourceWorkspaceService(document)
     workspace.stage_source(code_path(workspace), workspace.read_source(code_path(workspace)) + '\n打印输出 ("Agent")\n')
     proposal = workspace.changes()
@@ -93,6 +95,87 @@ def test_manual_change_and_project_switch_reject_stale_proposal(document):
     assert document.program.to_dict() == before
     with pytest.raises(ValueError, match="项目已发生变化"):
         apply_source_changes(ProjectDocument(), proposal)
+
+
+def test_non_overlapping_manual_change_is_three_way_merged_as_one_undo(document):
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    baseline = workspace.read_source(path)
+    workspace.stage_source(path, baseline + '\n打印输出 ("Agent")\n')
+    proposal = workspace.changes()
+    current = SourceWorkspaceService(document)
+    current.stage_source(path, baseline.replace(".程序集 主", ".程序集 人工改名"))
+    assert apply_source_changes(document, current.changes())
+    document.history.past.clear()
+
+    assert apply_source_changes(document, proposal)
+
+    source = document.read_source()
+    assert ".程序集 人工改名" in source
+    assert '打印输出 ("Agent")' in source
+    assert len(document.history.past) == 1
+
+
+def test_overlapping_change_review_exposes_base_current_and_agent(document):
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    baseline = workspace.read_source(path)
+    workspace.stage_source(path, baseline.replace(".程序集 主", ".程序集 Agent版本"))
+    proposal = workspace.changes()
+    current = SourceWorkspaceService(document)
+    current.stage_source(path, baseline.replace(".程序集 主", ".程序集 人工版本"))
+    apply_source_changes(document, current.changes())
+
+    review = review_source_changes(document, proposal)
+
+    assert len(review.conflicts) == 1
+    conflict = review.conflicts[0]
+    assert conflict.base == baseline
+    assert "人工版本" in conflict.current
+    assert "Agent版本" in conflict.agent
+
+
+def test_selected_hunks_are_rebuilt_and_applied_in_one_transaction(document):
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    baseline = workspace.read_source(path)
+    changed = baseline.replace(".程序集 主", ".程序集 已选择") + "\n\n.子程序 未选择\n"
+    workspace.stage_source(path, changed)
+    proposal = workspace.changes()
+    hunks = source_hunks(path, baseline, changed)
+    assert len(hunks) == 2
+
+    review = review_source_changes(document, proposal, (hunks[0].id,))
+    assert review.can_apply
+    assert apply_source_changes(document, proposal, (hunks[0].id,))
+
+    source = document.read_source()
+    assert ".程序集 已选择" in source
+    assert "未选择" not in source
+    assert len(document.history.past) == 1
+
+
+def test_partial_selection_with_missing_dependency_is_blocked(document):
+    document.program.assemblies[0].subroutines.append(Subroutine(name="已有函数"))
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    baseline = workspace.read_source(path)
+    changed = baseline.replace(
+        ".子程序 _startup, 无返回值",
+        ".子程序 _startup, 无返回值\n新增函数 ()",
+    ) + "\n.子程序 新增函数, 无返回值\n"
+    workspace.stage_source(path, changed)
+    proposal = workspace.changes()
+    hunks = source_hunks(path, proposal.changes[0].before, proposal.changes[0].after)
+    assert len(hunks) == 2
+    selected = (hunks[0].id,)
+
+    review = review_source_changes(document, proposal, selected)
+
+    assert any(item.level == "error" for item in review.diagnostics)
+    with pytest.raises(ValueError, match="所选变更无法构成有效项目"):
+        apply_source_changes(document, proposal, selected)
+    assert not document.history.past
 
 
 @pytest.mark.parametrize("path", ["../逃逸.su", "C:/外部.su", "/绝对.su", "a/../b.su", "a.py", "NUL.su"])

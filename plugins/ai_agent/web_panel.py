@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import QColor
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -18,8 +19,9 @@ from PySide6.QtWidgets import QLabel, QStackedLayout, QWidget
 
 from ide_api import WorkspaceHost
 from plugins.ai_agent.panel import AgentPanel
-from plugins.ai_agent.sessions import SessionStore
+from plugins.ai_agent.sessions import SessionStore, session_matches
 from plugins.ai_agent.settings import AgentSettings
+from services.source_merge import source_hunks
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,18 @@ class AgentWebBridge(QObject):
     @Slot()
     def deleteSession(self) -> None:
         self.panel.backend.delete_session()
+
+    @Slot()
+    def toggleSessionPin(self) -> None:
+        self.panel.backend.toggle_session_pin()
+
+    @Slot()
+    def exportSession(self) -> None:
+        self.panel.backend.export_session()
+
+    @Slot(str)
+    def searchSessions(self, query: str) -> None:
+        self.panel.backend.set_session_query(query)
 
     @Slot(str)
     def switchSession(self, session_id: str) -> None:
@@ -104,6 +118,18 @@ class AgentWebBridge(QObject):
         if 0 <= index < backend.files.count():
             backend.files.setCurrentRow(index)
 
+    @Slot(str, bool)
+    def setHunkSelected(self, hunk_id: str, selected: bool) -> None:
+        self.panel.backend.set_hunk_selected(hunk_id, selected)
+
+    @Slot(int, bool)
+    def setFileSelected(self, index: int, selected: bool) -> None:
+        backend = self.panel.backend
+        if 0 <= index < backend.files.count():
+            backend.files.item(index).setCheckState(
+                Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked,
+            )
+
 
 class AgentWebPage(QWebEnginePage):
     """把本地页面脚本错误转到 Qt 日志，便于排查发布版资源问题。"""
@@ -120,11 +146,14 @@ class AgentWebPanel(QWidget):
     """使用本地 HTML 替换传统 Qt 控件，但复用原 Agent 业务内核。"""
 
     def __init__(self, host: WorkspaceHost, parent=None, *, settings: AgentSettings | None = None,
-                 session_store: SessionStore | None = None):
+                 session_store: SessionStore | None = None, external_registry=None):
         super().__init__(parent)
         self.setObjectName("AgentWebPanel")
         self.setMinimumWidth(340)
-        self.backend = AgentPanel(host, self, settings=settings, session_store=session_store)
+        self.backend = AgentPanel(
+            host, self, settings=settings, session_store=session_store,
+            external_registry=external_registry,
+        )
         self.backend.hide()
 
         self.view: QWebEngineView | None = None
@@ -132,11 +161,13 @@ class AgentWebPanel(QWidget):
         self.bridge = AgentWebBridge(self)
         self._stack = QStackedLayout(self)
         self._stack.setContentsMargins(0, 0, 0, 0)
-        loading = QLabel("正在加载 Agent…")
-        loading.setObjectName("AgentWebLoading")
-        loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        loading.setStyleSheet("QLabel#AgentWebLoading { background: #161a1f; color: #7d8996; font-size: 11px; }")
-        self._stack.addWidget(loading)
+        self.loading = QLabel("正在加载 Agent…")
+        self.loading.setObjectName("AgentWebLoading")
+        self.loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.loading.setStyleSheet(
+            "QLabel#AgentWebLoading { background: #161a1f; color: #7d8996; font-size: 11px; }",
+        )
+        self._stack.addWidget(self.loading)
         # WebEngine 或静态资源加载失败时复用完整 Qt 面板，功能仍然可用。
         self._stack.addWidget(self.backend)
         self._loaded = False
@@ -165,6 +196,7 @@ class AgentWebPanel(QWidget):
         self.view = QWebEngineView(self)
         self.view.setObjectName("AgentWebView")
         self.view.setPage(AgentWebPage(self.view))
+        self.view.page().setBackgroundColor(QColor("#161a1f"))
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         # 页面本身和同目录 CSS/JS 都是本地资源；关闭远程访问即可避免模型页面意外联网。
         self.view.settings().setAttribute(self.view.settings().WebAttribute.LocalContentCanAccessFileUrls, True)
@@ -174,7 +206,6 @@ class AgentWebPanel(QWidget):
         self.view.page().setWebChannel(self.channel)
         self.view.loadFinished.connect(self._on_loaded)
         self._stack.addWidget(self.view)
-        self._stack.setCurrentWidget(self.view)
         self.view.load(QUrl.fromLocalFile(str(page.resolve())))
 
     def _on_loaded(self, success: bool) -> None:
@@ -182,6 +213,9 @@ class AgentWebPanel(QWidget):
             return
         self._loaded = success
         if success:
+            # Chromium 首帧准备好后再替换同色占位，避免停靠面板出现空白闪烁。
+            if self.view is not None:
+                self._stack.setCurrentWidget(self.view)
             self._sync_state()
         else:
             self._show_fallback("网页界面加载失败，已切换到兼容界面")
@@ -203,11 +237,28 @@ class AgentWebPanel(QWidget):
             "id": session.id,
             "title": session.title,
             "pending": session.proposal is not None,
-        } for session in backend._sessions]
+            "pinned": session.pinned,
+        } for session in backend._sessions if session_matches(session, backend._session_query)]
         changes = []
         if proposal is not None:
-            changes = [{"path": item.path, "kind": "新增" if not item.file_id else "修改"}
-                       for item in proposal.changes]
+            for index, item in enumerate(proposal.changes):
+                hunks = [
+                    {
+                        "id": hunk.id,
+                        "label": f"变更块 {number + 1} · 原 {hunk.before_start} 行 / 新 {hunk.after_start} 行",
+                        "selected": hunk.id in backend._selected_hunks,
+                    }
+                    for number, hunk in enumerate(source_hunks(item.path, item.before, item.after))
+                ]
+                changes.append({
+                    "path": item.path,
+                    "kind": "新增" if not item.file_id else "修改",
+                    "selected": bool(hunks) and all(hunk["selected"] for hunk in hunks),
+                    "partial": any(hunk["selected"] for hunk in hunks)
+                    and not all(hunk["selected"] for hunk in hunks),
+                    "hunks": hunks,
+                    "index": index,
+                })
         return {
             "status": backend._status,
             "busy": backend._busy,
@@ -222,6 +273,13 @@ class AgentWebPanel(QWidget):
             "entries": entries,
             "sessions": sessions,
             "currentSession": backend._session.id,
+            "sessionPinned": backend._session.pinned,
+            "sessionQuery": backend._session_query,
+            "usage": {
+                **backend._usage.to_dict(),
+                "contextCharacters": backend._context_characters,
+                "contextLimit": config.context_limit,
+            },
             "proposal": {
                 "count": len(changes),
                 "changes": changes,
@@ -229,6 +287,7 @@ class AgentWebPanel(QWidget):
                 "diff": backend.diff.toPlainText(),
                 "canApply": backend.apply_button.isEnabled(),
                 "selected": backend.files.currentRow(),
+                "conflicts": len(backend._review.conflicts) if backend._review else 0,
             },
         }
 

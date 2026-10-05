@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Protocol, runtime_checkable
 
-API_VERSION = 1
+API_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,46 @@ class ChangeSet:
     diagnostics: tuple[Diagnostic, ...] = ()
 
 
+@dataclass(frozen=True)
+class ChangeHunk:
+    """一段可独立选择的源码变更块。"""
+
+    id: str
+    path: str
+    before_start: int
+    before_count: int
+    after_start: int
+    after_count: int
+
+
+@dataclass(frozen=True)
+class MergeConflict:
+    """同一源码区域同时被人工和 Agent 修改时的三方内容。"""
+
+    path: str
+    base: str
+    current: str
+    agent: str
+    message: str
+
+
+@dataclass(frozen=True)
+class ChangeReview:
+    """重新构建并诊断后的待审阅结果，不持有可变项目对象。"""
+
+    hunks: tuple[ChangeHunk, ...] = ()
+    conflicts: tuple[MergeConflict, ...] = ()
+    diagnostics: tuple[Diagnostic, ...] = ()
+    selected_hunks: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+
+    @property
+    def can_apply(self) -> bool:
+        return bool(self.selected_hunks or self.changed_files) and not self.conflicts and not any(
+            item.level == "error" for item in self.diagnostics
+        )
+
+
 class SourceWorkspace(Protocol):
     """线程独占的源码快照；写操作只暂存文本，不触碰实际项目。"""
 
@@ -94,7 +134,10 @@ class WorkspaceHost(Protocol):
 
     def project_key(self) -> str: ...
     def capture_workspace(self) -> SourceWorkspace: ...
-    def apply_changes(self, changes: ChangeSet) -> bool: ...
+    def apply_changes(self, changes: ChangeSet, selected_hunks: tuple[str, ...] | None = None) -> bool: ...
+
+    def review_changes(self, changes: ChangeSet,
+                       selected_hunks: tuple[str, ...] | None = None) -> ChangeReview: ...
 
 
 class SessionHost(Protocol):

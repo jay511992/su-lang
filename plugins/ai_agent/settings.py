@@ -43,6 +43,13 @@ class AgentSettings:
         root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
         return Path(root) / "SuLang" / "AgentPlugin" / "sessions"
 
+    @property
+    def skill_directory(self) -> Path:
+        if self._settings.format() == QSettings.Format.IniFormat:
+            return Path(self._settings.fileName()).parent / "agent_skills"
+        root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+        return Path(root) / "SuLang" / "AgentPlugin" / "skills"
+
     def load(self) -> ProviderConfig:
         if self._override is not None:
             return self._override
@@ -190,6 +197,17 @@ class AgentSettings:
         self._settings.setValue("approval_mode", value)
         self._settings.sync()
 
+    @property
+    def session_retention(self) -> int:
+        try:
+            return min(100, max(5, int(str(self._settings.value("session_retention", 20)))))
+        except (TypeError, ValueError):
+            return 20
+
+    def set_session_retention(self, value: int) -> None:
+        self._settings.setValue("session_retention", min(100, max(5, int(value))))
+        self._settings.sync()
+
     def set_model(self, model: str) -> bool:
         """切换当前模型而不打开设置对话框。"""
         value = model.strip()
@@ -269,6 +287,10 @@ class AgentSettingsDialog(QDialog):
         self.context_limit.setSingleStep(16_000)
         self.context_limit.setSuffix(" 字符")
         self.context_limit.setValue(config.context_limit)
+        self.retention = QSpinBox()
+        self.retention.setRange(5, 100)
+        self.retention.setSuffix(" 个")
+        self.retention.setValue(settings.session_retention)
         form.addRow("接口协议", self.protocol)
         form.addRow("接口地址", self.endpoint)
         form.addRow("模型名称", self.model)
@@ -277,6 +299,7 @@ class AgentSettingsDialog(QDialog):
         form.addRow("请求超时", self.timeout)
         form.addRow("最大工具轮数", self.rounds)
         form.addRow("上下文上限", self.context_limit)
+        form.addRow("会话保留数量", self.retention)
         self.discover_button = QPushButton("连接检查 / 获取模型列表")
         self.discover_button.clicked.connect(self._discover)
         form.addRow(self.discover_button)
@@ -402,6 +425,7 @@ class AgentSettingsDialog(QDialog):
             if self.provider_factory is None:
                 self.provider_registry.require_agent(config.protocol)
             self.settings.save(config)
+            self.settings.set_session_retention(self.retention.value())
         except ValueError as error:
             self.error.setText(str(error))
             return

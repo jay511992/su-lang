@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from threading import Event
 
 from ide_api import ChangeSet, ProjectInstructionWorkspace, SourceWorkspace
 from plugins.ai_agent.activity import ActivityEvent, tool_summary, tool_title
-from plugins.ai_agent.context import compact_context
+from plugins.ai_agent.context import compact_context, context_size
 from plugins.ai_agent.provider import CancelledError, ChatProvider
 from plugins.ai_agent.tools import AgentTools
+from plugins.ai_agent.usage import UsageSummary
 
 SYSTEM_PROMPT = """你是 SuLang IDE 的易代码 Agent，使用中文沟通。
 先了解请求并简要说明步骤，再读取需要的源码与语言帮助，按需使用工具完成修改。
+复杂任务先调用 update_plan 创建 2～8 个可验证计划项；状态变化时更新同一计划，同时最多一个 in_progress，结束前全部 completed。
 唯一编辑对象是易代码文本；表格只是源码的渲染视图，不能操作表格、Qt、AST、C++ 生成目录或宿主文件系统。
 源文件以 .版本 2 开始。普通模块使用 .程序集 名称 和 .程序集变量 名称, 类型；
 类使用 .类模块 类名 和 .类成员 名称, 类型；函数使用 .子程序 名称, 返回类型, 公开；
@@ -36,17 +38,23 @@ class AgentResult:
     message: str
     changes: ChangeSet
     build_check_state: str = "not_run"
+    usage: UsageSummary = field(default_factory=UsageSummary)
+    context_characters: int = 0
 
 
 class AgentEngine:
-    def __init__(self, provider: ChatProvider, *, max_rounds: int = 16, context_limit: int = 800_000):
+    def __init__(self, provider: ChatProvider, *, max_rounds: int = 16, context_limit: int = 800_000,
+                 external_registry=None):
         self.provider = provider
         self.max_rounds = max_rounds
         self.context_limit = context_limit
+        self.external_registry = external_registry
 
     def run(self, prompt: str, workspace: SourceWorkspace, history: list[dict], stop: Event,
-            emit: Callable[[str, str | ActivityEvent], None]) -> AgentResult:
-        tools = AgentTools(workspace, stop)
+            emit: Callable[[str, str | ActivityEvent | dict[str, object]], None]) -> AgentResult:
+        tools = AgentTools(workspace, stop, self.external_registry)
+        usage = UsageSummary()
+        maximum_context = 0
         tool_definitions = tools.definitions()
         context = {"active_file_id": workspace.active_file_id,
                    "files": [asdict(item) for item in workspace.list_files()]}
@@ -77,8 +85,10 @@ class AgentEngine:
                 task_index = 1
             if compacted:
                 emit("status", "已整理较早的工具数据，保留当前任务与最近观察")
+            maximum_context = max(maximum_context, context_size(messages))
             emit("round", f"{round_index + 1}/{self.max_rounds}")
             response = self.provider.complete(messages, tool_definitions, stop, lambda text: emit("text", text))
+            usage = usage.add(UsageSummary.from_mapping(response.pop("_usage", None)))
             messages.append(response)
             calls = response.get("tool_calls") or []
             if not isinstance(calls, list) or len(calls) > 12:
@@ -103,6 +113,8 @@ class AgentEngine:
                     response.get("content") or "任务完成，请查看变更。",
                     changes,
                     tools.build_check_state,
+                    usage,
+                    maximum_context,
                 )
             call_ids: set[str] = set()
             for call in calls:
@@ -120,16 +132,21 @@ class AgentEngine:
                 emit("tool", name)
                 activity_key = f"tool-{round_index}-{call['id']}"
                 title = tool_title(name, None)
-                emit("activity", ActivityEvent(activity_key, title))
+                if name != "update_plan":
+                    emit("activity", ActivityEvent(activity_key, title))
                 try:
                     arguments = json.loads(function.get("arguments", "{}"))
                     title = tool_title(name, arguments)
-                    emit("activity", ActivityEvent(activity_key, title))
+                    if name != "update_plan":
+                        emit("activity", ActivityEvent(activity_key, title))
                     result = tools.execute(name, arguments)
                 except (ValueError, KeyError, TypeError) as error:
                     result = {"error": str(error)}
-                activity_state, detail = tool_summary(name, result)
-                emit("activity", ActivityEvent(activity_key, title, activity_state, detail))
+                if name == "update_plan" and isinstance(result, dict) and "plan" in result:
+                    emit("plan", result)
+                else:
+                    activity_state, detail = tool_summary(name, result)
+                    emit("activity", ActivityEvent(activity_key, title, activity_state, detail))
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": json.dumps(result, ensure_ascii=False)})
         raise ValueError("已达到本次工具轮数上限；项目未修改，请缩小任务后重试")
