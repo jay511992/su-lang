@@ -51,6 +51,31 @@ class SourceMap:
         nearest = max(preceding, key=lambda item: item.generated_line)
         return nearest if line - nearest.generated_line <= 50 else None
 
+    def by_generated_exact(self, path: str, line: int) -> SourceMapEntry | None:
+        """精确匹配生成行，供调用栈避免把入口或函数尾映射到上一语句。"""
+        normalized = self._normalize_path(path)
+        exact = next(
+            (
+                item
+                for item in self.entries
+                if self._normalize_path(item.generated_file) == normalized
+                and item.generated_line == line
+            ),
+            None,
+        )
+        if exact is not None:
+            return exact
+        file_name = PurePosixPath(normalized).name.casefold()
+        return next(
+            (
+                item
+                for item in self.entries
+                if PurePosixPath(self._normalize_path(item.generated_file)).name.casefold() == file_name
+                and item.generated_line == line
+            ),
+            None,
+        )
+
     @staticmethod
     def _normalize_path(path: str) -> str:
         value = str(path).replace("\\", "/")
@@ -101,3 +126,23 @@ class SourceMap:
 
     def generated_for_source(self, file_id: str, line: int) -> list[SourceMapEntry]:
         return [item for item in self.entries if item.source_file_id == file_id and item.source_line == line]
+
+    def generated_for_breakpoint(
+        self,
+        file_id: str,
+        line: int,
+        statement_id: str = "",
+    ) -> list[SourceMapEntry]:
+        """按稳定语句 ID 解析断点，旧断点再回退到源码行号。"""
+        if statement_id:
+            matches = [
+                item
+                for item in self.entries
+                if item.source_file_id == file_id and item.node_id == statement_id
+            ]
+            if matches:
+                return matches
+            # 项目升级或历史编辑可能使持久化的语句 ID 失效；行号仍是
+            # 旧项目可用的兼容信息，且已由断点绑定层同步到当前源码。
+            return self.generated_for_source(file_id, line)
+        return self.generated_for_source(file_id, line)

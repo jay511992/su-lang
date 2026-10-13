@@ -91,6 +91,9 @@ def test_main_window_lazy_plugin_apply_renders_table_and_undo(qtbot, tmp_path, m
     completer.set_completion_query("Agent新增")
     assert any(completer.completionModel().index(row, 0).data() == "Agent新增函数"
                for row in range(completer.completionModel().rowCount()))
+    assert page.set_mode("e_source")
+    assert '打印输出 ("AI")' in page.source_editor.toPlainText()
+    assert ".子程序 Agent新增函数" in page.source_editor.toPlainText()
     window.undo_current()
     assert '打印输出 ("AI")' not in window.document.read_source()
 

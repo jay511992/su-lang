@@ -2,48 +2,21 @@
   "bundled_toolchain": {
     "executables": [
       {
-        "package": "cmake",
-        "path": "tools/cmake/bin/cmake.exe",
-        "reported_version": "4.4.3",
-        "role": "cmake",
-        "sha256": "ab8247ca4554871e5d75c0ee118ee8663727bd6fdf37ad76b17e9cc8d5f286a8",
-        "size": 13465680,
-        "status": "verified"
-      },
-      {
-        "package": "ninja",
-        "path": "tools/ninja/ninja.exe",
-        "reported_version": "1.13.2",
-        "role": "ninja",
-        "sha256": "e52a7ad9538d9618c67a0bd777964e2eec8a30f68b810a2f6adce1f2daf847b8",
-        "size": 603648,
-        "status": "verified"
-      },
-      {
-        "package": "mingw64",
-        "path": "tools/mingw64/bin/g++.exe",
-        "reported_version": "16.2.0",
-        "role": "compiler",
-        "sha256": "b8eaa0470fca205dcf1662c086bc8000eb87b16d29058bd0bf3098c598bf6f91",
-        "size": 2411534,
-        "status": "verified"
-      },
-      {
-        "package": "mingw64",
-        "path": "tools/mingw64/bin/gdb.exe",
-        "reported_version": "17.2",
-        "role": "debugger",
-        "sha256": "e2eb23612154d2da71fa10c53f737ef587a952ae10db586c52b710064a2a78b8",
-        "size": 14500878,
-        "status": "verified"
-      },
-      {
         "package": "msvc",
         "path": "tools/msvc/compiler/bin/HostX64/x64/cl.exe",
         "reported_version": "14.29.30133",
         "role": "mfc_compiler",
         "sha256": "8e4352b523f4ff37b429aea1d340094be1e17bbdf4f687247fc0be92d6eb9440",
         "size": 402544,
+        "status": "verified"
+      },
+      {
+        "package": "msvc",
+        "path": "tools/msvc/compiler/bin/HostX64/x86/cl.exe",
+        "reported_version": "14.29.30133",
+        "role": "win32_compiler",
+        "sha256": "73e2bb370bfc32c04df58752b00f97db388207f29f2b7d4f23f5273e9dbfb212",
+        "size": 404072,
         "status": "verified"
       },
       {
@@ -57,11 +30,29 @@
       },
       {
         "package": "windows_sdk",
+        "path": "tools/msvc/windows_sdk/bin/x86/rc.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "win32_resource_compiler",
+        "sha256": "a64606af51945e9239b0aff9925242901c449f01fbeb4d720b9f163cc64b0fe0",
+        "size": 30064,
+        "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
         "path": "tools/msvc/debuggers/x64/cdb.exe",
         "reported_version": "10.0.26100.0",
         "role": "windows_debugger",
         "sha256": "67c3d1da6a3f2869fee12186d0c27ecb263fd9ed302b3d45d6ab10a32bf586a1",
         "size": 178536,
+        "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
+        "path": "tools/msvc/debuggers/x86/cdb.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "win32_debugger",
+        "sha256": "152dfade780e20b75f1b0faf7a2db3b3766e6ca5bc526256f2ed53bc9cc3498b",
+        "size": 137048,
         "status": "verified"
       },
       {
@@ -72,29 +63,22 @@
         "sha256": "ecf44cd29cc9316c33087bd9b266d57741cedbbe70cdfb50df3a7e546248464e",
         "size": 47448,
         "status": "verified"
+      },
+      {
+        "package": "windows_sdk",
+        "path": "tools/msvc/debuggers/x86/breakin.exe",
+        "reported_version": "10.0.26100.0",
+        "role": "win32_debug_breakin",
+        "sha256": "5799fcc45b46a28472f7ed34d6f78c504f2f38e104c95f2ed4f1c8604a39af28",
+        "size": 22360,
+        "status": "verified"
       }
     ],
     "msvc_bundle": {
       "msvc_version": "14.29.30133",
       "windows_sdk_version": "10.0.26100.0"
     },
-    "packages": {
-      "cmake": {
-        "archive_sha256": "4d52ebab7193a698651639ed80d8d04fd903358843572cf44c7fd234cb7c26ab",
-        "archive_size": 54408599,
-        "version": "4.4.3"
-      },
-      "mingw64": {
-        "archive_sha256": "c1f52294597c0b73786b2a78eb5d176d89226d2f21875eab75e783a8b1cefcc4",
-        "archive_size": 274029684,
-        "version": "16.2.0posix-14.0.0-ucrt-r1"
-      },
-      "ninja": {
-        "archive_sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
-        "archive_size": 291570,
-        "version": "1.13.2"
-      }
-    },
+    "packages": {},
     "platform": "windows-x86_64",
     "ready": true
   },

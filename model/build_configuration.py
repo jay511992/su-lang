@@ -18,7 +18,7 @@ class BuildConfiguration:
     CMAKE_GENERATORS: ClassVar[tuple[str, ...]] = ("Visual Studio 17 2022", "Ninja", "Ninja Multi-Config")
     # IDE 缓存、生成源码与默认运行目录位于项目内，随项目移动而重新解析。
     IDE_DIRECTORY: ClassVar[str] = ".sulang"
-    # 发布产物按位数进入 build；Debug 构建使用 .sulang/build/<位数>/Debug。
+    # 发布产物按平台和配置隔离；Debug 构建使用 .sulang/build/<平台>/Debug。
     DEFAULT_BUILD_DIR: ClassVar[str] = "build"
     DEFAULT_OUTPUT_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/generated/cpp"
     DEFAULT_DEBUG_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/debug"
@@ -78,6 +78,10 @@ class BuildConfiguration:
         if not self.working_directory:
             return self.resolve_debug_directory(project_root)
         return (Path(project_root).resolve() / self.working_directory).resolve()
+
+    def platform_directory(self) -> str:
+        """返回稳定的产物平台目录名，避免 ARM64 与 x64 共用目录。"""
+        return {"Win32": "32", "x64": "64", "ARM64": "ARM64"}[self.platform]
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -173,12 +177,13 @@ class BuildConfiguration:
         self.validate()
         root = Path(project_root).resolve()
         output = (root / self.output_dir).resolve()
-        bitness = "32" if self.platform.casefold() == "win32" else "64"
-        # Debug 放在 IDE 缓存中，发布配置写入项目 build/<位数>。
+        platform_directory = self.platform_directory()
+        # Debug 放在 IDE 缓存中，发布配置写入项目 build/<平台>/<配置>，
+        # 避免 Release、RelWithDebInfo 和 MinSizeRel 互相覆盖。
         if self.name == "Debug":
-            build = (root / self.IDE_DIRECTORY / "build" / bitness / self.name).resolve()
+            build = (root / self.IDE_DIRECTORY / "build" / platform_directory / self.name).resolve()
         else:
-            build = (root / self.build_dir / bitness).resolve()
+            build = (root / self.build_dir / platform_directory / self.name).resolve()
         debug = (root / self.debug_dir).resolve()
         for target in (output, build, debug):
             if target == root or not target.is_relative_to(root):

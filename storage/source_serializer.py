@@ -179,6 +179,10 @@ class SourceSerializer:
         code_file = program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
+        # 只有代码文件包含可执行语句。全局变量、数据类型和资源文件可能
+        # 复用同一程序集 ID，但不能把其中的语句行范围当作断点源码位置。
+        if code_file.file_kind != "code":
+            return {}
         assembly_ids = set(code_file.assembly_ids)
         assembly_lines = (
             self._serialize_code_file_lines

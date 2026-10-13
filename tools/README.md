@@ -40,34 +40,24 @@ $env:EIDE_AGENT_COMPAT_REMOTE_KEY = "独立测试密钥"
 校验器会自动从组件邻近的 `modules` 目录、用户模块目录和 IDE 内置 `lib` 解析依赖。私有 SDK 或
 尚未安装的依赖可重复传入 `--dependency-dir path\to\modules`；待校验清单始终优先于同 ID 已安装版本。
 
-此目录用于随 SuLang IDE 保存 CMake、Ninja、GCC、GDB，以及窗口项目需要的 MSVC、MFC、Windows SDK 和 CDB。安装完成后，IDE 从自身目录解析工具，不要求用户配置系统 PATH。
+此目录用于随 SuLang IDE 保存普通 Windows 项目和窗口项目共用的 MSVC、MFC、Windows SDK 与 CDB。CMake、Ninja、GCC、GDB 不再随 IDE 内置发布；需要 MinGW/GCC 时在项目环境中手动指定外部工具路径。安装完成后，IDE 从自身目录解析 MSVC/CDB，不要求用户配置系统 PATH。
 
-在 IDE 中打开“项目环境…”（Alt+Enter），进入“环境变量”页，点击“安装 IDE 构建与调试环境”。保持“使用 IDE 管理的工具链（推荐）”勾选即可。下载、校验和解压进度会显示在对话框中；已安装且完整的包会跳过下载。
+在 IDE 中打开“项目环境…”（Alt+Enter），进入“环境变量”页，点击“收集本机 MSVC/CDB 环境”。保持“使用 IDE 管理的工具链（推荐）”勾选即可。
 
 源码运行时，也可以在项目根目录执行：
 
 ```powershell
-.venv\Scripts\python.exe -c "from compiler.environment import ide_tools_root; from compiler.toolchain_installer import install_toolchain; install_toolchain(ide_tools_root(), progress=print)"
+.venv\Scripts\python.exe tools\collect_msvc_environment.py
 ```
 
 安装后的布局：
 
 ```text
 tools/
-  cmake/
-    bin/cmake.exe
-    share/...
-  ninja/
-    ninja.exe
-  mingw64/
-    bin/g++.exe
-    bin/gdb.exe
-    include/...
-    lib/...
-    share/...
   msvc/
     compiler/
       bin/HostX64/x64/cl.exe
+      bin/HostX64/x86/cl.exe
       include/...
       lib/...
       atlmfc/include/...
@@ -92,26 +82,27 @@ tools/
 
 收集过程使用临时目录和完整性检查，失败时保留原环境。IDE 优先使用该便携环境构建 MFC 项目；
 MFC 与 CRT 采用静态链接，Debug 的 PDB 与 EXE 一起发布。CDB 及依赖已保存在目录中，IDE 当前
-MFC 项目使用 CDB/PDB 调试，控制台和普通 C++ 项目继续使用 GDB/MI；两种后端由统一调试服务选择。
+Win32/x64 控制台、普通 C++ 和 MFC 项目使用对应位数的 CDB/PDB；手动配置的 MinGW 项目仍可使用 GDB/MI。
 
-每个工具目录内还保存 `.sulang-package.json` 校验清单。请保留完整发行目录、DLL、头文件、库文件、数据文件和许可证，不能仅复制 `.exe`。源码运行使用仓库根目录的 `tools`；打包运行使用 IDE 可执行程序旁的 `tools`。发布 IDE 时，可将安装完成的整个 `tools` 一同打包，使用户离线直接使用；第三方组件的许可证和发行要求也应随包保留并遵守。
+MSVC 目录保留完整发行目录、DLL、头文件、库文件、数据文件和许可证，不能仅复制 `.exe`。源码运行使用仓库根目录的 `tools`；打包运行使用 IDE 可执行程序旁的 `tools`。发布 IDE 时，可将安装完成的 `tools/msvc` 一同打包，使用户离线直接使用；第三方组件的许可证和发行要求也应随包保留并遵守。
 
-便携包由 `tools/package_windows.ps1` 生成。脚本会在复制前检查 CMake、Ninja、GCC、GDB、
-MSVC、MFC、Windows SDK 资源编译器、CDB 和 MSVC 清单，并把整个 `tools` 目录复制到包内；
+便携包由 `tools/package_windows.ps1` 生成。脚本会在复制前检查 x86/x64 MSVC、MFC、Windows SDK、
+资源编译器、CDB 和 MSVC 清单，并把整个 `tools` 目录复制到包内；
 任何一个入口缺失都会中止打包。输出目录不能放在 `tools` 内部，防止复制时递归包含正在生成的包。
 
 当前 `tools/msvc` 约 4.87 GiB，包含 x64 与 Win32 编译库、SDK、调试器和再分发文件。发布前需
 核对微软许可；收集脚本不会在 `manifest.json` 中保存开发机的绝对安装路径。
 
-当前固定版本来自以下官方发布资产，下载总量约 313.5 MiB：
+MSVC/CDB 版本来自本机已安装且获许可的 Visual Studio、Windows SDK 和 Debugging Tools；
+收集脚本不保存本机绝对路径。CMake、Ninja、MinGW/GDB 如需使用，应由用户自行维护并在项目中配置。
 
-| 组件 | 固定版本 | 官方来源 |
+当前随 IDE 不再下载第三方开源工具包：
+
+| 组件 | 来源 | 说明 |
 | --- | --- | --- |
-| CMake | 4.4.3，Windows x86_64 | [Kitware/CMake v4.4.3](https://github.com/Kitware/CMake/releases/tag/v4.4.3) |
-| Ninja | 1.13.2，Windows | [ninja-build/ninja v1.13.2](https://github.com/ninja-build/ninja/releases/tag/v1.13.2) |
-| WinLibs GCC/GDB | GCC 16.2.0、MinGW-w64 UCRT 14.0.0、x86_64 POSIX SEH，r1，不含 LLVM | [brechtsanders/winlibs_mingw](https://github.com/brechtsanders/winlibs_mingw/releases/tag/16.2.0posix-14.0.0-ucrt-r1) |
+| MSVC/MFC、Windows SDK、CDB | 本机已安装组件 | 由 `tools/collect_msvc_environment.py` 收集到 `tools/msvc` |
 
-安装器使用 HTTPS、固定 SHA256 和临时目录校验后安装，不修改系统 PATH、注册表或管理员目录。安装失败时可以重新点击安装按钮；现有完整包保留，损坏或缺失的包重新安装。IDE 所在目录需要可写，完整安装和解压期间需要预留足够磁盘空间。
+收集脚本使用临时目录和完整性检查，不修改系统 PATH、注册表或管理员目录。收集失败时保留现有完整环境。IDE 所在目录需要可写。
 
-项目自己的配置和生成源码存放于项目内 `.sulang`，编译产物存放于项目根目录 `build/32` 或 `build/64`，不存放在这里。详细配置、兼容行为和排错见 [IDE 构建与调试环境](../docs/IDE环境说明.md)。
+项目自己的配置和生成源码存放于项目内 `.sulang`，发布产物存放于项目根目录 `build/32/<配置>`、`build/64/<配置>` 或 `build/ARM64/<配置>`，不存放在这里。IDE 会核对 MSVC 目标和最终 PE 架构，避免目录名称与程序真实位数不一致。详细配置、兼容行为和排错见 [IDE 构建与调试环境](../docs/IDE环境说明.md)。
 

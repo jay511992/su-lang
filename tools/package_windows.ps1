@@ -8,11 +8,8 @@ $OutputPath = if ([IO.Path]::IsPathRooted($Output)) {
 }
 $ToolSource = Join-Path $ProjectRoot "tools"
 $RequiredTools = @(
-    "cmake/bin/cmake.exe",
-    "ninja/ninja.exe",
-    "mingw64/bin/g++.exe",
-    "mingw64/bin/gdb.exe",
     "msvc/compiler/bin/HostX64/x64/cl.exe",
+    "msvc/compiler/bin/HostX64/x86/cl.exe",
     "msvc/compiler/atlmfc/include/afxwin.h",
     "msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
     "msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
@@ -24,6 +21,8 @@ $RequiredTools = @(
     "msvc/debuggers/x64/cdb.exe",
     "msvc/debuggers/x64/dbgeng.dll",
     "msvc/debuggers/x64/breakin.exe",
+    "msvc/debuggers/x86/cdb.exe",
+    "msvc/debuggers/x86/breakin.exe",
     "msvc/manifest.json"
 )
 $ForbiddenTargets = @(

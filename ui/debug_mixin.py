@@ -60,7 +60,12 @@ class DebugMixin:
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
         breakpoint = self.breakpoints.toggle(file_id, line, statement_id)
         self.document.set_debug_breakpoints(self.breakpoints.to_list())
-        self._sync_runtime_breakpoint(file_id, line, breakpoint is not None)
+        self._sync_runtime_breakpoint(
+            file_id,
+            line,
+            breakpoint is not None,
+            statement_id,
+        )
         self._refresh_breakpoint_markers()
         self._activate_breakpoint_page(file_id, line)
         self._update_window_title()
@@ -78,14 +83,20 @@ class DebugMixin:
         self.raise_()
         self.activateWindow()
 
-    def _sync_runtime_breakpoint(self: MainWindowProtocol, file_id: str, line: int, added: bool) -> None:
+    def _sync_runtime_breakpoint(
+        self: MainWindowProtocol,
+        file_id: str,
+        line: int,
+        added: bool,
+        statement_id: str = "",
+    ) -> None:
         """当调试会话处于停止状态时，将断点变更同步到 GDB。"""
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
             return
         key = (file_id, line)
         if added:
             try:
-                number = self.debug_service.add_breakpoint(file_id, line)
+                number = self.debug_service.add_breakpoint(file_id, line, statement_id)
                 if number:
                     self._gdb_breakpoint_numbers[key] = number
             except (ValueError, TimeoutError) as error:
@@ -281,9 +292,11 @@ class DebugMixin:
             source_map = self._pending_debug_source_map
             source_positions = {}
             if source_map is None:
-                for code_file in self.document.program.code_files:
-                    for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
-                        source_positions[statement_id] = (code_file.id, line)
+                for current_code_file in self.document.program.code_files:
+                    for statement_id, (line, _end) in self.document.get_statement_line_ranges(
+                        current_code_file.id
+                    ).items():
+                        source_positions[statement_id] = (current_code_file.id, line)
             target = self.debug_service.prepare_target(
                 self.document.program, self._project_root(), configuration, self.breakpoints.all(), source_positions,
                 generated_project=None,
@@ -298,7 +311,9 @@ class DebugMixin:
             if failed:
                 self.output_message(f"[调试] 断点加载失败：{failed} 个")
                 for source_file, source_line, reason in self.debug_service.breakpoint_errors:
-                    self.output_message(f"[调试] 断点失败：{Path(source_file).name}:{source_line}（{reason}）")
+                    code_file = self.document.program.find_code_file(source_file)
+                    source_name = code_file.relative_path if code_file is not None else Path(source_file).name
+                    self.output_message(f"[调试] 断点失败：{source_name}:{source_line}（{reason}）")
             self.debug_poll_timer.start()
             self._process_kind = "debug"
             self.output_message(f"[调试] 调试目标已启动：{Path(target.executable).name}")
@@ -449,7 +464,15 @@ class DebugMixin:
             else:
                 self.output_message("[调试] 已暂停：" + reason)
             try:
-                rows = [(name, value, "局部变量") for name, value in self.debug_service.list_variables()] if self.debug_service.session else []
+                rows = []
+                if self.debug_service.session:
+                    for name, value in self.debug_service.list_variables():
+                        symbol = self.debug_service.symbol(name)
+                        rows.append((
+                            symbol.source_name if symbol is not None else name,
+                            value,
+                            symbol.kind if symbol is not None else "局部变量",
+                        ))
                 self.output_panel.set_variable_rows(rows)
             except (ValueError, TimeoutError):
                 self.output_panel.set_variable_rows([])
@@ -475,9 +498,25 @@ class DebugMixin:
         rows = []
         for frame in frames:
             level = frame.get("level", "")
-            func = frame.get("func", "??")
-            location = frame.get("file", "")
+            raw_func = frame.get("func", "??")
+            func = self.debug_service.display_frame_function(raw_func)
+            location = frame.get("fullname", "") or frame.get("file", "")
             line = frame.get("line", "")
+            try:
+                generated_line = int(line or 0)
+            except (TypeError, ValueError):
+                generated_line = 0
+            mapped = (
+                self.debug_service.map_location(location, generated_line, exact=True)
+                if location and generated_line
+                else None
+            )
+            if mapped is not None:
+                location, display_line = self._debug_display_location(mapped)
+                line = str(display_line)
+            elif func == "程序入口":
+                location = "IDE 生成入口"
+                line = ""
             if location and line:
                 location = f"{location}:{line}"
             rows.append((f"#{level}", func, location))
@@ -485,6 +524,36 @@ class DebugMixin:
         for row, values in enumerate(rows):
             for column, value in enumerate(values):
                 self.output_panel.call_stack.setItem(row, column, QTableWidgetItem(value))
+
+    def _debug_display_location(self: MainWindowProtocol, entry) -> tuple[str, int]:
+        """将调试源码位置转换为当前表格显示文件和行号。"""
+        code_file = self.document.program.find_code_file(entry.source_file_id)
+        source_name = code_file.relative_path if code_file is not None else entry.source_file_id
+        if code_file is None or not entry.node_id:
+            return source_name, entry.source_line
+        owner = next(
+            (
+                routine
+                for assembly in self.document.program.assemblies
+                for routine in assembly.subroutines
+                if any(statement.id == entry.node_id for statement in routine.statements)
+            ),
+            None,
+        )
+        if owner is None:
+            return source_name, entry.source_line
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            if not isinstance(page, CodePage) or page.code_file_id != code_file.id:
+                continue
+            block = page.structured.blocks.get(owner.id)
+            if block is None:
+                break
+            ref = block.body.source_line_map.statement_to_editor(entry.node_id)
+            if ref is not None:
+                return source_name, block.body.display_line_number(ref.physical_row)
+            break
+        return source_name, entry.source_line
 
     def _locate_debug_frame(self: MainWindowProtocol, payload: dict[str, str]) -> None:
         file_name = payload.get("fullname", "")
@@ -518,7 +587,8 @@ class DebugMixin:
                              if start <= entry.source_line <= end), "")
         if statement_id:
             page.structured.focus_statement(statement_id, entry.source_line)
-        self.output_message(f"[调试] 已定位表格代码第 {entry.source_line} 行")
+        _source_name, display_line = self._debug_display_location(entry)
+        self.output_message(f"[调试] 已定位表格代码第 {display_line} 行")
 
     def restart_debug(self: MainWindowProtocol) -> None:
         if self._debug_session_active():

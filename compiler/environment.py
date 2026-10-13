@@ -94,9 +94,9 @@ def ide_tool_directories(project_root: str | Path = ".") -> tuple[Path, ...]:
     roots = (ide_tools_root(), Path(project_root).resolve() / ".sulang" / "tools")
     result: list[Path] = []
     for root in roots:
-        # Retain complete distributions: GCC needs headers/libraries/DLLs,
-        # and CMake needs its share directory.
-        for relative in ("cmake/bin", "ninja", "mingw64/bin", "llvm/bin", "bin", "."):
+        # MSVC/CDB 是内置托管工具链；GCC/Clang 等仅在用户手动配置或
+        # 项目私有工具目录中提供时加入子进程 PATH。
+        for relative in ("llvm/bin", "bin", "."):
             directory = (root / relative).resolve()
             if directory.is_dir() and directory not in result:
                 result.append(directory)
@@ -178,6 +178,18 @@ def managed_toolchain_status(
     # canonical shared directory, never an unrelated executable on PATH.
     # This keeps builds reproducible on machines with multiple toolchains.
     bundle = inspect_bundled_toolchain(root)
+    if config.auto_toolchain and os.name == "nt" and config.platform in {"Win32", "x64"}:
+        # Windows 普通项目的托管工具链是 MSVC/CDB，不再要求已经移除的
+        # CMake、Ninja 和 MinGW 目录存在。
+        msvc = inspect_msvc_bundle(root / "msvc")
+        missing = tuple(f"msvc:{item}" for item in msvc["missing"])
+        return {
+            "root": root,
+            "exists": root.is_dir(),
+            "ready": not missing,
+            "detected": detected,
+            "missing": missing,
+        }
     # Manual profiles are allowed to use user supplied paths; shared bundle
     # readiness is therefore informational and must not mark them unusable.
     missing = tuple(bundle["missing"]) if config.auto_toolchain else ()
@@ -191,6 +203,18 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
     config.validate()
     if not config.auto_toolchain:
         return config
+    if os.name == "nt" and config.platform in {"Win32", "x64"}:
+        # 普通 Windows 项目按目标位数使用 IDE 随附的 MSVC/CDB。项目只保存
+        # 平台和托管模式，实际安装路径在运行时解析，随 IDE 移动后仍然有效。
+        architecture = "x86" if config.platform == "Win32" else "x64"
+        portable_root = ide_tools_root() / "msvc"
+        compiler = portable_root / "compiler" / "bin" / "HostX64" / architecture / "cl.exe"
+        debugger = portable_root / "debuggers" / architecture / "cdb.exe"
+        if compiler.is_file() and debugger.is_file():
+            return replace(config, compiler=str(compiler), debugger=str(debugger))
+        # 自动 Windows 配置不再回退到内置 MinGW；若便携 MSVC 不完整，
+        # 交给 detect_msvc_environment() 尝试本机 Visual Studio 并返回诊断。
+        return replace(config, compiler="cl.exe", debugger="cdb.exe")
     # Bundle GCC and GDB together; do not pair a MSVC build with GDB merely
     # because the debugger is found on PATH.
     for root in (ide_tools_root(), Path(project_root).resolve() / ".sulang/tools"):
@@ -256,6 +280,21 @@ def _detect_msvc_environment_uncached(
         if Path(configured).name.casefold() != "cl.exe":
             return {"compiler": configured, "environment": base_environment, "vcvarsall": "",
                     "debugger": "", "error": "MFC 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
+        # 手动选择 IDE 随附的 cl.exe 时仍需加载对应平台的 INCLUDE/LIB/PATH；
+        # 否则编译器虽然存在，但找不到标准库和 Windows SDK。
+        portable_root = ide_tools_root() / "msvc"
+        portable = inspect_msvc_bundle(portable_root)
+        if portable["ready"] and Path(configured).resolve().is_relative_to(portable_root.resolve()):
+            portable_environment, portable_error = portable_msvc_environment(
+                portable_root,
+                config.platform,
+                base_environment,
+            )
+            if not portable_error and _has_mfc_headers(portable_environment):
+                debugger = resolve_executable(config.debugger or "cdb.exe", project_root, portable_environment)
+                return {"compiler": configured, "debugger": debugger,
+                        "environment": portable_environment,
+                        "vcvarsall": str(portable_root / "manifest.json"), "error": ""}
         if _has_mfc_headers(base_environment):
             debugger = resolve_executable(config.debugger or "cdb.exe", project_root, base_environment)
             return {"compiler": configured, "debugger": debugger, "environment": base_environment,
@@ -271,9 +310,14 @@ def _detect_msvc_environment_uncached(
         if not portable_error:
             compiler = _find_msvc_compiler(portable_environment)
             if compiler and _has_mfc_headers(portable_environment):
+                debugger_path = portable_root / "debuggers" / ("x86" if config.platform == "Win32" else "x64") / "cdb.exe"
+                if not debugger_path.is_file():
+                    return {"compiler": compiler, "debugger": "", "environment": portable_environment,
+                            "vcvarsall": str(portable_root / "manifest.json"),
+                            "error": f"IDE 内置 MSVC 缺少 {config.platform} 平台 CDB。"}
                 return {
                     "compiler": compiler,
-                    "debugger": str(portable["paths"]["debugger"]),
+                    "debugger": str(debugger_path),
                     "environment": portable_environment,
                     "vcvarsall": str(portable_root / "manifest.json"),
                     "error": "",
@@ -410,30 +454,39 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
     elif status["ready"]:
         tools_status = "已找到完整工具链"
     elif not status["exists"]:
-        tools_status = "目录不存在，请使用“安装 IDE 构建与调试环境”或将完整工具包放入该目录"
+        tools_status = "目录不存在，请使用“收集本机 MSVC/CDB 环境”或将完整 tools/msvc 放入该目录"
     else:
-        labels = {"cmake_path": "CMake", "compiler": "C++ 编译器", "debugger": "调试器", "ninja_path": "Ninja"}
+        labels = {
+            "cmake_path": "CMake", "compiler": "C++ 编译器", "debugger": "调试器", "ninja_path": "Ninja",
+            "msvc:compiler": "MSVC 编译器", "msvc:linker": "MSVC 链接器",
+            "msvc:debugger": "CDB", "msvc:debugger_engine": "DbgEng", "msvc:manifest": "MSVC 清单",
+        }
         missing = "、".join(labels.get(item, item) for item in status["missing"])
-        tools_status = f"缺少 {missing}，请使用“安装 IDE 构建与调试环境”"
+        tools_status = f"缺少 {missing}，请使用“收集本机 MSVC/CDB 环境”"
+    debugger_summary = (
+        "断点/单步/变量：CDB/PDB；环境仅用于子进程，不修改系统 PATH。"
+        if Path(config.compiler).name.casefold() == "cl.exe"
+        else "断点/单步/变量：GDB 或 lldb-mi；环境仅用于子进程，不修改系统 PATH。"
+    )
     return [f"IDE 工具目录：{tools_root}（{tools_status}）",
             f"工具链模式：{'IDE 自动管理' if config.auto_toolchain else '项目自定义'}",
             f"构建符号：{'稳定 ID 哈希' if config.hash_build_symbols else '可读源码名称'}",
             f"CMake：{detected['cmake_path'] or '未找到'}", f"生成器：{config.cmake_generator}",
             f"目标：{config.name} · {config.platform}",
             f"C++ 编译器：{detected['compiler'] or '由生成器选择'}",
-            f"调试器：{detected['debugger'] or '未找到，请使用“安装 IDE 构建与调试环境”'}",
+            f"调试器：{detected['debugger'] or '未找到，请使用“收集本机 MSVC/CDB 环境”'}",
             f"生成目录：{source}", f"构建目录：{build}",
             f"运行工作目录：{config.resolve_working_directory(project_root)}",
-            "断点/单步/变量：GDB 或 lldb-mi；环境仅用于子进程，不修改系统 PATH。"]
+            debugger_summary]
 
 
 def mfc_environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
     """返回 MFC/MSVC 专用诊断，供窗口项目环境页显示。"""
     status = detect_msvc_environment(project_root, configuration)
     return [
-        f"MFC 编译器：{status['compiler'] or '未找到'}",
-        f"MFC 调试器：{status['debugger'] or '未找到 CDB'}",
+        f"MSVC 编译器：{status['compiler'] or '未找到'}",
+        f"MSVC 调试器：{status['debugger'] or '未找到 CDB'}",
         f"MSVC 环境来源：{status['vcvarsall'] or '已由当前进程提供/未找到'}",
-        f"MFC 组件：{'可用' if not status['error'] else status['error']}",
-        "MFC 调试环境：CDB 已随 tools/msvc 提供；IDE 的 CDB/DbgEng 交互后端尚未接入。",
+        f"MSVC/MFC 组件：{'可用' if not status['error'] else status['error']}",
+        "MSVC 调试环境：CDB/PDB 后端已启用，可用于普通控制台、窗口和 MFC 项目。",
     ]

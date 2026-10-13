@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -156,9 +157,12 @@ class BuildService:
     def environment_report(self, configuration: BuildConfiguration, root: str | Path,
                            program: Program | None = None) -> list[str]:
         """生成项目构建环境诊断报告。"""
-        report = _environment_report(configuration, root)
-        if program is not None and program.metadata.get("ui_framework") == "mfc":
-            report.extend(_mfc_environment_report(configuration, root))
+        effective = _resolve_toolchain_configuration(configuration, root)
+        report = _environment_report(effective, root)
+        if (
+            program is not None and program.metadata.get("ui_framework") == "mfc"
+        ) or Path(effective.compiler).name.casefold() == "cl.exe":
+            report.extend(_mfc_environment_report(effective, root))
         return report
 
     def inspect_toolchain(self, configuration: BuildConfiguration, *, require_debugger: bool = False,
@@ -171,15 +175,37 @@ class BuildService:
         返回：
             `(是否可用, 诊断信息)`。
         """
-        if program is not None and program.metadata.get("ui_framework") == "mfc":
-            msvc = _detect_msvc_environment(project_root, configuration)
+        effective = _resolve_toolchain_configuration(configuration, project_root)
+        if (
+            effective.auto_toolchain
+            and os.name == "nt"
+            and effective.platform in {"Win32", "x64"}
+            and Path(effective.compiler).name.casefold() != "cl.exe"
+        ):
+            # 内置 MSVC 缺失时给出 MSVC/CDB 诊断，不把已移除的 MinGW
+            # 目录误报成当前托管工具链的必需依赖。
+            msvc = _detect_msvc_environment(project_root, effective)
             if msvc["error"]:
                 return False, msvc["error"]
             if require_debugger and not msvc.get("debugger", ""):
-                return False, "MFC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到 cdb.exe。"
+                return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到对应位数的 cdb.exe。"
             return True, ""
-        if not configuration.auto_toolchain:
+        if (
+            program is not None and program.metadata.get("ui_framework") == "mfc"
+        ) or Path(effective.compiler).name.casefold() == "cl.exe":
+            msvc = _detect_msvc_environment(project_root, effective)
+            if msvc["error"]:
+                return False, msvc["error"]
+            if require_debugger and not msvc.get("debugger", ""):
+                return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到 cdb.exe。"
             return True, ""
+        if not effective.auto_toolchain:
+            return True, ""
+        if effective.platform != "x64":
+            return False, (
+                f"普通 C++ 项目选择了 {effective.platform}，但 IDE 当前随附的 MinGW 仅支持 x64。"
+                "当前也未找到可用的 IDE x86 MSVC；请选择 x64，或配置对应架构的编译器和调试器。"
+            )
         tools_root = _ide_tools_root().resolve()
         bundle = _inspect_bundled_toolchain(tools_root)
         if not bundle["exists"]:

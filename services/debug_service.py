@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from compiler.environment import detect_msvc_environment, process_environment, resolve_executable, tool_environment
+from compiler.cpp_generator import GeneratedSymbol
+from compiler.environment import (
+    detect_msvc_environment,
+    process_environment,
+    resolve_executable,
+    resolve_toolchain_configuration,
+    tool_environment,
+)
 from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, DebugSession, MiDebuggerSession
 from debug.source_map import SourceMap
@@ -26,6 +35,8 @@ class DebugTarget:
     source_map: SourceMap
     breakpoints: list[tuple[str, int]]
     backend: str = "mi"
+    breakpoint_errors: tuple[tuple[str, int, str], ...] = ()
+    symbols: dict[str, GeneratedSymbol] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +87,8 @@ class DebugService:
         self.target: DebugTarget | None = None
         self._project_root: Path | None = None
         self._output_root: Path | None = None
+        self._breakpoint_resolution_errors: list[tuple[str, int, str]] = []
+        self.symbols: dict[str, GeneratedSymbol] = {}
 
     def prepare_target(
         self,
@@ -100,8 +113,15 @@ class DebugService:
             可直接用于 start 的调试目标。
         """
         root = Path(project_root).resolve()
-        is_mfc = getattr(program, "metadata", {}).get("ui_framework") == "mfc"
-        if is_mfc:
+        # 调试服务也必须解析自动工具链；调用方可能直接传入项目保存的空
+        # compiler 配置，不能因此把 x64 MSVC 目标误判为 MinGW/GDB。
+        configuration = resolve_toolchain_configuration(configuration, root)
+        uses_msvc = (
+            getattr(program, "metadata", {}).get("ui_framework") == "mfc"
+            or Path(configuration.compiler).name.casefold() == "cl.exe"
+            or (os.name == "nt" and configuration.auto_toolchain and configuration.platform in {"Win32", "x64"})
+        )
+        if uses_msvc:
             msvc = detect_msvc_environment(root, configuration)
             if msvc["error"]:
                 raise ValueError(msvc["error"])
@@ -112,7 +132,7 @@ class DebugService:
             debugger = resolve_executable(configuration.debugger, root, environment)
         executable = self.build_service.launch_executable(program, root, configuration)
         if not debugger:
-            label = "CDB" if is_mfc else "GDB/LLDB"
+            label = "CDB" if uses_msvc else "GDB/LLDB"
             raise ValueError(f"未检测到 {label}，未启动进程；请打开“项目环境 → 环境变量”检查 IDE 工具目录。")
         if not executable:
             raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
@@ -121,20 +141,31 @@ class DebugService:
             if generated_project is None:
                 generated_project, _generated = self.build_service.generate(program, root, configuration)
             source_map = SourceMap.from_generated(generated_project.files, source_positions)
+        symbols = self._project_symbols(generated_project) if generated_project is not None else dict(self.symbols)
         output_root = (root / configuration.output_dir).resolve()
         pairs: list[tuple[str, int]] = []
+        breakpoint_errors: list[tuple[str, int, str]] = []
         generated_root = output_root
         for item in breakpoints:
             if not getattr(item, "enabled", True):
                 continue
-            matches = source_map.generated_for_source(item.file_id, item.line)
+            file_id = str(getattr(item, "file_id", ""))
+            source_line = int(getattr(item, "line", 0))
+            statement_id = str(getattr(item, "statement_id", ""))
+            matches = source_map.generated_for_breakpoint(
+                file_id,
+                source_line,
+                statement_id,
+            )
             if matches:
                 match = matches[0]
                 # GDB 的 DWARF 文件表记录的是生成目录内的相对路径。直接传入该
                 # 身份可区分不同目录下的同名文件，也不会把中文项目根路径带入 MI。
                 generated_file = Path(match.generated_file)
-                debugger_file = generated_root / generated_file if is_mfc else generated_file
-                pairs.append((str(debugger_file).replace("\\", "/") if is_mfc else generated_file.as_posix(), match.generated_line))
+                debugger_file = generated_root / generated_file if uses_msvc else generated_file
+                pairs.append((str(debugger_file).replace("\\", "/") if uses_msvc else generated_file.as_posix(), match.generated_line))
+            else:
+                breakpoint_errors.append((file_id, source_line, "未找到对应的可执行代码"))
         target = DebugTarget(
             executable=executable,
             debugger=debugger,
@@ -143,12 +174,16 @@ class DebugService:
             environment=environment,
             source_map=source_map,
             breakpoints=pairs,
-            backend="cdb" if is_mfc else "mi",
+            backend="cdb" if uses_msvc else "mi",
+            breakpoint_errors=tuple(breakpoint_errors),
+            symbols=symbols,
         )
         self.source_map = source_map
         self.target = target
         self._project_root = root
         self._output_root = output_root
+        self._breakpoint_resolution_errors = breakpoint_errors
+        self.symbols = symbols
         return target
 
     def build_source_map(
@@ -165,7 +200,59 @@ class DebugService:
             生成代码与源代码之间的源码映射。
         """
         self.source_map = SourceMap.from_generated(generated_project.files, source_positions)
+        self.symbols = self._project_symbols(generated_project)
         return self.source_map
+
+    @staticmethod
+    def _project_symbols(generated_project: Any) -> dict[str, GeneratedSymbol]:
+        """读取生成工程携带的调试显示符号，忽略不完整的第三方结果。"""
+        raw = getattr(generated_project, "symbols", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(name): item
+            for name, item in raw.items()
+            if isinstance(item, GeneratedSymbol)
+        }
+
+    def symbol(self, generated_name: str) -> GeneratedSymbol | None:
+        """返回单个调试器符号对应的易声明信息。"""
+        return self.symbols.get(generated_name)
+
+    def display_symbol(self, value: str) -> str:
+        """把变量名或调用栈函数中的生成标识符替换为易声明名称。"""
+        if not value or not self.symbols:
+            return value
+        return re.sub(
+            r"[A-Za-z_][A-Za-z0-9_]*",
+            lambda match: (
+                self.symbols[match.group()].source_name
+                if match.group() in self.symbols
+                else match.group()
+            ),
+            value,
+        )
+
+    def display_frame_function(self, value: str) -> str:
+        """将调用栈函数转换为易子程序名称，并标识 IDE 生成入口。"""
+        stripped = value.strip()
+        if re.fullmatch(r"(?:main|wmain|WinMain|wWinMain)(?:\(.*\))?", stripped):
+            return "程序入口"
+        qualified = re.fullmatch(
+            r"(?P<owner>[A-Za-z_][A-Za-z0-9_]*)::(?P<routine>[A-Za-z_][A-Za-z0-9_]*)(?P<suffix>\(.*\))?",
+            stripped,
+        )
+        if qualified:
+            owner = self.symbols.get(qualified.group("owner"))
+            routine = self.symbols.get(qualified.group("routine"))
+            if (
+                owner is not None
+                and owner.kind in {"程序集", "类模块"}
+                and routine is not None
+                and routine.kind == "子程序"
+            ):
+                return f"{owner.source_name}.{routine.source_name}{qualified.group('suffix') or ''}"
+        return self.display_symbol(value)
 
     @property
     def loaded_breakpoint_count(self) -> int:
@@ -177,7 +264,8 @@ class DebugService:
     def breakpoint_errors(self) -> list[tuple[str, int, str]]:
         """返回当前会话加载断点时产生的错误列表。"""
         session = self.session
-        return list(getattr(session, "_breakpoint_errors", ())) if session is not None else []
+        session_errors = list(getattr(session, "_breakpoint_errors", ())) if session is not None else []
+        return [*self._breakpoint_resolution_errors, *session_errors]
 
     def prepare_run_target(
         self,
@@ -195,6 +283,7 @@ class DebugService:
             可交给进程委托启动的运行目标。
         """
         root = Path(project_root).resolve()
+        configuration = resolve_toolchain_configuration(configuration, root)
         environment = tool_environment(root, process_environment(configuration.environment))
         executable = self.build_service.launch_executable(program, root, configuration)
         if not executable:
@@ -222,6 +311,7 @@ class DebugService:
         self.session = session
         self.target = target
         self.source_map = target.source_map
+        self.symbols = dict(target.symbols or {})
         try:
             session.start(
                 target.executable,
@@ -253,6 +343,7 @@ class DebugService:
         """关闭当前调试会话并清理运行期断点编号；无参数，无返回值。"""
         session, self.session = self.session, None
         self.breakpoint_numbers.clear()
+        self._breakpoint_resolution_errors.clear()
         if session is not None:
             session.close()
 
@@ -305,7 +396,13 @@ class DebugService:
         """重新启动当前调试会话并保留断点；无参数，无返回值。"""
         self._require_session().restart()
 
-    def map_location(self, generated_file: str | Path, generated_line: int) -> DebugLocation | None:
+    def map_location(
+        self,
+        generated_file: str | Path,
+        generated_line: int,
+        *,
+        exact: bool = False,
+    ) -> DebugLocation | None:
         """将生成代码位置映射为源代码位置。
 
         参数：
@@ -321,7 +418,11 @@ class DebugService:
                 relative = path.resolve().relative_to(self._output_root).as_posix()
             except (OSError, ValueError):
                 pass
-        entry = self.source_map.by_generated(relative, generated_line)
+        entry = (
+            self.source_map.by_generated_exact(relative, generated_line)
+            if exact
+            else self.source_map.by_generated(relative, generated_line)
+        )
         if entry is None:
             entry = next(
                 (
@@ -341,12 +442,23 @@ class DebugService:
             entry.node_id,
         )
 
-    def add_breakpoint(self, source_file_id: str, source_line: int) -> str:
-        """将源断点加入当前会话；参数为源文件 ID 和行号，返回调试器断点编号。"""
+    def add_breakpoint(
+        self,
+        source_file_id: str,
+        source_line: int,
+        statement_id: str = "",
+    ) -> str:
+        """将源断点加入当前会话，优先按稳定语句 ID 查找生成位置。"""
         session = self._require_session()
-        matches = self.source_map.generated_for_source(source_file_id, source_line)
-        if not matches or self._output_root is None:
-            return ""
+        matches = self.source_map.generated_for_breakpoint(
+            source_file_id,
+            source_line,
+            statement_id,
+        )
+        if not matches:
+            raise ValueError("当前断点未找到对应的可执行代码")
+        if self._output_root is None:
+            raise ValueError("调试生成目录尚未准备")
         match = matches[0]
         generated_path = Path(match.generated_file)
         if isinstance(session, CdbDebuggerSession):

@@ -15,7 +15,6 @@ class CdbDebuggerSession(DebugSession):
     """使用 Windows CDB 命令行协议调试 MSVC/PDB 目标。"""
 
     _STOP_MARKER = "__SULANG_CDB_STOP__"
-    _READY_MARKER = "__SULANG_CDB_READY__"
     _PROMPT_PATTERN = re.compile(r"^\s*\d+:[0-9a-fA-F]+>\s*")
     _FRAME_PATTERN = re.compile(
         r"^\s*(?P<level>[0-9a-fA-F]+)\s+.*?\s(?P<func>[^\s]+)\s+"
@@ -35,7 +34,7 @@ class CdbDebuggerSession(DebugSession):
         self._next_breakpoint = 0
         self._command_token = 0
         self._debuggee_pid = 0
-        self._stop_lines: list[str] | None = None
+        self._pending_breakpoint_number = ""
         self._reported_exit = False
 
     def start(
@@ -63,9 +62,9 @@ class CdbDebuggerSession(DebugSession):
             breakpoint_commands.append(f"bu{number} `{location}`")
             self._breakpoint_numbers[(str(source_file), line)] = number
 
-        prompt_command = (
-            f'.pcmd -s ".echo {self._STOP_MARKER}; .frame; .echo {self._READY_MARKER}"'
-        )
+        # 提示命令只输出独立停止标记。CDB 的交互提示符没有换行，不能把
+        # 提示符或提示命令中的 `.frame` 当作协议结束符。
+        prompt_command = f'.pcmd -s ".echo {self._STOP_MARKER}"'
         setup = [
             ".prompt_allow -dis -ea -reg -src -sym",
             prompt_command,
@@ -144,47 +143,34 @@ class CdbDebuggerSession(DebugSession):
         if "[调试输出] " in text:
             events.append(DebugEvent("output", {"text": text[text.index("[调试输出] "):]}))
             return
-        if self._STOP_MARKER in text:
-            self._stop_lines = []
+        breakpoint_match = re.fullmatch(r"Breakpoint\s+(\d+)\s+hit", text)
+        if breakpoint_match:
+            self._pending_breakpoint_number = breakpoint_match.group(1)
             return
-        if self._stop_lines is not None:
-            if self._READY_MARKER in text:
-                payload = self._stop_payload(self._stop_lines)
-                self._stop_lines = None
-                if payload.get("reason") == "exited":
-                    self._reported_exit = True
-                    self.state = DebugState.EXITED
-                    events.append(DebugEvent("exited", payload))
-                elif payload.get("fullname"):
-                    self.state = DebugState.STOPPED
-                    events.append(DebugEvent("stopped", payload))
+        # 启动命令回显也包含标记文本，只接受 CDB 真正执行 `.echo` 后产生的
+        # 独立标记行。暂停状态下查询变量/调用栈会再次触发提示命令，此时
+        # 已经处于 STOPPED，不应重复生成暂停事件。
+        if text == self._STOP_MARKER:
+            if self.state == DebugState.STOPPED:
                 return
-            self._stop_lines.append(text)
+            payload = {"reason": "breakpoint-or-step"}
+            source = next(
+                (
+                    location
+                    for location, number in self._breakpoint_numbers.items()
+                    if number == self._pending_breakpoint_number
+                ),
+                None,
+            )
+            if source is not None:
+                payload["fullname"] = source[0]
+                payload["line"] = str(source[1])
+            self._pending_breakpoint_number = ""
+            self.state = DebugState.STOPPED
+            events.append(DebugEvent("stopped", payload))
             return
         if "*** ERROR:" in text or "^ No runnable debuggees" in text:
             events.append(DebugEvent("error", {"message": text.strip()}))
-
-    @classmethod
-    def _stop_payload(cls, lines: list[str]) -> dict[str, str]:
-        if any(
-            "No runnable debuggees" in line
-            or "NtTerminateProcess" in line
-            or "exited" in line.casefold()
-            for line in lines
-        ):
-            return {"reason": "exited", "exit-code": ""}
-        for line in lines:
-            match = cls._FRAME_PATTERN.match(line)
-            if not match:
-                continue
-            return {
-                "reason": "breakpoint-or-step",
-                "frame": line,
-                "fullname": match.group("file"),
-                "line": match.group("line"),
-                "func": match.group("func"),
-            }
-        return {"reason": "native-break"}
 
     def continue_execution(self) -> None:
         self._async("g")

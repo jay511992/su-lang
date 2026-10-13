@@ -23,19 +23,31 @@ class MsvcBundleInspection(TypedDict):
 
 _REQUIRED_PATHS = {
     "compiler": "compiler/bin/HostX64/x64/cl.exe",
+    "compiler_x86": "compiler/bin/HostX64/x86/cl.exe",
     "linker": "compiler/bin/HostX64/x64/link.exe",
+    "linker_x86": "compiler/bin/HostX64/x86/link.exe",
     "mfc_header": "compiler/atlmfc/include/afxwin.h",
     "mfc_release_library": "compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
     "mfc_debug_library": "compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
+    "mfc_release_library_x86": "compiler/atlmfc/lib/spectre/x86/uafxcw.lib",
+    "mfc_debug_library_x86": "compiler/atlmfc/lib/spectre/x86/uafxcwd.lib",
     "crt_release_library": "compiler/lib/x64/libcmt.lib",
     "crt_debug_library": "compiler/lib/x64/libcmtd.lib",
+    "crt_release_library_x86": "compiler/lib/x86/libcmt.lib",
+    "crt_debug_library_x86": "compiler/lib/x86/libcmtd.lib",
     "sdk_header": "windows_sdk/include/um/Windows.h",
     "sdk_ucrt_library": "windows_sdk/lib/ucrt/x64/ucrt.lib",
     "sdk_system_library": "windows_sdk/lib/um/x64/kernel32.lib",
+    "sdk_ucrt_library_x86": "windows_sdk/lib/ucrt/x86/ucrt.lib",
+    "sdk_system_library_x86": "windows_sdk/lib/um/x86/kernel32.lib",
     "resource_compiler": "windows_sdk/bin/x64/rc.exe",
     "debugger": "debuggers/x64/cdb.exe",
     "debugger_engine": "debuggers/x64/dbgeng.dll",
     "debugger_breakin": "debuggers/x64/breakin.exe",
+    "resource_compiler_x86": "windows_sdk/bin/x86/rc.exe",
+    "debugger_x86": "debuggers/x86/cdb.exe",
+    "debugger_engine_x86": "debuggers/x86/dbgeng.dll",
+    "debugger_breakin_x86": "debuggers/x86/breakin.exe",
 }
 
 

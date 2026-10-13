@@ -1051,7 +1051,14 @@ class CodePage(TableCodePage):
 
     def _serialize_for_mode(self, mode: str) -> str:
         if mode == "e_source":
-            return self._source_cache if self._source_cache_generation == self._source_generation else self.document.read_code_file_source(self.code_file_id)
+            if (
+                self._source_cache_generation == self._source_generation
+                and self._source_cache_program == id(self.document.program)
+            ):
+                return self._source_cache
+            # Agent、撤销/重做等外部事务会整体替换 Program；页面自身代数
+            # 不会随之递增，因此还必须核对文档对象身份，避免显示旧源码缓存。
+            return self.document.read_code_file_source(self.code_file_id)
         return super()._serialize_for_mode(mode)
 
     def _load_source(self, source: str) -> None:

@@ -331,7 +331,7 @@ int NativeAdd(int left, int right) { return left + right; }
 
 ### C++ 转换与构建
 
-`compiler/cpp_generator.py` 将 AST 生成实际参与编译的 `.cpp`；代码页中的“C++源码”只在内存中转换当前 `.su`，只包含当前文件实际使用的标准头和支持库头，不写入完整项目。生成代码保留程序集、函数、参数和变量的源码名称，同一 C++ 作用域重名时才追加数字。`converter/pipeline.py` 的 `convert_code_file()` 使用同一单文件入口；`compiler/build_manager.py` 仅在编译或重新构建时生成完整 C++ 文件集并调用 C++ 编译器。显式“导出 C++ 项目”仍用于生成可独立使用的工程。IDE 自动管理 `tools` 中的 CMake、Ninja、GCC/GDB 资源；服务接口的预演模式只返回命令计划，不探测工具、创建目录或启动进程。生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<位数>/Debug`，发布产物位于 `build/<位数>`，运行工作目录位于 `.sulang/debug`。完整安装与打包步骤见 [IDE 环境说明](docs/IDE环境说明.md)。
+`compiler/cpp_generator.py` 将 AST 生成实际参与编译的 `.cpp`；代码页中的“C++源码”只在内存中转换当前 `.su`，只包含当前文件实际使用的标准头和支持库头，不写入完整项目。生成代码保留程序集、函数、参数和变量的源码名称，同一 C++ 作用域重名时才追加数字。`converter/pipeline.py` 的 `convert_code_file()` 使用同一单文件入口；`compiler/build_manager.py` 仅在编译或重新构建时生成完整 C++ 文件集并调用 C++ 编译器。显式“导出 C++ 项目”仍用于生成可独立使用的工程。Windows 托管模式自动使用 `tools/msvc` 中按位数匹配的 MSVC/CDB；手动 GCC/Clang 项目由配置提供外部编译器和调试器。服务接口的预演模式只返回命令计划，不探测工具、创建目录或启动进程。生成文件写入项目 `.sulang/generated/cpp`，Debug 缓存位于 `.sulang/build/<平台>/Debug`，发布产物位于 `build/<平台>/<配置>`，运行工作目录位于 `.sulang/debug`。MSVC 构建会校验目标 PE 架构，平台不匹配时停止发布。完整安装与打包步骤见 [IDE 环境说明](docs/IDE环境说明.md)。
 
 
 

@@ -131,7 +131,8 @@
     "winmm",
     "user32",
     "shell32",
-    "gdi32"
+    "gdi32",
+    "advapi32"
   ],
   "runtime_files": [],
   "compile_definitions": [

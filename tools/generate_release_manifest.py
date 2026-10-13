@@ -15,17 +15,16 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAMES = ("PySide6", "pytest", "pytest-qt", "coverage", "ruff", "mypy")
-TOOL_EXECUTABLES = (
-    ("cmake", "cmake", "tools/cmake/bin/cmake.exe", r"cmake version (?P<version>\d+(?:\.\d+)+)"),
-    ("ninja", "ninja", "tools/ninja/ninja.exe", r"(?P<version>\d+(?:\.\d+)+)"),
-    ("compiler", "mingw64", "tools/mingw64/bin/g++.exe", r"\) (?P<version>\d+(?:\.\d+)+)"),
-    ("debugger", "mingw64", "tools/mingw64/bin/gdb.exe", r"\) (?P<version>\d+(?:\.\d+)+)"),
-)
+TOOL_EXECUTABLES: tuple[tuple[str, str, str, str], ...] = ()
 MSVC_EXECUTABLES = (
     ("mfc_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x64/cl.exe", "msvc_version"),
+    ("win32_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x86/cl.exe", "msvc_version"),
     ("resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x64/rc.exe", "windows_sdk_version"),
+    ("win32_resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x86/rc.exe", "windows_sdk_version"),
     ("windows_debugger", "windows_sdk", "tools/msvc/debuggers/x64/cdb.exe", "windows_sdk_version"),
+    ("win32_debugger", "windows_sdk", "tools/msvc/debuggers/x86/cdb.exe", "windows_sdk_version"),
     ("debug_breakin", "windows_sdk", "tools/msvc/debuggers/x64/breakin.exe", "windows_sdk_version"),
+    ("win32_debug_breakin", "windows_sdk", "tools/msvc/debuggers/x86/breakin.exe", "windows_sdk_version"),
 )
 
 
@@ -81,17 +80,8 @@ def _installed_packages() -> dict[str, str]:
 
 
 def _tool_packages() -> dict[str, dict[str, object]]:
-    """从安装器固定规格读取官方归档版本和摘要。"""
-    from compiler.toolchain_installer import PACKAGES
-
-    return {
-        package.name: {
-            "version": package.version,
-            "archive_size": package.size,
-            "archive_sha256": package.sha256,
-        }
-        for package in PACKAGES
-    }
+    """返回随 IDE 发布的工具包版本；MSVC 版本写入 msvc_bundle。"""
+    return {}
 
 
 def _tool_executables(root: Path) -> tuple[list[dict[str, object]], bool]:
@@ -162,11 +152,11 @@ def _msvc_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[s
                 }
             )
         executables.append(item)
-    versions = {
-        key: manifest[key]
-        for key in ("msvc_version", "windows_sdk_version")
-        if key in manifest
-    }
+    versions: dict[str, str] = {}
+    for key in ("msvc_version", "windows_sdk_version"):
+        value = manifest.get(key)
+        if value:
+            versions[key] = value
     return executables, inspection["ready"] and all(
         item["status"] == "verified" for item in executables
     ), versions
@@ -175,7 +165,7 @@ def _msvc_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[s
 def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
     """汇总声明依赖、当前验证环境和随附工具链信息。"""
     root = root.resolve()
-    executables, ready = _tool_executables(root)
+    _executables, _ready = _tool_executables(root)
     msvc_executables, msvc_ready, msvc_versions = _msvc_executables(root)
     return {
         "schema_version": 1,
@@ -188,10 +178,10 @@ def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
         },
         "bundled_toolchain": {
             "platform": "windows-x86_64",
-            "ready": ready and msvc_ready,
+            "ready": msvc_ready,
             "packages": _tool_packages(),
             "msvc_bundle": msvc_versions,
-            "executables": [*executables, *msvc_executables],
+            "executables": [*msvc_executables],
         },
     }
 

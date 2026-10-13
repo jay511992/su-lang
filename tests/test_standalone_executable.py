@@ -1,0 +1,356 @@
+"""验证 MinGW 可执行文件脱离 IDE 运行环境后仍可启动。"""
+
+from __future__ import annotations
+
+import os
+import struct
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from compiler.build_manager import BuildManager
+from compiler.environment import resolve_toolchain_configuration
+from model.ast import DataType, Program, Statement
+from model.build_configuration import BuildConfiguration
+from model.project_templates import create_project
+from services.build_service import BuildService
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPILER = ROOT / "tools" / "mingw64" / "bin" / "g++.exe"
+OBJDUMP = ROOT / "tools" / "mingw64" / "bin" / "objdump.exe"
+MINGW_RUNTIME_DLLS = {"libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"}
+
+
+def _command_for(
+    program: Program,
+    compiler: Path,
+    target_kind: str = "executable",
+    configuration: str = "Debug",
+) -> list[str]:
+    """仅提取直接构建的最终命令，避免测试依赖文件系统发布流程。"""
+    manager = BuildManager()
+    config = BuildConfiguration(name=configuration, compiler=str(compiler), auto_toolchain=False)
+    sources = [Path("main.cpp")]
+    return manager._build_commands(
+        program,
+        ROOT,
+        config,
+        ROOT,
+        str(compiler),
+        target_kind,
+        ROOT,
+        sources,
+        Path("standalone.exe"),
+        [],
+    )[0]
+
+
+@pytest.mark.skipif(not COMPILER.is_file(), reason="未安装 IDE C++ 工具链")
+def test_mingw_executable_uses_static_runtime_and_other_targets_do_not():
+    program = create_project("console", name="独立运行测试")
+    executable = _command_for(program, COMPILER)
+    static_runtime = {"-static", "-static-libgcc", "-static-libstdc++"}
+    assert static_runtime <= set(executable)
+
+    for target_kind in ("static", "shared", "module"):
+        library = _command_for(program, COMPILER, target_kind=target_kind)
+        assert not static_runtime & set(library)
+
+    clang_like = _command_for(program, COMPILER.with_name("clang++.exe"))
+    assert not static_runtime & set(clang_like)
+
+
+@pytest.mark.skipif(not COMPILER.is_file(), reason="未安装 IDE C++ 工具链")
+def test_gnu_build_profiles_distinguish_debug_and_release_flags():
+    program = create_project("console", name="构建配置测试")
+    debug = _command_for(program, COMPILER, configuration="Debug")
+    assert {"-g", "-O0"} <= set(debug)
+    assert not {"-s", "-DNDEBUG"} & set(debug)
+
+    release = _command_for(program, COMPILER, configuration="Release")
+    assert {"-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+            "-Wl,--gc-sections", "-s"} <= set(release)
+    assert "-g" not in release
+
+    rel_with_debug = _command_for(program, COMPILER, configuration="RelWithDebInfo")
+    assert {"-g", "-O2", "-DNDEBUG"} <= set(rel_with_debug)
+    assert "-s" not in rel_with_debug
+
+    minimum_size = _command_for(program, COMPILER, configuration="MinSizeRel")
+    assert {"-Os", "-DNDEBUG", "-Wl,--gc-sections", "-s"} <= set(minimum_size)
+
+    static_library = _command_for(
+        program,
+        COMPILER,
+        target_kind="static",
+        configuration="Release",
+    )
+    assert {"-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections"} <= set(static_library)
+    assert not {"-Wl,--gc-sections", "-s"} & set(static_library)
+
+
+def test_msvc_mfc_build_profiles_distinguish_symbols_and_optimization():
+    program = create_project("window", name="窗口构建配置测试")
+    compiler = Path("cl.exe")
+    debug = _command_for(program, compiler, configuration="Debug")
+    assert {"/Zi", "/Od", "/DEBUG", "/OPT:NOICF"} <= set(debug)
+
+    release = _command_for(program, compiler, configuration="Release")
+    assert {"/O2", "/DNDEBUG", "/OPT:REF", "/OPT:ICF"} <= set(release)
+    assert "/DEBUG" not in release
+
+    rel_with_debug = _command_for(program, compiler, configuration="RelWithDebInfo")
+    assert {"/Zi", "/O2", "/DNDEBUG", "/DEBUG", "/OPT:NOICF"} <= set(rel_with_debug)
+
+    minimum_size = _command_for(program, compiler, configuration="MinSizeRel")
+    assert {"/O1", "/DNDEBUG", "/OPT:REF", "/OPT:ICF"} <= set(minimum_size)
+
+
+def test_msvc_console_command_uses_x86_native_flags():
+    program = create_project("console", name="MsvcConsoleTest")
+    manager = BuildManager()
+    command = manager._build_commands(
+        program,
+        ROOT,
+        BuildConfiguration(name="Release", platform="Win32", compiler="cl.exe", auto_toolchain=False),
+        ROOT,
+        "cl.exe",
+        "executable",
+        ROOT,
+        [Path("main.cpp")],
+        Path("console.exe"),
+        [],
+    )[0]
+    assert command[0] == "cl.exe"
+    assert "/MT" in command and "/O2" in command and "/DNDEBUG" in command
+    assert "/SUBSYSTEM:CONSOLE" in command
+    assert {"/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO"} <= set(command)
+
+    debug = manager._build_commands(
+        program,
+        ROOT,
+        BuildConfiguration(platform="Win32", compiler="cl.exe", auto_toolchain=False),
+        ROOT,
+        "cl.exe",
+        "executable",
+        ROOT,
+        [Path("main.cpp")],
+        Path("console.exe"),
+        [],
+    )[0]
+    assert {"/Zi", "/Od", "/experimental:deterministic", "/DEBUG"} <= set(debug)
+    assert any(item.startswith("/pathmap:") for item in debug)
+    assert "/PDB:console.pdb" in debug
+
+
+def test_release_profiles_and_platforms_use_separate_output_directories(tmp_path: Path):
+    """不同发布配置不能覆盖同一位数下的已有产物。"""
+    _, release = BuildConfiguration(name="Release").resolve_directories(tmp_path)
+    _, minimum_size = BuildConfiguration(name="MinSizeRel").resolve_directories(tmp_path)
+    _, win32 = BuildConfiguration(name="Release", platform="Win32").resolve_directories(tmp_path)
+    _, arm64 = BuildConfiguration(name="Release", platform="ARM64").resolve_directories(tmp_path)
+
+    assert release == tmp_path / "build" / "64" / "Release"
+    assert minimum_size == tmp_path / "build" / "64" / "MinSizeRel"
+    assert win32 == tmp_path / "build" / "32" / "Release"
+    assert arm64 == tmp_path / "build" / "ARM64" / "Release"
+
+
+def test_target_triple_and_pe_machine_reject_false_win32_output(tmp_path: Path):
+    """Win32 目录不能接收 GNU x64 工具链生成的 PE 文件。"""
+    manager = BuildManager()
+    assert manager._target_triple_architecture("x86_64-w64-mingw32") == "x64"
+    assert manager._target_triple_architecture("i686-w64-mingw32") == "x86"
+    assert manager._target_triple_architecture("aarch64-w64-mingw32") == "ARM64"
+
+    executable = tmp_path / "wrong.exe"
+    content = bytearray(0x88)
+    content[:2] = b"MZ"
+    struct.pack_into("<I", content, 0x3C, 0x80)
+    content[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<H", content, 0x84, 0x8664)
+    executable.write_bytes(content)
+
+    error = manager._binary_platform_error(executable, "Win32")
+    assert "Win32" in error and "x64" in error and "停止发布" in error
+    assert not manager._binary_platform_error(executable, "x64")
+
+    invalid = tmp_path / "invalid.exe"
+    invalid.write_bytes(b"not-pe")
+    assert "无法读取" in manager._binary_platform_error(invalid, "x64")
+
+
+@pytest.mark.parametrize("platform", ["Win32", "x64"])
+def test_managed_windows_platform_accepts_portable_msvc(platform: str):
+    """存在对应位数 MSVC 时，Windows 托管配置应直接通过预检。"""
+    available, message = BuildService().inspect_toolchain(
+        BuildConfiguration(platform=platform),
+        program=create_project("console", name="平台预检"),
+    )
+    assert available, message
+    assert not message
+
+
+@pytest.mark.parametrize(("platform", "architecture"), [("Win32", "x86"), ("x64", "x64")])
+def test_managed_windows_report_uses_effective_msvc_without_program(
+    platform: str,
+    architecture: str,
+):
+    """环境报告和无项目预检必须识别目标位数对应的 MSVC/CDB。"""
+    service = BuildService()
+    configuration = BuildConfiguration(platform=platform)
+
+    available, message = service.inspect_toolchain(configuration)
+    report = service.environment_report(configuration, ROOT)
+
+    assert available, message
+    assert any(f"HostX64\\{architecture}\\cl.exe" in item for item in report)
+    assert any(f"debuggers\\{architecture}\\cdb.exe" in item for item in report)
+    assert any("断点/单步/变量：CDB/PDB" in item for item in report)
+    assert any(item.startswith("MSVC 编译器：") for item in report)
+
+
+@pytest.mark.parametrize(("platform", "architecture"), [("Win32", "x86"), ("x64", "x64")])
+def test_managed_windows_resolves_portable_msvc(
+    tmp_path: Path,
+    monkeypatch,
+    platform: str,
+    architecture: str,
+):
+    """Windows 托管配置运行时解析对应 MSVC，项目无需保存绝对路径。"""
+    tools = tmp_path / "tools"
+    compiler = tools / "msvc" / "compiler" / "bin" / "HostX64" / architecture / "cl.exe"
+    debugger = tools / "msvc" / "debuggers" / architecture / "cdb.exe"
+    compiler.parent.mkdir(parents=True)
+    debugger.parent.mkdir(parents=True)
+    compiler.write_bytes(b"cl")
+    debugger.write_bytes(b"cdb")
+    monkeypatch.setattr("compiler.environment.ide_tools_root", lambda: tools)
+
+    resolved = resolve_toolchain_configuration(
+        BuildConfiguration(platform=platform, auto_toolchain=True),
+        tmp_path,
+    )
+
+    assert resolved.compiler == str(compiler)
+    assert resolved.debugger == str(debugger)
+    assert resolved.auto_toolchain
+
+
+def test_launch_only_uses_current_platform_and_configuration_output(tmp_path: Path):
+    """默认启动不能回退到可能属于其他发布配置的旧扁平产物。"""
+    manager = BuildManager()
+    program = create_project("console", name="启动目标测试")
+    config = BuildConfiguration(name="Release", platform="x64")
+    expected = manager.executable_path(program, tmp_path, config)
+    assert expected is not None
+
+    legacy = expected.parent.parent / expected.name
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy")
+    assert not manager.launch_executable(program, tmp_path, config)
+
+    expected.parent.mkdir(parents=True, exist_ok=True)
+    content = bytearray(0x88)
+    content[:2] = b"MZ"
+    struct.pack_into("<I", content, 0x3C, 0x80)
+    content[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<H", content, 0x84, 0x8664)
+    expected.write_bytes(content)
+    assert manager.launch_executable(program, tmp_path, config) == str(expected.resolve())
+
+
+@pytest.mark.skipif(not COMPILER.is_file() or not OBJDUMP.is_file(), reason="未安装 IDE C++ 工具链")
+def test_release_executable_is_smaller_and_has_no_mingw_runtime_dependency(tmp_path: Path):
+    program = create_project("console", name="独立运行测试")
+    manager = BuildManager()
+    debug = manager.build(
+        program,
+        tmp_path,
+        BuildConfiguration(compiler=str(COMPILER), auto_toolchain=False),
+        operation="rebuild",
+    )
+    assert debug.success, debug.output
+    assert debug.output_path is not None
+    release = manager.build(
+        program,
+        tmp_path,
+        BuildConfiguration(name="Release", compiler=str(COMPILER), auto_toolchain=False),
+        operation="rebuild",
+    )
+    assert release.success, release.output
+    assert release.output_path is not None
+    assert release.output_path.stat().st_size < debug.output_path.stat().st_size
+
+    dependencies = {
+        line.split(":", 1)[1].strip().casefold()
+        for line in subprocess.check_output(
+            [str(OBJDUMP), "-p", str(release.output_path)], text=True, encoding="utf-8"
+        ).splitlines()
+        if "DLL Name:" in line
+    }
+    assert not dependencies & {item.casefold() for item in MINGW_RUNTIME_DLLS}
+
+    environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(
+        item for item in environment.get("PATH", "").split(os.pathsep)
+        if Path(item).resolve() != COMPILER.parent.resolve()
+    )
+    execution = subprocess.run(
+        [str(release.output_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=environment,
+        timeout=10,
+    )
+    assert execution.returncode == 0, execution.stderr
+
+
+@pytest.mark.skipif(not COMPILER.is_file() or not OBJDUMP.is_file(), reason="未安装 IDE C++ 工具链")
+def test_mingw_shared_library_publishes_runtime_dlls(tmp_path: Path):
+    program = create_project("dynamic_library", name="动态库发布测试")
+    routine = program.assemblies[0].subroutines[0]
+    routine.return_type = DataType("文本型")
+    routine.statements = [
+        Statement(text="打印输出（“运行库”）"),
+        Statement(text="返回（“运行库”）"),
+    ]
+    result = BuildManager().build(
+        program,
+        tmp_path,
+        BuildConfiguration(name="Release", compiler=str(COMPILER), auto_toolchain=False),
+        operation="rebuild",
+    )
+    assert result.success, result.output
+    assert result.output_path is not None
+    published = {path.name.casefold() for path in result.output_path.parent.iterdir()}
+
+    dependencies = subprocess.check_output(
+        [str(OBJDUMP), "-p", str(result.output_path)], text=True, encoding="utf-8"
+    )
+    assert "DLL Name: libstdc++-6.dll" in dependencies
+    required_runtime = {
+        item.casefold()
+        for item in MINGW_RUNTIME_DLLS
+        if f"DLL Name: {item}".casefold() in dependencies.casefold()
+    }
+    assert required_runtime <= published
+    assert {item.casefold() for item in MINGW_RUNTIME_DLLS} & published == required_runtime
+
+
+@pytest.mark.skipif(not COMPILER.is_file() or not OBJDUMP.is_file(), reason="未安装 IDE C++ 工具链")
+def test_mingw_simple_shared_library_does_not_copy_unused_runtime_dlls(tmp_path: Path):
+    program = create_project("dynamic_library", name="轻量动态库测试")
+    result = BuildManager().build(
+        program,
+        tmp_path,
+        BuildConfiguration(name="Release", compiler=str(COMPILER), auto_toolchain=False),
+        operation="rebuild",
+    )
+    assert result.success, result.output
+    assert result.output_path is not None
+    published = {path.name.casefold() for path in result.output_path.parent.iterdir()}
+    assert not published & {item.casefold() for item in MINGW_RUNTIME_DLLS}

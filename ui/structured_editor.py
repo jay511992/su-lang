@@ -2066,7 +2066,9 @@ class StructuredCodeEditor(QScrollArea):
         except (AttributeError, KeyError, ValueError):
             pass
         editor = block.body
-        text_block = editor.document().findBlockByLineNumber(local_line - 1)
+        ref = editor.source_line_map.statement_to_editor(statement_id)
+        block_number = ref.physical_row if ref is not None else local_line - 1
+        text_block = editor.document().findBlockByNumber(block_number)
         if text_block.isValid():
             cursor = editor.textCursor()
             cursor.setPosition(text_block.position())

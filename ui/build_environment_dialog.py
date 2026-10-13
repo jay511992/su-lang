@@ -41,13 +41,13 @@ class _ToolchainInstallThread(QThread):
 
     def run(self) -> None:
         try:
-            from compiler.toolchain_installer import install_toolchain
+            from compiler.msvc_bundle import collect_msvc_bundle
 
-            install_toolchain(self.destination, self.progress.emit)
+            collect_msvc_bundle(self.destination / "msvc", self.progress.emit)
         except Exception as error:  # noqa: BLE001 — 线程边界必须兜底
             self.outcome.emit(False, str(error))
         else:
-            self.outcome.emit(True, "IDE 构建与调试环境已安装")
+            self.outcome.emit(True, "IDE MSVC/CDB 构建与调试环境已收集")
 
 
 class BuildConfigurationDialog(QDialog):
@@ -131,7 +131,7 @@ class BuildConfigurationDialog(QDialog):
         self.detect_button.clicked.connect(self.detect_environment)
         self.auto_button = QPushButton("自动填充工具路径")
         self.auto_button.clicked.connect(self.auto_detect_tools)
-        self.install_button = QPushButton("安装 IDE 构建与调试环境")
+        self.install_button = QPushButton("收集本机 MSVC/CDB 环境")
         self.install_button.clicked.connect(self.install_tools)
 
         environment_page = QWidget()
@@ -218,17 +218,19 @@ class BuildConfigurationDialog(QDialog):
                 raise ValueError(f"第 {number} 行环境变量名称重复：{name}")
             environment[name] = value
         arguments = self.arguments_edit.toPlainText()
+        managed = self.managed_toolchain_check.isChecked()
         configuration = replace(
             self._base_configuration,
             name=self.name_edit.currentText(),
             platform=self.platform_edit.currentText(),
-            compiler=self.compiler_edit.text().strip(),
-            debugger=self.debugger_edit.text().strip(),
+            # 托管模式只保存选择，不把当前 IDE 安装绝对路径写进项目。
+            compiler="" if managed else self.compiler_edit.text().strip(),
+            debugger="" if managed else self.debugger_edit.text().strip(),
             executable=self.executable_edit.text().strip(),
             working_directory=self.working_directory_edit.text().strip(),
             arguments=arguments.split("\n") if arguments else [],
             environment=environment,
-            auto_toolchain=self.managed_toolchain_check.isChecked(),
+            auto_toolchain=managed,
         )
         if validate:
             configuration.resolve_directories(self.project_root)
@@ -296,7 +298,7 @@ class BuildConfigurationDialog(QDialog):
             thread.deleteLater()
         self.tabs.setEnabled(True)
         self.buttons.setEnabled(True)
-        self.install_button.setText("安装 IDE 构建与调试环境")
+        self.install_button.setText("收集本机 MSVC/CDB 环境")
         successful, message = self._install_result or (False, "安装任务未返回结果，请重试")
         if successful:
             self.auto_detect_tools()

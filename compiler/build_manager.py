@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import ClassVar
 from uuid import uuid4
 
 from compiler.cpp_generator import CppGenerator, CppProject
@@ -58,7 +60,13 @@ class BuildResult:
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
-    DIRECT_BUILD_RECIPE_VERSION = 4
+    DIRECT_BUILD_RECIPE_VERSION = 7
+
+    _PE_MACHINES: ClassVar[dict[str, tuple[int, str]]] = {
+        "Win32": (0x014C, "x86"),
+        "x64": (0x8664, "x64"),
+        "ARM64": (0xAA64, "ARM64"),
+    }
 
     def __init__(self, generator: CppGenerator | None = None, executor: ProcessExecutor | None = None):
         self.generator = generator or CppGenerator()
@@ -101,17 +109,13 @@ class BuildManager:
         _source_dir, build_dir = config.resolve_directories(project_root)
         suffix = ".exe" if os.name == "nt" else ""
         target_name = self.generator._target_name(program)
-        # 可执行目标直接发布到 build/<位数>（或对应的 Debug 缓存目录），
+        # 可执行目标直接发布到 build/<平台>/<配置>（或对应的 Debug 缓存目录），
         # 输出目录保持扁平，避免启动目标产生歧义。
         return build_dir / f"{target_name}{suffix}"
 
     def launch_executable(self, program: Program, project_root: str | Path,
                           configuration: BuildConfiguration | None = None) -> str:
-        """解析显式启动目标，或返回当前项目的精确构建产物。
-
-        旧项目可以保留原 CMake 输出布局，但不能搜索任意可执行文件；CMake
-        探测程序和其他项目产物都不是当前项目的启动目标。
-        """
+        """解析显式启动目标，或返回当前平台和配置的精确构建产物。"""
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
         config.validate()
         environment = tool_environment(project_root, process_environment(config.environment))
@@ -120,13 +124,11 @@ class BuildManager:
         expected = self.executable_path(program, project_root, config)
         if expected is None:
             return ""
-        _source_dir, build_dir = config.resolve_directories(project_root)
-        candidates = (expected, build_dir / config.name / expected.name)
-        for candidate in candidates:
-            resolved = candidate.resolve()
-            if resolved.is_relative_to(build_dir) and resolved.is_file():
-                return str(resolved)
-        return ""
+        resolved = expected.resolve()
+        return str(resolved) if resolved.is_file() and not self._binary_platform_error(
+            resolved,
+            config.platform,
+        ) else ""
 
     def plan(self, project_root: str | Path, configuration: BuildConfiguration | None = None, operation: str = "build") -> BuildPlan:
         requested = configuration or BuildConfiguration()
@@ -239,8 +241,7 @@ class BuildManager:
         if build_dir.exists():
             shutil.rmtree(build_dir)
         if config.name != "Debug":
-            bitness = "32" if config.platform.casefold() == "win32" else "64"
-            cache_dir = root / config.IDE_DIRECTORY / "build" / bitness / config.name
+            cache_dir = root / config.IDE_DIRECTORY / "build" / config.platform_directory() / config.name
             if cache_dir.exists():
                 shutil.rmtree(cache_dir)
         return BuildResult(True, False, [], "", [], [], output_path=build_dir, source_files=[])
@@ -319,7 +320,12 @@ class BuildManager:
                 output_path=self.executable_path(program, root, config), source_files=[],
             )
         environment = tool_environment(root, process_environment(config.environment))
-        if program.metadata.get("ui_framework") == "mfc":
+        uses_msvc = (
+            program.metadata.get("ui_framework") == "mfc"
+            or Path(config.compiler).name.casefold() == "cl.exe"
+            or (os.name == "nt" and config.auto_toolchain and config.platform in {"Win32", "x64"})
+        )
+        if uses_msvc:
             msvc = detect_msvc_environment(root, config)
             compiler = msvc["compiler"]
             environment = msvc["environment"]
@@ -327,17 +333,50 @@ class BuildManager:
             msvc = None
             compiler = resolve_executable(config.compiler or "c++", root, environment)
         if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
+            fallback = (
+                "MFC 项目必须使用安装了 C++ MFC 组件的 cl.exe。"
+                if program.metadata.get("ui_framework") == "mfc"
+                else "普通 MSVC 项目必须使用完整的 cl.exe、C++ 标准库和 Windows SDK 环境。"
+            )
             return BuildResult(
                 False,
                 False,
                 [],
-                msvc["error"] or "MFC 项目必须使用安装了 C++ MFC 组件的 cl.exe。",
+                msvc["error"] or fallback,
+                generated,
+                [],
+                output_path=self.executable_path(program, root, config),
+                source_files=[],
+            )
+        platform_error = self._compiler_platform_error(
+            compiler,
+            config,
+            root,
+            environment,
+        )
+        if platform_error:
+            return BuildResult(
+                False,
+                False,
+                [],
+                platform_error,
                 generated,
                 [],
                 output_path=self.executable_path(program, root, config),
                 source_files=[],
             )
         target_kind = str(program.metadata.get("target_kind", "executable"))
+        toolchain_runtime_files, toolchain_runtime_error = self._toolchain_runtime_files(
+            compiler,
+            target_kind,
+            root,
+            environment,
+        )
+        if toolchain_runtime_error:
+            return BuildResult(
+                False, False, [], toolchain_runtime_error, generated, [],
+                output_path=self.executable_path(program, root, config), source_files=[],
+            )
         target_name = self.generator._target_name(program)
         output_path = self._output_path(target_kind, target_name, build_dir)
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
@@ -408,6 +447,7 @@ class BuildManager:
                 compile_output,
                 sources,
                 runtime_files,
+                toolchain_runtime_files=toolchain_runtime_files,
                 environment=environment,
                 object_cache=object_cache,
                 cancellation=token,
@@ -419,7 +459,7 @@ class BuildManager:
             if reference_messages:
                 result.output = "\n".join((*reference_messages, result.output)).strip()
             if result.success and publish_output:
-                self._write_build_state(build_dir, fingerprint, object_cache)
+                self._write_build_state(build_dir, fingerprint, object_cache, runtime_files)
             result.generated_project = project
             return result
         finally:
@@ -547,17 +587,29 @@ class BuildManager:
             return False
         if state.get("dependencies") and not dependencies_unchanged(state["dependencies"]):
             return False
-        return all((output_path.parent / target_name).is_file() for _source, target_name in runtime_files)
+        state_runtime_files = state.get("runtime_files")
+        if isinstance(state_runtime_files, list) and all(isinstance(item, str) for item in state_runtime_files):
+            required_runtime_files = state_runtime_files
+        else:
+            required_runtime_files = [target_name for _source, target_name in runtime_files]
+        return all((output_path.parent / target_name).is_file() for target_name in required_runtime_files)
 
     @classmethod
-    def _write_build_state(cls, build_dir: Path, fingerprint: str, object_cache: ObjectBuildCache | None = None) -> None:
+    def _write_build_state(
+        cls,
+        build_dir: Path,
+        fingerprint: str,
+        object_cache: ObjectBuildCache | None = None,
+        runtime_files: list[tuple[Path, str]] | None = None,
+    ) -> None:
         """写入小型构建状态文件，失败不影响已经成功的产物。"""
         try:
             build_dir.mkdir(parents=True, exist_ok=True)
             cls._build_state_path(build_dir).write_text(
                 json.dumps({"fingerprint": fingerprint,
                             "dependencies_complete": object_cache is None or object_cache.recorded == object_cache.compiled,
-                            "dependencies": list(object_cache.dependencies.values()) if object_cache else []},
+                            "dependencies": list(object_cache.dependencies.values()) if object_cache else [],
+                            "runtime_files": [target for _source, target in (runtime_files or [])]},
                            ensure_ascii=False),
                 encoding="utf-8",
             )
@@ -617,8 +669,9 @@ class BuildManager:
         if config.name == "Debug":
             compile_root = build_dir / ".compile"
         else:
-            bitness = "32" if config.platform.casefold() == "win32" else "64"
-            compile_root = root / config.IDE_DIRECTORY / "build" / bitness / config.name / ".compile"
+            compile_root = (
+                root / config.IDE_DIRECTORY / "build" / config.platform_directory() / config.name / ".compile"
+            )
         if compile_root.exists():
             shutil.rmtree(compile_root, ignore_errors=True)
         compile_root.mkdir(parents=True, exist_ok=True)
@@ -684,6 +737,10 @@ class BuildManager:
                 program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
                 environment,
             )
+        if self._is_msvc_compiler(compiler):
+            return self._build_msvc_commands(
+                program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
+            )
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
         # 共享库/模块通过 API 宏切换 dllimport 与 dllexport。直接编译不会收到
         # CMake 的目标定义，因此编译库时显式加入 BUILDING 宏。
@@ -692,14 +749,27 @@ class BuildManager:
             if building_macro and f"-D{building_macro}" not in definitions:
                 definitions = [*definitions, f"-D{building_macro}"]
         commands: list[list[str]] = []
+        compile_flags, link_flags = self._gnu_configuration_flags(config, compile_root, source_dir)
         if target_kind == "static":
             objects: list[Path] = []
             for index, source in enumerate(compile_sources):
                 object_path = compile_root / f"su_obj_{index}.o"
                 objects.append(object_path)
                 source_argument = self._compile_source_argument(source, compile_root)
-                commands.append([compiler, "-std=c++20", *definitions, "-I.", *include_dirs,
-                                 "-c", source_argument, "-o", object_path.name])
+                commands.append([
+                    compiler,
+                    *compile_flags,
+                    "-std=c++20",
+                    "-finput-charset=UTF-8",
+                    "-fexec-charset=UTF-8",
+                    *definitions,
+                    "-I.",
+                    *include_dirs,
+                    "-c",
+                    source_argument,
+                    "-o",
+                    object_path.name,
+                ])
             # 静态库归档器必须与当前编译器成套；优先使用 IDE 随附的
             # MinGW bin，避免 PATH 中的系统 ar 与 g++ ABI 不匹配。
             compile_environment = environment or tool_environment(
@@ -714,18 +784,13 @@ class BuildManager:
             commands.append([archive_tool, "rcs", output_path.name, *[item.name for item in objects]])
         else:
             source_arguments = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-            command = [compiler, "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
+            command = [compiler, *compile_flags, "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
                        *definitions, "-I.", *include_dirs, *source_arguments, "-o", output_path.name]
-            # Debug 构建必须保留 DWARF 符号并关闭激进优化，否则 GDB 无法把
-            # 源码断点稳定映射到生成语句。
-            if config.name == "Debug":
-                command[1:1] = ["-g", "-O0", f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"]
-            elif config.name == "RelWithDebInfo":
-                command[1:1] = ["-g", "-O2", f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"]
-            elif config.name == "MinSizeRel":
-                command[1:1] = ["-Os"]
-            else:
-                command[1:1] = ["-O2"]
+            # Windows MinGW 可执行文件不能依赖 IDE 启动时临时注入的 DLL 路径。
+            # 完全静态链接同时覆盖 libgcc、libstdc++ 和 libwinpthread，保证资源管理器
+            # 直接双击构建产物时仍能启动；共享库继续使用同一份动态 C++ ABI。
+            if target_kind == "executable" and detect_toolchain(compiler) == "mingw":
+                command[1:1] = ["-static", "-static-libgcc", "-static-libstdc++"]
             if target_kind in {"shared", "module"}:
                 command.insert(1, "-shared")
             # 窗口项目的自动入口是 WinMain，直接编译时同步选择 Windows GUI 子系统。
@@ -733,13 +798,225 @@ class BuildManager:
                 command.append("-mwindows")
                 if "-luser32" not in libraries:
                     command.append("-luser32")
-            command.extend([*library_dirs, *libraries])
+            command.extend([*library_dirs, *libraries, *link_flags])
             commands.append(command)
         return commands
 
     @staticmethod
+    def _gnu_configuration_flags(
+        config: BuildConfiguration,
+        compile_root: Path,
+        source_dir: Path,
+    ) -> tuple[list[str], list[str]]:
+        """返回 GNU 风格工具链的编译参数和仅链接阶段参数。"""
+        debug_path = f"-fdebug-prefix-map={compile_root.resolve()}={source_dir.resolve()}"
+        if config.name == "Debug":
+            # 调试配置关闭优化，保证断点与生成语句保持稳定映射。
+            return ["-g", "-O0", debug_path], []
+        if config.name == "RelWithDebInfo":
+            return ["-g", "-O2", "-DNDEBUG", debug_path], []
+        optimization = "-Os" if config.name == "MinSizeRel" else "-O2"
+        compile_flags = [optimization, "-DNDEBUG", "-ffunction-sections", "-fdata-sections"]
+        # 发布配置不携带 DWARF 和普通符号表，并回收静态运行库中未引用的节。
+        return compile_flags, ["-Wl,--gc-sections", "-s"]
+
+    @staticmethod
+    def _toolchain_runtime_files(
+        compiler: str,
+        target_kind: str,
+        project_root: Path,
+        environment: dict[str, str],
+    ) -> tuple[list[tuple[Path, str]], str]:
+        """收集 MinGW DLL 目标需要随产物发布的 C++ 运行库。"""
+        if target_kind not in {"shared", "module"} or detect_toolchain(compiler) != "mingw":
+            return [], ""
+        compiler_dir = Path(compiler).resolve().parent
+        search_dirs = [compiler_dir]
+        path_value = next((value for key, value in environment.items() if key.casefold() == "path"), "")
+        search_dirs.extend(
+            path if path.is_absolute() else (project_root / path).resolve()
+            for value in path_value.split(os.pathsep)
+            if value
+            for path in (Path(value),)
+        )
+        patterns = ("libstdc++-6.dll", "libgcc_s_*-1.dll", "libwinpthread-1.dll")
+        files: list[tuple[Path, str]] = []
+        seen: set[str] = set()
+        for directory in search_dirs:
+            try:
+                candidates = [path for pattern in patterns for path in directory.glob(pattern)]
+            except OSError:
+                continue
+            for path in candidates:
+                key = path.name.casefold()
+                if key not in seen and path.is_file():
+                    files.append((path.resolve(), path.name))
+                    seen.add(key)
+        if "libstdc++-6.dll" not in seen:
+            return files, ""
+        return files, ""
+
+    @staticmethod
+    def _remove_stale_toolchain_runtime_files(
+        build_dir: Path,
+        runtime_files: list[tuple[Path, str]],
+        toolchain_candidates: list[tuple[Path, str]],
+    ) -> None:
+        """清理旧版本曾发布、当前目标已不再导入的 MinGW DLL。"""
+        state_path = BuildManager._build_state_path(build_dir)
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        previous = state.get("runtime_files") if isinstance(state, dict) else None
+        if not isinstance(previous, list) or any(not isinstance(item, str) for item in previous):
+            return
+        current = {target.casefold() for _source, target in runtime_files}
+        candidate_names = {target.casefold() for _source, target in toolchain_candidates}
+        for name in previous:
+            normalized = name.casefold()
+            if normalized in candidate_names and normalized not in current:
+                try:
+                    (build_dir / "lib" / name).unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+    @staticmethod
+    def _select_toolchain_runtime_files(
+        output_path: Path,
+        candidates: list[tuple[Path, str]],
+        project_root: Path,
+        environment: dict[str, str],
+    ) -> list[tuple[Path, str]]:
+        """按 PE 导入表筛选实际需要发布的 MinGW DLL。"""
+        if not candidates:
+            return []
+        objdump = (
+            resolve_executable("objdump.exe", project_root, environment)
+            or resolve_executable("objdump", project_root, environment)
+        )
+        if not objdump:
+            # 自定义工具链可能没有 objdump；宁可完整发布候选运行库，也不留下无法启动的 DLL。
+            return candidates
+        try:
+            result = subprocess.run(
+                [objdump, "-p", str(output_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return candidates
+        if result.returncode != 0:
+            return candidates
+        imports = {
+            line.split(":", 1)[1].strip().casefold()
+            for line in result.stdout.splitlines()
+            if "DLL Name:" in line and ":" in line
+        }
+        return [item for item in candidates if item[1].casefold() in imports]
+
+    @staticmethod
     def _is_msvc_compiler(compiler: str) -> bool:
         return bool(compiler) and Path(compiler).name.casefold() == "cl.exe"
+
+    @classmethod
+    def _compiler_platform_error(
+        cls,
+        compiler: str,
+        config: BuildConfiguration,
+        project_root: Path,
+        environment: dict[str, str],
+    ) -> str:
+        """在编译前检查 GNU 工具链的真实目标架构。"""
+        if not compiler or detect_toolchain(compiler) not in {"mingw", "gcc", "clang"}:
+            return ""
+        try:
+            completed = subprocess.run(
+                [compiler, "-dumpmachine"],
+                cwd=project_root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=min(config.process_timeout, 10),
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            # 自定义编译器不支持探测时交给产物 PE 头复核，避免误拒绝兼容包装器。
+            return ""
+        if completed.returncode != 0:
+            return ""
+        target = next((line.strip() for line in completed.stdout.splitlines() if line.strip()), "")
+        actual = cls._target_triple_architecture(target)
+        expected = cls._PE_MACHINES.get(config.platform)
+        if not actual or expected is None or actual == expected[1]:
+            return ""
+        managed_hint = (
+            "IDE 随附 MinGW 当前仅支持 x64；请选择 x64，或关闭自动工具链并配置真正的目标架构编译器。"
+            if config.auto_toolchain
+            else "请在项目环境中配置与所选平台一致的交叉编译器。"
+        )
+        return (
+            f"目标平台为 {config.platform}（{expected[1]}），但当前编译器实际目标为 "
+            f"{actual}（{target}）。{managed_hint}"
+        )
+
+    @staticmethod
+    def _target_triple_architecture(target: str) -> str:
+        """从 GNU 目标三元组提取 IDE 使用的架构名称。"""
+        architecture = target.strip().casefold().split("-", 1)[0]
+        if architecture in {"x86_64", "amd64"}:
+            return "x64"
+        if architecture in {"i386", "i486", "i586", "i686", "x86"}:
+            return "x86"
+        if architecture in {"aarch64", "arm64"}:
+            return "ARM64"
+        return ""
+
+    @staticmethod
+    def _pe_machine(path: Path) -> int | None:
+        """读取 PE COFF Machine；非 PE 文件返回空值。"""
+        try:
+            with path.open("rb") as stream:
+                header = stream.read(64)
+                if len(header) < 64 or header[:2] != b"MZ":
+                    return None
+                pe_offset = struct.unpack_from("<I", header, 0x3C)[0]
+                stream.seek(pe_offset)
+                pe_header = stream.read(6)
+        except (OSError, struct.error):
+            return None
+        if len(pe_header) != 6 or pe_header[:4] != b"PE\0\0":
+            return None
+        return struct.unpack_from("<H", pe_header, 4)[0]
+
+    @classmethod
+    def _binary_platform_error(cls, path: Path, platform: str) -> str:
+        """核对最终 PE 架构，阻止错误位数的产物发布或启动。"""
+        expected = cls._PE_MACHINES.get(platform)
+        machine = cls._pe_machine(path)
+        if expected is None:
+            return ""
+        if machine is None:
+            if path.suffix.casefold() not in {".exe", ".dll"}:
+                return ""
+            return f"无法读取编译产物 {path.name} 的 PE 架构，已停止发布或启动。"
+        if machine == expected[0]:
+            return ""
+        actual = next(
+            (label for value, label in cls._PE_MACHINES.values() if value == machine),
+            f"未知架构 0x{machine:04X}",
+        )
+        return (
+            f"目标平台为 {platform}（{expected[1]}），但编译器生成了 {actual} PE 文件。"
+            "已停止发布，请检查编译器或交叉编译工具链。"
+        )
 
     def _build_msvc_mfc_commands(
         self,
@@ -815,12 +1092,14 @@ class BuildManager:
             *translated_library_dirs,
             *translated_libraries,
         ]
-        if config.name == "Debug":
+        if config.name in {"Debug", "RelWithDebInfo"}:
             # PDB 中的源码路径必须指向持久化的生成目录，不能保留构建结束后
             # 会删除的 .compile 路径，否则 CDB 无法稳定设置和回映源码断点。
+            optimization = "/Od" if config.name == "Debug" else "/O2"
             command[1:1] = [
                 "/Zi",
-                "/Od",
+                optimization,
+                *(["/DNDEBUG"] if config.name == "RelWithDebInfo" else []),
                 # 允许链接器移除没有被引用的支持库函数和只读数据。
                 # 禁止 ICF 合并不同函数，保持源码断点和函数地址一一对应。
                 "/Gy",
@@ -836,9 +1115,82 @@ class BuildManager:
                 "/INCREMENTAL:NO",
             ])
         else:
-            command[1:1] = ["/O2"]
+            optimization = "/O1" if config.name == "MinSizeRel" else "/O2"
+            command[1:1] = [optimization, "/DNDEBUG", "/Gy", "/Gw"]
+            command.extend(["/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO"])
         commands.append(command)
         return commands
+
+    def _build_msvc_commands(
+        self,
+        program: Program,
+        project_root: Path,
+        config: BuildConfiguration,
+        compiler: str,
+        compile_root: Path,
+        compile_sources: list[Path],
+        output_path: Path,
+        definitions: list[str],
+    ) -> list[list[str]]:
+        """构造普通控制台/窗口项目的 MSVC 直接编译命令。"""
+        include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
+        translated_definitions = [f"/D{item[2:]}" if item.startswith("-D") else item for item in definitions]
+        translated_includes = [f"/I{item[2:]}" for item in include_dirs if item.startswith("-I")]
+        translated_library_dirs = [f"/LIBPATH:{item[2:]}" for item in library_dirs if item.startswith("-L")]
+        translated_libraries = [
+            f"{item[2:]}.lib" if item.startswith("-l") else item
+            for item in libraries
+        ]
+        sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
+        target_kind = str(program.metadata.get("target_kind", "executable"))
+        compile_flags, link_flags = self._msvc_configuration_flags(config, output_path)
+        if config.name in {"Debug", "RelWithDebInfo"}:
+            compile_flags.extend([
+                "/experimental:deterministic",
+                f"/pathmap:{compile_root.resolve()}={project_root.joinpath(config.output_dir).resolve()}",
+            ])
+        if target_kind == "static":
+            objects = [f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
+            commands = []
+            for source, object_name in zip(sources, objects, strict=True):
+                commands.append([
+                    compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/c",
+                    *compile_flags, *translated_definitions,
+                    "/I.", *translated_includes, source, f"/Fo{object_name}",
+                ])
+            commands.append(["lib.exe", "/nologo", f"/OUT:{output_path.name}", *objects])
+            return commands
+        command = [
+            compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT",
+            *compile_flags, *translated_definitions,
+            "/I.", *translated_includes, *sources, f"/Fe:{output_path.name}", "/link",
+        ]
+        if target_kind in {"shared", "module"}:
+            command.insert(5, "/LD")
+        if target_kind == "executable" and program.metadata.get("subsystem", "console") == "windows":
+            command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
+        elif target_kind == "executable":
+            command.append("/SUBSYSTEM:CONSOLE")
+        command.extend([*translated_library_dirs, *translated_libraries, *link_flags])
+        return [command]
+
+    @staticmethod
+    def _msvc_configuration_flags(
+        config: BuildConfiguration,
+        output_path: Path,
+    ) -> tuple[list[str], list[str]]:
+        """返回普通 MSVC 目标的编译和链接配置参数。"""
+        if config.name == "Debug":
+            return ["/Zi", "/Od", "/FS"], [
+                "/DEBUG", f"/PDB:{output_path.stem}.pdb", "/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO",
+            ]
+        if config.name == "RelWithDebInfo":
+            return ["/Zi", "/O2", "/DNDEBUG", "/FS"], [
+                "/DEBUG", f"/PDB:{output_path.stem}.pdb", "/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO",
+            ]
+        return ["/O1" if config.name == "MinSizeRel" else "/O2", "/DNDEBUG"], [
+            "/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO",
+        ]
 
     @staticmethod
     def _compile_source_argument(source: Path, compile_root: Path) -> str:
@@ -854,6 +1206,7 @@ class BuildManager:
                      commands: list[list[str]], generated: list[Path], output_path: Path,
                      compile_output: Path, sources: list[Path],
                      runtime_files: list[tuple[Path, str]] | None = None,
+                     toolchain_runtime_files: list[tuple[Path, str]] | None = None,
                      environment: dict[str, str] | None = None,
                      object_cache: ObjectBuildCache | None = None,
                      cancellation: CancellationToken | None = None,
@@ -908,8 +1261,25 @@ class BuildManager:
             success = False
             missing_message = f"编译器返回成功，但未生成预期产物：{compile_output.name}"
             build_output = "\n".join(item for item in (build_output, missing_message) if item)
-        elif success and publish_output:
+        elif success:
+            platform_error = self._binary_platform_error(compile_output, config.platform)
+            if platform_error:
+                success = False
+                build_output = "\n".join(item for item in (build_output, platform_error) if item)
+        if success and publish_output:
             try:
+                selected_toolchain_runtime = self._select_toolchain_runtime_files(
+                    compile_output,
+                    toolchain_runtime_files or [],
+                    root,
+                    environment,
+                )
+                if runtime_files is not None:
+                    existing_targets = {target.casefold() for _source, target in runtime_files}
+                    for item in selected_toolchain_runtime:
+                        if item[1].casefold() not in existing_targets:
+                            runtime_files.append(item)
+                            existing_targets.add(item[1].casefold())
                 publish_files = [
                     (compile_output, output_path),
                     *((source, output_path.parent / target_name) for source, target_name in (runtime_files or [])),
@@ -931,6 +1301,11 @@ class BuildManager:
                         legacy_bin.rmdir()
                     except OSError:
                         pass
+                self._remove_stale_toolchain_runtime_files(
+                    build_dir,
+                    runtime_files or [],
+                    toolchain_runtime_files or [],
+                )
         shutil.rmtree(compile_root, ignore_errors=True)
         return BuildResult(success, False, active_command, build_output, generated, commands, output_path=output_path, source_files=sources)
 

@@ -74,12 +74,23 @@ class GeneratedCppFile:
     source_mappings: list[GeneratedSourceMapping] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class GeneratedSymbol:
+    """记录生成符号与易声明名称的对应关系，供调试界面反向显示。"""
+
+    generated_name: str
+    source_name: str
+    kind: str
+    owner: str = ""
+
+
 @dataclass(slots=True)
 class CppProject:
     name: str
     files: list[GeneratedCppFile] = field(default_factory=list)
     cmake: str = ""
     diagnostics: list[str] = field(default_factory=list)
+    symbols: dict[str, GeneratedSymbol] = field(default_factory=dict)
 
     def write_to(self, output_dir: str | Path, include_cmake: bool = True) -> list[Path]:
         root = Path(output_dir).resolve()
@@ -250,7 +261,13 @@ class CppGenerator:
         if any("#include \"eide_debug_output.hpp\"" in item.content for item in files):
             files.append(GeneratedCppFile("eide_debug_output.hpp", RUNTIME_HEADER))
         cmake = self._render_cmake(program, files, root, output_root)
-        return CppProject(program.name, files, cmake, diagnostics)
+        return CppProject(
+            program.name,
+            files,
+            cmake,
+            diagnostics,
+            symbols=self._generated_symbols(program),
+        )
 
     def generate_code_file(
         self,
@@ -486,6 +503,51 @@ class CppGenerator:
                     self._symbol_names[parameter.id] = self._short_symbol(parameter.id, used_symbols)
                 for variable in named_declarations(subroutine.variables):
                     self._symbol_names[variable.id] = self._short_symbol(variable.id, used_symbols)
+
+    def _generated_symbols(self, program: Program) -> dict[str, GeneratedSymbol]:
+        """返回本次生成使用的 C++ 符号到易声明名称的稳定映射。"""
+        result: dict[str, GeneratedSymbol] = {}
+        ambiguous: set[str] = set()
+
+        def register(generated: str, source: str, kind: str, owner: str = "") -> None:
+            if not generated or not source.strip() or generated in ambiguous:
+                return
+            item = GeneratedSymbol(generated, source, kind, owner)
+            existing = result.get(generated)
+            if existing is not None and existing != item:
+                # 可读符号模式允许不同作用域出现同名 C++ 标识符；不能在
+                # 缺少当前帧作用域信息时把它误译成另一条易声明。
+                result.pop(generated, None)
+                ambiguous.add(generated)
+                return
+            result[generated] = item
+
+        for assembly in program.assemblies:
+            register(
+                self._assembly_symbol(assembly),
+                assembly.name,
+                "类模块" if assembly.is_class else "程序集",
+            )
+            for variable in named_declarations(assembly.global_variables):
+                register(self._symbol(variable), variable.name, "全局变量", assembly.name)
+            for variable in named_declarations(assembly.assembly_variables):
+                register(
+                    self._symbol(variable),
+                    variable.name,
+                    "类成员" if assembly.is_class else "程序集变量",
+                    assembly.name,
+                )
+            for definition in named_declarations(assembly.type_definitions):
+                register(self._symbol(definition), definition.name, "数据类型", assembly.name)
+                for member in named_declarations(definition.members):
+                    register(self._symbol(member), member.name, "类型成员", definition.name)
+            for subroutine in named_declarations(assembly.subroutines):
+                register(self._symbol(subroutine), subroutine.name, "子程序", assembly.name)
+                for parameter in named_declarations(subroutine.parameters):
+                    register(self._symbol(parameter), parameter.name, "参数", subroutine.name)
+                for variable in named_declarations(subroutine.variables):
+                    register(self._symbol(variable), variable.name, "局部变量", subroutine.name)
+        return result
 
     def _build_flow_cache(self, assemblies: Iterable[Assembly]) -> list[str]:
         """只解析本次生成范围内的流程 AST，并返回诊断。"""
@@ -921,6 +983,13 @@ class CppGenerator:
         if include_types:
             for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
+                lines.append("")
+        if not self._shared_header_name:
+            # 单程序集可执行项目没有公共头文件，必须在任何变量初始化和
+            # 函数实现之前声明全部子程序，保证源码顺序不影响相互调用。
+            for subroutine in named_declarations(assembly.subroutines):
+                lines.append(self._render_subroutine_declaration(subroutine))
+            if assembly.subroutines:
                 lines.append("")
         variables = (*assembly.global_variables, *assembly.assembly_variables)
         for variable in named_declarations(variables):
@@ -1522,7 +1591,9 @@ class CppGenerator:
         # its full-width punctuation and Markdown emphasis unchanged.
         stripped = value.strip()
         if len(stripped) >= 2 and stripped.startswith("“") and stripped.endswith("”"):
-            return '"' + stripped[1:-1].replace('"', '\\"') + '"'
+            return self._escape_windows_path_literals(
+                '"' + stripped[1:-1].replace('"', '\\"') + '"',
+            )
         converted = (
             value.replace("＝", "=")
             .replace("×", "*")
@@ -1533,6 +1604,7 @@ class CppGenerator:
             .replace(chr(0x2018), "'")
             .replace(chr(0x2019), "'")
         )
+        converted = self._escape_windows_path_literals(converted)
         # 参数分隔符只在字符串外规范化，保留字符串中的原始中文标点。
         converted = self._normalize_expression_punctuation(converted)
         # 项目与支持库声明优先于旧版内置函数兼容转换，避免用户定义的
@@ -1544,6 +1616,26 @@ class CppGenerator:
             # 易源码条件使用单个“＝”表示比较；赋值语句仍由调用方单独处理。
             converted = self._normalize_condition_equality(converted)
         return self._normalize_argument_spacing(converted)
+
+    @staticmethod
+    def _escape_windows_path_literals(value: str) -> str:
+        """让易源码中的单反斜杠 Windows 绝对路径安全进入 C++ 字符串。"""
+        pattern = re.compile(r'"(?:\\.|[^"\\])*"')
+
+        def replace(match: re.Match[str]) -> str:
+            content = match.group()[1:-1]
+            drive_path = re.match(r"^[A-Za-z]:[\\/]", content) is not None
+            unc_path = content.startswith("\\\\")
+            if not drive_path and not unc_path:
+                return match.group()
+            if unc_path:
+                # UNC 前缀保留两个分隔符；其余连续反斜杠兼容旧版双写法。
+                content = "\\\\" + re.sub(r"\\+", r"\\", content.lstrip("\\"))
+            else:
+                content = re.sub(r"\\+", r"\\", content)
+            return '"' + content.replace("\\", "\\\\") + '"'
+
+        return pattern.sub(replace, value)
 
     @staticmethod
     def _normalize_condition_equality(value: str) -> str:
