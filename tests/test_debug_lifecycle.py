@@ -1,5 +1,6 @@
 """调试器清理与单次断点迭代器的回归验证。"""
 
+import os
 import subprocess
 from unittest.mock import Mock
 
@@ -57,6 +58,29 @@ def test_start_installs_breakpoints_from_one_shot_iterator(tmp_path, monkeypatch
     assert set(session._breakpoint_numbers) == set(breakpoints)
     assert len([value for value in commands if value.startswith("-break-insert")]) == 2
     assert any(value.startswith("-environment-directory") for value in commands)
+    assert session.state == DebugState.RUNNING
+
+
+def test_cdb_start_separates_interactive_target_console_from_debugger_pipes(tmp_path, monkeypatch):
+    """真实启动入口必须分离目标控制台，同时保留断点和调试器协议管道。"""
+    session = CdbDebuggerSession()
+    process = Mock()
+    popen = Mock(return_value=process)
+    monkeypatch.setattr("debug.cdb_session.subprocess.Popen", popen)
+    monkeypatch.setattr("debug.cdb_session.threading.Thread", Mock())
+    source = str(tmp_path / "generated.cpp")
+
+    session.start(tmp_path / "program.exe", ["--test"], tmp_path, {}, [(source, 12)])
+
+    command = popen.call_args.args[0]
+    options = popen.call_args.kwargs
+    assert command[1] == "-2"
+    assert "bu0" in command[command.index("-c") + 1]
+    assert command[-1] == "--test"
+    assert options["stdin"] == subprocess.PIPE
+    assert options["stdout"] == subprocess.PIPE
+    if os.name == "nt":
+        assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
     assert session.state == DebugState.RUNNING
 
 

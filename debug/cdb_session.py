@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from debug.session import DebugEvent, DebugSession, DebugState
+from modules.debug_output import DEBUG_OUTPUT_UTF8_PREFIX
 
 
 class CdbDebuggerSession(DebugSession):
@@ -74,6 +75,8 @@ class CdbDebuggerSession(DebugSession):
         source_directories = self._source_directories(breakpoint_list, executable_path.parent)
         command = [
             self.debugger,
+            # 为控制台目标分配独立交互窗口，避免标准输入与调试命令共用管道。
+            "-2",
             "-G",
             "-lines",
             "-y",
@@ -97,6 +100,8 @@ class CdbDebuggerSession(DebugSession):
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                # 只隐藏调试器自己的控制台；目标控制台由 CDB 的 -2 单独创建。
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except OSError as error:
             self.process = None
@@ -140,6 +145,14 @@ class CdbDebuggerSession(DebugSession):
 
     def _parse_event_line(self, line: str, events: list[DebugEvent]) -> None:
         text = self._strip_prompt(line)
+        if text.startswith(DEBUG_OUTPUT_UTF8_PREFIX):
+            try:
+                output = bytes.fromhex(text[len(DEBUG_OUTPUT_UTF8_PREFIX):]).decode("utf-8")
+            except (ValueError, UnicodeError):
+                return
+            if output.startswith("[调试输出] "):
+                events.append(DebugEvent("output", {"text": output.rstrip("\r\n")}))
+            return
         if "[调试输出] " in text:
             events.append(DebugEvent("output", {"text": text[text.index("[调试输出] "):]}))
             return

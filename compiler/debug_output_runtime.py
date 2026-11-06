@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
+from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_UTF8_PREFIX
 
 
 def debug_output_statement(name: str, arguments: list[str]) -> str:
@@ -28,6 +28,9 @@ RUNTIME_HEADER = r'''#pragma once
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(_WIN32) && defined(_MSC_VER)
+#include <windows.h>
+#endif
 
 namespace eide_debug_output {
 inline std::string quote_text(std::string_view value) {
@@ -100,7 +103,23 @@ void any(const Args&... values) {
     std::string line;
     bool first = true;
     ((line += (std::exchange(first, false) ? "" : "   |   ") + to_text(values)), ...);
-    std::cout << "[调试输出] " << line << std::endl;
+    const std::string output = "[调试输出] " + line + '\n';
+#if defined(_WIN32) && defined(_MSC_VER)
+    // CDB 的目标使用独立控制台，调试文本通过调试事件送回 IDE，避免混入标准输出。
+    if (::IsDebuggerPresent()) {
+        // 系统代码页可能无法表示中文标记，按 UTF-8 字节编码为 ASCII 帧。
+        constexpr char digits[] = "0123456789abcdef";
+        std::string frame = "@SULANG_DEBUG_UTF8_PREFIX@";
+        for (unsigned char byte : output) {
+            frame += digits[byte >> 4];
+            frame += digits[byte & 15];
+        }
+        frame += '\n';
+        ::OutputDebugStringA(frame.c_str());
+        return;
+    }
+#endif
+    std::cout << output << std::flush;
 }
 
 template <typename... Args>
@@ -110,4 +129,4 @@ void text(const Args&... values) {
     any(values...);
 }
 }
-'''
+'''.replace("@SULANG_DEBUG_UTF8_PREFIX@", DEBUG_OUTPUT_UTF8_PREFIX)

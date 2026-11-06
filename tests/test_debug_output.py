@@ -22,6 +22,7 @@ from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from modules.call_validation import validate_function_calls
 from modules.core_syntax import CORE_SYNTAX
+from modules.debug_output import DEBUG_OUTPUT_UTF8_PREFIX
 from modules.syntax_registry import build_syntax_registry
 from ui.debug_mixin import DebugMixin
 from ui.inline_parameters import parse_parameter_invocation
@@ -87,6 +88,26 @@ def test_cdb_routes_debug_output_to_output_events():
     assert len(events) == 1
     assert events[0].kind == "output"
     assert events[0].payload["text"] == "[调试输出] 1 真"
+
+
+def test_cdb_decodes_utf8_debug_frames_without_duplicate_output():
+    """独立控制台不接收调试文本，CDB ASCII 帧仍须完整还原中文和格式。"""
+    session = CdbDebuggerSession()
+    events = []
+    output = '[调试输出] "中文内容"   |   真   |   123'
+    frame = DEBUG_OUTPUT_UTF8_PREFIX + (output + "\n").encode("utf-8").hex()
+
+    session._parse_event_line("0:000> " + frame, events)
+
+    assert events == [DebugEvent("output", {"text": output})]
+
+
+@pytest.mark.parametrize("payload", ["invalid-hex", "f", "ff", "616263"])
+def test_cdb_ignores_invalid_debug_frames(payload):
+    """损坏帧或非调试内容不能中断轮询，也不能伪装成正常输出。"""
+    events = []
+    CdbDebuggerSession()._parse_event_line(DEBUG_OUTPUT_UTF8_PREFIX + payload, events)
+    assert events == []
 
 
 def test_gdb_mi_routes_inferior_output_to_output_events():
