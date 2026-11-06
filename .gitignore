@@ -34,9 +34,26 @@ test_output.txt
 !/tools/benchmark_editing.py
 !/tools/benchmark_new_subroutine.py
 !/tools/collect_msvc_environment.py
+!/tools/check_msvc_environment.py
 !/tools/generate_release_manifest.py
 !/tools/validate_support_library.py
 !/tools/probe_agent_compatibility.py
 # 开发工具的个人状态；共享 .vscode/settings.json 保留在版本控制中。
 .idea/
 .docs/
+
+# 凭据、个人日志和历史清理残留；忽略不影响已跟踪文件，发布前仍需检查历史。
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+*.bak
+*.bak-*
+/agent_sessions/
+/agent_skills/
+/mingw64.remove/

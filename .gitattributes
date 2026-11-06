@@ -1,0 +1,14 @@
+# 仅设置源码归档边界，不强制改写已有文件的行尾。
+/.trae export-ignore
+/.idea export-ignore
+/.venv export-ignore
+/.sulang export-ignore
+/.tmp-* export-ignore
+/build export-ignore
+/dist export-ignore
+/generated export-ignore
+/mingw64.remove export-ignore
+/tools/msvc export-ignore
+/tools/mingw64 export-ignore
+/tools/cmake export-ignore
+/tools/ninja export-ignore

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全反馈须知
+    url: https://github.com/jay511992/su-lang/blob/main/SECURITY.md
+    about: 普通 Issue 是公开的，不要在其中披露密钥或漏洞利用细节。

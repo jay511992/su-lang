@@ -1,4 +1,5 @@
-﻿param([string]$Output = "dist")
+﻿# 默认不带专有工具链，用户按下载说明单独安装；显式包含前须核对再分发许可。
+param([string]$Output = "dist", [switch]$IncludeToolchain)
 $ErrorActionPreference = "Stop"
 $ProjectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $OutputPath = if ([IO.Path]::IsPathRooted($Output)) {
@@ -49,10 +50,19 @@ if (Test-Path -LiteralPath $OutputPath) {
 if (-not (Test-Path -LiteralPath $ToolSource -PathType Container)) {
     throw "IDE build/debug tool directory was not found: $ToolSource"
 }
-foreach ($RelativeTool in $RequiredTools) {
-    $ToolPath = Join-Path $ToolSource $RelativeTool
-    if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
-        throw "IDE build/debug tool is missing: $ToolPath"
+if ($IncludeToolchain) {
+    foreach ($RelativeTool in $RequiredTools) {
+        $ToolPath = Join-Path $ToolSource $RelativeTool
+        if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
+            throw "IDE build/debug tool is missing: $ToolPath"
+        }
+    }
+}
+
+# 许可声明缺失时在创建暂存目录前失败，避免静默生成缺少授权材料的发布包。
+foreach ($LegalFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot $LegalFile) -PathType Leaf)) {
+        throw "发布许可文件缺失：$LegalFile"
     }
 }
 
@@ -66,11 +76,17 @@ $BackupPath = Join-Path $OutputParent ".sulang-portable-backup-$Nonce"
 New-Item -ItemType Directory -Path $StagePath | Out-Null
 
 try {
-$Files = "app.py", "logging_config.py", "project_formats.py", "requirements.txt", "requirements-dev.txt", "README.md", "pyproject.toml"
+    $Files = @(
+        "app.py", "logging_config.py", "project_formats.py", "requirements.txt", "requirements-dev.txt",
+        "README.md", "pyproject.toml", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"
+    )
     foreach ($Item in $Files) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath
     }
-    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "docs", "templates", "lib", "tools"
+    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "docs", "templates", "lib"
+    if ($IncludeToolchain) {
+        $Directories += "tools"
+    }
     foreach ($Item in $Directories) {
         # 不把开发缓存带进发布包；robocopy 的目录排除也能避开工具目录中的受保护缓存。
         $SourcePath = Join-Path $ProjectRoot $Item
@@ -83,6 +99,20 @@ $Files = "app.py", "logging_config.py", "project_formats.py", "requirements.txt"
         & robocopy @CopyArguments | Out-Null
         if ($LASTEXITCODE -gt 7) {
             throw "复制发布目录失败：$Item（robocopy $LASTEXITCODE）"
+        }
+    }
+    if (-not $IncludeToolchain) {
+        # 只复制明确维护的入口，不遍历可能含数 GiB 工具链或个人文件的 tools。
+        $ToolStage = Join-Path $StagePath "tools"
+        New-Item -ItemType Directory -Path $ToolStage | Out-Null
+        $ToolFiles = @(
+            "README.md", "package_windows.ps1", "check_msvc_environment.py",
+            "collect_msvc_environment.py", "generate_release_manifest.py",
+            "validate_support_library.py", "probe_agent_compatibility.py",
+            "benchmark_performance.py", "benchmark_editing.py", "benchmark_new_subroutine.py"
+        )
+        foreach ($ToolFile in $ToolFiles) {
+            Copy-Item -LiteralPath (Join-Path $ToolSource $ToolFile) -Destination $ToolStage
         }
     }
     Set-Content -LiteralPath (Join-Path $StagePath $MarkerName) -Value "SuLang IDE portable package"
@@ -112,3 +142,6 @@ $Files = "app.py", "logging_config.py", "project_formats.py", "requirements.txt"
     throw
 }
 Write-Host "Portable package created at $OutputPath"
+if (-not $IncludeToolchain) {
+    Write-Host "未包含 MSVC。请按 docs/MSVC工具链下载与配置.md 单独下载并解压到 tools/msvc。"
+}

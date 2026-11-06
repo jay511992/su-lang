@@ -1,0 +1,40 @@
+name: 缺陷反馈
+description: 报告可复现的界面、编辑、构建或调试问题
+title: "[缺陷] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        不要附密钥、私人源码、聊天记录或个人路径。安全问题请先阅读 SECURITY.md，不要公开漏洞细节。
+  - type: textarea
+    id: environment
+    attributes:
+      label: 版本与环境
+      description: IDE 提交/版本、Windows、Python、PySide6；构建问题加上 Win32/x64、Debug/Release 和工具链版本。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 最小复现步骤
+      description: 请使用可以公开的最小项目；不要上传完整私人项目。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志与截图
+      description: 隐藏用户名、绝对路径、API Key 和服务账号；压缩大段日志。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有问题，并检查附件中没有密钥或私人数据。
+          required: true

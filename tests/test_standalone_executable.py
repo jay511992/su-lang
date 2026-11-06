@@ -1,7 +1,8 @@
-"""验证 MinGW 可执行文件脱离 IDE 运行环境后仍可启动。"""
+"""验证 MSVC/MinGW 的平台、发布参数和脱离 IDE 后的运行边界。"""
 
 from __future__ import annotations
 
+import json
 import os
 import struct
 import subprocess
@@ -11,6 +12,7 @@ import pytest
 
 from compiler.build_manager import BuildManager
 from compiler.environment import resolve_toolchain_configuration
+from compiler.msvc_bundle import _REQUIRED_PATHS
 from model.ast import DataType, Program, Statement
 from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
@@ -20,6 +22,25 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "tools" / "mingw64" / "bin" / "g++.exe"
 OBJDUMP = ROOT / "tools" / "mingw64" / "bin" / "objdump.exe"
 MINGW_RUNTIME_DLLS = {"libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"}
+
+
+@pytest.fixture
+def portable_msvc_tools(tmp_path: Path, monkeypatch) -> Path:
+    """构造完整但不可执行的工具链布局，避免公开仓库测试依赖本机专有组件。"""
+    tools = tmp_path / "tools"
+    bundle = tools / "msvc"
+    for relative in _REQUIRED_PATHS.values():
+        target = bundle / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"test-fixture-not-executable")
+    (bundle / "compiler" / "include").mkdir(parents=True)
+    (bundle / "manifest.json").write_text(
+        json.dumps({"schema_version": "1", "msvc_version": "test", "windows_sdk_version": "test"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("compiler.environment.ide_tools_root", lambda: tools)
+    monkeypatch.setattr("compiler.environment._MSVC_ENVIRONMENT_CACHE", {})
+    return tools
 
 
 def _command_for(
@@ -182,7 +203,8 @@ def test_target_triple_and_pe_machine_reject_false_win32_output(tmp_path: Path):
 
 
 @pytest.mark.parametrize("platform", ["Win32", "x64"])
-def test_managed_windows_platform_accepts_portable_msvc(platform: str):
+@pytest.mark.skipif(os.name != "nt", reason="Windows 托管工具链解析")
+def test_managed_windows_platform_accepts_portable_msvc(platform: str, portable_msvc_tools: Path):
     """存在对应位数 MSVC 时，Windows 托管配置应直接通过预检。"""
     available, message = BuildService().inspect_toolchain(
         BuildConfiguration(platform=platform),
@@ -193,9 +215,11 @@ def test_managed_windows_platform_accepts_portable_msvc(platform: str):
 
 
 @pytest.mark.parametrize(("platform", "architecture"), [("Win32", "x86"), ("x64", "x64")])
+@pytest.mark.skipif(os.name != "nt", reason="Windows 托管工具链解析")
 def test_managed_windows_report_uses_effective_msvc_without_program(
     platform: str,
     architecture: str,
+    portable_msvc_tools: Path,
 ):
     """环境报告和无项目预检必须识别目标位数对应的 MSVC/CDB。"""
     service = BuildService()
@@ -212,6 +236,7 @@ def test_managed_windows_report_uses_effective_msvc_without_program(
 
 
 @pytest.mark.parametrize(("platform", "architecture"), [("Win32", "x86"), ("x64", "x64")])
+@pytest.mark.skipif(os.name != "nt", reason="Windows 托管工具链解析")
 def test_managed_windows_resolves_portable_msvc(
     tmp_path: Path,
     monkeypatch,
