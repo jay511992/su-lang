@@ -56,6 +56,7 @@ from model.window_form import (
 )
 from state.document import ProjectDocument
 from state.form_editor import FormEditor
+from ui.designer_controls import DesignerCheckBox, DesignerComboBox, DesignerRadioButton
 from ui.form_menu_editor import FormMenuEditorDialog
 from ui.icons import SolutionIcons
 
@@ -98,7 +99,7 @@ RESIZE_CURSOR_BY_HANDLE = {
 def create_component_preview(component: WindowComponent, parent: QWidget) -> QWidget:
     """创建与运行时控件类型对应的 Qt 预览控件。
 
-    设计器只负责显示和编辑布局，模型中的组件类型仍由 MFC 生成器负责转换。
+    设计器只负责显示和编辑布局，模型中的组件类型仍由 DUI 生成器负责转换。
     这里使用真实 Qt 控件而不是绘制近似图形，使设计态的字体、边框、内边距和
     控件内容更接近最终窗口。
     """
@@ -128,11 +129,13 @@ def create_component_preview(component: WindowComponent, parent: QWidget) -> QWi
     elif component.kind == "multiline_edit":
         widget = QPlainTextEdit(parent)
     elif component.kind == "checkbox":
-        widget = QCheckBox(parent)
+        # 自绘预览：外观与运行态 OptionSkinControl 一致，点击行为仍是 QCheckBox。
+        widget = DesignerCheckBox(parent)
     elif component.kind == "radio":
-        widget = QRadioButton(parent)
+        widget = DesignerRadioButton(parent)
     elif component.kind == "combo":
-        widget = QComboBox(parent)
+        # 自绘预览：外观与运行态 ComboSkinControl 一致，展开下拉仍是 QComboBox。
+        widget = DesignerComboBox(parent)
     elif component.kind == "listbox":
         widget = QListWidget(parent)
     elif component.kind == "picture":
@@ -222,11 +225,29 @@ def _apply_component_preview(widget: QWidget, component: WindowComponent) -> Non
         widget.setAlignment(flags.get(str(properties.get("alignment", "left")), flags["left"]))
     widget.setEnabled(bool(properties.get("enabled", True)))
     widget.setVisible(bool(properties.get("visible", True)))
-    widget.setStyleSheet(_preview_style(component.kind, properties) + alignment_style)
+    if isinstance(widget, (DesignerCheckBox, DesignerRadioButton, DesignerComboBox)):
+        # 自绘预览自己处理底色/文字色，再用 QSS 会和自绘打架。
+        widget.apply_preview_colors(
+            properties.get("text_color", "#202124"),
+            properties.get("background_color", "#ffffff"),
+        )
+        widget.setStyleSheet("")
+    else:
+        widget.setStyleSheet(_preview_style(component.kind, properties) + alignment_style)
+
+
+PREVIEW_BORDER_COLOR = "#9AA5B1"
+PREVIEW_SELECTION_BG = "#C1E3FF"
+PREVIEW_SELECTION_TEXT = "#000000"
+PREVIEW_DISABLED_TEXT = "#A7A6AA"
 
 
 def _preview_style(kind: str, properties: dict | None = None) -> str:
-    """使用统一的浅色 Windows 控件外观，隔离 IDE 深色主题。"""
+    """使用统一浅色外观，且尽量贴近 duilib 默认主题的实机配色。
+
+    边框 ``#9AA5B1``、选中行 ``#C1E3FF``/黑字、禁用文字 ``#A7A6AA`` 都是从
+    ``all_v7.png``（九组件探针）逐像素采样得到的；改 SDK 主题时要同步这里。
+    """
     properties = properties or {}
     text_color = QColor(str(properties.get("text_color", "#202124")))
     background_color = QColor(str(properties.get("background_color", "#ffffff")))
@@ -239,60 +260,61 @@ def _preview_style(kind: str, properties: dict | None = None) -> str:
         return f"QLabel#FormPreviewWidget {{ {common} border: 0; }}"
     if kind == "button":
         return (
-            f"QPushButton#FormPreviewWidget {{ {common} border: 1px solid #8a8a8a; "
-            "border-radius: 2px; padding: 2px 8px; }"
+            f"QPushButton#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
+            "border-radius: 0; padding: 2px 8px; }"
             "QPushButton#FormPreviewWidget:hover { background: #e9f3fb; border-color: #5b9bd5; }"
             "QPushButton#FormPreviewWidget:pressed { background: #d7eaf8; border-color: #2b78b8; }"
-            "QPushButton#FormPreviewWidget:disabled { color: #8f8f8f; background: #eeeeee; border-color: #b9b9b9; }"
+            f"QPushButton#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind in {"checkbox", "radio"}:
         return (
             f"QCheckBox#FormPreviewWidget, QRadioButton#FormPreviewWidget {{ {common} spacing: 5px; }}"
-            "QCheckBox#FormPreviewWidget:disabled, QRadioButton#FormPreviewWidget:disabled { color: #8f8f8f; }"
+            f"QCheckBox#FormPreviewWidget:disabled, QRadioButton#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind == "edit":
         return (
-            f"QLineEdit#FormPreviewWidget {{ {common} border: 1px solid #7a7a7a; "
-            "border-radius: 1px; padding: 2px 4px; selection-background-color: #0078d7; "
-            "selection-color: #ffffff; }"
-            "QLineEdit#FormPreviewWidget:focus { border-color: #0078d7; }"
-            "QLineEdit#FormPreviewWidget:disabled { color: #8f8f8f; background: #f0f0f0; border-color: #b8b8b8; }"
+            f"QLineEdit#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
+            f"border-radius: 0; padding: 2px 4px; selection-background-color: {PREVIEW_SELECTION_BG}; "
+            f"selection-color: {PREVIEW_SELECTION_TEXT}; }}"
+            f"QLineEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind == "multiline_edit":
         return (
-            f"QPlainTextEdit#FormPreviewWidget {{ {common} border: 1px solid #7a7a7a; "
-            "border-radius: 1px; padding: 3px; selection-background-color: #0078d7; selection-color: #ffffff; }"
-            "QPlainTextEdit#FormPreviewWidget:focus { border-color: #0078d7; }"
-            "QPlainTextEdit#FormPreviewWidget:disabled { color: #8f8f8f; background: #f0f0f0; border-color: #b8b8b8; }"
+            f"QPlainTextEdit#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
+            f"border-radius: 0; padding: 3px; selection-background-color: {PREVIEW_SELECTION_BG}; "
+            f"selection-color: {PREVIEW_SELECTION_TEXT}; }}"
+            f"QPlainTextEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind == "combo":
         return (
-            f"QComboBox#FormPreviewWidget {{ {common} border: 1px solid #7a7a7a; "
-            "border-radius: 1px; padding: 2px 25px 2px 4px; }"
-            "QComboBox#FormPreviewWidget:focus { border-color: #0078d7; }"
-            "QComboBox#FormPreviewWidget:disabled { color: #8f8f8f; background: #f0f0f0; border-color: #b8b8b8; }"
+            f"QComboBox#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
+            "border-radius: 0; padding: 2px 25px 2px 4px; }"
+            f"QComboBox#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
             "QComboBox#FormPreviewWidget::drop-down { subcontrol-origin: padding; subcontrol-position: top right; "
-            "width: 22px; border-left: 1px solid #c5c5c5; background: #f5f5f5; }"
+            f"width: 22px; border-left: 1px solid {PREVIEW_BORDER_COLOR}; background: #ffffff; }}"
             "QComboBox#FormPreviewWidget::drop-down:hover { background: #e5f1fb; }"
             "QComboBox#FormPreviewWidget QAbstractItemView { background: #ffffff; color: #202124; "
-            "border: 1px solid #7a7a7a; selection-background-color: #0078d7; selection-color: #ffffff; }"
+            f"border: 1px solid {PREVIEW_BORDER_COLOR}; selection-background-color: {PREVIEW_SELECTION_BG}; "
+            f"selection-color: {PREVIEW_SELECTION_TEXT}; }}"
         )
     if kind == "listbox":
         return (
-            f"QListWidget#FormPreviewWidget {{ {common} border: 1px solid #7a7a7a; "
+            f"QListWidget#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
             "outline: none; padding: 1px; }"
             "QListWidget#FormPreviewWidget::item { padding: 2px 4px; }"
-            "QListWidget#FormPreviewWidget::item:selected { background: #0078d7; color: #ffffff; }"
-            "QListWidget#FormPreviewWidget:disabled { color: #8f8f8f; background: #f0f0f0; border-color: #b8b8b8; }"
+            f"QListWidget#FormPreviewWidget::item:selected {{ background: {PREVIEW_SELECTION_BG}; "
+            f"color: {PREVIEW_SELECTION_TEXT}; }}"
+            f"QListWidget#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind == "picture":
+        # 运行态图片框没有边框（图片铺满控件），设计态留一条浅边才看得出控件范围。
         return (
             f"QLabel#FormPreviewWidget {{ {common} "
-            "border: 1px solid #7a7a7a; }"
-            "QLabel#FormPreviewWidget:disabled { color: #9a9a9a; background: #f0f0f0; border-color: #b8b8b8; }"
+            f"border: 1px solid {PREVIEW_BORDER_COLOR}; }}"
+            f"QLabel#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     return (
-        f"QLabel#FormPreviewWidget {{ {common} border: 1px solid #7a7a7a; "
+        f"QLabel#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
         "padding: 2px 4px; }"
     )
 
@@ -1261,7 +1283,7 @@ class FormCanvas(QFrame):
 
 
 class FormWindowFrame(QFrame):
-    """绘制与画布组件风格一致的 Windows/MFC 窗体外框。"""
+    """绘制与画布组件风格一致的 Windows/DUI 窗体外框。"""
 
     form_selected = Signal()
     context_menu_requested = Signal(object)
@@ -1389,7 +1411,7 @@ class FormWindowFrame(QFrame):
 
 
 class FormDesignerPage(QWidget):
-    """组合工具箱和画布的 MFC 窗体设计页。"""
+    """组合工具箱和画布的 DUI 窗体设计页。"""
 
     document_changed = Signal()
     selection_changed = Signal(str, str)

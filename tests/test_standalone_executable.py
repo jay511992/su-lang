@@ -43,6 +43,32 @@ def portable_msvc_tools(tmp_path: Path, monkeypatch) -> Path:
     return tools
 
 
+def _commands_for(
+    program: Program,
+    compiler: Path,
+    target_kind: str = "executable",
+    configuration: str = "Debug",
+    root: Path | None = None,
+) -> list[list[str]]:
+    """仅提取直接构建命令；DUI 分组编译会返回多条 cl/link 命令。"""
+    manager = BuildManager()
+    config = BuildConfiguration(name=configuration, compiler=str(compiler), auto_toolchain=False)
+    sources = [Path("main.cpp")]
+    base = root or ROOT
+    return manager._build_commands(
+        program,
+        base,
+        config,
+        base,
+        str(compiler),
+        target_kind,
+        base,
+        sources,
+        Path("standalone.exe"),
+        [],
+    )
+
+
 def _command_for(
     program: Program,
     compiler: Path,
@@ -50,21 +76,7 @@ def _command_for(
     configuration: str = "Debug",
 ) -> list[str]:
     """仅提取直接构建的最终命令，避免测试依赖文件系统发布流程。"""
-    manager = BuildManager()
-    config = BuildConfiguration(name=configuration, compiler=str(compiler), auto_toolchain=False)
-    sources = [Path("main.cpp")]
-    return manager._build_commands(
-        program,
-        ROOT,
-        config,
-        ROOT,
-        str(compiler),
-        target_kind,
-        ROOT,
-        sources,
-        Path("standalone.exe"),
-        [],
-    )[0]
+    return _commands_for(program, compiler, target_kind, configuration)[0]
 
 
 @pytest.mark.skipif(not COMPILER.is_file(), reason="未安装 IDE C++ 工具链")
@@ -111,21 +123,47 @@ def test_gnu_build_profiles_distinguish_debug_and_release_flags():
     assert not {"-Wl,--gc-sections", "-s"} & set(static_library)
 
 
-def test_msvc_mfc_build_profiles_distinguish_symbols_and_optimization():
+def test_msvc_dui_build_profiles_distinguish_symbols_and_optimization(tmp_path: Path):
     program = create_project("window", name="窗口构建配置测试")
     compiler = Path("cl.exe")
-    debug = _command_for(program, compiler, configuration="Debug")
-    assert {"/Zi", "/Od", "/DEBUG", "/OPT:NOICF"} <= set(debug)
+    debug = _commands_for(program, compiler, configuration="Debug", root=tmp_path)
+    assert any({"/Zi", "/Od"} <= set(command) for command in debug)
+    assert any({"/DEBUG", "/OPT:NOICF"} <= set(command) for command in debug)
 
-    release = _command_for(program, compiler, configuration="Release")
-    assert {"/O2", "/DNDEBUG", "/OPT:REF", "/OPT:ICF"} <= set(release)
-    assert "/DEBUG" not in release
+    release = _commands_for(program, compiler, configuration="Release", root=tmp_path)
+    assert any({"/O2", "/DNDEBUG"} <= set(command) for command in release)
+    assert any({"/OPT:REF", "/OPT:ICF"} <= set(command) for command in release)
+    assert not any("/DEBUG" in command for command in release)
 
-    rel_with_debug = _command_for(program, compiler, configuration="RelWithDebInfo")
-    assert {"/Zi", "/O2", "/DNDEBUG", "/DEBUG", "/OPT:NOICF"} <= set(rel_with_debug)
+    rel_with_debug = _commands_for(program, compiler, configuration="RelWithDebInfo", root=tmp_path)
+    assert any({"/Zi", "/O2", "/DNDEBUG"} <= set(command) for command in rel_with_debug)
+    assert any({"/DEBUG", "/OPT:NOICF"} <= set(command) for command in rel_with_debug)
 
-    minimum_size = _command_for(program, compiler, configuration="MinSizeRel")
-    assert {"/O1", "/DNDEBUG", "/OPT:REF", "/OPT:ICF"} <= set(minimum_size)
+    minimum_size = _commands_for(program, compiler, configuration="MinSizeRel", root=tmp_path)
+    assert any({"/O1", "/DNDEBUG"} <= set(command) for command in minimum_size)
+    assert any({"/OPT:REF", "/OPT:ICF"} <= set(command) for command in minimum_size)
+
+
+def test_msvc_dui_compiles_duilib_and_host_with_separate_encoding_rules(tmp_path: Path):
+    """duilib 的 GBK 源码与 SuLang 的 UTF-8 生成代码必须分组编译。"""
+    # 生成器会产出资源脚本；这里模拟编译工作区，验证 rc 编译与资源链接步骤。
+    (tmp_path / "SuDuiResources.rc").write_text(
+        '#include "SuDuiResources.h"\nSU_DUI_WINDOW_XML_ID RCDATA "SuDuiWindow.xml"\n',
+        encoding="utf-8",
+    )
+    program = create_project("window", name="窗口编码测试")
+    commands = _commands_for(program, Path("cl.exe"), root=tmp_path)
+    duilib = next(command for command in commands if any("duilib_src" in item for item in command))
+    assert "/std:c++17" in duilib
+    assert "/utf-8" not in duilib
+    host = next(command for command in commands if "main.cpp" in command)
+    assert {"/std:c++20", "/utf-8", "/wd4828"} <= set(host)
+    # 窗体 XML 以 RCDATA 编入 EXE：rc.exe 产出 .res，链接命令必须把它作为输入。
+    resource_command = next(command for command in commands if Path(command[0]).name.casefold() == "rc.exe")
+    assert any(item.endswith("SuDuiResources.rc") for item in resource_command)
+    assert any(item.endswith("SuDuiResources.res") for item in resource_command)
+    assert any(item.endswith("SuDuiResources.res") for item in host)
+    assert not any("uafxcw" in item or "_AFXDLL" in item for command in commands for item in command)
 
 
 def test_msvc_console_command_uses_x86_native_flags():

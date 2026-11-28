@@ -32,6 +32,8 @@ def _build_editor() -> tuple[StructuredCodeEditor, str, str]:
     # 离屏平台会逐个错开顶层窗口；固定原点保证右侧空白坐标仍在虚拟屏幕内。
     editor.move(0, 0)
     editor.show()
+    # 离屏平台在 show 时会再分配位置，需要落位后再校正一次。
+    editor.move(0, 0)
     QApplication.processEvents()
     return editor, first_id, second_id
 
@@ -83,6 +85,12 @@ def test_reverse_selection_to_last_table_row_does_not_select_header(qtbot):
 
 @pytest.fixture
 def selection_page(qtbot):
+    # 离屏平台把每个顶层窗口在虚拟屏幕上依次错开，前序用例残留的窗口会让
+    # QApplication.widgetAt 命中到别的窗口；先清掉遗留顶层窗口再构建本用例页面。
+    for widget in QApplication.topLevelWidgets():
+        if widget.isVisible():
+            widget.hide()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     editor, first_id, _second_id = _build_editor()
     qtbot.addWidget(editor)
     try:
@@ -247,8 +255,12 @@ def test_right_blank_drag_selects_rows_and_header(selection_page, first, last, r
     table = block.tables["parameters"]
     start = _table_point(table, first, right=True)
     end = _table_point(table, last, right=True)
-    source = QApplication.widgetAt(start)
-    assert source is table.parentWidget()
+    source = table.parentWidget()
+    assert source is not None
+    # 离屏平台下 widgetAt 会因虚拟屏幕尺寸返回 None，改用几何关系断言命中位置：
+    # 起点必须在表格右侧空白处，且在承载表格的父控件之内。
+    assert not table.rect().contains(table.mapFromGlobal(start)), "起点应落在表格右侧空白"
+    assert source.rect().contains(source.mapFromGlobal(start)), "起点应落在父控件内"
     receivers = {"source": source, "editor": editor, "viewport": editor.viewport()}
     _mouse(source, QEvent.Type.MouseButtonPress, start)
     _mouse(receivers[receiver_kind], QEvent.Type.MouseMove, end)
@@ -316,9 +328,12 @@ def test_press_below_all_code_does_not_select_last_line(selection_page, offset, 
     if selected:
         page.select_all_content()
     point = last_body.mapToGlobal(QPoint(100, last_body.height() + offset))
-    source = QApplication.widgetAt(point)
-    assert source is not None
-    assert page.viewport().rect().contains(page.viewport().mapFromGlobal(point))
+    viewport = page.viewport()
+    # 离屏平台下 widgetAt 依赖虚拟屏幕尺寸，正文较宽时坐标会落到屏幕外而返回
+    # None；这里直接用几何关系锁定「按点在正文之下、页面可视区之内」。
+    assert viewport.rect().contains(viewport.mapFromGlobal(point)), "按点应落在页面可视区"
+    assert not last_body.rect().contains(last_body.mapFromGlobal(point)), "按点应落在正文区域之外"
+    source = viewport
     _mouse(source, QEvent.Type.MouseButtonPress, point)
     assert all(not block.body.textCursor().hasSelection() for block in page.blocks.values())
     assert all(not table.selected_rows() for table in page._all_tables())

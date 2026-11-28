@@ -201,7 +201,7 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     })
     if template.ui_framework:
         program.metadata["ui_framework"] = template.ui_framework
-    if template.ui_framework == "mfc":
+    if template.ui_framework == "dui":
         program.forms.append(WindowForm(title=name))
     program.ensure_code_files()
     # 新建项目使用模板约定的初始源码文件名；已有项目打开时保留原文件名。

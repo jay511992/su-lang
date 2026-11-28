@@ -43,7 +43,7 @@ _TYPE_START_RE = re.compile(
 _DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*?))?\s*$")
 _CONST_RE = re.compile(r"^\s*(?:extern\s+)?const\s+([\w:\s\*&<>]+?)\s+([A-Za-z_]\w*)\s*(?:=\s*(.*?))?\s*;\s*$")
 _COMPONENT_INTERFACE_RE = re.compile(
-    r"^\s*SULANG_MFC_(PROPERTY|METHOD|EVENT)\s*\((.*?)\)\s*;?\s*$"
+    r"^\s*SULANG_DUI_(PROPERTY|METHOD|EVENT)\s*\((.*?)\)\s*;?\s*$"
 )
 _COMPONENT_CLASS_RE = re.compile(
     r"\bclass\s+(?:(?:[A-Z_][A-Z0-9_]*\s+)*)([A-Za-z_]\w*)"
@@ -371,7 +371,7 @@ class HeaderParser:
         result: list[LibraryComponent] = []
         component_key = ""
         component_meta: dict[str, str] = {}
-        component_mfc_events: list[tuple[str, str, str]] = []
+        component_dui_events: list[tuple[str, str, str]] = []
         class_buffer = ""
         class_name = ""
         class_depth = 0
@@ -385,11 +385,11 @@ class HeaderParser:
         interface_param_names: dict[str, str] = {}
 
         def reset_component() -> None:
-            nonlocal component_key, component_meta, component_mfc_events
+            nonlocal component_key, component_meta, component_dui_events
             nonlocal class_buffer, class_name, class_depth, interfaces
             component_key = ""
             component_meta = {}
-            component_mfc_events = []
+            component_dui_events = []
             class_buffer = ""
             class_name = ""
             class_depth = 0
@@ -486,9 +486,10 @@ class HeaderParser:
                 default_height=height,
                 preview_qt_class=preview_class,
                 preview_placeholder=preview_placeholder,
-                mfc_create_mode=component_meta.get("mfc_create", "text"),
-                mfc_style=component_meta.get("mfc_style", "WS_CHILD | WS_VISIBLE"),
-                mfc_events=tuple(component_mfc_events),
+                dui_create_mode=component_meta.get("dui_create", "xml"),
+                dui_control=component_meta.get("dui_control", ""),
+                dui_style=component_meta.get("dui_style", ""),
+                dui_events=tuple(component_dui_events),
                 properties=tuple(interfaces["property"]),
                 methods=tuple(interfaces["method"]),
                 events=tuple(interfaces["event"]),
@@ -515,10 +516,10 @@ class HeaderParser:
                         if component_key:
                             reset_component()
                         component_key = value
-                    elif component_key and tag == "mfc_event":
+                    elif component_key and tag == "dui_event":
                         parts = value.split()
                         if len(parts) == 3:
-                            component_mfc_events.append((parts[0], parts[1], parts[2]))
+                            component_dui_events.append((parts[0], parts[1], parts[2]))
                     elif component_key:
                         component_meta[tag] = value
                 continue

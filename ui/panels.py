@@ -703,14 +703,14 @@ class ProjectPanel(QWidget):
 
         program = self._program
         target_kind = str(program.metadata.get("target_kind", "executable")) if program else "executable"
-        is_mfc = bool(program and program.metadata.get("ui_framework") == "mfc")
+        is_dui = bool(program and program.metadata.get("ui_framework") == "dui")
 
         if kind == "program":
             request("new_code_file", "新建代码文件", "code_file")
             request("new_class", "新建类", "type")
             request("new_source_folder", "新建文件夹", "source_folder")
             request("new_subroutine", "新建子程序", "subroutine")
-            if is_mfc:
+            if is_dui:
                 request("new_form", "新建窗口", "form")
             request("add_module_reference", "添加模块引用", "references_root")
             separator()
@@ -744,7 +744,7 @@ class ProjectPanel(QWidget):
         if kind in {"references_root", "reference_group", "modules_root", "module_group"}:
             request("add_module_reference", "添加模块引用", "references_root")
 
-        if kind == "windows_root" and is_mfc:
+        if kind == "windows_root" and is_dui:
             request("new_form", "新建窗口", "form")
 
         if kind == "global_variables_root":
@@ -1728,11 +1728,11 @@ class SupportLibraryPage(QWidget):
                 event_names.append(display_name or "未设置中文名称")
             rows = base_rows + [
                 ("说明", definition.description or "未填写"),
-                ("MFC 类", getattr(definition.mfc, "class_name", "") or "未声明"),
-                ("MFC 头文件", getattr(definition.mfc, "header", "") or "未声明"),
-                ("创建方式", getattr(definition.mfc, "create_mode", "") or "未声明"),
+                ("DUI 类", getattr(definition.dui, "class_name", "") or "未声明"),
+                ("DUI 头文件", getattr(definition.dui, "header", "") or "未声明"),
+                ("创建方式", getattr(definition.dui, "create_mode", "") or "未声明"),
                 ("实现方式", manifest.effective_component_mode),
-                ("窗口样式", getattr(definition.mfc, "style", "") or "未声明"),
+                ("窗口样式", getattr(definition.dui, "style", "") or "未声明"),
                 ("名称前缀", definition.name_prefix),
                 ("默认文本", definition.default_text),
                 ("默认尺寸", f"{definition.default_width} × {definition.default_height}"),
@@ -1819,7 +1819,7 @@ class SupportLibraryPage(QWidget):
             title = f"组件事件 · {getattr(event, 'display_name', '') or '未设置中文名称'}"
         self.browser.setHtml(
             f"<style>{self._theme_css()}</style><h1>{escape(title)}</h1>"
-            f"{self._table(rows, {'支持库 ID', '组件 key', 'MFC 类', 'MFC 头文件', '创建方式', '实现方式', '窗口样式', '英文 key'})}{extra}"
+            f"{self._table(rows, {'支持库 ID', '组件 key', 'DUI 类', 'DUI 头文件', '创建方式', '实现方式', '窗口样式', '英文 key'})}{extra}"
         )
 
     def show_symbol(self, manifest, symbol_kind: str, symbol_name: object) -> None:

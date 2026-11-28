@@ -17,9 +17,9 @@ from model.module_fields import (
     validate_package_name,
 )
 from model.resources import RESOURCE_KINDS
+from model.source_identity import decode_index_value
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
 from modules.call_validation import validate_function_calls
-from storage.source_identity import decode_index_value
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 _DECLARATION_IDENTIFIER_LABELS = frozenset({
@@ -67,15 +67,15 @@ class ModelValidator:
         ui_framework = program.metadata.get("ui_framework", "")
         if not isinstance(ui_framework, str):
             issues.append(ValidationIssue("error", "invalid_ui_framework", "UI 框架必须是文本", program.id))
-        elif ui_framework not in {"", "mfc"}:
+        elif ui_framework not in {"", "dui"}:
             issues.append(ValidationIssue("error", "invalid_ui_framework", f"不支持的 UI 框架：{ui_framework}", program.id))
-        elif ui_framework == "mfc":
+        elif ui_framework == "dui":
             if program.metadata.get("target_kind", "executable") != "executable" or program.metadata.get("subsystem") != "windows":
-                issues.append(ValidationIssue("error", "invalid_mfc_target", "MFC 项目必须是 Windows 可执行目标", program.id))
+                issues.append(ValidationIssue("error", "invalid_dui_target", "DUI 项目必须是 Windows 可执行目标", program.id))
             if not program.forms:
-                issues.append(ValidationIssue("error", "missing_form", "MFC 项目至少需要一个窗体", program.id))
+                issues.append(ValidationIssue("error", "missing_form", "DUI 项目至少需要一个窗体", program.id))
             elif len(program.forms) > 1:
-                issues.append(ValidationIssue("error", "multiple_forms", "当前 MFC 生成器暂只支持一个主窗体", program.id))
+                issues.append(ValidationIssue("error", "multiple_forms", "当前 DUI 生成器暂只支持一个主窗体", program.id))
         source_folders = program.metadata.get("source_folders", [])
         if not isinstance(source_folders, list):
             issues.append(ValidationIssue("error", "invalid_source_folders", "源码目录必须是字符串列表", program.id))

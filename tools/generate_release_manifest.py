@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAMES = ("PySide6", "pytest", "pytest-qt", "coverage", "ruff", "mypy")
 TOOL_EXECUTABLES: tuple[tuple[str, str, str, str], ...] = ()
 MSVC_EXECUTABLES = (
-    ("mfc_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x64/cl.exe", "msvc_version"),
+    ("msvc_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x64/cl.exe", "msvc_version"),
     ("win32_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x86/cl.exe", "msvc_version"),
     ("resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x64/rc.exe", "windows_sdk_version"),
     ("win32_resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x86/rc.exe", "windows_sdk_version"),
@@ -130,7 +130,7 @@ def _tool_executables(root: Path) -> tuple[list[dict[str, object]], bool]:
 
 
 def _msvc_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[str, str]]:
-    """验证 IDE 私有 MSVC/MFC/SDK 环境，并读取不含本机路径的版本清单。"""
+    """验证 IDE 私有 MSVC/SDK 环境，并读取不含本机路径的版本清单。"""
     from compiler.msvc_bundle import inspect_msvc_bundle
 
     inspection = inspect_msvc_bundle(root / "tools" / "msvc")

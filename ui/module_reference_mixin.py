@@ -118,7 +118,7 @@ class ModuleReferenceMixin:
             configuration = self.document.get_build_configuration()
             toolchain = detect_toolchain(
                 configuration.compiler,
-                uses_mfc=self.document.program.metadata.get("ui_framework") == "mfc",
+                uses_dui=self.document.program.metadata.get("ui_framework") == "dui",
             )
             incompatible = [
                 f"{item.name}：{message}"

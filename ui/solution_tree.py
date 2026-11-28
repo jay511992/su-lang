@@ -255,7 +255,7 @@ def build_modern_solution_tree(program: Program, configuration: BuildConfigurati
             _visible_name(form),
             "form",
             form.id,
-            tooltip=f"MFC 窗体：{form.title}\n{form.width} × {form.height}\n组件：{len(form.components)}",
+            tooltip=f"DUI 窗体：{form.title}\n{form.width} × {form.height}\n组件：{len(form.components)}",
             icon="form",
         )
         for form in _named_items(program.forms)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from model.ast import Program
 from model.declarations import named_declarations
 from model.resources import resource_reference_names
-from storage.source_identity import visible_value
+from model.source_identity import visible_value
 
 
 def _names(values: Iterable[str]) -> tuple[str, ...]:

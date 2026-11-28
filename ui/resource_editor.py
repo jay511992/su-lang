@@ -64,7 +64,7 @@ class ResourceEditorPage(TableCodePage):
             lambda index, _previous: self._selection_changed(index)
         )
         layout.addWidget(self.table, 1)
-        hint = QLabel("资源文件保存在项目 resources 目录；MFC 构建时自动写入资源脚本。")
+        hint = QLabel("资源文件保存在项目 resources 目录；DUI 构建时自动写入资源脚本。")
         hint.setObjectName("PanelHint")
         layout.addWidget(hint)
         self._install_content(self.content)

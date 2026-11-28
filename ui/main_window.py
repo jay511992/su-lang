@@ -1119,9 +1119,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page.add_member_for_type(definition_id)
 
     def new_form(self) -> None:
-        """创建一个空白 MFC 窗口并立即打开设计器。"""
-        if self.document.program.metadata.get("ui_framework") != "mfc":
-            raise ValueError("当前项目不是 MFC 窗口项目")
+        """创建一个空白 DUI 窗口并立即打开设计器。"""
+        if self.document.program.metadata.get("ui_framework") != "dui":
+            raise ValueError("当前项目不是 DUI 窗口项目")
         used = {item.name for item in self.document.program.forms}
         number = 1
         while f"窗口{number}" in used:
@@ -1872,16 +1872,18 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if changed:
             self._on_document_changed()
 
-    def _create_component_event_handler(self, component_id: str, event_name: str) -> None:
-        """从属性面板入口创建并绑定组件事件处理子程序。"""
+    def _create_component_event_handler(self, node_id: str, event_name: str) -> None:
+        """从属性面板入口创建并绑定事件处理子程序（组件或窗体）。"""
         form = next(
-            (item for item in self.document.program.forms if item.find_component(component_id)),
+            (item for item in self.document.program.forms if item.find_component(node_id)),
             None,
         )
         if form is None:
-            self.statusBar().showMessage(f"找不到窗体组件：{component_id}", 7000)
+            form = self.document.program.find_form(node_id)
+        if form is None:
+            self.statusBar().showMessage(f"找不到窗体或组件：{node_id}", 7000)
             return
-        self._create_form_event_handler(form.id, component_id, event_name)
+        self._create_form_event_handler(form.id, node_id, event_name)
 
     def _create_form_event_handler(
         self,
@@ -1889,7 +1891,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         component_id: str,
         event_name: str,
     ) -> None:
-        """创建组件事件函数、写入绑定并定位到生成的代码。"""
+        """创建事件处理函数、写入绑定并定位到生成的代码。"""
+        node_kind = "form" if component_id == form_id else "form_component"
         try:
             subroutine_id, handler_name, changed = FormEditor(
                 self.document,
@@ -1897,10 +1900,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             ).create_event_handler(component_id, event_name)
             if changed:
                 self._on_document_changed()
-            self.project_panel.select_node("form_component", component_id)
+            self.project_panel.select_node(node_kind, component_id)
             self.property_panel.show_node(
                 self.document.program,
-                "form_component",
+                node_kind,
                 component_id,
             )
             self.open_code_page(subroutine_id)
@@ -1953,7 +1956,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.code_page_requested.connect(self.open_code_page)
             page.previous_location_requested.connect(self.jump_to_previous_location)
             index = self.code_tabs.addTab(page, page.page_name)
-            self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {form.title}")
+            self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {form.title}")
         self.code_tabs.setCurrentWidget(page)
         if component_id:
             page.select_component(component_id)
@@ -2384,7 +2387,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     page.refresh_navigation()
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
-                self.code_tabs.setTabToolTip(index, f"MFC 窗体设计器 · {page.editor.form.title}")
+                self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {page.editor.form.title}")
             elif isinstance(page, ResourceEditorPage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, "项目资源编辑器")

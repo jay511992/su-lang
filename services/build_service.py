@@ -11,6 +11,7 @@ from compiler.build_manager import BuildManager, BuildResult
 from compiler.environment import (
     detect_msvc_environment as _detect_msvc_environment,
 )
+from compiler.environment import dui_environment_report as _dui_environment_report
 from compiler.environment import (
     environment_report as _environment_report,
 )
@@ -20,7 +21,6 @@ from compiler.environment import (
 from compiler.environment import (
     inspect_bundled_toolchain as _inspect_bundled_toolchain,
 )
-from compiler.environment import mfc_environment_report as _mfc_environment_report
 from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
@@ -160,9 +160,9 @@ class BuildService:
         effective = _resolve_toolchain_configuration(configuration, root)
         report = _environment_report(effective, root)
         if (
-            program is not None and program.metadata.get("ui_framework") == "mfc"
+            program is not None and program.metadata.get("ui_framework") == "dui"
         ) or Path(effective.compiler).name.casefold() == "cl.exe":
-            report.extend(_mfc_environment_report(effective, root))
+            report.extend(_dui_environment_report(effective, root))
         return report
 
     def inspect_toolchain(self, configuration: BuildConfiguration, *, require_debugger: bool = False,
@@ -191,7 +191,7 @@ class BuildService:
                 return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到对应位数的 cdb.exe。"
             return True, ""
         if (
-            program is not None and program.metadata.get("ui_framework") == "mfc"
+            program is not None and program.metadata.get("ui_framework") == "dui"
         ) or Path(effective.compiler).name.casefold() == "cl.exe":
             msvc = _detect_msvc_environment(project_root, effective)
             if msvc["error"]:

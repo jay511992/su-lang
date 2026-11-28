@@ -1,0 +1,66 @@
+{
+  "id": "sulang-dui-controls",
+  "name": "SuLang DUI 基础组件库",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "api_version": "1.0.0",
+  "ide_version": ">=0.1,<1.0",
+  "abi": "source",
+  "author": "SuLang IDE",
+  "description": "提供映射到 duilib 原生控件的九类 DirectUI 基础组件元数据。",
+  "kind": "component",
+  "capabilities": [
+    "dui_components"
+  ],
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "msvc"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/button.h",
+    "include/checkbox.h",
+    "include/radio.h",
+    "include/label.h",
+    "include/picture.h",
+    "include/edit.h",
+    "include/multiline_edit.h",
+    "include/combo.h",
+    "include/listbox.h"
+  ],
+  "headers": [
+    "include/button.h",
+    "include/checkbox.h",
+    "include/radio.h",
+    "include/label.h",
+    "include/picture.h",
+    "include/edit.h",
+    "include/multiline_edit.h",
+    "include/combo.h",
+    "include/listbox.h"
+  ],
+  "sources": [],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [],
+  "libraries": [],
+  "runtime_files": [],
+  "compile_definitions": [],
+  "dependencies": [
+    {
+      "id": "sulang-dui-sdk",
+      "version": ">=4.0,<5.0"
+    }
+  ],
+  "documentation": "九类基础组件由 duilib 原生控件实现，属性、方法与事件由 DUI SDK 适配。",
+  "component_mode": "metadata"
+}

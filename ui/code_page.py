@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QInputDialog,
@@ -990,24 +991,69 @@ class CodePage(TableCodePage):
         self.structured.activate(node_id)
         self.source_stack.setCurrentWidget(self.cpp_source_editor if self.mode == "cpp_source" else self.source_editor)
         if focus:
-            if self.mode == "e_source":
-                self.source_editor.setFocus()
-            elif self.mode == "cpp_source":
-                self.cpp_source_editor.setFocus()
+            if self.mode in {"e_source", "cpp_source"}:
+                # 源码视图没有表格行可定位，必须把光标移到子程序声明行，
+                # 否则从属性栏或项目树跳转后视图仍停在文件开头。
+                self._focus_source_subroutine(node_id)
+            elif select_table_item:
+                self.structured.focus_subroutine(
+                    node_id,
+                    cursor_at_name_start=True,
+                )
             else:
-                if select_table_item:
-                    self.structured.focus_subroutine(
-                        node_id,
-                        cursor_at_name_start=True,
-                    )
-                else:
-                    self.structured.reveal_subroutine(node_id)
+                self.structured.reveal_subroutine(node_id)
         self.refresh_navigation()
         self.selection_changed.emit("subroutine", node_id)
         self.cursor_changed.emit()
 
     def _show_all_table_content(self) -> None:
         self.structured.show_all_subroutines()
+
+    def _focus_source_subroutine(self, node_id: str) -> None:
+        """源码视图把光标和滚动位置移到子程序声明行。"""
+        editor = self.cpp_source_editor if self.mode == "cpp_source" else self.source_editor
+        found = self.document.program.find_subroutine(node_id)
+        name = found[1].name if found is not None else ""
+        editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        if not name:
+            return
+        document = editor.document()
+        line = self._source_declaration_line(document, name, self.mode)
+        if line < 0:
+            return
+        block = document.findBlockByNumber(line)
+        if not block.isValid():
+            return
+        cursor = QTextCursor(block)
+        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+        editor.setTextCursor(cursor)
+        editor.centerCursor()
+
+    @staticmethod
+    def _source_declaration_line(document, name: str, mode: str) -> int:
+        """返回子程序声明在源码中的物理行序号（从 0 开始），找不到时返回 -1。"""
+        first_match = -1
+        preferred = -1
+        for index, text in enumerate(document.toPlainText().splitlines()):
+            position = text.find(name)
+            if position < 0:
+                continue
+            # 名字后面必须是分隔符或行尾，避免「函数1」误命中「函数10」。
+            remainder = text[position + len(name):].lstrip()
+            if remainder and remainder[0] not in ",(){};":
+                continue
+            stripped = text.strip()
+            if first_match < 0:
+                first_match = index
+            if mode == "cpp_source":
+                # C++ 预览里先出现前置声明，再出现函数定义；优先定位带函数体的定义行。
+                if "(" in stripped and "{" in stripped:
+                    preferred = index
+            elif stripped.startswith(".子程序"):
+                preferred = index
+        if preferred >= 0:
+            return preferred
+        return first_match
 
     def _prepare_mode(self, mode: str) -> None:
         # 大型正文草稿交给后台预览解析，避免切换时同步整个结构编辑器。

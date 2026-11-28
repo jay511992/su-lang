@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from compiler.cpp_generator import CppGenerator
-from compiler.mfc_generator import MfcProjectGenerator
+from compiler.dui_generator import DuiProjectGenerator
 from model.ast import Program
 
 
@@ -40,8 +40,8 @@ class CProjectExporter:
         export_program = deepcopy(program)
         export_program.metadata["target_kind"] = target_kind
         generator = CppGenerator()
-        if export_program.metadata.get("ui_framework") == "mfc":
-            project = MfcProjectGenerator(generator).generate(export_program, output.parent, output)
+        if export_program.metadata.get("ui_framework") == "dui":
+            project = DuiProjectGenerator(generator).generate(export_program, output.parent, output)
         else:
             project = generator.generate(export_program, output.parent, output)
         artifacts: list[tuple[Path, str]] = []

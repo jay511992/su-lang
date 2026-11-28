@@ -17,6 +17,19 @@ from modules.header_parser import HeaderParser
 from modules.symbols import LibrarySymbolSet
 
 
+def _header_declares_component(path: Path) -> bool:
+    """返回头文件是否声明了 @component 组件元数据。
+
+    组件声明头里的 `class CSuXxx` 只是组件元数据载体，组件本身已由组件清单
+    暴露，不能再被解析成公开数据类型（否则支持库树会多出一批同名「数据类型」）。
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "@component" in text
+
+
 def _parse_header_cached(
     path_text: str,
     modified_ns: int,
@@ -48,7 +61,7 @@ class ModuleManifest:
     component_mode: str = ""
     component_runtime: str = ""
     component_adapter: str = ""
-    component_entry: str = "SuMfcGetComponentApi"
+    component_entry: str = "SuDuiGetComponentApi"
     platforms: tuple[str, ...] = ("windows-x64",)
     include_dirs: tuple[str, ...] = ()
     library_dirs: tuple[str, ...] = ()
@@ -134,7 +147,7 @@ class ModuleManifest:
             component_mode=str(data.get("component_mode", "")).strip().casefold(),
             component_runtime=str(data.get("component_runtime", "")).strip(),
             component_adapter=str(data.get("component_adapter", "")).strip(),
-            component_entry=str(data.get("component_entry", "SuMfcGetComponentApi")).strip(),
+            component_entry=str(data.get("component_entry", "SuDuiGetComponentApi")).strip(),
             platforms=systems,
             include_dirs=values("include_dirs"),
             library_dirs=values("library_dirs"),
@@ -210,7 +223,7 @@ class ModuleManifest:
     @property
     def effective_component_mode(self) -> str:
         """规范组件实现模式，兼容旧版 kind/source 清单。"""
-        if self.component_mode in {"source", "static", "dynamic"}:
+        if self.component_mode in {"source", "static", "dynamic", "metadata"}:
             return self.component_mode
         if self.component_runtime:
             return "dynamic"
@@ -228,8 +241,8 @@ class ModuleManifest:
     @property
     def is_component_library(self) -> bool:
         """支持库是否声明了组件扩展能力。"""
-        return self.kind.casefold() in {"component", "mfc_component"} or any(self.supports_capability(value) for value in (
-            "mfc_components", "mfc_component", "components", "component_extension",
+        return self.kind.casefold() in {"component", "dui_component"} or any(self.supports_capability(value) for value in (
+            "dui_components", "dui_component", "components", "component_extension",
         ))
 
     def supports_platform(
@@ -367,11 +380,11 @@ class ModuleManifest:
         return issues
 
     def validate(self) -> None:
-        if self.kind not in {"static", "dynamic", "module", "component", "mfc_component"}:
+        if self.kind not in {"static", "dynamic", "module", "component", "dui_component"}:
             raise ValueError(f"SuLang 支持库类型必须是 static、dynamic、module 或 component：{self.id}")
         valid_capabilities = {
-            "mfc_components",
-            "mfc_component",
+            "dui_components",
+            "dui_component",
             "components",
             "component_extension",
             "symbol_categories",
@@ -381,8 +394,8 @@ class ModuleManifest:
             raise ValueError(f"SuLang 支持库 capabilities 包含未知能力：{self.id}")
         if self.is_component_library and not self.headers:
             raise ValueError(f"声明组件能力的支持库必须在 headers 中提供组件头文件：{self.id}")
-        if self.component_mode not in {"", "source", "static", "dynamic"}:
-            raise ValueError(f"组件支持库 component_mode 必须是 source、static 或 dynamic：{self.id}")
+        if self.component_mode not in {"", "source", "static", "dynamic", "metadata"}:
+            raise ValueError(f"组件支持库 component_mode 必须是 metadata、source、static 或 dynamic：{self.id}")
         if self.component_entry and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.component_entry):
             raise ValueError(f"组件支持库 component_entry 不是有效导出名：{self.component_entry}")
         if self.is_component_library and self.component_mode:
@@ -468,7 +481,7 @@ class ModuleManifest:
                 "dynamic": "dynamic_library",
                 "module": "module_library",
                 "component": "dynamic_library",
-                "mfc_component": "dynamic_library",
+                "dui_component": "dynamic_library",
             }[self.kind],
             path=str(root),
             include_dirs=include_dirs,
@@ -537,6 +550,14 @@ class ModuleManifest:
                     functions = tuple(item for item in functions if item.display_name.strip())
                     types = tuple(item for item in types if item.display_name.strip())
                     constants = tuple(item for item in constants if item.display_name.strip())
+                    if _header_declares_component(header_path):
+                        # 组件声明头里的类只是组件元数据载体（与组件同名，如 CSuButton），
+                        # 组件本身已经在「组件」分组里，这里不能再当作公开数据类型列出。
+                        types = tuple(
+                            item
+                            for item in types
+                            if str(getattr(item, "kind", "")).casefold() != "class"
+                        )
                 if category:
                     functions = tuple(replace(item, category=category) for item in functions)
                     types = tuple(replace(item, category=category) for item in types)

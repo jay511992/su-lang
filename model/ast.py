@@ -196,7 +196,7 @@ class ModuleReference:
     module_systems: list[str] = field(default_factory=list)
     module_toolchains: list[str] = field(default_factory=list)
     module_configurations: list[str] = field(default_factory=list)
-    # MFC 组件支持库的实现模式；源码型支持库在宿主工程中直接编译。
+    # DUI 组件支持库的实现模式；源码型支持库在宿主工程中直接编译。
     module_component_mode: str = ""
     module_component_runtime: str = ""
     module_component_entry: str = ""

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import sys
-from copy import deepcopy
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -42,7 +41,10 @@ class _BuildWorker(QThread):
         """
         super().__init__()
         self.service = service
-        self.program = deepcopy(program)
+        # 界面线程只做一次只读序列化快照；AST 重建放到工作线程，避免大项目
+        # 点击构建时 deepcopy 卡住界面第一帧。
+        self._program_type = type(program)
+        self._program_data = program.to_dict()
         self.root = Path(root)
         self.configuration = type(configuration).from_dict(configuration.to_dict())
         self.operation = operation
@@ -59,7 +61,8 @@ class _BuildWorker(QThread):
     def run(self) -> None:
         """在线程中执行构建并发出成功或失败信号。"""
         try:
-            result = self.service.build(self.program, self.root, self.configuration,
+            program = self._program_type.from_dict(self._program_data)
+            result = self.service.build(program, self.root, self.configuration,
                                         dry_run=False, operation=self.operation, cancellation=self.cancellation)
         except Exception as error:  # noqa: BLE001 - 线程边界必须把未知异常转换为 Qt 信号
             self.failed.emit(str(error))

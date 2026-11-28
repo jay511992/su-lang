@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from model.ast import SourcePosition, Statement
-from modules.flow_commands import (
+from model.flow_commands import (
     canonical_flow_command,
     flow_command_key,
     flow_command_spec,

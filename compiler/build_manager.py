@@ -12,6 +12,7 @@ from typing import ClassVar
 from uuid import uuid4
 
 from compiler.cpp_generator import CppGenerator, CppProject
+from compiler.dui_generator import DuiProjectGenerator
 from compiler.environment import (
     detect_msvc_environment,
     process_environment,
@@ -19,7 +20,6 @@ from compiler.environment import (
     resolve_toolchain_configuration,
     tool_environment,
 )
-from compiler.mfc_generator import MfcProjectGenerator
 from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
 from compiler.process_executor import BuildCancelled, CancellationToken, ProcessExecutor
 from model.ast import Program
@@ -85,8 +85,8 @@ class BuildManager:
         symbol_mode = "hashed" if config.hash_build_symbols else "readable"
         self.generator.debug_output = debug_output
         try:
-            if program.metadata.get("ui_framework") == "mfc":
-                project = MfcProjectGenerator(self.generator).generate(
+            if program.metadata.get("ui_framework") == "dui":
+                project = DuiProjectGenerator(self.generator).generate(
                     program, root, source_dir, symbol_mode=symbol_mode,
                 )
             else:
@@ -312,6 +312,9 @@ class BuildManager:
             diagnostics = "\n".join(str(item) for item in project.diagnostics)
             return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
         runtime_files, runtime_error = self._module_runtime_files(program, root)
+        if program.metadata.get("ui_framework") == "dui":
+            # 窗体 XML 以 RCDATA 编入 EXE；同目录仍发布一份，供设计期直接替换布局。
+            runtime_files.extend(self._dui_runtime_files(program, root, generated))
         module_sources, source_error = self._module_source_files(program, root)
         dependency_error = runtime_error or source_error
         if dependency_error:
@@ -321,7 +324,7 @@ class BuildManager:
             )
         environment = tool_environment(root, process_environment(config.environment))
         uses_msvc = (
-            program.metadata.get("ui_framework") == "mfc"
+            program.metadata.get("ui_framework") == "dui"
             or Path(config.compiler).name.casefold() == "cl.exe"
             or (os.name == "nt" and config.auto_toolchain and config.platform in {"Win32", "x64"})
         )
@@ -334,8 +337,8 @@ class BuildManager:
             compiler = resolve_executable(config.compiler or "c++", root, environment)
         if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
             fallback = (
-                "MFC 项目必须使用安装了 C++ MFC 组件的 cl.exe。"
-                if program.metadata.get("ui_framework") == "mfc"
+                "DUI 项目必须使用安装了 C++ DUI 组件的 cl.exe。"
+                if program.metadata.get("ui_framework") == "dui"
                 else "普通 MSVC 项目必须使用完整的 cl.exe、C++ 标准库和 Windows SDK 环境。"
             )
             return BuildResult(
@@ -621,7 +624,7 @@ class BuildManager:
         """构建前复核项目引用约束，防止切换配置后误用不兼容二进制库。"""
         toolchain = detect_toolchain(
             config.compiler,
-            uses_mfc=program.metadata.get("ui_framework") == "mfc",
+            uses_dui=program.metadata.get("ui_framework") == "dui",
         )
         issues: list[str] = []
         for reference in program.module_references:
@@ -699,7 +702,8 @@ class BuildManager:
                     shutil.copy2(source, target)
                 compile_sources.append(target)
             for generated_file in generated:
-                if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc"}:
+                # .rc 在编译工作区内由 rc.exe 执行，它引用的窗体 XML 必须同处一地。
+                if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc", ".xml"}:
                     generated_target = compile_root / generated_file.relative_to(source_dir)
                     generated_target.parent.mkdir(parents=True, exist_ok=True)
                     if not self._same_file_state(generated_file, generated_target):
@@ -732,8 +736,8 @@ class BuildManager:
         """组装 static/shared/executable 目标的直接编译命令。"""
         if not compiler:
             return [[config.compiler or "c++"]]
-        if program.metadata.get("ui_framework") == "mfc":
-            return self._build_msvc_mfc_commands(
+        if program.metadata.get("ui_framework") == "dui":
+            return self._build_msvc_dui_commands(
                 program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
                 environment,
             )
@@ -1018,7 +1022,20 @@ class BuildManager:
             "已停止发布，请检查编译器或交叉编译工具链。"
         )
 
-    def _build_msvc_mfc_commands(
+    @staticmethod
+    def _dui_runtime_files(program: Program, root: Path, generated: list[Path]) -> list[tuple[Path, str]]:
+        """窗体 XML 已编入 EXE 资源；同目录副本仅用于设计期替换布局的兜底加载。"""
+        files: list[tuple[Path, str]] = []
+        for path in generated:
+            if path.name == "SuDuiWindow.xml":
+                files.append((path, "SuDuiWindow.xml"))
+        for resource in getattr(program, "resources", []):
+            source = resource.source_path(root)
+            if source.is_file():
+                files.append((source, resource.path.replace("\\", "/")))
+        return files
+
+    def _build_msvc_dui_commands(
         self,
         program: Program,
         project_root: Path,
@@ -1030,7 +1047,11 @@ class BuildManager:
         definitions: list[str],
         environment: dict[str, str] | None = None,
     ) -> list[list[str]]:
-        """构造 MFC 共享 DLL 模式的 MSVC 单步编译链接命令。"""
+        """构造 duilib 静态链接的 MSVC 编译命令。
+
+        duilib 上游源码是 GBK 编码，必须单独编译且不能加 /utf-8；
+        SuLang 生成的 C++ 文件是 UTF-8，使用 /utf-8 编译后与 duilib 对象文件链接。
+        """
         if not self._is_msvc_compiler(compiler):
             return [[compiler or "cl.exe"]]
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
@@ -1042,53 +1063,103 @@ class BuildManager:
             for item in libraries
         ]
         sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-        resource_source = compile_root / "SuMfcApplication.rc"
-        resource_object = compile_root / "SuMfcApplication.res"
-        commands: list[list[str]] = []
-        if resource_source.is_file():
-            compile_environment = environment or tool_environment(project_root, process_environment(config.environment))
-            rc_executable = resolve_executable("rc.exe", project_root, compile_environment) or shutil.which("rc.exe") or "rc.exe"
-            commands.append([
-                rc_executable,
-                "/nologo",
-                "/dUNICODE",
-                "/d_UNICODE",
-                f"/fo{resource_object.name}",
-                resource_source.name,
-            ])
-        # 调试信息由 /Zi、/Od 和外置 PDB 提供，不依赖调试版 MFC/CRT。
-        # 统一链接发布版静态运行库可避免 uafxcwd/libcmtd 将大量诊断实现
-        # 写入 EXE；全部源码仍在同一条命令中使用 /MT 编译，ABI 保持一致。
-        static_mfc_library = "uafxcw.lib"
-        static_crt_library = "libcmt.lib"
-        mfc_entry_symbol = "_wWinMain@16" if config.platform == "Win32" else "wWinMain"
-        command = [
-            compiler,
+        duilib_source_dir = Path(__file__).resolve().parents[1] / "third_party" / "duilib" / "DuiLib"
+        if not duilib_source_dir.is_dir():
+            raise ValueError(f"未找到 duilib 源码目录：{duilib_source_dir}")
+        # duilib 源码必须位于 ASCII 编译工作区内： cl 以 compile_root 为 cwd，
+        # 同时也避免 IDE 安装在非 ASCII 路径时编译器无法解析源文件。
+        duilib_workspace = compile_root / "duilib_src"
+        shutil.copytree(duilib_source_dir, duilib_workspace, dirs_exist_ok=True)
+        duilib_sources = sorted([
+            *duilib_workspace.rglob("*.cpp"),
+            *duilib_workspace.rglob("*.c"),  # stb_image.c 提供图片解码实现
+        ])
+        duilib_object_dir = compile_root / "duilib_obj"
+        # 内置组件 SDK 是 DUI 项目的默认能力，不依赖项目显式添加模块引用。
+        sdk_include = Path(__file__).resolve().parents[1] / "lib" / "dui_sdk" / "include"
+        sdk_workspace = compile_root / "dui_sdk_include"
+        if sdk_include.is_dir():
+            shutil.copytree(sdk_include, sdk_workspace, dirs_exist_ok=True)
+        duilib_object_dir.mkdir(parents=True, exist_ok=True)
+        duilib_objects = [duilib_object_dir / f"{source.stem}.obj" for source in duilib_sources]
+        duilib_arguments = [self._compile_source_argument(path, compile_root) for path in duilib_sources]
+        common_flags = [
             "/nologo",
-            "/std:c++20",
             "/EHsc",
-            "/utf-8",
             "/MP",
             "/FS",
-            # MFC 与 CRT 使用静态库，生成程序不依赖目标机器预装
-            # mfc140u.dll、vcruntime140.dll 或调试版运行库。
+            # duilib 与 CRT 均为静态链接，生成程序不依赖目标机器预装运行库。
             "/MT",
             "/DUNICODE",
             "/D_UNICODE",
+            "/DUILIB_STATIC",
+            # C++17 的 std::byte 会与 GDI+ 的 byte 冲突（C2872）。
+            "/D_HAS_STD_BYTE=0",
+            "/D_CRT_SECURE_NO_WARNINGS",
+            "/D_WIN32_WINNT=0x0601",
+        ]
+        optimization = "/Od" if config.name == "Debug" else ("/O1" if config.name == "MinSizeRel" else "/O2")
+        release_definition = [] if config.name == "Debug" else ["/DNDEBUG"]
+        duilib_command = [
+            compiler,
+            *common_flags,
+            "/std:c++17",
+            optimization,
+            *release_definition,
+            "/Gy",
+            f"/I{duilib_workspace}",
+            "/c",
+            *duilib_arguments,
+            f"/Fo{duilib_object_dir}\\",
+        ]
+        # 窗体 XML 以 RCDATA 资源编入 EXE：duilib 的 CDialogBuilder 只有收到整数
+        # 资源 ID 时才走 FindResource（Core/UIDlgBuilder.cpp:25），字符串形式只当文件路径。
+        resource_script = compile_root / "SuDuiResources.rc"
+        resource_object = compile_root / "SuDuiResources.res"
+        resource_commands: list[list[str]] = []
+        if resource_script.is_file():
+            rc_tool = resolve_executable("rc.exe", project_root, environment or {}) or "rc.exe"
+            resource_commands.append([
+                rc_tool,
+                "/nologo",
+                f"/I{compile_root}",
+                f"/fo{resource_object.name}",
+                resource_script.name,
+            ])
+        commands: list[list[str]] = [duilib_command, *resource_commands]
+        command = [
+            compiler,
+            *common_flags,
+            "/std:c++20",
+            "/utf-8",
+            # duilib 头文件为 GBK 编码，包含在 UTF-8 编译单元中会产生 C4828 警告。
+            "/wd4828",
             *translated_definitions,
             "/I.",
+            "/Idui_sdk_include",
+            f"/I{duilib_workspace}",
             *translated_includes,
             *sources,
+            *[self._compile_source_argument(path, compile_root) for path in duilib_objects],
+            *([resource_object.name] if resource_commands else []),
             f"/Fe:{output_path.name}",
             "/link",
             "/SUBSYSTEM:WINDOWS",
-            # 静态 MFC 的 WinMain 位于归档成员中，必须显式包含入口符号；
-            # 同时让 MFC 的 operator new/delete 实现优先于 CRT 默认成员。
-            f"/INCLUDE:{mfc_entry_symbol}",
-            f"/NODEFAULTLIB:{static_crt_library}",
-            static_mfc_library,
-            static_crt_library,
-            *([resource_object.name] if resource_source.is_file() else []),
+            "user32.lib",
+            "gdi32.lib",
+            "gdiplus.lib",
+            "comctl32.lib",
+            "ole32.lib",
+            "oleaut32.lib",
+            "uuid.lib",
+            "advapi32.lib",
+            "shell32.lib",
+            "shlwapi.lib",
+            "winmm.lib",
+            "msimg32.lib",
+            "comdlg32.lib",
+            "imm32.lib",
+            "version.lib",
             *translated_library_dirs,
             *translated_libraries,
         ]

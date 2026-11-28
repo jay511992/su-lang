@@ -25,24 +25,24 @@ class ComponentPreviewDefinition:
 
 
 @dataclass(frozen=True, slots=True)
-class ComponentMfcEventDefinition:
-    """自定义 MFC 控件通知到消息宏的映射。"""
+class ComponentDuiEventDefinition:
+    """SuLang 组件事件到 duilib Notify 类型与事件参数生成器的映射。"""
 
-    macro: str = "ON_CONTROL"
-    notification: str = ""
+    notify_type: str = "click"
+    arguments: str = "sender"
 
 
 @dataclass(frozen=True, slots=True)
-class ComponentMfcDefinition:
-    """组件生成 MFC 控件所需的最小适配信息。"""
+class ComponentDuiDefinition:
+    """组件生成 duilib 控件所需的最小适配信息。"""
 
-    class_name: str = "CStatic"
+    class_name: str = "Control"
     header: str = ""
-    create_mode: str = "text"
-    style: str = "WS_CHILD | WS_VISIBLE"
-    events: tuple[tuple[str, ComponentMfcEventDefinition], ...] = ()
+    create_mode: str = "xml"
+    style: str = ""
+    events: tuple[tuple[str, ComponentDuiEventDefinition], ...] = ()
 
-    def event(self, event_name: str) -> ComponentMfcEventDefinition | None:
+    def event(self, event_name: str) -> ComponentDuiEventDefinition | None:
         return dict(self.events).get(event_name)
 
 
@@ -62,7 +62,7 @@ class ComponentInterfaceDefinition:
 
 @dataclass(frozen=True, slots=True)
 class ComponentDefinition:
-    """描述设计器、校验器和 MFC 生成器共同支持的组件类型。"""
+    """描述设计器、校验器和 DUI 生成器共同支持的组件类型。"""
 
     key: str
     display_name: str
@@ -75,7 +75,7 @@ class ComponentDefinition:
     methods: tuple[str, ...] = ()
     properties: tuple[str, ...] = ()
     preview: ComponentPreviewDefinition | None = None
-    mfc: ComponentMfcDefinition | None = None
+    dui: ComponentDuiDefinition | None = None
     module_id: str = ""
     property_defaults: tuple[tuple[str, Any], ...] = ()
     property_interfaces: tuple[ComponentInterfaceDefinition, ...] = ()
@@ -130,7 +130,7 @@ COMPONENT_DEFINITIONS: list[ComponentDefinition] = [
 COMPONENT_DEFINITION_BY_KEY = {item.key: item for item in COMPONENT_DEFINITIONS}
 _BUILTIN_COMPONENT_DEFINITIONS = tuple(COMPONENT_DEFINITIONS)
 BUILTIN_COMPONENT_KEYS = frozenset(item.key for item in _BUILTIN_COMPONENT_DEFINITIONS)
-BUNDLED_COMPONENT_MODULE_ID = "sulang-mfc-controls"
+BUNDLED_COMPONENT_MODULE_ID = "sulang-dui-controls"
 
 
 def component_definitions() -> tuple[ComponentDefinition, ...]:
@@ -236,6 +236,13 @@ class WindowComponent:
         """统一补齐直接构造、工厂创建和旧项目载入的组件属性。"""
         normalized_properties = default_component_properties(self.kind)
         normalized_properties.update(deepcopy(self.properties))
+        # 复选框/单选框/标签在 DUI 下靠自绘或纯文字呈现，旧版默认灰底会把控件糊成一整块色块；
+        # 仅当属性仍是历史默认值时才换成白色，用户手动设置过的颜色保持原样。
+        if (
+            self.kind in {"checkbox", "radio", "label"}
+            and str(normalized_properties.get("background_color", "")).upper() == "#F0F0F0"
+        ):
+            normalized_properties["background_color"] = "#FFFFFF"
         self.properties = normalized_properties
 
     def to_dict(self) -> dict[str, Any]:
@@ -296,7 +303,7 @@ class WindowComponent:
 
 @dataclass(slots=True)
 class WindowForm:
-    """独立于 Qt/MFC 的窗体文档模型。"""
+    """独立于 Qt/DUI 的窗体文档模型。"""
 
     MIN_WIDTH: ClassVar[int] = 240
     MIN_HEIGHT: ClassVar[int] = 160
@@ -308,6 +315,7 @@ class WindowForm:
     height: int = 640
     components: list[WindowComponent] = field(default_factory=list)
     properties: dict[str, Any] = field(default_factory=default_form_properties)
+    events: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -318,6 +326,7 @@ class WindowForm:
             "height": self.height,
             "components": [item.to_dict() for item in self.components],
             "properties": deepcopy(self.properties),
+            "events": dict(self.events),
         }
 
     @classmethod
@@ -326,10 +335,13 @@ class WindowForm:
             raise ValueError("窗体必须是对象")  # noqa: TRY004
         components = data.get("components", [])
         properties = data.get("properties", {})
+        events = data.get("events", {})
         if not isinstance(components, list):
             raise ValueError("窗体组件必须是对象列表")  # noqa: TRY004
         if not isinstance(properties, dict):
             raise ValueError("窗体扩展属性必须是对象")  # noqa: TRY004
+        if not isinstance(events, dict):
+            raise ValueError("窗体事件必须是对象")  # noqa: TRY004
         try:
             width = int(data.get("width", 960))
             height = int(data.get("height", 640))
@@ -345,6 +357,11 @@ class WindowForm:
             height=height,
             components=[WindowComponent.from_dict(item) for item in components],
             properties=normalized_properties,
+            events={
+                str(key): str(target)
+                for key, target in events.items()
+                if isinstance(key, str) and isinstance(target, str) and target
+            },
         )
 
     def find_component(self, component_id: str) -> WindowComponent | None:

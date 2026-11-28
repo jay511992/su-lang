@@ -3,11 +3,12 @@ from __future__ import annotations
 from functools import partial
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFocusEvent, QFont, QMouseEvent
+from PySide6.QtGui import QColor, QFocusEvent, QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QFontComboBox,
     QFormLayout,
     QGridLayout,
@@ -26,7 +27,8 @@ from PySide6.QtWidgets import (
 )
 
 from model.ast import Program
-from model.component_events import event_definition, event_display_name
+from model.component_events import event_display_name
+from model.form_events import form_event_display_name, form_event_keys
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
 from ui.font_controls import LimitedFontComboBox
 from ui.icons import SolutionIcons
@@ -40,25 +42,6 @@ class _MultilinePropertyEdit(QPlainTextEdit):
     def focusOutEvent(self, event: QFocusEvent) -> None:
         super().focusOutEvent(event)
         self.editing_finished.emit()
-
-
-class _EventBindingEdit(QLineEdit):
-    """只读显示唯一事件绑定，双击时创建或打开事件函数。"""
-
-    double_clicked = Signal()
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setReadOnly(True)
-        self.setPlaceholderText("未绑定（双击创建）")
-        self.setToolTip("事件只能绑定一个处理函数；双击创建或打开事件函数")
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.double_clicked.emit()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
 
 
 class _ColorPropertyButton(QPushButton):
@@ -116,8 +99,8 @@ class FormPropertyEditor(QWidget):
         self._dynamic_row_groups: dict[str, str] = {}
         self._group_boxes: dict[str, QGroupBox] = {}
         self._group_layouts: dict[str, QFormLayout] = {}
-        self._event_bindings: dict[str, _EventBindingEdit] = {}
         self._active_event_names: list[str] = []
+        self._event_display_names: dict[str, str] = {}
         self._icons = SolutionIcons()
 
         self.target = QLabel()
@@ -128,7 +111,7 @@ class FormPropertyEditor(QWidget):
         self.y_spin = self._spin(0, 10000)
         self.width_spin = self._spin(8, 10000)
         self.height_spin = self._spin(8, 10000)
-        self.event_binding: _EventBindingEdit | None = None
+        self.event_binding: QComboBox | None = None
         for widget in (
             self.name_edit,
             self.text_edit,
@@ -185,7 +168,7 @@ class FormPropertyEditor(QWidget):
         self._group_boxes["基本"] = basic_group
         self._group_layouts["基本"] = basic_dynamic_layout
         self._root_layout.insertWidget(self._root_layout.count() - 1, basic_group)
-        for group_name in ("字体", "事件", "方法"):
+        for group_name in ("字体",):
             self._ensure_group(group_name)
         self._add_dynamic_row("core:text", "标题/文本", self.text_edit, "基本")
 
@@ -196,8 +179,9 @@ class FormPropertyEditor(QWidget):
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll_area.setWidget(self._scroll_content)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 2)
         layout.addWidget(self._scroll_area)
+        self._main_layout = layout
 
         self._create_dynamic_controls()
 
@@ -264,7 +248,6 @@ class FormPropertyEditor(QWidget):
         for field, label in (
             ("visible", "可见"),
             ("enabled", "启用"),
-            ("tab_stop", "Tab 停留"),
             ("read_only", "只读"),
             ("password", "密码输入"),
             ("checked", "默认选中"),
@@ -358,15 +341,19 @@ class FormPropertyEditor(QWidget):
 
         # 自定义组件的属性和方法通过清单动态创建，不把第三方 key 写死在属性面板。
         self._custom_property_controls: dict[str, QWidget] = {}
-        self._custom_method_rows: dict[str, str] = {}
 
-        event_count = max(len(definition.events) for definition in COMPONENT_DEFINITION_BY_KEY.values())
-        self._event_controls: list[_EventBindingEdit] = []
-        for event_index in range(event_count):
-            binding = _EventBindingEdit()
-            binding.double_clicked.connect(partial(self._request_event_handler, event_index))
-            self._event_controls.append(binding)
-            self._add_dynamic_row(f"event:{event_index}", "事件", binding, "事件")
+        # 事件：底部常驻一个下拉框，无标签、无分组框；选中即创建（或复用）处理函数并跳转。
+        event_combo = QComboBox()
+        event_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        event_combo.setMinimumContentsLength(12)
+        event_combo.setToolTip("选择事件后自动创建并打开对应的处理子程序")
+        # 用 activated 而非 currentIndexChanged：单事件组件（按钮）只有一项，
+        # 用户点选当前项同样应当创建或跳转；程序化刷新不会触发 activated。
+        event_combo.activated[int].connect(self._on_event_selected)
+        self._fit_field_width(event_combo)
+        event_combo.setEnabled(False)
+        self.event_binding = event_combo
+        self._main_layout.addWidget(event_combo)
 
         self._set_visible_dynamic_rows(set())
 
@@ -406,7 +393,7 @@ class FormPropertyEditor(QWidget):
                 values = (0, 0, form.width, form.height)
                 self.width_spin.setMinimum(form.MIN_WIDTH)
                 self.height_spin.setMinimum(form.MIN_HEIGHT)
-                title = "MFC 窗体"
+                title = "DUI 窗体"
             else:
                 definition = COMPONENT_DEFINITION_BY_KEY[component.kind]
                 self._dynamic_rows["core:text"][0].setText(
@@ -495,15 +482,20 @@ class FormPropertyEditor(QWidget):
         component = self._component
         program = self._program
         visible_rows: set[str] = set()
-        self._event_bindings.clear()
         self._active_event_names.clear()
-        self.event_binding = None
+        self._event_display_names.clear()
+        if self.event_binding is not None:
+            self.event_binding.blockSignals(True)
+            self.event_binding.clear()
+            self.event_binding.setEnabled(False)
+            self.event_binding.blockSignals(False)
         if component is None:
             if self._form is not None:
                 visible_rows.add("core:text")
                 for field, check in self._form_checks.items():
                     check.setChecked(bool(self._form.properties.get(field, True)))
                     visible_rows.add(f"form:{field}")
+                self._fill_form_events(program)
             self._set_visible_dynamic_rows(visible_rows)
             return
 
@@ -512,7 +504,7 @@ class FormPropertyEditor(QWidget):
         properties = component.properties
         if "text" in declared_properties:
             visible_rows.add("core:text")
-        for field in ("visible", "enabled", "tab_stop"):
+        for field in ("visible", "enabled"):
             if field not in declared_properties:
                 continue
             check = self._component_checks[field]
@@ -664,7 +656,7 @@ class FormPropertyEditor(QWidget):
 
         for property_name in definition.properties:
             if property_name in {
-                "text", "visible", "enabled", "tab_stop", "read_only", "password", "checked",
+                "text", "visible", "enabled", "read_only", "password", "checked",
                 "alignment", "items", "current_index", "image", "font_family", "font_size",
                 "font_bold", "font_italic", "font_underline", "text_color", "background_color",
             }:
@@ -712,52 +704,44 @@ class FormPropertyEditor(QWidget):
             elif isinstance(control, QLineEdit):
                 control.setText(str(properties.get(property_name, "")))
             visible_rows.add(f"custom_property:{property_name}")
-        for method_name in definition.methods:
-            row_key = f"method:{method_name}"
-            if method_name not in self._custom_method_rows:
-                label = QLabel("可调用")
-                label.setToolTip(
-                    f"组件方法：{definition.method_display_name(method_name)}〔{method_name}〕"
-                )
-                self._custom_method_rows[method_name] = row_key
-                self._add_dynamic_row(
-                    row_key,
-                    f"方法 · {definition.method_display_name(method_name)}",
-                    label,
-                    self._interface_group(definition.method_interface(method_name), "方法"),
-                )
-            self._place_dynamic_row(
-                row_key,
-                self._interface_group(definition.method_interface(method_name), "方法"),
-            )
-            self._dynamic_rows[row_key][0].setText(
-                f"方法 · {definition.method_display_name(method_name)}"
-            )
-            visible_rows.add(row_key)
         self._active_event_names.extend(definition.events)
-        for event_index, event_name in enumerate(self._active_event_names):
-            binding = self._event_controls[event_index]
-            target = component.events.get(event_name, "")
-            target_routine = program.find_subroutine(target) if program is not None and target else None
-            if target_routine is None:
-                binding.clear()
-                binding.setPlaceholderText("未绑定（双击创建）")
-                binding.setProperty("eventTarget", "")
-            else:
-                assembly, subroutine = target_routine
-                binding.setText(f"{assembly.name}.{subroutine.name}")
-                binding.setProperty("eventTarget", target)
-            self._event_bindings[event_name] = binding
-            event_label = event_display_name(event_name)
-            self._dynamic_rows[f"event:{event_index}"][0].setText(f"事件 · {event_label}")
-            self._place_dynamic_row(
-                f"event:{event_index}",
-                self._interface_group(event_definition(event_name), "事件"),
-            )
-            visible_rows.add(f"event:{event_index}")
+        for event_name in definition.events:
+            self._event_display_names[event_name] = event_display_name(event_name)
         if self._active_event_names:
-            self.event_binding = self._event_controls[0]
+            self._sync_event_combo(program, component.events)
         self._set_visible_dynamic_rows(visible_rows)
+
+    def _fill_form_events(self, program: Program | None) -> None:
+        """窗体选中时按官方表列出全部窗口事件，无绑定时同样显示。"""
+        form = self._form
+        if form is None:
+            return
+        for event_key in form_event_keys():
+            self._active_event_names.append(event_key)
+            self._event_display_names[event_key] = form_event_display_name(event_key)
+        self._sync_event_combo(program, form.events)
+
+    def _sync_event_combo(self, program: Program | None, events: dict[str, str]) -> None:
+        """重建事件下拉；已绑定的事件项加勾并显示处理函数名。"""
+        combo = self.event_binding
+        if combo is None:
+            return
+        previous = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for event_name in self._active_event_names:
+            label = self._event_display_names.get(event_name) or event_name
+            target = str(events.get(event_name, "")).strip()
+            routine = program.find_subroutine(target) if program is not None and target else None
+            if routine is None:
+                # 未绑定的项用全角空格占位，让勾选列对齐。
+                combo.addItem(f"　{label}", event_name)
+            else:
+                combo.addItem(f"✔ {label}（{routine[1].name}）", event_name)
+        combo.setEnabled(True)
+        index = combo.findData(previous) if previous else -1
+        combo.setCurrentIndex(max(index, 0))
+        combo.blockSignals(False)
 
     @staticmethod
     def _resolve_node(
@@ -820,9 +804,13 @@ class FormPropertyEditor(QWidget):
         """提交支持库声明的扩展属性，保持属性值为可序列化文本。"""
         self._emit_change(f"property:{field}", editor.text())
 
-    def _request_event_handler(self, event_index: int) -> None:
-        """双击事件行时创建未绑定函数，或定位已经绑定的函数。"""
-        if self._component is None or event_index >= len(self._active_event_names):
+    def _on_event_selected(self, index: int) -> None:
+        """下拉选中事件后创建未绑定函数，或定位已经绑定的函数（组件或窗体）。"""
+        combo = self.event_binding
+        if self._updating or self.selection is None or combo is None or index < 0:
             return
-        event_name = self._active_event_names[event_index]
-        self.event_handler_requested.emit(self._component.id, event_name)
+        event_name = combo.itemData(index)
+        if not isinstance(event_name, str) or not event_name:
+            return
+        node_id = self.selection[1]
+        self.event_handler_requested.emit(node_id, event_name)

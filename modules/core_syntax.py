@@ -3,12 +3,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from model.flow_commands import FLOW_COMMAND_REGISTRY
+from model.flow_commands import canonical_flow_command as _registry_canonical_flow_command
+from model.flow_commands import flow_command_source_name as _registry_flow_command_source_name
+from model.flow_commands import flow_command_table_name as _registry_flow_command_table_name
 from modules.code_punctuation import normalize_code_punctuation
 from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
-from modules.flow_commands import FLOW_COMMAND_REGISTRY
-from modules.flow_commands import canonical_flow_command as _registry_canonical_flow_command
-from modules.flow_commands import flow_command_source_name as _registry_flow_command_source_name
-from modules.flow_commands import flow_command_table_name as _registry_flow_command_table_name
 from modules.system_keywords import SYSTEM_KEYWORDS
 
 

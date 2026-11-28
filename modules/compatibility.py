@@ -127,11 +127,11 @@ def normalize_platform(target_platform: str, operating_system: str | None = None
 def detect_toolchain(
     compiler: str,
     *,
-    uses_mfc: bool = False,
+    uses_dui: bool = False,
     operating_system: str | None = None,
 ) -> str:
     """根据项目编译器配置返回稳定工具链标识。"""
-    if uses_mfc:
+    if uses_dui:
         return "msvc"
     name = Path(compiler).name.casefold()
     system_name = (operating_system or platform_module.system()).strip().casefold()

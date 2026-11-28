@@ -8,9 +8,9 @@ from pathlib import Path
 
 from model.ast import Assembly, DataType, Program, Subroutine
 from model.declarations import named_declarations
+from model.flow_commands import canonical_flow_command, flow_command_key
 from model.resources import resource_reference_names
 from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
-from modules.flow_commands import canonical_flow_command, flow_command_key
 from modules.header_parser import HeaderParser
 from modules.source_syntax import SourceSyntaxValidator
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter

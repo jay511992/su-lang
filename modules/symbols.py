@@ -192,9 +192,10 @@ class LibraryComponent:
     default_height: int = 32
     preview_qt_class: str = ""
     preview_placeholder: str = ""
-    mfc_create_mode: str = "text"
-    mfc_style: str = "WS_CHILD | WS_VISIBLE"
-    mfc_events: tuple[tuple[str, str, str], ...] = ()
+    dui_create_mode: str = "xml"
+    dui_control: str = ""
+    dui_style: str = ""
+    dui_events: tuple[tuple[str, str, str], ...] = ()
     properties: tuple[LibraryComponentInterface, ...] = ()
     methods: tuple[LibraryComponentInterface, ...] = ()
     events: tuple[LibraryComponentInterface, ...] = ()

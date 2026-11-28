@@ -17,8 +17,8 @@ from model.window_form import (
 )
 from modules.compatibility import version_matches
 from modules.component_header import load_component_headers, register_component_events
+from modules.dui_component_runtime import DuiComponentRuntime, DuiComponentRuntimeLoader, RuntimePreparation
 from modules.manifest import ModuleManifest
-from modules.mfc_component_runtime import MfcComponentRuntime, MfcComponentRuntimeLoader, RuntimePreparation
 
 
 @dataclass(slots=True)
@@ -31,7 +31,7 @@ class ModuleRegistry:
     component_module_ids: dict[str, str] = field(default_factory=dict)
     component_sources: dict[str, str] = field(default_factory=dict)
     component_runtime_preparations: dict[str, RuntimePreparation] = field(default_factory=dict)
-    component_runtimes: dict[str, MfcComponentRuntime] = field(default_factory=dict)
+    component_runtimes: dict[str, DuiComponentRuntime] = field(default_factory=dict)
 
     def register(self, manifest: ModuleManifest) -> None:
         if manifest.id in self.modules:
@@ -85,7 +85,7 @@ class ModuleRegistry:
         self.component_event_module_ids.clear()
         self.component_runtime_preparations.clear()
         self.component_runtimes.clear()
-        runtime_loader = MfcComponentRuntimeLoader()
+        runtime_loader = DuiComponentRuntimeLoader()
         for manifest in self.modules.values():
             if not manifest.is_component_library:
                 continue
@@ -153,7 +153,7 @@ class ModuleRegistry:
                 self.component_definitions[definition.key] = definition
                 self.component_module_ids[definition.key] = manifest.id
                 self.component_sources[definition.key] = getattr(
-                    definition.mfc,
+                    definition.dui,
                     "header",
                     "",
                 )
@@ -166,14 +166,14 @@ class ModuleRegistry:
                 loaded.append(definition)
         return tuple(loaded)
 
-    def load_component_runtime(self, module_id: str) -> MfcComponentRuntime | None:
+    def load_component_runtime(self, module_id: str) -> DuiComponentRuntime | None:
         """按需加载用户组件 DLL；元数据扫描不会隐式执行第三方代码。"""
         manifest = self.modules.get(module_id)
         if manifest is None or not manifest.is_component_library:
             self.diagnostics.append(f"找不到组件支持库：{module_id}")
             return None
         try:
-            runtime = MfcComponentRuntimeLoader().load(manifest)
+            runtime = DuiComponentRuntimeLoader().load(manifest)
         except RuntimeError as error:
             self.diagnostics.append(str(error))
             return None

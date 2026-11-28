@@ -75,7 +75,7 @@ class ProjectLifecycleMixin:
         configuration = self.document.get_build_configuration()
         toolchain = detect_toolchain(
             configuration.compiler,
-            uses_mfc=self.document.program.metadata.get("ui_framework") == "mfc",
+            uses_dui=self.document.program.metadata.get("ui_framework") == "dui",
         )
         for reference in self.document.program.module_references:
             if not reference.module_id:

@@ -71,3 +71,23 @@ def event_parameters(event_name: str) -> tuple[EventParameterDefinition, ...]:
     """返回事件参数定义；未知事件默认不创建参数。"""
     definition = event_definition(event_name)
     return definition.parameters if definition is not None else ()
+
+
+# duilib 的 CPaintManagerUI::Notify 只发送 click/textchanged/itemselect/setfocus/
+# killfocus；鼠标按下、放开、双击、右键、移动与键盘输入由 SDK 的
+# ComponentControl::DoEvent 转发。生成器据此选择 Notify 或控件事件通道。
+UIEVENT_SOURCE_TYPES: frozenset[str] = frozenset({
+    "buttondown",
+    "buttonup",
+    "dblclick",
+    "rbuttondown",
+    "contextmenu",
+    "mousemove",
+    "keydown",
+    "keyup",
+})
+
+
+def is_uievent_source(notify_type: str) -> bool:
+    """事件是否由控件 TEventUI 转发，而非 CPaintManagerUI 通知。"""
+    return notify_type in UIEVENT_SOURCE_TYPES

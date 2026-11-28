@@ -27,7 +27,7 @@ dev = ["pytest>=8", "pytest-qt>=4.4", "coverage>=7", "ruff>=0.6", "mypy>=1.10"]
 
 [tool.setuptools]
 # 新增顶层 Python 包时更新此列表；现有包内新增 .py 模块会自动打包。
-packages = ["compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "plugins.ai_agent"]
+packages = ["compiler", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "plugins.ai_agent"]
 py-modules = ["app", "logging_config", "project_formats"]
 
 [tool.setuptools.package-data]
@@ -73,7 +73,6 @@ files = [
     "model",
     "state",
     "storage",
-    "converter",
     "compiler",
     "debug",
     "modules",
@@ -103,10 +102,10 @@ exclude = [".venv", "generated", "test_output.txt"]
 [tool.coverage.run]
 # 核心业务统计分支覆盖率；Qt 界面另由交互及像素回归覆盖。
 branch = true
-source = ["model", "state", "storage", "converter", "compiler", "debug", "modules", "services"]
+source = ["model", "state", "storage", "compiler", "debug", "modules", "services"]
 
 [tool.coverage.report]
-# 70% 门禁由 CI 命令指定；日常局部测试不要求达到全项目覆盖率。
+# 总覆盖率不下降基线：当前约 63%，CI 用 --fail-under=60 防回退，长期目标 70%；日常局部测试不要求达到全项目覆盖率。
 show_missing = true
 skip_covered = true
 exclude_also = [

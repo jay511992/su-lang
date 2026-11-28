@@ -1,0 +1,242 @@
+"""窗体设计器清理链路：解绑事件、删除组件、清空属性和事件下拉一致性。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from compiler.dui_generator import DuiProjectGenerator
+from model.ast import DataType, Subroutine
+from model.project_templates import create_project
+from model.window_form import WindowComponent, component_definition
+from modules.loader import ModuleLoader
+from state.document import ProjectDocument
+from state.form_editor import FormEditor
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def builtin_components():
+    """从内置支持库注册九类组件，测试结束后恢复占位定义。"""
+    registry = ModuleLoader().discover([ROOT / "lib"])
+    assert not registry.diagnostics
+    try:
+        yield registry
+    finally:
+        ModuleLoader().discover([])
+
+
+def _editor() -> tuple[ProjectDocument, FormEditor]:
+    program = create_project("window", "清理链路")
+    document = ProjectDocument(program)
+    return document, FormEditor(document, document.program.forms[0].id)
+
+
+def test_builtin_definition_matches_header_contract(builtin_components) -> None:
+    label = component_definition("label")
+    assert label is not None and label.events == ()
+    button = component_definition("button")
+    # 按钮对齐易语言事件表：单击、鼠标左右键按下/放开、双击、移动、焦点、按键。
+    assert button is not None and tuple(button.events) == (
+        "click",
+        "mouse_left_down",
+        "mouse_left_up",
+        "double_click",
+        "mouse_right_down",
+        "mouse_right_up",
+        "mouse_move",
+        "focus_in",
+        "focus_out",
+        "key_down",
+        "key_up",
+    )
+    edit = component_definition("edit")
+    assert edit is not None and "alignment" not in edit.properties
+    multiline = component_definition("multiline_edit")
+    assert multiline is not None and multiline.dui is not None
+    assert multiline.dui.class_name == "RichEdit"
+
+
+def test_label_rejects_event_binding(builtin_components) -> None:
+    _document, editor = _editor()
+    component_id = editor.add_component("label", 20, 20)
+    with pytest.raises(ValueError):
+        editor.create_event_handler(component_id, "click")
+
+
+def test_clear_event_handler_prunes_auto_subroutine(builtin_components) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    handler_id, _name, changed = editor.create_event_handler(component_id, "click")
+    assert changed
+
+    assert editor.clear_event_handler(component_id, "click")
+    component = editor.form.find_component(component_id)
+    assert component is not None and "click" not in component.events
+    assert document.program.find_subroutine(handler_id) is None
+
+
+def test_clear_event_handler_keeps_user_subroutine(builtin_components) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    user_routine = Subroutine(name="业务处理", return_type=DataType("无返回值"))
+    document.program.assemblies[0].subroutines.append(user_routine)
+    assert editor.update_component(component_id, events={"click": user_routine.id})
+
+    assert editor.clear_event_handler(component_id, "click")
+    assert document.program.find_subroutine(user_routine.id) is not None
+
+
+def test_remove_component_prunes_orphan_handlers(builtin_components) -> None:
+    document, editor = _editor()
+    first = editor.add_component("button", 20, 20)
+    second = editor.add_component("checkbox", 20, 80)
+    first_handler, _a, _b = editor.create_event_handler(first, "click")
+    second_handler, _c, _d = editor.create_event_handler(second, "click")
+
+    assert editor.remove_component(first)
+    assert document.program.find_subroutine(first_handler) is None
+    assert document.program.find_subroutine(second_handler) is not None
+
+
+def test_remove_component_keeps_shared_handler(builtin_components) -> None:
+    document, editor = _editor()
+    first = editor.add_component("button", 20, 20)
+    second = editor.add_component("button", 20, 80)
+    handler_id, _name, _changed = editor.create_event_handler(first, "click")
+    assert editor.update_component(second, events={"click": handler_id})
+
+    assert editor.remove_component(first)
+    assert document.program.find_subroutine(handler_id) is not None
+
+
+def test_clear_component_properties_round_trip(builtin_components) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    assert editor.update_component(component_id, text="确认", properties={"background_color": "#FF0000"})
+    assert editor.update_component(component_id, text="", properties={})
+
+    snapshot = document.program.to_dict()
+    component = next(item for item in snapshot["forms"][0]["components"] if item["id"] == component_id)
+    assert component["text"] == ""
+    assert component["properties"] == {}
+
+
+def test_generated_output_has_no_route_for_removed_binding(builtin_components, tmp_path: Path) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    editor.create_event_handler(component_id, "click")
+    assert editor.clear_event_handler(component_id, "click")
+
+    project = DuiProjectGenerator().generate(document.program, tmp_path, tmp_path / "generated")
+    application = next(item.content for item in project.files if item.relative_path == "SuDuiApplication.cpp")
+    layout = next(item.content for item in project.files if item.relative_path == "SuDuiWindow.xml")
+    assert "::Notify" in application
+    assert "m_pm.MessageHandler(uMsg, wParam, lParam, lResult)" in application
+    assert 'type == _T("click")' not in application
+    assert "<Button" in layout
+    assert 'name="su_' in layout
+
+
+def test_window_xml_wraps_controls_in_container(builtin_components, tmp_path: Path) -> None:
+    """CDialogBuilder 只把第一个子控件当根，控件必须由容器包住才能全部挂载。"""
+    document, editor = _editor()
+    editor.add_component("button", 20, 20)
+    editor.add_component("edit", 20, 80)
+
+    project = DuiProjectGenerator().generate(document.program, tmp_path, tmp_path / "generated")
+    layout = next(item.content for item in project.files if item.relative_path == "SuDuiWindow.xml")
+    assert layout.count("<Container") == 1
+    assert layout.index("<Container") < layout.index("<Button")
+    assert layout.index("</Container>") > layout.index("<Button")
+
+
+def test_property_editor_reflects_trimmed_contract(qtbot, builtin_components) -> None:
+    """属性面板不再显示 tab_stop，事件区只列出 duilib 真实会发的通知。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    program = create_project("window", "属性面板")
+    form = program.forms[0]
+    form.components.append(
+        WindowComponent(
+            id="label_1", kind="label", name="label_1", text="标题", x=8, y=8, width=120, height=24
+        )
+    )
+    form.components.append(
+        WindowComponent(
+            id="edit_1", kind="edit", name="edit_1", text="", x=8, y=40, width=160, height=28
+        )
+    )
+    widget = FormPropertyEditor()
+    qtbot.addWidget(widget)
+
+    assert "tab_stop" not in widget._component_checks
+
+    widget.show_node(program, "form_component", "label_1")
+    assert widget._active_event_names == []
+
+    widget.show_node(program, "form_component", "edit_1")
+    assert widget._active_event_names == ["text_changed", "focus_in", "focus_out"]
+
+
+def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qtbot) -> None:
+    """按钮事件下拉列出 11 项，选中即创建 _组件名_事件名 并可重复跳转。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    assert editor.update_component(component_id, text="按钮3", name="按钮3")
+
+    widget = FormPropertyEditor()
+    qtbot.addWidget(widget)
+    created: list[tuple[str, str, bool]] = []
+
+    def on_requested(comp_id: str, event_name: str) -> None:
+        created.append(editor.create_event_handler(comp_id, event_name))
+
+    widget.event_handler_requested.connect(on_requested)
+
+    widget.show_node(document.program, "form_component", component_id)
+    combo = widget.event_binding
+    assert combo is not None
+    assert combo.count() == 11
+    assert combo.itemText(0) == "　被单击"
+    assert combo.itemData(0) == "click"
+    assert combo.itemText(1) == "　鼠标左键被按下"
+    assert combo.itemData(1) == "mouse_left_down"
+
+    combo.activated[int].emit(0)
+    handler_id, handler_name, changed = created[-1]
+    assert changed is True
+    assert handler_name == "_按钮3_被单击"
+    assert document.program.find_subroutine(handler_id) is not None
+
+    # 鼠标事件同样创建易语言风格命名的子程序。
+    combo.activated[int].emit(1)
+    mouse_handler_id, mouse_name, mouse_changed = created[-1]
+    assert mouse_changed is True
+    assert mouse_name == "_按钮3_鼠标左键被按下"
+    assert document.program.find_subroutine(mouse_handler_id) is not None
+
+    # 刷新后已绑定的项加勾，并带上对应的处理函数名。
+    widget.show_node(document.program, "form_component", component_id)
+    assert combo.itemText(0) == "✔ 被单击（_按钮3_被单击）"
+    assert combo.itemText(1) == "✔ 鼠标左键被按下（_按钮3_鼠标左键被按下）"
+
+    # 已绑定后再次点选同一项：复用同一子程序，不重复创建。
+    combo.activated[int].emit(0)
+    assert created[-1][0] == handler_id
+    assert created[-1][2] is False
+
+    # 事件下拉常驻面板底部（无标签、无分组框，不挂在滚动内容里）。
+    assert combo.parent() is widget
+    assert not combo.isHidden()
+
+    # 选中窗体时列出全部窗口事件（13 项），事件下拉仍然常驻可用。
+    widget.show_node(document.program, "form", document.program.forms[0].id)
+    assert combo.count() == 13
+    assert combo.itemData(0) == "window_create"
+    assert not combo.isHidden()
+    assert combo.isEnabled()

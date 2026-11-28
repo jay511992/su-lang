@@ -39,7 +39,7 @@ def test_missing_download_explains_directory_nesting(tmp_path: Path):
     assert any("compiler_x86" in message and "debugger" in message for message in messages)
 
 
-@pytest.mark.parametrize("relative", ["debuggers/x86/cdb.exe", "compiler/atlmfc/include/afxwin.h", "manifest.json"])
+@pytest.mark.parametrize("relative", ["debuggers/x86/cdb.exe", "compiler/lib/x64/libcmt.lib", "manifest.json"])
 def test_incomplete_download_is_rejected(tmp_path: Path, relative: str):
     root = tmp_path / "msvc"
     _create_bundle(root)
@@ -64,4 +64,4 @@ def test_environment_layout_checks_standard_include_directory(tmp_path: Path):
     (root / "compiler" / "include").rmdir()
     ready, messages = check_environment(root)
     assert not ready
-    assert any("Win32：IDE 内置 MSVC/MFC 缺少" in message for message in messages)
+    assert any("Win32：IDE 内置 MSVC/DUI 缺少" in message for message in messages)

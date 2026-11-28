@@ -1,4 +1,4 @@
-"""从支持库头文件构建 MFC 组件定义。
+"""从支持库头文件构建 DUI 组件定义。
 
 组件元数据声明在类前，属性、方法和事件元数据紧贴各自的接口声明宏。
 加载阶段只解析文本，不执行支持库源码或二进制代码。
@@ -17,9 +17,9 @@ from model.component_events import (
 )
 from model.window_form import (
     ComponentDefinition,
+    ComponentDuiDefinition,
+    ComponentDuiEventDefinition,
     ComponentInterfaceDefinition,
-    ComponentMfcDefinition,
-    ComponentMfcEventDefinition,
     ComponentPreviewDefinition,
 )
 from modules.header_parser import HeaderParser
@@ -61,10 +61,14 @@ def _validate_component(component: LibraryComponent, source: Path) -> None:
         raise ValueError(f"组件 {component.key} 的 C++ 类名无效：{component.class_name}")
     if not 1 <= component.default_width <= 4096 or not 1 <= component.default_height <= 4096:
         raise ValueError(f"组件 {component.key} 的 @default_size 必须在 1 到 4096 之间")
-    if component.mfc_create_mode not in {"text", "plain", "resource"}:
-        raise ValueError(f"组件 {component.key} 的 @mfc_create 只支持 text、plain 或 resource")
-    if not re.fullmatch(r"[A-Za-z0-9_ |()]+", component.mfc_style):
-        raise ValueError(f"组件 {component.key} 的 @mfc_style 包含不安全字符")
+    if component.dui_create_mode not in {"xml", "code"}:
+        raise ValueError(f"组件 {component.key} 的 @dui_create 只支持 xml 或 code")
+    if component.dui_create_mode == "xml" and not component.dui_control:
+        raise ValueError(f"组件 {component.key} 的 @dui_control 必须声明 duilib 控件标签")
+    if component.dui_control and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", component.dui_control):
+        raise ValueError(f"组件 {component.key} 的 @dui_control 不是有效的 duilib 控件标签")
+    if not re.fullmatch(r"[A-Za-z0-9_=\"#%,.()|\- ]*", component.dui_style):
+        raise ValueError(f"组件 {component.key} 的 @dui_style 包含不安全字符")
     for kind, interfaces in (
         ("属性", component.properties),
         ("方法", component.methods),
@@ -80,13 +84,13 @@ def _validate_component(component: LibraryComponent, source: Path) -> None:
                 raise ValueError(f"组件 {component.key} 的{kind} key 重复：{interface.key}")
             seen.add(interface.key)
     declared_events = {item.key for item in component.events}
-    for event_key, macro, notification in component.mfc_events:
+    for event_key, notify_type, arguments in component.dui_events:
         if event_key not in declared_events:
-            raise ValueError(f"组件 {component.key} 的 @mfc_event 引用了未声明事件：{event_key}")
-        if not re.fullmatch(r"ON_[A-Z0-9_]+", macro):
-            raise ValueError(f"组件 {component.key} 的 MFC 消息宏无效：{macro}")
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", notification):
-            raise ValueError(f"组件 {component.key} 的 MFC 通知码无效：{notification}")
+            raise ValueError(f"组件 {component.key} 的 @dui_event 引用了未声明事件：{event_key}")
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", notify_type):
+            raise ValueError(f"组件 {component.key} 的 duilib Notify 类型无效：{notify_type}")
+        if arguments not in {"sender", "text", "selection", "none"}:
+            raise ValueError(f"组件 {component.key} 的事件参数生成器无效：{arguments}")
     del source
 
 
@@ -157,14 +161,14 @@ def _build_definition(
         if component.preview_qt_class
         else None
     )
-    mfc = ComponentMfcDefinition(
-        class_name=component.class_name,
+    dui = ComponentDuiDefinition(
+        class_name=component.dui_control or component.class_name,
         header=_header_include_name(manifest, header),
-        create_mode=component.mfc_create_mode,
-        style=component.mfc_style,
+        create_mode=component.dui_create_mode,
+        style=component.dui_style,
         events=tuple(
-            (event_key, ComponentMfcEventDefinition(macro, notification))
-            for event_key, macro, notification in component.mfc_events
+            (event_key, ComponentDuiEventDefinition(notify_type, arguments))
+            for event_key, notify_type, arguments in component.dui_events
         ),
     )
     definition = ComponentDefinition(
@@ -179,7 +183,7 @@ def _build_definition(
         methods=tuple(item.key for item in component.methods),
         properties=tuple(item.key for item in component.properties),
         preview=preview,
-        mfc=mfc,
+        dui=dui,
         module_id=manifest.id,
         property_defaults=tuple(
             (item.key, item.default_value)

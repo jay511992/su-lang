@@ -5,7 +5,8 @@ from copy import deepcopy
 from typing import Any
 
 from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Subroutine
-from model.component_events import event_parameters
+from model.component_events import event_display_name, event_parameters
+from model.form_events import form_event_definition
 from model.identifiers import is_identifier
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
 from project_formats import SOURCE_SUFFIX
@@ -90,13 +91,40 @@ class FormEditor:
         return self.document.commit_validated("修改窗体组件", operation)
 
     def create_event_handler(self, component_id: str, event_name: str) -> tuple[str, str, bool]:
-        """创建并绑定组件事件子程序，返回子程序 ID、名称和是否发生修改。"""
+        """创建并绑定事件子程序，返回子程序 ID、名称和是否发生修改。
+
+        ``component_id`` 传窗体 ID 时按窗体事件处理（命名 ``_窗体名_事件名``），
+        否则按组件事件处理（命名 ``_组件名_事件名``）。
+        """
         handler_id = ""
         handler_name = ""
 
         def operation(program: Program) -> None:
             nonlocal handler_id, handler_name
             form = self._form(program)
+            if component_id == form.id:
+                event = form_event_definition(event_name)
+                if event is None:
+                    raise ValueError(f"窗体不支持事件：{event_name}")
+                current_target = str(form.events.get(event_name, "")).strip()
+                current = program.find_subroutine(current_target) if current_target else None
+                if current is not None:
+                    handler_id = current[1].id
+                    handler_name = current[1].name
+                    return
+                assembly = self._event_assembly(program)
+                base_name = self._auto_handler_name(form.name, event.event.display_name, "_窗口")
+                handler_name = self._unique_routine_name(assembly, base_name)
+                routine = Subroutine(
+                    name=handler_name,
+                    return_type=DataType("无返回值"),
+                    parameters=self._event_parameter_list(event_name, ()),
+                )
+                assembly.subroutines.append(routine)
+                form.events[event_name] = routine.id
+                handler_id = routine.id
+                return
+
             component = self._component(form, component_id)
             definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
             if definition is None or event_name not in definition.events:
@@ -109,39 +137,16 @@ class FormEditor:
                 return
 
             assembly = self._event_assembly(program)
-            component_name = component.name if is_identifier(component.name) else component.kind
-            event_key = event_name if is_identifier(event_name) else "event"
-            base_name = f"on_{component_name}_{event_key}"
-            if not is_identifier(base_name):
-                base_name = "on_component_event"
-            used_names = {item.name.casefold() for item in assembly.subroutines}
-            handler_name = base_name
-            suffix = 2
-            while handler_name.casefold() in used_names:
-                handler_name = f"{base_name}_{suffix}"
-                suffix += 1
-            parameters = []
-            parameter_names = set()
-            for index, parameter in enumerate(event_parameters(event_name)):
-                base = parameter.name if is_identifier(parameter.name) else f"param{index + 1}"
-                parameter_name = base
-                suffix = 2
-                # 支持库的中文参数改名后仍需避免与其他参数重名。
-                while parameter_name.casefold() in parameter_names:
-                    parameter_name = f"{base}_{suffix}"
-                    suffix += 1
-                parameter_names.add(parameter_name.casefold())
-                parameters.append(Parameter(
-                    name=parameter_name,
-                    type=DataType(parameter.type_name),
-                    is_by_ref=parameter.is_by_ref,
-                    is_array=parameter.is_array,
-                    remark=parameter.remark,
-                ))
+            base_name = self._auto_handler_name(
+                component.name if is_identifier(component.name) else "组件",
+                event_display_name(event_name) or "事件",
+                "_组件",
+            )
+            handler_name = self._unique_routine_name(assembly, base_name)
             routine = Subroutine(
                 name=handler_name,
                 return_type=DataType("无返回值"),
-                parameters=parameters,
+                parameters=self._event_parameter_list(event_name, event_parameters(event_name)),
             )
             assembly.subroutines.append(routine)
             component.events[event_name] = routine.id
@@ -149,6 +154,53 @@ class FormEditor:
 
         changed = self.document.commit_validated("创建并绑定组件事件", operation)
         return handler_id, handler_name, changed
+
+    @staticmethod
+    def _auto_handler_name(owner_name: str, display_name: str, fallback: str) -> str:
+        """按易语言习惯拼 ``_名称_事件名``；非法标识符回退 ``_组件_事件``。"""
+        owner = owner_name if is_identifier(owner_name) else fallback.strip("_")
+        event_key = display_name if is_identifier(display_name) else "事件"
+        base_name = f"_{owner}_{event_key}"
+        return base_name if is_identifier(base_name) else "_组件_事件"
+
+    @staticmethod
+    def _unique_routine_name(assembly: Assembly, base_name: str) -> str:
+        """同名子程序追加 ``_2``、``_3`` 去重。"""
+        used_names = {item.name.casefold() for item in assembly.subroutines}
+        handler_name = base_name
+        suffix = 2
+        while handler_name.casefold() in used_names:
+            handler_name = f"{base_name}_{suffix}"
+            suffix += 1
+        return handler_name
+
+    @staticmethod
+    def _event_parameter_list(
+        event_name: str,
+        definitions: Iterable[object],
+    ) -> list[Parameter]:
+        """把事件参数定义转成子程序参数，并保证中文参数名不重名。"""
+        parameters = []
+        parameter_names: set[str] = set()
+        for index, definition in enumerate(definitions):
+            base = str(getattr(definition, "name", "") or "")
+            base = base if is_identifier(base) else f"param{index + 1}"
+            parameter_name = base
+            suffix = 2
+            while parameter_name.casefold() in parameter_names:
+                parameter_name = f"{base}_{suffix}"
+                suffix += 1
+            parameter_names.add(parameter_name.casefold())
+            parameters.append(Parameter(
+                name=parameter_name,
+                type=DataType(str(getattr(definition, "type_name", "文本型") or "文本型")),
+                is_by_ref=bool(getattr(definition, "is_by_ref", False)),
+                is_array=bool(getattr(definition, "is_array", False)),
+                remark=str(getattr(definition, "remark", "") or ""),
+            ))
+        if not parameters and event_name:
+            return []
+        return parameters
 
     @staticmethod
     def _event_assembly(program: Program) -> Assembly:
@@ -164,6 +216,50 @@ class FormEditor:
         program.assemblies.append(assembly)
         program.code_files.append(code_file)
         return assembly
+
+    def clear_event_handler(self, component_id: str, event_name: str) -> bool:
+        """解除事件绑定，并清理仅由该绑定引用的自动生成子程序（组件或窗体）。"""
+        removed_id = ""
+
+        def operation(program: Program) -> None:
+            nonlocal removed_id
+            form = self._form(program)
+            if component_id == form.id:
+                removed_id = str(form.events.pop(event_name, "") or "")
+            else:
+                component = self._component(form, component_id)
+                removed_id = str(component.events.pop(event_name, "") or "")
+            if removed_id:
+                self._prune_handler(program, removed_id)
+
+        return self.document.commit_validated("解除组件事件绑定", operation)
+
+    @staticmethod
+    def _bound_handler_ids(program: Program) -> set[str]:
+        targets: set[str] = set()
+        for form in program.forms:
+            targets.update(str(target) for target in form.events.values() if target)
+            for component in form.components:
+                targets.update(str(target) for target in component.events.values() if target)
+        return targets
+
+    @classmethod
+    def _prune_handler(cls, program: Program, handler_id: str) -> bool:
+        """删除无组件引用、无语句的自动事件子程序（``_组件名_事件名`` 形式）。"""
+        if not handler_id or handler_id in cls._bound_handler_ids(program):
+            return False
+        for assembly in program.assemblies:
+            for routine in list(assembly.subroutines):
+                if routine.id != handler_id:
+                    continue
+                # 自动名形如 _按钮3_被单击（以 _ 开头且至少两段）；_启动子程序
+                # 这类单段下划线名称不会被当作组件事件处理函数清理。
+                automatic = routine.name.startswith("_") and routine.name.count("_") >= 2
+                if not automatic or routine.statements or routine.variables:
+                    return False
+                assembly.subroutines.remove(routine)
+                return True
+        return False
 
     def update_form(self, **values) -> bool:
         allowed = {"name", "title", "width", "height", "properties"}
@@ -204,7 +300,17 @@ class FormEditor:
             )
             if locked is not None:
                 raise ValueError(f"组件已锁定，不能删除：{locked.name}")
+            removed_handlers = sorted({
+                str(target)
+                for item in form.components
+                if item.id in selected_ids
+                for target in item.events.values()
+                if target
+            })
             form.components[:] = [item for item in form.components if item.id not in selected_ids]
+            # 删除组件后，其事件绑定指向的自动子程序若已无任何引用，一并清理。
+            for handler_id in removed_handlers:
+                self._prune_handler(program, handler_id)
 
         description = "删除窗体组件" if len(requested_ids) == 1 else "批量删除窗体组件"
         return self.document.commit_validated(description, operation)

@@ -35,7 +35,7 @@ def check_environment(root: Path) -> tuple[bool, list[str]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="只读检查 Win32/x64 MSVC、MFC、SDK 和 CDB 目录")
+    parser = argparse.ArgumentParser(description="只读检查 Win32/x64 MSVC、SDK 和 CDB 目录")
     parser.add_argument("--root", type=Path, default=ide_tools_root() / "msvc", help="工具链 msvc 目录")
     arguments = parser.parse_args()
     try:

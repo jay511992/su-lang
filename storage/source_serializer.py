@@ -23,6 +23,10 @@ from model.data_types import (
     type_label,
 )
 from model.declarations import named_declarations
+from model.flow_commands import (
+    flow_command_key,
+    flow_command_spec,
+)
 from model.resources import (
     RESOURCE_DIRECTIVE_KINDS,
     ProjectResource,
@@ -32,10 +36,6 @@ from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import (
     canonical_flow_command,
     normalize_flow_command_line,
-)
-from modules.flow_commands import (
-    flow_command_key,
-    flow_command_spec,
 )
 
 TableRow: TypeAlias = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement | ProjectResource

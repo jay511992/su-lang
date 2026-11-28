@@ -6,14 +6,12 @@ from typing import TYPE_CHECKING
 from project_formats import MODULE_SUFFIX, PROJECT_SUFFIX, SOURCE_SUFFIX, is_module_path
 
 if TYPE_CHECKING:
-    from .manifest_store import ManifestStore
-    from .paths import ProjectPaths
     from .project_store import ProjectStore
     from .recent_projects import RecentProjects
     from .source_file_store import SourceFileStore
     from .source_serializer import SourceSerializer
 
-_MODULES = {"ManifestStore": "manifest_store", "ProjectPaths": "paths", "ProjectStore": "project_store",
+_MODULES = {"ProjectStore": "project_store",
             "RecentProjects": "recent_projects", "SourceFileStore": "source_file_store",
             "SourceSerializer": "source_serializer"}
 
@@ -29,8 +27,6 @@ __all__ = [
     "MODULE_SUFFIX",
     "PROJECT_SUFFIX",
     "SOURCE_SUFFIX",
-    "ManifestStore",
-    "ProjectPaths",
     "ProjectStore",
     "RecentProjects",
     "SourceFileStore",

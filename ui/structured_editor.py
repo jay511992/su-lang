@@ -1773,9 +1773,27 @@ class StructuredCodeEditor(QScrollArea):
         if block is None:
             return None
         self.activate(subroutine_id)
-        table = block.tables["declaration"]
-        self.ensureWidgetVisible(table, 20, 30)
+        self._scroll_block_to_top(block)
         return block
+
+    def _scroll_block_to_top(self, block: RoutineBlock) -> None:
+        """把函数块顶部对齐视口，让跳转后能看到函数标题而不仅是最后一行。
+
+        新建函数块在本轮事件循环内可能还没有布局尺寸，因此立即滚动一次，
+        并在下一轮事件循环按最终几何再校正一次。
+        """
+        self._scroll_block_to_top_now(block)
+        QTimer.singleShot(0, lambda: self._scroll_block_to_top_now(block))
+
+    def _scroll_block_to_top_now(self, block: RoutineBlock | None) -> None:
+        if block is None:
+            return
+        try:
+            top = block.mapTo(self.content, QPoint(0, 0)).y()
+        except RuntimeError:  # 控件已随页面重建销毁
+            return
+        bar = self.verticalScrollBar()
+        bar.setValue(max(0, min(bar.maximum(), top - 8)))
 
     def show_all_subroutines(self) -> None:
         """显示当前代码文件的全部函数；仅在用户明确打开文件节点时创建。"""

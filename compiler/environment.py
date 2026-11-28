@@ -261,7 +261,7 @@ def _cached_msvc_environment_available(status: MsvcEnvironment) -> bool:
     """确认缓存指向的编译器和调试器仍然存在。"""
     compiler = status.get("compiler", "")
     debugger = status.get("debugger", "")
-    return bool(compiler and Path(compiler).is_file()) and _has_mfc_headers(status["environment"]) and (
+    return bool(compiler and Path(compiler).is_file()) and _has_dui_headers(status["environment"]) and (
         not debugger or Path(debugger).is_file()
     )
 
@@ -270,7 +270,7 @@ def _detect_msvc_environment_uncached(
     project_root: str | Path,
     configuration: BuildConfiguration,
 ) -> MsvcEnvironment:
-    """定位 MSVC 并加载对应平台的开发人员环境，同时验证 MFC 头文件。"""
+    """定位 MSVC 并加载对应平台的开发人员环境，同时验证 DUI 头文件。"""
     config = replace(configuration, environment=dict(configuration.environment), arguments=list(configuration.arguments))
     base_environment = tool_environment(project_root, process_environment(config.environment))
     configured = resolve_executable(config.compiler, project_root, base_environment) if config.compiler else ""
@@ -279,7 +279,7 @@ def _detect_msvc_environment_uncached(
     if config.compiler and configured and not config.auto_toolchain:
         if Path(configured).name.casefold() != "cl.exe":
             return {"compiler": configured, "environment": base_environment, "vcvarsall": "",
-                    "debugger": "", "error": "MFC 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
+                    "debugger": "", "error": "DUI 项目配置的编译器不是 cl.exe；请改用 MSVC 工具链。"}
         # 手动选择 IDE 随附的 cl.exe 时仍需加载对应平台的 INCLUDE/LIB/PATH；
         # 否则编译器虽然存在，但找不到标准库和 Windows SDK。
         portable_root = ide_tools_root() / "msvc"
@@ -290,12 +290,12 @@ def _detect_msvc_environment_uncached(
                 config.platform,
                 base_environment,
             )
-            if not portable_error and _has_mfc_headers(portable_environment):
+            if not portable_error and _has_dui_headers(portable_environment):
                 debugger = resolve_executable(config.debugger or "cdb.exe", project_root, portable_environment)
                 return {"compiler": configured, "debugger": debugger,
                         "environment": portable_environment,
                         "vcvarsall": str(portable_root / "manifest.json"), "error": ""}
-        if _has_mfc_headers(base_environment):
+        if _has_dui_headers(base_environment):
             debugger = resolve_executable(config.debugger or "cdb.exe", project_root, base_environment)
             return {"compiler": configured, "debugger": debugger, "environment": base_environment,
                     "vcvarsall": "", "error": ""}
@@ -309,7 +309,7 @@ def _detect_msvc_environment_uncached(
         )
         if not portable_error:
             compiler = _find_msvc_compiler(portable_environment)
-            if compiler and _has_mfc_headers(portable_environment):
+            if compiler and _has_dui_headers(portable_environment):
                 debugger_path = portable_root / "debuggers" / ("x86" if config.platform == "Win32" else "x64") / "cdb.exe"
                 if not debugger_path.is_file():
                     return {"compiler": compiler, "debugger": "", "environment": portable_environment,
@@ -323,13 +323,13 @@ def _detect_msvc_environment_uncached(
                     "error": "",
                 }
     compiler = configured or resolve_executable("cl.exe", project_root, base_environment)
-    if compiler and Path(compiler).name.casefold() == "cl.exe" and _has_mfc_headers(base_environment):
+    if compiler and Path(compiler).name.casefold() == "cl.exe" and _has_dui_headers(base_environment):
         debugger = resolve_executable(config.debugger or "cdb.exe", project_root, base_environment)
         return {"compiler": compiler, "debugger": debugger, "environment": base_environment,
                 "vcvarsall": "", "error": ""}
     if os.name != "nt":
         return {"compiler": "", "debugger": "", "environment": base_environment, "vcvarsall": "",
-                "error": "MFC 只能在 Windows 上使用 MSVC 构建。"}
+                "error": "DUI 只能在 Windows 上使用 MSVC 构建。"}
 
     vswhere = _find_vswhere(base_environment)
     if not vswhere:
@@ -398,9 +398,9 @@ def _detect_msvc_environment_uncached(
     if not compiler:
         return {"compiler": "", "debugger": "", "environment": environment, "vcvarsall": str(vcvarsall),
                 "error": "Visual Studio 环境已加载，但没有找到 cl.exe。"}
-    if not _has_mfc_headers(environment):
+    if not _has_dui_headers(environment):
         return {"compiler": compiler, "debugger": "", "environment": environment, "vcvarsall": str(vcvarsall),
-                "error": "当前 Visual Studio 未安装 MFC。请在安装器中添加“适用于最新 v143 生成工具的 C++ MFC”。"}
+                "error": "未找到 IDE 内置的 duilib 源码（third_party/duilib）。请重新安装完整的 SuLang IDE。"}
     debugger = resolve_executable(config.debugger or "cdb.exe", project_root, environment)
     return {"compiler": compiler, "debugger": debugger, "environment": environment,
             "vcvarsall": str(vcvarsall), "error": ""}
@@ -424,9 +424,11 @@ def _find_vswhere(environment: dict[str, str]) -> str:
     return ""
 
 
-def _has_mfc_headers(environment: dict[str, str]) -> bool:
-    include = next((value for name, value in environment.items() if name.casefold() == "include"), "")
-    return any((Path(entry) / "afxwin.h").is_file() for entry in include.split(os.pathsep) if entry)
+def _has_dui_headers(environment: dict[str, str]) -> bool:
+    """DUI 后端使用 IDE 内置 duilib 源码，不再依赖 Visual Studio 的 MFC/ATL。"""
+    del environment
+    duilib_header = Path(__file__).resolve().parents[1] / "third_party" / "duilib" / "DuiLib" / "UIlib.h"
+    return duilib_header.is_file()
 
 
 def _find_msvc_compiler(environment: dict[str, str]) -> str:
@@ -480,13 +482,13 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
             debugger_summary]
 
 
-def mfc_environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
-    """返回 MFC/MSVC 专用诊断，供窗口项目环境页显示。"""
+def dui_environment_report(configuration: BuildConfiguration, project_root: str | Path) -> list[str]:
+    """返回 DUI/MSVC 专用诊断，供窗口项目环境页显示。"""
     status = detect_msvc_environment(project_root, configuration)
     return [
         f"MSVC 编译器：{status['compiler'] or '未找到'}",
         f"MSVC 调试器：{status['debugger'] or '未找到 CDB'}",
         f"MSVC 环境来源：{status['vcvarsall'] or '已由当前进程提供/未找到'}",
-        f"MSVC/MFC 组件：{'可用' if not status['error'] else status['error']}",
-        "MSVC 调试环境：CDB/PDB 后端已启用，可用于普通控制台、窗口和 MFC 项目。",
+        f"MSVC/DUI 组件：{'可用' if not status['error'] else status['error']}",
+        "MSVC 调试环境：CDB/PDB 后端已启用，可用于普通控制台、窗口和 DUI 项目。",
     ]

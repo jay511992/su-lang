@@ -117,7 +117,7 @@ class DebugService:
         # compiler 配置，不能因此把 x64 MSVC 目标误判为 MinGW/GDB。
         configuration = resolve_toolchain_configuration(configuration, root)
         uses_msvc = (
-            getattr(program, "metadata", {}).get("ui_framework") == "mfc"
+            getattr(program, "metadata", {}).get("ui_framework") == "dui"
             or Path(configuration.compiler).name.casefold() == "cl.exe"
             or (os.name == "nt" and configuration.auto_toolchain and configuration.platform in {"Win32", "x64"})
         )

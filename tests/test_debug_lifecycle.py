@@ -140,7 +140,7 @@ def test_call_stack_location_requires_exact_generated_line():
 
 
 def test_plain_msvc_project_uses_cdb_backend(tmp_path, monkeypatch):
-    """普通控制台项目选择 cl.exe 后应和 MFC 一样使用 CDB/PDB。"""
+    """普通控制台项目选择 cl.exe 后应和 DUI 一样使用 CDB/PDB。"""
     program = create_project("console", name="MsvcDebugBackend")
     executable = tmp_path / "program.exe"
     executable.write_bytes(b"pe")
