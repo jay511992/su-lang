@@ -53,9 +53,9 @@
 
 | 下载页 | 提取码 |
 | --- | --- |
-| [夸克网盘](https://pan.quark.cn/s/7a98eed2066b) | 未提供，以分享页提示为准 |
-| [百度网盘](https://pan.baidu.com/s/1uYJALMkRaGeEFchu0mE-oQ?pwd=hq6n) | `hq6n` |
-| [迅雷云盘](https://pan.xunlei.com/s/VP5ltELC1ZqaNx9lVoyrI1gJA1?pwd=23s6) | `23s6` |
+| [夸克网盘](https://pan.quark.cn/s/c6db63445f6f) | 未提供，以分享页提示为准 |
+| [百度网盘](https://pan.baidu.com/s/1dHFpTLukXQfI-QAHfFXpKQ?pwd=6mcd) | `6mcd` |
+| [迅雷云盘](https://pan.xunlei.com/s/VP7lzn-GgdpeRPecAGrOVPFYA1?pwd=yfqg) | `yfqg` |
 
 压缩包大小：**1.32 GB**；解压后约 4.87 GiB。大小及以下 SHA-256 由维护者提供，下载后请自行校验：
 

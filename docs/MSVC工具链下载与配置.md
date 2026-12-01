@@ -8,11 +8,12 @@ IDE 当前不会自动下载或自动更新网盘工具链。
 
 | 网盘 | 下载链接 | 提取码 |
 | --- | --- | --- |
-| 夸克网盘 | [打开下载页](https://pan.quark.cn/s/7a98eed2066b) | 未提供，以分享页提示为准 |
-| 百度网盘 | [打开下载页](https://pan.baidu.com/s/1uYJALMkRaGeEFchu0mE-oQ?pwd=hq6n) | `hq6n`（链接已包含） |
-| 迅雷云盘 | [打开下载页](https://pan.xunlei.com/s/VP5ltELC1ZqaNx9lVoyrI1gJA1?pwd=23s6) | `23s6`（链接已包含） |
+| 夸克网盘 | [打开下载页](https://pan.quark.cn/s/c6db63445f6f) | 未提供，以分享页提示为准 |
+| 百度网盘 | [打开下载页](https://pan.baidu.com/s/1dHFpTLukXQfI-QAHfFXpKQ?pwd=6mcd) | `6mcd`（链接已包含） |
+| 迅雷云盘 | [打开下载页](https://pan.xunlei.com/s/VP7lzn-GgdpeRPecAGrOVPFYA1?pwd=yfqg) | `yfqg`（链接已包含） |
 
 以上为维护者提供的分享入口，可选择可访问的网盘。当前尚未核验分享有效性、下载内容及三处文件是否一致。
+此前分享的旧入口（百度提取码 `hq6n`、迅雷提取码 `23s6`）已停止使用，以本表为准。
 提取码仅用于访问分享，不是文件校验值。维护者已提供压缩包大小和 SHA-256，见下表；下载后请校验，
 不一致时停止使用。当前尚未独立下载核算，不能据此认定三个网盘的实际文件已经核验一致。
 链接失效、要求未公布的提取码或包版本不明确时，请向维护者反馈，不要改用未知来源的转载包。
