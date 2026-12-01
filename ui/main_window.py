@@ -48,6 +48,11 @@ from services.project_service import ProjectService
 from state.form_editor import FormEditor
 from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinitionEditor
 from storage.editor_settings import EditorSettingsStore
+from storage.project_assets import (
+    IMAGE_FILE_FILTER,
+    copy_into_resources,
+    relative_resource_path,
+)
 from storage.recent_projects import RecentProjects
 from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.call_property_editor import CallPropertyTarget
@@ -239,6 +244,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
         self.property_panel = PropertyPanel()
         self.property_panel.form_property_changed.connect(self._on_form_property_changed)
+        self.property_panel.form_image_pick_requested.connect(
+            self._on_form_image_pick_requested
+        )
         self.property_panel.form_event_handler_requested.connect(
             self._create_component_event_handler
         )
@@ -1871,6 +1879,42 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             return
         if changed:
             self._on_document_changed()
+
+    def _on_form_image_pick_requested(self) -> None:
+        """属性面板「浏览…」：选图片、复制进项目 resources、写回相对路径。"""
+        selection = self.property_panel.selection
+        if selection is None or selection[0] != "form_component":
+            return
+        node_id = selection[1]
+        form = next(
+            (item for item in self.document.program.forms if item.find_component(node_id)),
+            None,
+        )
+        component = form.find_component(node_id) if form is not None else None
+        if form is None or component is None or component.kind != "picture":
+            return
+        if self.document.path is None:
+            self.statusBar().showMessage("请先保存项目，再选择图片文件", 7000)
+            return
+        project_root = self.document.path.parent
+        selected, _filter = QFileDialog.getOpenFileName(
+            self,
+            "选择图片框图片",
+            str(project_root),
+            IMAGE_FILE_FILTER,
+        )
+        if not selected:
+            return
+        try:
+            target = copy_into_resources(Path(selected), project_root)
+            relative = relative_resource_path(target, project_root)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "选择图片", f"复制图片失败：{error}")
+            return
+        self._on_form_property_changed("form_component", node_id, "property:image", relative)
+        # 属性面板只在选择变化时重建，这里主动回填一次，路径框立刻显示新图片。
+        self.property_panel.show_node(self.document.program, "form_component", node_id)
+        self.statusBar().showMessage(f"图片框已设置图片：{relative}", 5000)
 
     def _create_component_event_handler(self, node_id: str, event_name: str) -> None:
         """从属性面板入口创建并绑定事件处理子程序（组件或窗体）。"""

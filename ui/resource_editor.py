@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QPoint
@@ -11,6 +10,7 @@ from model.resources import ProjectResource
 from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from state.structure_editor import ResourceEditor
+from storage.project_assets import copy_into_resources, relative_resource_path
 from ui.table_code_page import TableCodePage
 from ui.table_editor import create_table_editor
 from ui.table_models import StructureTableModel
@@ -176,16 +176,8 @@ class ResourceEditorPage(TableCodePage):
         if not selected:
             return
         source = Path(selected).resolve()
-        resource_dir = self.document.path.parent / "resources"
-        resource_dir.mkdir(parents=True, exist_ok=True)
-        target = resource_dir / source.name
-        counter = 2
-        while target.exists() and target.resolve() != source:
-            target = resource_dir / f"{source.stem}_{counter}{source.suffix}"
-            counter += 1
-        if target.resolve() != source:
-            shutil.copy2(source, target)
-        relative_path = target.relative_to(self.document.path.parent).as_posix()
+        target = copy_into_resources(source, self.document.path.parent)
+        relative_path = relative_resource_path(target, self.document.path.parent)
         if relative_path == resource.path:
             return
         if self.commands.update_field("resources", resource.id, "path", relative_path):
@@ -205,15 +197,7 @@ class ResourceEditorPage(TableCodePage):
         if not selected:
             return
         source = Path(selected).resolve()
-        resource_dir = self.document.path.parent / "resources"
-        resource_dir.mkdir(parents=True, exist_ok=True)
-        target = resource_dir / source.name
-        counter = 2
-        while target.exists() and target.resolve() != source:
-            target = resource_dir / f"{source.stem}_{counter}{source.suffix}"
-            counter += 1
-        if target.resolve() != source:
-            shutil.copy2(source, target)
+        target = copy_into_resources(source, self.document.path.parent)
         existing_ids = {
             int(item.resource_id) for item in self.document.program.resources
             if item.resource_id.isdecimal()
@@ -221,7 +205,7 @@ class ResourceEditorPage(TableCodePage):
         numeric_id = next(value for value in range(2000, 65535) if value not in existing_ids)
         resource = ProjectResource(
             name=target.stem, kind=self._kind_for_path(target),
-            path=target.relative_to(self.document.path.parent).as_posix(),
+            path=relative_resource_path(target, self.document.path.parent),
             resource_id=str(numeric_id),
         )
         self.document.commit("添加资源", lambda program: program.resources.insert(insertion, resource))

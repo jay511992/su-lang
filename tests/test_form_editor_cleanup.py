@@ -34,26 +34,33 @@ def _editor() -> tuple[ProjectDocument, FormEditor]:
     return document, FormEditor(document, document.program.forms[0].id)
 
 
+INTERACTION_EVENTS = (
+    "mouse_left_down",
+    "mouse_left_up",
+    "double_click",
+    "mouse_right_down",
+    "mouse_right_up",
+    "mouse_move",
+    "focus_in",
+    "focus_out",
+    "key_down",
+    "key_up",
+)
+
+
 def test_builtin_definition_matches_header_contract(builtin_components) -> None:
     label = component_definition("label")
-    assert label is not None and label.events == ()
+    # 标签不发 click，但与其他组件一样提供交互十项。
+    assert label is not None and tuple(label.events) == INTERACTION_EVENTS
     button = component_definition("button")
-    # 按钮对齐易语言事件表：单击、鼠标左右键按下/放开、双击、移动、焦点、按键。
-    assert button is not None and tuple(button.events) == (
-        "click",
-        "mouse_left_down",
-        "mouse_left_up",
-        "double_click",
-        "mouse_right_down",
-        "mouse_right_up",
-        "mouse_move",
-        "focus_in",
-        "focus_out",
-        "key_down",
-        "key_up",
-    )
+    # 按钮对齐易语言事件表：单击 + 交互十项。
+    assert button is not None and tuple(button.events) == ("click", *INTERACTION_EVENTS)
     edit = component_definition("edit")
     assert edit is not None and "alignment" not in edit.properties
+    assert tuple(edit.events) == ("text_changed", *INTERACTION_EVENTS)
+    combo = component_definition("combo")
+    assert combo is not None and "font_family" not in combo.properties
+    assert tuple(combo.events) == ("selection_changed", *INTERACTION_EVENTS)
     multiline = component_definition("multiline_edit")
     assert multiline is not None and multiline.dui is not None
     assert multiline.dui.class_name == "RichEdit"
@@ -175,10 +182,10 @@ def test_property_editor_reflects_trimmed_contract(qtbot, builtin_components) ->
     assert "tab_stop" not in widget._component_checks
 
     widget.show_node(program, "form_component", "label_1")
-    assert widget._active_event_names == []
+    assert widget._active_event_names == list(INTERACTION_EVENTS)
 
     widget.show_node(program, "form_component", "edit_1")
-    assert widget._active_event_names == ["text_changed", "focus_in", "focus_out"]
+    assert widget._active_event_names == ["text_changed", *INTERACTION_EVENTS]
 
 
 def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qtbot) -> None:
@@ -240,3 +247,44 @@ def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qt
     assert combo.itemData(0) == "window_create"
     assert not combo.isHidden()
     assert combo.isEnabled()
+
+
+def test_picture_property_row_offers_browse_and_clear(qtbot, builtin_components) -> None:
+    """图片框的「图片」属性要给路径输入框 + 浏览…/清除，而不是只能手打路径。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    program = create_project("window", "图片框图片属性")
+    form = program.forms[0]
+    form.components.append(
+        WindowComponent(
+            id="pic_1", kind="picture", name="图片框1", text="图片", x=8, y=8, width=180, height=120
+        )
+    )
+    widget = FormPropertyEditor()
+    qtbot.addWidget(widget)
+
+    widget.show_node(program, "form_component", "pic_1")
+    assert not widget._dynamic_rows["component:image"][0].isHidden()
+    assert widget._image_edit.text() == ""
+    assert widget._image_edit.placeholderText()
+
+    picked: list[bool] = []
+    changed: list[tuple[str, str, str, object]] = []
+    widget.image_pick_requested.connect(lambda: picked.append(True))
+    widget.property_changed.connect(
+        lambda kind, node_id, field, value: changed.append((kind, node_id, field, value))
+    )
+
+    widget._image_pick_button.click()
+    assert picked == [True], "浏览按钮没有请求选择图片"
+
+    widget._image_edit.setText("resources/old.png")
+    widget._image_clear_button.click()
+    assert widget._image_edit.text() == ""
+    assert changed[-1] == ("form_component", "pic_1", "property:image", "")
+
+    # 手工输入路径仍然提交相对路径，由生成器换成绝对路径。
+    widget._image_edit.setText("resources/new.png")
+    widget._image_edit.editingFinished.emit()
+    assert changed[-1] == ("form_component", "pic_1", "property:image", "resources/new.png")
+

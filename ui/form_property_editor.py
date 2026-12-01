@@ -87,6 +87,7 @@ class FormPropertyEditor(QWidget):
 
     property_changed = Signal(str, str, str, object)
     event_handler_requested = Signal(str, str)
+    image_pick_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -307,9 +308,26 @@ class FormPropertyEditor(QWidget):
         self._add_dynamic_row("component:current_index", "当前索引", self._current_index_spin, "基本")
 
         self._image_edit = QLineEdit()
-        self._image_edit.setPlaceholderText("图片路径，可留空")
-        self._image_edit.editingFinished.connect(partial(self._commit_line_property, "image", self._image_edit))
-        self._add_dynamic_row("component:image", "图片", self._image_edit, "基本")
+        self._image_edit.setPlaceholderText("图片路径，可留空；也可点“浏览…”选择")
+        self._image_edit.editingFinished.connect(
+            partial(self._commit_line_property, "image", self._image_edit)
+        )
+        image_host = QWidget()
+        image_layout = QHBoxLayout(image_host)
+        image_layout.setContentsMargins(0, 0, 0, 0)
+        image_layout.setSpacing(3)
+        image_layout.addWidget(self._image_edit, 1)
+        self._image_pick_button = QToolButton()
+        self._image_pick_button.setText("浏览…")
+        self._image_pick_button.setToolTip("选择图片文件，自动复制到项目 resources 目录")
+        self._image_pick_button.clicked.connect(self.image_pick_requested.emit)
+        image_layout.addWidget(self._image_pick_button)
+        self._image_clear_button = QToolButton()
+        self._image_clear_button.setText("清除")
+        self._image_clear_button.setToolTip("清除图片框图片，回到占位文本")
+        self._image_clear_button.clicked.connect(self._clear_image_property)
+        image_layout.addWidget(self._image_clear_button)
+        self._add_dynamic_row("component:image", "图片", image_host, "基本")
 
         self._font_family_combo = LimitedFontComboBox()
         self._font_family_combo.currentFontChanged.connect(self._commit_font_family)
@@ -787,6 +805,13 @@ class FormPropertyEditor(QWidget):
 
     def _commit_line_property(self, field: str, editor: QLineEdit) -> None:
         self._emit_change(f"property:{field}", editor.text())
+
+    def _clear_image_property(self) -> None:
+        """清空图片框的图片属性，设计器预览立刻回到占位文本。"""
+        if self._updating:
+            return
+        self._image_edit.clear()
+        self._commit_line_property("image", self._image_edit)
 
     def _commit_font_family(self, font: QFont) -> None:
         """提交支持库字体名称，项目中继续保存稳定字符串。"""

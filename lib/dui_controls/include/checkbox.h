@@ -13,8 +13,16 @@
 // @dui_create xml
 // @dui_control CheckBox
 // @dui_event click click sender
+// @dui_event mouse_left_down buttondown sender
+// @dui_event mouse_left_up buttonup sender
+// @dui_event double_click dblclick sender
+// @dui_event mouse_right_down rbuttondown sender
+// @dui_event mouse_right_up contextmenu sender
+// @dui_event mouse_move mousemove sender
 // @dui_event focus_in setfocus sender
 // @dui_event focus_out killfocus sender
+// @dui_event key_down keydown sender
+// @dui_event key_up keyup sender
 class CSuCheckBox final {
 public:
     // @name 标题
@@ -122,11 +130,59 @@ public:
     // @group 事件
     SULANG_DUI_EVENT(click, sender);
 
+    // @name 鼠标左键被按下
+    // @description 鼠标左键在组件上按下时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(mouse_left_down, sender);
+
+    // @name 鼠标左键被放开
+    // @description 鼠标左键在组件上放开时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(mouse_left_up, sender);
+
+    // @name 被双击
+    // @description 鼠标左键在组件上双击时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(double_click, sender);
+
+    // @name 鼠标右键被按下
+    // @description 鼠标右键在组件上按下时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(mouse_right_down, sender);
+
+    // @name 鼠标右键被放开
+    // @description 鼠标右键在组件上放开时触发（duilib 以 WM_CONTEXTMENU 承载右键抬起）。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(mouse_right_up, sender);
+
+    // @name 鼠标位置被移动
+    // @description 鼠标在组件上移动时触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(mouse_move, sender);
+
     // @name 获得焦点
     // @description 组件获得输入焦点时触发。
     // @param_name sender 发送者
     // @param_type sender 文本型
-    // @param sender 获得焦点的组件名称
+    // @param sender 触发事件的组件名称
     // @group 事件
     SULANG_DUI_EVENT(focus_in, sender);
 
@@ -134,8 +190,25 @@ public:
     // @description 组件失去输入焦点时触发。
     // @param_name sender 发送者
     // @param_type sender 文本型
-    // @param sender 失去焦点的组件名称
+    // @param sender 触发事件的组件名称
     // @group 事件
     SULANG_DUI_EVENT(focus_out, sender);
+
+    // @name 按下某键
+    // @description 组件拥有焦点时按下键盘按键触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(key_down, sender);
+
+    // @name 放开某键
+    // @description 组件拥有焦点时放开键盘按键触发。
+    // @param_name sender 发送者
+    // @param_type sender 文本型
+    // @param sender 触发事件的组件名称
+    // @group 事件
+    SULANG_DUI_EVENT(key_up, sender);
+
 
 };

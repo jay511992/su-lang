@@ -5,17 +5,29 @@ import re
 from pathlib import Path
 
 from compiler.cpp_generator import CppGenerator, CppProject, GeneratedCppFile
+from compiler.picture_assets import (
+    PICTURE_RESOURCE_TYPE,
+    picture_resource_expression,
+    picture_resource_files,
+)
 from model.ast import Program, Subroutine
 from model.component_events import event_parameters, is_uievent_source
 from model.data_types import effective_value_type
 from model.declarations import is_blank_name, named_declarations
 from model.form_events import FORM_EVENT_KEYS
-from model.window_form import WindowComponent, WindowForm, component_definition
+from model.window_form import (
+    WindowComponent,
+    WindowForm,
+    component_definition,
+)
 
 EventCall = tuple[WindowComponent, int, str, str, list[str]]
 
-# 由 SDK ControlFactory 接管、可通过 DoEvent 转发鼠标/键盘事件的 duilib 控件。
-EVENT_SINK_CLASSES = frozenset({"Button"})
+# 由 SDK ControlFactory 接管、可通过 DoEvent 转发鼠标/键盘/焦点事件的 duilib 控件。
+# 这些控件在 XML 里由工厂包装成 ComponentControl，才具备 SDK 事件通道。
+EVENT_SINK_CLASSES = frozenset({
+    "Button", "CheckBox", "Option", "Combo", "List", "Label", "Edit", "RichEdit",
+})
 
 WINDOW_XML_NAME = "SuDuiWindow.xml"
 ROOT_CONTAINER_NAME = "su_root_container"
@@ -62,18 +74,25 @@ class DuiProjectGenerator:
             generated_root,
             symbol_mode=symbol_mode,
         )
-        project.files.append(GeneratedCppFile("SuDuiApplication.cpp", self._render_application(program)))
-        project.files.append(GeneratedCppFile(WINDOW_XML_NAME, self._render_window_xml(program)))
-        project.files.append(GeneratedCppFile(WINDOW_RESOURCE_HEADER_NAME, self._render_resource_header()))
-        project.files.append(GeneratedCppFile(WINDOW_RESOURCE_SCRIPT_NAME, self._render_resource_script()))
         root = Path(project_root).resolve() if project_root is not None else None
         output = Path(generated_root).resolve() if generated_root is not None else None
+        project.files.append(
+            GeneratedCppFile("SuDuiApplication.cpp", self._render_application(program, root))
+        )
+        project.files.append(GeneratedCppFile(WINDOW_XML_NAME, self._render_window_xml(program)))
+        project.files.append(GeneratedCppFile(WINDOW_RESOURCE_HEADER_NAME, self._render_resource_header()))
+        project.files.append(GeneratedCppFile(WINDOW_RESOURCE_SCRIPT_NAME,
+                                              self._render_resource_script(program, root)))
         project.cmake = self.cpp_generator._render_cmake(program, project.files, root, output)
         return project
 
     # ------------------------------------------------------------------ C++ 应用
 
-    def _render_application(self, program: Program) -> str:
+    def _render_application(
+        self,
+        program: Program,
+        project_root: Path | None = None,
+    ) -> str:
         form = program.forms[0]
         components = sorted(form.components, key=lambda item: (item.z_order, item.id))
         declarations, calls = self._event_targets(program, components)
@@ -194,7 +213,8 @@ class DuiProjectGenerator:
             ),
             "",
             *self._render_initialize(
-                program, components, dynamic_ids, code_ids, menu_items, sink_ids
+                program, components, dynamic_ids, code_ids, menu_items, sink_ids,
+                project_root,
             ),
             "",
             *self._render_notify(calls, form_class, dynamic_ids),
@@ -350,6 +370,7 @@ class DuiProjectGenerator:
         code_ids: set[str],
         menu_items: list[dict],
         sink_ids: set[str] | None = None,
+        project_root: Path | None = None,
     ) -> list[str]:
         form_class = self._frame_class(program)
         sink_ids = sink_ids or set()
@@ -377,7 +398,9 @@ class DuiProjectGenerator:
                     lines.extend(
                         f'    {member}.api->set_property({member}.instance, '
                         f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
-                        for property_name, value in self._component_property_values(definition, item)
+                        for property_name, value in self._component_property_values(
+                            definition, item, project_root
+                        )
                     )
                 lines.append(
                     f"    {member}.api->set_event_sink({member}.instance, "
@@ -404,7 +427,9 @@ class DuiProjectGenerator:
                 lines.extend(
                     f'    {member}->set_property_json('
                     f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
-                    for property_name, value in self._component_property_values(definition, item)
+                    for property_name, value in self._component_property_values(
+                        definition, item, project_root
+                    )
                 )
                 continue
             lines.append(f"    control = m_pm.FindControl(_T(\"{name}\"));")
@@ -417,7 +442,9 @@ class DuiProjectGenerator:
                 lines.extend(
                     f'        sulang::dui::set_property_json(*control, '
                     f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
-                    for property_name, value in self._component_property_values(definition, item)
+                    for property_name, value in self._component_property_values(
+                        definition, item, project_root
+                    )
                 )
             if item.id in sink_ids:
                 lines.append(
@@ -567,15 +594,21 @@ class DuiProjectGenerator:
             "",
         ])
 
-    def _render_resource_script(self) -> str:
-        """把 SuDuiWindow.xml 编入 EXE；rc.exe 以脚本所在目录解析相对路径。"""
-        return "\n".join([
-            "// 由 SuLang IDE 生成；rc.exe 将窗体 XML 编入 EXE 的 RCDATA 资源。",
+    def _render_resource_script(self, program: Program, project_root: Path | None) -> str:
+        """把窗体 XML 与图片编入 EXE；rc.exe 以脚本所在目录解析相对路径。"""
+        lines = [
+            "// 由 SuLang IDE 生成；rc.exe 将窗体 XML 与图片框用到的图片编入 EXE。",
             f'#include "{WINDOW_RESOURCE_HEADER_NAME}"',
             "",
             f'{WINDOW_XML_RESOURCE_MACRO} RCDATA "{WINDOW_XML_NAME}"',
-            "",
-        ])
+        ]
+        # 图片用自定义字符串类型：duilib 的 bkimage 以 res='名字' restype='类型' 查找，
+        # FindResource 的类型参数是字符串，numeric RCDATA 反而匹配不到。
+        # 类型名不能加引号：rc.exe 会把引号当成类型名的一部分写进资源表。
+        for _source, relative, name in picture_resource_files(program, project_root):
+            lines.append(f'{name} {PICTURE_RESOURCE_TYPE} "{relative}"')
+        lines.append("")
+        return "\n".join(lines)
 
     def _render_window_xml(self, program: Program) -> str:
         form = program.forms[0]
@@ -885,12 +918,27 @@ class DuiProjectGenerator:
     # ------------------------------------------------------------------ 组件辅助
 
     @staticmethod
-    def _component_property_values(definition, component: WindowComponent) -> list[tuple[str, object]]:
+    def _component_property_values(
+        definition,
+        component: WindowComponent,
+        project_root: Path | None = None,
+    ) -> list[tuple[str, object]]:
         defaults = dict(definition.property_defaults)
+        # 图片框的 image 在项目里存相对路径；生成时换成 EXE 内的资源引用
+        # （res='SU_PIC_x' restype='SUIMAGE'，见 compiler.picture_assets）。
+        # 文件缺失时交给运行态按 EXE 旁边的相对路径兜底。
+        image_value = ""
+        if component.kind == "picture":
+            image_value = str(component.properties.get("image", "") or "").strip()
+        image_expression = picture_resource_expression(image_value, project_root)
+        image_property = image_expression or image_value
         values: list[tuple[str, object]] = []
         for property_name in definition.properties:
             if property_name == "text":
-                value = component.text
+                # 标签文字会画在背景图之上：图片框有图时必须清掉默认占位文字。
+                value = "" if image_value else component.text
+            elif property_name == "image":
+                value = image_property
             elif property_name in component.properties:
                 value = component.properties[property_name]
             elif property_name in defaults:

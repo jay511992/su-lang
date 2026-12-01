@@ -21,6 +21,7 @@ from compiler.environment import (
     tool_environment,
 )
 from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
+from compiler.picture_assets import materialize_picture_resources
 from compiler.process_executor import BuildCancelled, CancellationToken, ProcessExecutor
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
@@ -60,7 +61,7 @@ class BuildResult:
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
-    DIRECT_BUILD_RECIPE_VERSION = 7
+    DIRECT_BUILD_RECIPE_VERSION = 8
 
     _PE_MACHINES: ClassVar[dict[str, tuple[int, str]]] = {
         "Win32": (0x014C, "x86"),
@@ -94,6 +95,9 @@ class BuildManager:
         finally:
             self.generator.debug_output = False
         generated = project.write_to(source_dir, include_cmake=False)
+        if program.metadata.get("ui_framework") == "dui":
+            # 图片框的图片要编入 EXE：先落到生成目录，rc.exe 才能以相对路径读取。
+            generated.extend(materialize_picture_resources(program, root, source_dir))
         return project, generated
 
     def executable_path(self, program: Program, project_root: str | Path,
@@ -405,7 +409,7 @@ class BuildManager:
             fingerprint,
         ):
             token.seal()
-            return BuildResult(
+            reused = BuildResult(
                 True,
                 False,
                 [],
@@ -416,6 +420,7 @@ class BuildManager:
                 source_files=sources,
                 generated_project=project,
             )
+            return reused
         compile_root, compile_sources = self._prepare_compile_workspace(
             program, config, root, build_dir, generated, sources,
         )
@@ -702,8 +707,11 @@ class BuildManager:
                     shutil.copy2(source, target)
                 compile_sources.append(target)
             for generated_file in generated:
-                # .rc 在编译工作区内由 rc.exe 执行，它引用的窗体 XML 必须同处一地。
-                if generated_file.suffix.lower() in {".hpp", ".h", ".hh", ".hxx", ".rc", ".xml"}:
+                # .rc 在编译工作区内由 rc.exe 执行，它引用的窗体 XML 与图片必须同处一地。
+                if generated_file.suffix.lower() in {
+                    ".hpp", ".h", ".hh", ".hxx", ".rc", ".xml",
+                    ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico", ".bin",
+                }:
                     generated_target = compile_root / generated_file.relative_to(source_dir)
                     generated_target.parent.mkdir(parents=True, exist_ok=True)
                     if not self._same_file_state(generated_file, generated_target):

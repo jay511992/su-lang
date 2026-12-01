@@ -1041,6 +1041,7 @@ class ProjectPanel(QWidget):
 class PropertyPanel(QWidget):
     form_property_changed = Signal(str, str, str, object)
     form_event_handler_requested = Signal(str, str)
+    form_image_pick_requested = Signal()
     call_argument_changed = Signal(object, int, str)
 
     def __init__(self):
@@ -1056,6 +1057,7 @@ class PropertyPanel(QWidget):
         self.form_editor = FormPropertyEditor()
         self.form_editor.property_changed.connect(self.form_property_changed.emit)
         self.form_editor.event_handler_requested.connect(self.form_event_handler_requested.emit)
+        self.form_editor.image_pick_requested.connect(self.form_image_pick_requested.emit)
         self.call_editor = CallPropertyEditor()
         self.call_editor.argument_changed.connect(self.call_argument_changed.emit)
         self.content = QStackedWidget()

@@ -182,7 +182,7 @@ public:
     // @description 组件获得输入焦点时触发。
     // @param_name sender 发送者
     // @param_type sender 文本型
-    // @param sender 获得焦点的组件名称
+    // @param sender 触发事件的组件名称
     // @group 事件
     SULANG_DUI_EVENT(focus_in, sender);
 
@@ -190,7 +190,7 @@ public:
     // @description 组件失去输入焦点时触发。
     // @param_name sender 发送者
     // @param_type sender 文本型
-    // @param sender 失去焦点的组件名称
+    // @param sender 触发事件的组件名称
     // @group 事件
     SULANG_DUI_EVENT(focus_out, sender);
 

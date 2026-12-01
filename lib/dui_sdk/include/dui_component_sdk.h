@@ -275,6 +275,41 @@ inline int write_result(const char* value_json, char* result, size_t result_size
 
 // ------------------------------------------------------------------ 属性与方法
 
+inline std::wstring executable_directory() {
+    wchar_t buffer[MAX_PATH * 4] = {};
+    const DWORD capacity = static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0]));
+    const DWORD length = ::GetModuleFileNameW(nullptr, buffer, capacity);
+    if (length == 0 || length >= capacity) {
+        return std::wstring();
+    }
+    std::wstring path(buffer, length);
+    const std::size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
+// duilib 的 bkimage 只按「资源 → 磁盘文件」两段解析：相对路径会先拼资源目录，
+// 失败后再按进程当前目录读取，和 EXE 所在目录不是一回事。图片框属性统一换成
+// 绝对路径，设计器写进项目的相对路径与代码里直接赋的相对路径都能显示。
+inline std::wstring resolve_image_path(const std::wstring& value) {
+    if (value.empty()
+        || value.find(L"file=") != std::wstring::npos
+        || value.find(L"res=") != std::wstring::npos
+        || value.find(L"color=") != std::wstring::npos) {
+        return value;
+    }
+    // 盘符路径、UNC 路径和以斜杠开头的路径已经是绝对路径。
+    if (value.find(L':') != std::wstring::npos
+        || value.compare(0, 2, L"\\\\") == 0
+        || (value[0] == L'/' || value[0] == L'\\')) {
+        return value;
+    }
+    const std::wstring directory = executable_directory();
+    if (directory.empty()) {
+        return value;
+    }
+    return directory + L"\\" + value;
+}
+
 inline int next_font_id() {
     static int font_id = 1000;
     return ++font_id;
@@ -409,7 +444,8 @@ inline int set_property_json(DuiLib::CControlUI& control, const char* name, cons
         if (!json_string(value_json, value)) {
             return kInvalidValue;
         }
-        control.SetAttribute(_T("bkimage"), value.c_str());
+        const std::wstring image_path = resolve_image_path(value);
+        control.SetAttribute(_T("bkimage"), image_path.c_str());
         return kSuccess;
     }
     if (std::strcmp(name, "items") == 0) {
@@ -713,8 +749,24 @@ private:
 
 // ------------------------------------------------------------------ 自定义控件基类
 
+// 所有 XML 组件都由 ControlFactory 包一层 ComponentControl，事件挂接统一通过这个
+// 非模板基类完成：挂接点只关心「能不能收到事件」，不需要为每种控件各写一次强转。
+class ComponentEventSource {
+public:
+    virtual ~ComponentEventSource() = default;
+
+    void set_event_sink(SuDuiComponentEventSinkV1 sink, void* user_data) noexcept {
+        event_sink_ = sink;
+        event_user_data_ = user_data;
+    }
+
+protected:
+    SuDuiComponentEventSinkV1 event_sink_ = nullptr;
+    void* event_user_data_ = nullptr;
+};
+
 template<class BaseControl>
-class ComponentControl : public BaseControl {
+class ComponentControl : public BaseControl, public ComponentEventSource {
 public:
     static_assert(std::is_base_of_v<DuiLib::CControlUI, BaseControl>, "组件基类必须派生自 CControlUI");
 
@@ -731,15 +783,9 @@ public:
         return sulang::dui::call_method_json(*this, name, arguments_json, result, result_size);
     }
 
-    void set_event_sink(SuDuiComponentEventSinkV1 sink, void* user_data) noexcept {
-        event_sink_ = sink;
-        event_user_data_ = user_data;
-    }
-
-    // duilib 只通过 CPaintManagerUI::Notify 发送 click/textchanged/itemselect/
-    // setfocus/killfocus；鼠标按下、放开、双击、右键、移动与键盘输入没有 Notify，
-    // 因此由控件在处理 TEventUI 时转成同名 SDK 事件键。事件键与
-    // lib/dui_controls/include/*.h 的 @dui_event 保持一致。
+    // duilib 只通过 CPaintManagerUI::Notify 发送 click/textchanged/itemselect；鼠标按下、
+    // 放开、双击、右键、移动、焦点与键盘输入没有 Notify，因此由控件在处理 TEventUI 时
+    // 转成同名 SDK 事件键。事件键与 lib/dui_controls/include/*.h 的 @dui_event 保持一致。
     void DoEvent(DuiLib::TEventUI& event) override {
         BaseControl::DoEvent(event);
         dispatch_control_event(event);
@@ -747,19 +793,19 @@ public:
 
 protected:
     void emit_event(const char* event_key, const char* arguments_json = "[]") {
-        if (event_sink_ == nullptr || event_key == nullptr) {
+        if (this->event_sink_ == nullptr || event_key == nullptr) {
             return;
         }
-        event_sink_(this, event_key, arguments_json != nullptr ? arguments_json : "[]", event_user_data_);
+        this->event_sink_(this, event_key, arguments_json != nullptr ? arguments_json : "[]", this->event_user_data_);
     }
 
     // 交互事件统一携带发送者名称，与 @dui_event 的 sender 参数一致。
     void emit_named_event(const char* event_key) {
-        if (event_sink_ == nullptr || event_key == nullptr) {
+        if (this->event_sink_ == nullptr || event_key == nullptr) {
             return;
         }
         const std::string arguments = "[" + json_string_value(this->GetName().GetData()) + "]";
-        event_sink_(this, event_key, arguments.c_str(), event_user_data_);
+        this->event_sink_(this, event_key, arguments.c_str(), this->event_user_data_);
     }
 
     void dispatch_control_event(DuiLib::TEventUI& event) {
@@ -783,10 +829,6 @@ protected:
         default: break;
         }
     }
-
-private:
-    SuDuiComponentEventSinkV1 event_sink_ = nullptr;
-    void* event_user_data_ = nullptr;
 };
 
 // ------------------------------------------------------------------ 复选框/单选框默认皮肤
@@ -1113,9 +1155,9 @@ private:
 
 // ------------------------------------------------------------------ XML 控件工厂与事件挂接
 
-// XML 里 <Button> 由 CDialogBuilder 内置 new CButtonUI 创建，原生控件不会转发
-// 鼠标/键盘事件；实现 IDialogBuilderCallback 后由工厂返回可转发的包装控件，
-// 其余控件返回 nullptr 交回 duilib 内置实现。
+// XML 控件由 CDialogBuilder 询问本工厂创建，原生控件不会转发鼠标/键盘/焦点事件；
+// 工厂为内置组件返回可转发的包装控件（复选框/单选框/组合框/列表框另有自绘子类），
+// Container、Window 等返回 nullptr 交回 duilib 内置实现。
 class ControlFactory final : public DuiLib::IDialogBuilderCallback {
 public:
     DuiLib::CControlUI* CreateControl(LPCTSTR pstrClass) override {
@@ -1137,6 +1179,15 @@ public:
         if (_tcsicmp(pstrClass, _T("List")) == 0) {
             return new ListSkinControl();
         }
+        if (_tcsicmp(pstrClass, _T("Label")) == 0) {
+            return new ComponentControl<DuiLib::CLabelUI>();
+        }
+        if (_tcsicmp(pstrClass, _T("Edit")) == 0) {
+            return new ComponentControl<DuiLib::CEditUI>();
+        }
+        if (_tcsicmp(pstrClass, _T("RichEdit")) == 0) {
+            return new ComponentControl<DuiLib::CRichEditUI>();
+        }
         return nullptr;
     }
 };
@@ -1149,8 +1200,8 @@ inline bool attach_event_sink(
     if (control == nullptr || sink == nullptr) {
         return false;
     }
-    if (auto* button = dynamic_cast<ComponentControl<DuiLib::CButtonUI>*>(control)) {
-        button->set_event_sink(sink, user_data);
+    if (auto* source = dynamic_cast<ComponentEventSource*>(control)) {
+        source->set_event_sink(sink, user_data);
         return true;
     }
     return false;

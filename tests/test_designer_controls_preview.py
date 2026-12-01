@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -207,3 +209,63 @@ def test_combo_popup_opens_without_dark_container_frame(qapp) -> None:
     finally:
         combo.hidePopup()
         combo.deleteLater()
+
+
+def _write_solid_png(path: Path, width: int, height: int, color: str) -> str:
+    image = QImage(width, height, QImage.Format.Format_ARGB32)
+    image.fill(QColor(color))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert image.save(str(path), "PNG")
+    return str(path)
+
+
+def test_picture_preview_renders_selected_image(qapp, tmp_path) -> None:
+    """图片框选了图片后必须显示图片，而不是继续显示“图片”占位文字。"""
+    from ui.designer_controls import DesignerPicture
+
+    image_path = _write_solid_png(tmp_path / "resources" / "dot.png", 12, 8, "#FF8800")
+    component = WindowComponent(
+        kind="picture",
+        name="图片框1",
+        text="图片",
+        properties={"image": "resources/dot.png"},
+    )
+    widget = create_component_preview(component, None, tmp_path)
+    try:
+        assert isinstance(widget, DesignerPicture)
+        assert widget.has_image() is True
+        assert widget.image_path == image_path
+        rendered = _render(widget)
+        # 边框 1px + 图片整幅拉伸：取中心点确认铺满的是图片颜色。
+        center = rendered.pixelColor(rendered.width() // 2, rendered.height() // 2)
+        assert abs(center.red() - 0xFF) <= 8
+        assert abs(center.green() - 0x88) <= 8
+        assert abs(center.blue() - 0x00) <= 8
+    finally:
+        widget.deleteLater()
+
+
+def test_picture_preview_falls_back_to_placeholder(qapp, tmp_path) -> None:
+    """没有图片或文件丢失时保留占位文字，空图片框在画布上仍看得见范围。"""
+    from ui.designer_controls import DesignerPicture
+
+    component = WindowComponent(kind="picture", name="图片框2", text="图片")
+    widget = create_component_preview(component, None, tmp_path)
+    try:
+        assert isinstance(widget, DesignerPicture)
+        assert widget.has_image() is False
+        assert widget.text() == "图片"
+    finally:
+        widget.deleteLater()
+
+    missing = WindowComponent(
+        kind="picture", name="图片框3", text="图片", properties={"image": "resources/没有这张图.png"}
+    )
+    widget = create_component_preview(missing, None, tmp_path)
+    try:
+        assert isinstance(widget, DesignerPicture)
+        assert widget.has_image() is False
+        assert widget.text() == "图片"
+    finally:
+        widget.deleteLater()
+

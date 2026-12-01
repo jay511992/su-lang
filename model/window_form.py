@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -207,6 +208,27 @@ def component_property_names(
     """返回支持库清单为组件声明的属性，不由 IDE 推断额外接口。"""
     definition = definition or COMPONENT_DEFINITION_BY_KEY.get(kind)
     return tuple(definition.properties) if definition is not None else ()
+
+
+def resolve_component_image_path(
+    value: object,
+    project_root: str | Path | None = None,
+) -> Path | None:
+    """把图片框的 ``image`` 属性解析成可读取的绝对路径。
+
+    项目中保存的是相对项目根的路径（``resources/xxx.png``），设计器预览、
+    生成器和运行态都必须换成绝对路径：duilib 的 ``bkimage`` 只在 ``file=''``
+    写法下才按给定路径读磁盘，相对路径会先拼资源目录，最终按进程当前目录解析。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    if path.is_absolute():
+        return path
+    if project_root is None:
+        return None
+    return Path(project_root) / path
 
 
 def default_form_properties() -> dict[str, Any]:

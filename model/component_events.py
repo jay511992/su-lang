@@ -73,9 +73,10 @@ def event_parameters(event_name: str) -> tuple[EventParameterDefinition, ...]:
     return definition.parameters if definition is not None else ()
 
 
-# duilib 的 CPaintManagerUI::Notify 只发送 click/textchanged/itemselect/setfocus/
-# killfocus；鼠标按下、放开、双击、右键、移动与键盘输入由 SDK 的
-# ComponentControl::DoEvent 转发。生成器据此选择 Notify 或控件事件通道。
+# duilib 的 CPaintManagerUI::Notify 只发送 click/textchanged/itemselect；鼠标按下、
+# 放开、双击、右键、移动、焦点与键盘输入都由 SDK 的 ComponentControl::DoEvent 转发
+# （duilib 的 CControlUI 只更新焦点状态，从不发 setfocus/killfocus 通知）。生成器据此
+# 选择 Notify 或控件事件通道。
 UIEVENT_SOURCE_TYPES: frozenset[str] = frozenset({
     "buttondown",
     "buttonup",
@@ -83,6 +84,8 @@ UIEVENT_SOURCE_TYPES: frozenset[str] = frozenset({
     "rbuttondown",
     "contextmenu",
     "mousemove",
+    "setfocus",
+    "killfocus",
     "keydown",
     "keyup",
 })

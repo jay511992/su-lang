@@ -11,11 +11,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFrame, QRadioButton, QWidget
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFrame, QLabel, QRadioButton, QWidget
 
 # 与 dui_component_sdk.h 的 OptionSkinControl / ComboSkinControl 保持一致。
 BORDER_COLOR = "#9AA5B1"
@@ -299,3 +300,66 @@ class DesignerComboBox(QComboBox):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             elided,
         )
+
+
+class DesignerPicture(QLabel):
+    """设计器里的图片框预览：按运行态 ``bkimage`` 的口径把图片铺满控件。
+
+    duilib 的 ``CControlUI::PaintBkImage`` → ``CRenderEngine::DrawImage`` 把原图
+    直接拉伸到控件矩形（不保持宽高比、也不裁切），所以这里同样用
+    ``IgnoreAspectRatio`` 缩放，选了图片后设计态和运行态尺寸才对得上。
+    没有图片时仍用占位文本，空图片框在画布上才看得见范围。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._source = QPixmap()
+        self._source_path = ""
+        self._placeholder = "图片"
+
+    @property
+    def image_path(self) -> str:
+        """当前预览的图片绝对路径；没有图片时为空串。"""
+        return self._source_path
+
+    def has_image(self) -> bool:
+        """是否已经成功加载图片。"""
+        return not self._source.isNull()
+
+    def set_image(self, path: Path | str | None, placeholder: str = "图片") -> None:
+        """载入图片；文件不存在或无法解码时退回占位文本。"""
+        self._placeholder = placeholder
+        self._source_path = str(path) if path is not None else ""
+        self._source = QPixmap(self._source_path) if self._source_path else QPixmap()
+        if self._source.isNull():
+            super().setPixmap(QPixmap())
+            super().setText(self._placeholder)
+            self.setToolTip(self._source_path or self._placeholder)
+            return
+        # 图片框在运行态只画图片，标签文字会盖在图片上，预览同步清空。
+        super().setText("")
+        self.setToolTip(self._source_path)
+        self._apply_scaled_pixmap()
+
+    def clear_image(self) -> None:
+        """回到没有图片的占位状态。"""
+        self.set_image(None, self._placeholder)
+
+    def _apply_scaled_pixmap(self) -> None:
+        if self._source.isNull():
+            return
+        target = self.contentsRect().size()
+        if target.width() <= 0 or target.height() <= 0:
+            return
+        super().setPixmap(
+            self._source.scaled(
+                target,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_scaled_pixmap()

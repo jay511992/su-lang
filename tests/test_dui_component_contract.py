@@ -7,7 +7,7 @@ from pathlib import Path
 
 from compiler.dui_generator import DuiProjectGenerator
 from model.project_templates import create_project
-from model.window_form import WindowComponent
+from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent
 from modules.loader import ModuleLoader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,8 +20,10 @@ NOTIFY_EVIDENCE = {
     "click": "DUI_MSGTYPE_CLICK",
     "textchanged": "DUI_MSGTYPE_TEXTCHANGED",
     "itemselect": "DUI_MSGTYPE_ITEMSELECT",
-    "setfocus": "DUI_MSGTYPE_SETFOCUS",
-    "killfocus": "DUI_MSGTYPE_KILLFOCUS",
+    # duilib 的 CControlUI 只更新焦点状态，从不发 setfocus/killfocus 通知；焦点事件
+    # 与鼠标/键盘一样由 SDK 的 ComponentControl::DoEvent 转发 TEventUI。
+    "setfocus": "UIEVENT_SETFOCUS",
+    "killfocus": "UIEVENT_KILLFOCUS",
     # 以下类型 duilib 不发 Notify，由 SDK 的 ComponentControl::DoEvent 把 TEventUI
     # 转发到事件通道；duilib 侧证据是 UIManager.cpp 里的 TEventUI 类型赋值。
     "buttondown": "UIEVENT_BUTTONDOWN",
@@ -41,8 +43,15 @@ UIEVENT_SINKS = {
     "rbuttondown": "mouse_right_down",
     "contextmenu": "mouse_right_up",
     "mousemove": "mouse_move",
+    "setfocus": "focus_in",
+    "killfocus": "focus_out",
     "keydown": "key_down",
     "keyup": "key_up",
+}
+# 所有内置组件共用的交互事件：duilib 的 Notify 不覆盖这些动作，全部由 SDK 转发。
+UNIFIED_INTERACTION_EVENTS = {
+    "mouse_left_down", "mouse_left_up", "double_click", "mouse_right_down",
+    "mouse_right_up", "mouse_move", "focus_in", "focus_out", "key_down", "key_up",
 }
 DUILIB_CONTROLS = {
     "Label", "Button", "Edit", "RichEdit", "CheckBox", "Option", "Combo", "List", "Container",
@@ -147,20 +156,89 @@ def test_component_metadata_is_valid_for_xml_creation() -> None:
     assert not problems, "\n".join(problems)
 
 
-def test_removed_interfaces_stay_removed() -> None:
+def test_unused_properties_stay_removed() -> None:
+    """组合框/列表框的文字由条目绘制，控件级字体与文字颜色没有生效路径。
+
+    duilib 的 CComboUI::PaintText 调条目的 DrawItemText（只认 itemfont/itemtextcolor），
+    CListUI 同理只认 item* 属性，CControlUI 基类也没有 font/textcolor 的处理分支。
+    """
     headers = _component_headers()
-    for name in ("label", "picture"):
-        assert "SULANG_DUI_EVENT" not in headers[name], f"{name} 不应声明 duilib 无法触发的点击事件"
-        assert "@dui_event" not in headers[name]
     for name in ("combo", "listbox"):
-        assert "focus_in" not in headers[name] and "focus_out" not in headers[name]
-        assert "SULANG_DUI_EVENT(selection_changed" in headers[name]
+        for prop in ("font_family", "font_size", "font_bold", "font_italic",
+                     "font_underline", "text_color"):
+            assert f"SULANG_DUI_PROPERTY({prop})" not in headers[name], (
+                f"{name} 仍声明运行时无效的属性 {prop}"
+            )
+        assert "SULANG_DUI_EVENT(selection_changed" in headers[name], "条目选择事件被误删"
+        assert "SULANG_DUI_PROPERTY(items)" in headers[name], "条目属性被误删"
     for name, text in headers.items():
         if name == "multiline_edit":
             continue
         assert "tab_stop" not in text, f"{name} 声明了 duilib 无法运行时修改的 tab_stop"
     assert "alignment" not in headers["edit"], "CEditUI 不支持 align 属性"
     assert "@dui_control RichEdit" in headers["multiline_edit"], "多行编辑必须使用 RichEdit"
+
+
+def test_all_components_declare_unified_interaction_events() -> None:
+    """九个组件都要提供同一套鼠标/焦点/键盘交互事件。
+
+    duilib 只为 click/textchanged/itemselect 发 Notify；这套交互事件全部经由
+    ComponentControl::DoEvent 转发，所以每个组件都必须声明，否则画布上表里
+    只有按钮能挂「鼠标按下」这类事件，体验不一致。
+    """
+    headers = _component_headers()
+    problems = []
+    for name, text in headers.items():
+        declared = set(re.findall(r"SULANG_DUI_EVENT\(([a-z_]+),", text))
+        missing = UNIFIED_INTERACTION_EVENTS - declared
+        if missing:
+            problems.append(f"{name}: 缺少交互事件 {sorted(missing)}")
+        metadata = {
+            item[0]
+            for item in re.findall(r"@dui_event ([a-z_]+) ([a-z]+) sender", text)
+        }
+        if (UNIFIED_INTERACTION_EVENTS & declared) - metadata:
+            problems.append(f"{name}: 交互事件缺少 @dui_event 元数据")
+    assert not problems, "\n".join(problems)
+    for name in ("label", "picture"):
+        # CLabelUI 从不 SendNotify(DUI_MSGTYPE_CLICK)，声明 click 只会得到死事件。
+        assert "SULANG_DUI_EVENT(click" not in headers[name], f"{name} 不应声明 click"
+
+
+def test_generator_routes_events_for_every_xml_component() -> None:
+    """凡是 XML 创建的组件，生成器都必须按控件事件通道挂接事件。"""
+    from compiler.dui_generator import EVENT_SINK_CLASSES
+
+    headers = _component_headers()
+    problems = []
+    for name, text in headers.items():
+        control = re.search(r"@dui_control (\w+)", text)
+        if control is None:
+            continue
+        declared = set(re.findall(r"SULANG_DUI_EVENT\(([a-z_]+),", text))
+        if declared & UNIFIED_INTERACTION_EVENTS and control.group(1) not in EVENT_SINK_CLASSES:
+            problems.append(f"{name}: 控件 {control.group(1)} 未纳入 EVENT_SINK_CLASSES")
+    assert not problems, "\n".join(problems)
+
+
+def test_sdk_attaches_event_sink_to_all_wrapped_controls() -> None:
+    """事件挂接必须覆盖工厂包装的所有控件，而不只是按钮。
+
+    以前 attach_event_sink 只 dynamic_cast 到 ComponentControl<CButtonUI>，
+    复选框/单选框/组合框/列表框虽然已被包装也挂不上；编辑框、多行编辑、标签、
+    图片框则根本没有工厂分支。
+    """
+    sdk = SDK.read_text(encoding="utf-8")
+    assert "class ComponentEventSource" in sdk, "缺少统一的挂接基类"
+    assert "public ComponentEventSource" in sdk, "ComponentControl 未继承挂接基类"
+    attach = _sdk_section("inline bool attach_event_sink", "}  // namespace")
+    assert "dynamic_cast<ComponentEventSource*>" in attach, "挂接仍限制在单一控件类型"
+    factory = _sdk_section("class ControlFactory final", "inline bool attach_event_sink")
+    for control in ("Label", "Edit", "RichEdit", "CheckBox", "Option", "Combo", "List", "Button"):
+        assert f'_T("{control}")' in factory, f"工厂未接管 {control}"
+    assert "new ComponentControl<DuiLib::CLabelUI>()" in factory, "标签未包装成事件源"
+    assert "new ComponentControl<DuiLib::CEditUI>()" in factory, "编辑框未包装成事件源"
+    assert "new ComponentControl<DuiLib::CRichEditUI>()" in factory, "多行编辑未包装成事件源"
 
 
 def test_component_library_hides_component_loader_classes() -> None:
@@ -418,3 +496,98 @@ def test_component_headers_have_no_orphan_docs() -> None:
             if following < len(lines) and "SULANG_DUI_" not in lines[following]:
                 problems.append(f"{name}: {match.group(1).strip()}")
     assert not problems, "存在无声明宏的过期文档：" + "、".join(problems)
+
+
+def _picture_component(image: str) -> WindowComponent:
+    return WindowComponent(
+        id="pic1",
+        kind="picture",
+        name="图片框1",
+        text="图片",
+        properties={"image": image},
+    )
+
+
+def test_picture_image_property_becomes_exe_resource_reference(tmp_path: Path) -> None:
+    """图片框的 image 生成成 EXE 内资源引用，不再传任何磁盘路径。"""
+    ModuleLoader().discover([ROOT / "lib"])
+    image = tmp_path / "resources" / "dot.png"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    values = dict(
+        DuiProjectGenerator._component_property_values(
+            COMPONENT_DEFINITION_BY_KEY["picture"], _picture_component("resources/dot.png"), tmp_path
+        )
+    )
+    reference = str(values["image"])
+    assert reference.startswith("res='SU_PIC_"), f"图片未改用 EXE 资源引用：{reference}"
+    assert "restype='SUIMAGE'" in reference, f"资源类型缺失：{reference}"
+    assert "resources/dot.png" not in reference, "生成值仍带磁盘路径"
+    # duilib 的标签文字画在背景图之上，有图时占位文字必须清空。
+    assert values["text"] == "", "图片框有图仍保留占位文字"
+
+
+def test_picture_image_property_outside_project_uses_resource_name(tmp_path: Path) -> None:
+    """项目外的绝对路径图片同样走资源名，不写任何项目/绝对路径。"""
+    ModuleLoader().discover([ROOT / "lib"])
+    external = tmp_path / "外部素材" / "标记.png"
+    external.parent.mkdir(parents=True)
+    external.write_bytes(b"\x89PNG\r\n\x1a\n")
+    project = tmp_path / "项目"
+    project.mkdir()
+    values = dict(
+        DuiProjectGenerator._component_property_values(
+            COMPONENT_DEFINITION_BY_KEY["picture"], _picture_component(str(external)), project
+        )
+    )
+    reference = str(values["image"])
+    assert re.fullmatch(r"res='SU_PIC_[0-9A-F]{10}' restype='SUIMAGE'", reference), reference
+    assert str(project) not in reference, "项目外图片仍写入项目内路径"
+    assert "外部素材" not in reference, "资源名混入非 ASCII 路径"
+
+
+def test_picture_image_property_without_image_keeps_text() -> None:
+    """没有图片时保持占位文本，图片属性为空串。"""
+    ModuleLoader().discover([ROOT / "lib"])
+    values = dict(
+        DuiProjectGenerator._component_property_values(
+            COMPONENT_DEFINITION_BY_KEY["picture"], _picture_component(""), None
+        )
+    )
+    assert values["image"] == ""
+    assert values["text"] == "图片"
+
+
+def test_generated_application_uses_exe_resource_reference(tmp_path: Path) -> None:
+    """生成代码用 EXE 资源引用，.rc 里有对应的图片资源行。"""
+    ModuleLoader().discover([ROOT / "lib"])
+    program = create_project("window", "图片框生成检查")
+    image = tmp_path / "resources" / "dot.png"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    program.forms[0].components = [_picture_component("resources/dot.png")]
+    project = DuiProjectGenerator().generate(program, tmp_path, tmp_path / "gen")
+    application = next(item.content for item in project.files if item.relative_path == "SuDuiApplication.cpp")
+    assert "restype='SUIMAGE'" in application, "生成代码没有传出 EXE 资源引用"
+    assert "res='SU_PIC_" in application, "生成代码没有传出资源名"
+    resource_script = next(
+        item.content for item in project.files if item.relative_path.endswith(".rc")
+    )
+    match = re.search(r'(SU_PIC_[0-9A-F]{10}) SUIMAGE "(images/su_pic_[0-9a-f]{10}\.png)"', resource_script)
+    assert match, f"资源脚本缺少图片资源行：{resource_script}"
+    assert '"SUIMAGE"' not in resource_script, "资源类型不能加引号，否则引号会进入类型名"
+    assert match.group(1).lower() in match.group(2), "资源名与落地文件名不一致"
+    absolute = str(tmp_path.resolve())
+    assert absolute.replace("\\", "\\\\") not in application, "生成代码仍写入项目绝对路径"
+    assert absolute not in application, "生成代码仍写入项目绝对路径"
+    assert absolute not in resource_script, "资源脚本仍写入项目绝对路径"
+
+
+def test_sdk_resolves_picture_image_against_executable_directory() -> None:
+    """代码里赋相对图片路径时，SDK 也要换成 EXE 目录下的绝对路径。"""
+    sdk = SDK.read_text(encoding="utf-8")
+    assert "inline std::wstring resolve_image_path" in sdk, "SDK 缺少图片路径解析"
+    assert "GetModuleFileNameW" in sdk, "相对路径未按 EXE 目录解析"
+    section = _sdk_section('strcmp(name, "image")', 'strcmp(name, "items")')
+    assert "resolve_image_path(value)" in section, "image 属性未使用路径解析"
+

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QMimeData, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -53,10 +54,16 @@ from model.window_form import (
     WindowComponent,
     WindowForm,
     component_definitions,
+    resolve_component_image_path,
 )
 from state.document import ProjectDocument
 from state.form_editor import FormEditor
-from ui.designer_controls import DesignerCheckBox, DesignerComboBox, DesignerRadioButton
+from ui.designer_controls import (
+    DesignerCheckBox,
+    DesignerComboBox,
+    DesignerPicture,
+    DesignerRadioButton,
+)
 from ui.form_menu_editor import FormMenuEditorDialog
 from ui.icons import SolutionIcons
 
@@ -96,12 +103,16 @@ RESIZE_CURSOR_BY_HANDLE = {
 }
 
 
-def create_component_preview(component: WindowComponent, parent: QWidget) -> QWidget:
+def create_component_preview(
+    component: WindowComponent,
+    parent: QWidget,
+    project_root: str | Path | None = None,
+) -> QWidget:
     """创建与运行时控件类型对应的 Qt 预览控件。
 
     设计器只负责显示和编辑布局，模型中的组件类型仍由 DUI 生成器负责转换。
     这里使用真实 Qt 控件而不是绘制近似图形，使设计态的字体、边框、内边距和
-    控件内容更接近最终窗口。
+    控件内容更接近最终窗口。``project_root`` 只用于解析图片框的相对路径。
     """
     definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
     preview_class = definition.preview.qt_class if definition is not None and definition.preview is not None else ""
@@ -139,8 +150,8 @@ def create_component_preview(component: WindowComponent, parent: QWidget) -> QWi
     elif component.kind == "listbox":
         widget = QListWidget(parent)
     elif component.kind == "picture":
-        widget = QLabel(parent)
-        widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 与运行态 bkimage 一致：有图片时铺满控件，没有图片时显示占位文本。
+        widget = DesignerPicture(parent)
     elif preview_class in custom_factories:
         widget = custom_factories[preview_class](parent)
     else:
@@ -153,11 +164,15 @@ def create_component_preview(component: WindowComponent, parent: QWidget) -> QWi
     widget.setObjectName("FormPreviewWidget")
     widget.setProperty("componentKind", component.kind)
     widget.setPalette(_preview_palette())
-    _apply_component_preview(widget, component)
+    _apply_component_preview(widget, component, project_root)
     return widget
 
 
-def _apply_component_preview(widget: QWidget, component: WindowComponent) -> None:
+def _apply_component_preview(
+    widget: QWidget,
+    component: WindowComponent,
+    project_root: str | Path | None = None,
+) -> None:
     """把模型内容同步到真实预览控件。"""
     text = component.text or ""
     alignment_style = ""
@@ -223,6 +238,12 @@ def _apply_component_preview(widget: QWidget, component: WindowComponent) -> Non
             alignment_style = f" QPushButton#FormPreviewWidget {{ text-align: {alignment}; }}"
     if isinstance(widget, QLineEdit):
         widget.setAlignment(flags.get(str(properties.get("alignment", "left")), flags["left"]))
+    if isinstance(widget, DesignerPicture):
+        # 有图片就按运行态“整幅拉伸”显示，没有图片时回落到占位文本。
+        widget.set_image(
+            resolve_component_image_path(properties.get("image"), project_root),
+            text or component.name or "图片",
+        )
     widget.setEnabled(bool(properties.get("enabled", True)))
     widget.setVisible(bool(properties.get("visible", True)))
     if isinstance(widget, (DesignerCheckBox, DesignerRadioButton, DesignerComboBox)):
@@ -540,11 +561,16 @@ class DesignerItem(QFrame):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("background: transparent; border: 0;")
         self.setCursor(Qt.CursorShape.SizeAllCursor)
-        self.preview = create_component_preview(component, self)
+        self.preview = create_component_preview(component, self, self._project_root())
         self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.preview.setCursor(Qt.CursorShape.SizeAllCursor)
         self.overlay = DesignerOverlay(self, parent)
         self.update_component(component)
+
+    def _project_root(self) -> Path | None:
+        """画布上配置的项目根目录，供图片框预览解析相对路径。"""
+        canvas = self.parent()
+        return getattr(canvas, "project_root", None) if isinstance(canvas, FormCanvas) else None
 
     def update_component(self, component: WindowComponent) -> None:
         previous_kind = self.kind
@@ -556,9 +582,9 @@ class DesignerItem(QFrame):
         self.setToolTip(f"{COMPONENT_DEFINITION_BY_KEY[component.kind].display_name} · {component.name}")
         if previous_kind != component.kind:
             self.preview.deleteLater()
-            self.preview = create_component_preview(component, self)
+            self.preview = create_component_preview(component, self, self._project_root())
             self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not self.preview_mode)
-        _apply_component_preview(self.preview, component)
+        _apply_component_preview(self.preview, component, self._project_root())
         self.preview.setGeometry(self.rect())
         self.preview.lower()
         self._sync_overlay_geometry()
@@ -824,6 +850,8 @@ class FormCanvas(QFrame):
         self.items: dict[str, DesignerItem] = {}
         self.selected_ids: set[str] = set()
         self.active_id = ""
+        # 项目根目录：图片框预览用相对路径（resources/xxx.png）定位图片文件。
+        self.project_root: Path | None = None
         self._interaction_source = ""
         self._interaction_mode = ""
         self._interaction_geometries: dict[str, QRect] = {}
@@ -1481,7 +1509,13 @@ class FormDesignerPage(QWidget):
         layout.setSpacing(0)
         layout.addWidget(self.design_toolbar)
         layout.addWidget(self.splitter)
+        self.canvas.project_root = self._project_root
         self.refresh_from_document()
+
+    @property
+    def _project_root(self) -> Path | None:
+        """已保存项目的根目录；未保存的新项目没有根目录，图片相对路径无法解析。"""
+        return self.document.path.parent if self.document.path else None
 
     @property
     def page_name(self) -> str:
@@ -1614,6 +1648,8 @@ class FormDesignerPage(QWidget):
 
     def refresh_from_document(self) -> None:
         form = self.editor.form
+        # 另存为/打开项目会改变根目录，图片框的相对路径要跟着重新解析。
+        self.canvas.project_root = self._project_root
         self.window_frame.set_form(form)
         component_ids = {item.id for item in form.components}
         self.selected_component_ids = [

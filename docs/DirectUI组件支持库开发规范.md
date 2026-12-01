@@ -58,7 +58,7 @@ class CSuSampleButton final : public sulang::dui::ComponentControl<DuiLib::CButt
 | `@dui_event <事件key> <Notify类型> <参数生成器>` | 把 duilib `Notify` 映射到 SuLang 事件 |
 
 参数生成器只有四种：`sender`（控件名）、`text`（控件文本）、`selection`（选中索引与文本）、`none`（空参数）。
-常用 Notify 类型：`click`、`setfocus`、`killfocus`、`textchanged`、`itemselect`。
+常用 Notify 类型：`click`、`textchanged`、`itemselect`；`setfocus`/`killfocus`/`buttondown` 等全部走控件事件通道（见 §7.3）。
 
 ## 3. 属性、方法与事件声明
 
@@ -132,7 +132,7 @@ void destroy(handle);
 - duilib 源码为 GBK，独立编译（C++17），**不得**添加 `/utf-8`；SuLang 生成代码使用 UTF-8 + `/utf-8`。
 - 全工程定义 `UNICODE`、`_UNICODE`、`UILIB_STATIC`、`_HAS_STD_BYTE=0`、`_CRT_SECURE_NO_WARNINGS`、`_WIN32_WINNT=0x0601`。
 - 宿主编译使用 `/wd4828`，避免 duilib GBK 头文件在 UTF-8 编译单元中产生警告噪音。
-- 生成程序静态链接 duilib 与 CRT。窗体 XML 由 `SuDuiResources.rc` 以 **RCDATA** 资源编入 EXE（资源 ID 见 `SuDuiResources.h` 的 `SU_DUI_WINDOW_XML_ID`），单文件 EXE 即可独立运行；同目录 `SuDuiWindow.xml` 仍会发布一份，仅供设计期替换布局，资源缺失时程序回退加载它。图片资源仍需随 EXE 发布。
+- 生成程序静态链接 duilib 与 CRT。窗体 XML 由 `SuDuiResources.rc` 以 **RCDATA** 资源编入 EXE（资源 ID 见 `SuDuiResources.h` 的 `SU_DUI_WINDOW_XML_ID`），单文件 EXE 即可独立运行；同目录 `SuDuiWindow.xml` 仍会发布一份，仅供设计期替换布局，资源缺失时程序回退加载它。图片框图片同样编入 EXE（自定义字符串类型 `SUIMAGE`，资源名 `SU_PIC_<摘要>`，生成代码值 `res='SU_PIC_x' restype='SUIMAGE'`），不再随 EXE 旁发布图片文件；`.rc` 里类型名不能加引号，否则引号会进入类型名导致 `FindResource` 失败。
 - 资源类型必须是 `RT_RCDATA`（数值 10）：`rc.exe` 的 `RCDATA` 关键字生成数值类型，`CDialogBuilder::Create` 传字符串 `"RCDATA"` 时 `FindResource` 查不到该资源。
 - duilib 的 Flash、ActiveX、WebBrowser 已裁剪，组件不得依赖 ATL/MFC。
 
@@ -142,24 +142,25 @@ void destroy(handle);
 
 | 组件 | duilib 控件 | 属性 | 方法 | 事件 |
 | --- | --- | --- | --- | --- |
-| 标签 | `Label` | text、visible、enabled、字体五项、text_color、background_color、alignment | set_focus、show、hide | 无（`CLabelUI` 不发 click） |
-| 按钮 | `Button` | text、visible、enabled、字体五项、text_color、background_color、alignment | set_focus、show、hide、click | click（被单击）、mouse_left_down（鼠标左键被按下）、mouse_left_up（鼠标左键被放开）、double_click（被双击）、mouse_right_down（鼠标右键被按下）、mouse_right_up（鼠标右键被放开）、mouse_move（鼠标位置被移动）、focus_in（获得焦点）、focus_out（失去焦点）、key_down（按下某键）、key_up（放开某键） |
-| 单行编辑 | `Edit` | text、visible、enabled、字体五项、text_color、background_color、read_only、password | set_focus、show、hide、clear、select_all | text_changed、focus_in、focus_out |
-| 多行编辑 | `RichEdit` | text、visible、enabled、字体五项、text_color、background_color、alignment、read_only | set_focus、show、hide、clear、select_all | text_changed、focus_in、focus_out |
-| 复选框 | `CheckBox` | text、visible、enabled、字体五项、text_color、background_color、checked | set_focus、show、hide、toggle | click、focus_in、focus_out |
-| 单选框 | `Option` | text、visible、enabled、字体五项、text_color、background_color、checked | set_focus、show、hide、toggle | click、focus_in、focus_out |
-| 组合框 | `Combo` | visible、enabled、字体五项、text_color、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text） |
-| 列表 | `List` | visible、enabled、字体五项、text_color、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text） |
-| 图片 | `Label` + `bkimage` | text、visible、enabled、字体五项、text_color、background_color、alignment、image | set_focus、show、hide、clear_image | 无（`CLabelUI` 不发 click） |
+| 标签 | `Label` | text、visible、enabled、字体五项、text_color、background_color、alignment | set_focus、show、hide | 交互十项（见下）、无 click（`CLabelUI` 不发 click） |
+| 按钮 | `Button` | text、visible、enabled、字体五项、text_color、background_color、alignment | set_focus、show、hide、click | click（被单击）+ 交互十项 |
+| 单行编辑 | `Edit` | text、visible、enabled、字体五项、text_color、background_color、read_only、password | set_focus、show、hide、clear、select_all | text_changed + 交互十项 |
+| 多行编辑 | `RichEdit` | text、visible、enabled、字体五项、text_color、background_color、alignment、read_only | set_focus、show、hide、clear、select_all | text_changed + 交互十项 |
+| 复选框 | `CheckBox` | text、visible、enabled、字体五项、text_color、background_color、checked | set_focus、show、hide、toggle | click + 交互十项 |
+| 单选框 | `Option` | text、visible、enabled、字体五项、text_color、background_color、group、checked | set_focus、show、hide、toggle | click + 交互十项 |
+| 组合框 | `Combo` | visible、enabled、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text）+ 交互十项 |
+| 列表 | `List` | visible、enabled、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text）+ 交互十项 |
+| 图片 | `Label` + `bkimage` | text、visible、enabled、字体五项、text_color、background_color、alignment、image | set_focus、show、hide、clear_image | 交互十项、无 click（`CLabelUI` 不发 click） |
+
+交互十项：`mouse_left_down`（鼠标左键被按下）、`mouse_left_up`（鼠标左键被放开）、`double_click`（被双击）、`mouse_right_down`（鼠标右键被按下）、`mouse_right_up`（鼠标右键被放开）、`mouse_move`（鼠标位置被移动）、`focus_in`（获得焦点）、`focus_out`（失去焦点）、`key_down`（按下某键）、`key_up`（放开某键）。九类组件声明完全一致，便于设计器在不同组件上提供同一套交互事件。
 
 已移除的接口及原因：
 
 | 接口 | 原因 |
 | --- | --- |
 | 所有组件的 `tab_stop` | duilib 的 Tab 顺序由 `GetControlFlags()` 决定，`SetAttribute("tabstop")` 无效 |
-| 标签、图片的 `click` | `CLabelUI` 不发送 click 通知（只有 `CButtonUI` 系发送） |
-| 组合框、列表的 `focus_in`/`focus_out` | 点击时焦点落到内部条目（item），sender 不是控件本身，路由无法命中 |
-| 按钮的 `focus_in`/`focus_out` | ~~按官方口径只提供被单击~~ 已恢复：改由 `ComponentControl::DoEvent` 转发 `UIEVENT_SETFOCUS`/`UIEVENT_KILLFOCUS`，不再依赖 Notify（duilib 只对编辑类控件发 `setfocus`/`killfocus`） |
+| 标签、图片的 `click` | `CLabelUI` 不发送 click 通知（只有 `CButtonUI` 系发送）；鼠标动作改用交互十项覆盖 |
+| 组合框、列表的字体五项与 `text_color` | 文字由条目统一绘制：`CComboUI::PaintText` 调条目的 `DrawItemText`（只认 `itemfont`/`itemtextcolor`），`CListUI` 同理只认 `item*` 属性，`CControlUI` 基类没有 `font`/`textcolor` 处理分支，控件级设置运行时完全无效 |
 | 单行编辑的 `alignment` | `CEditUI` 的 `SetAttribute` 不处理 `align` |
 | 多行编辑的 `Edit` + `multiline` | `CEditUI` 不支持多行；改用 `RichEdit`（原生支持多行、align、readonly） |
 
@@ -195,39 +196,42 @@ void destroy(handle);
 | 生成器路由 | `compiler/dui_generator.py::_form_event_targets` + `_render_handle_message` | 窗体事件按 key 注入 `SuDuiApplication.cpp` 的 `WM_CREATE`（创建完毕）、`WM_CLOSE`（可否被关闭/窗口可否被关闭）、`WM_DESTROY`（将被销毁）、`WM_MOVE`（位置被改变）、`WM_SIZE`（尺寸被改变）、`WM_ACTIVATE`（被激活/被取消激活/首次激活）、`WM_SHOWWINDOW`（被显示/被隐藏）；未绑定的 key 不生成任何代码 |
 | 解绑清理 | `_prune_handler` | 解除绑定/删除组件时，只清理「`_` 开头且至少两段（`_组件名_事件名`）、无语句、无变量、无其它引用」的自动子程序；`_启动子程序` 这类单段名称不受影响。`clear_event_handler` 同时支持组件与窗体 |
 
-### 7.3 按钮事件的双通道：Notify 与 DoEvent
+### 7.3 组件交互事件的双通道：Notify 与 DoEvent
 
-duilib 的 `CPaintManagerUI::Notify` 只发 `click`/`textchanged`/`itemselect`/`setfocus`/`killfocus`，鼠标按下/抬起/双击/右键/移动与键盘输入**没有** Notify，只有 `TEventUI`。因此按钮的 11 项事件走两条通道：
+duilib 的 `CPaintManagerUI::Notify` 只发 `click`/`textchanged`/`itemselect`，焦点与键盘**没有** Notify（`CControlUI::DoEvent` 只把 `m_bFocused` 置位，`CControlUI::Event` 才是 `SetFocus` 的入口），鼠标按下/抬起/双击/右键/移动同样只有 `TEventUI`。因此除 `click`/`text_changed`/`selection_changed` 外，九类组件的交互事件全部走 DoEvent 通道：
 
 | 通道 | 事件 | 链路 |
 | --- | --- | --- |
-| Notify | `click` | `CButtonUI::DoEvent` 内 `SendNotify(click)` → `SuFrame::Notify` → 事件子程序 |
-| DoEvent | 其余 10 项 | `ComponentControl<CButtonUI>::DoEvent` → `dispatch_control_event` → C ABI sink → `SuFrame::OnComponentEvent` → 按 `strcmp(eventKey)` 分发 |
+| Notify | `click`、`text_changed`、`selection_changed` | duilib `SendNotify` → `SuFrame::Notify` → 事件子程序 |
+| DoEvent | 交互十项 | `ComponentControl<T>::DoEvent` → `dispatch_control_event` → C ABI sink → `SuFrame::OnComponentEvent` → 按 `strcmp(eventKey)` 分发 |
 
 | 事件 key | duilib 来源 | 备注 |
 | --- | --- | --- |
-| `mouse_left_down` | `UIEVENT_BUTTONDOWN` | |
+| `mouse_left_down` | `UIEVENT_BUTTONDOWN` | `CPaintManagerUI` 在 `WM_LBUTTONDOWN` 里先 `SetFocus` 再派发 |
 | `mouse_left_up` | `UIEVENT_BUTTONUP` | |
 | `double_click` | `UIEVENT_DBLCLICK` | 类样式含 `CS_DBLCLKS` |
 | `mouse_right_down` | `UIEVENT_RBUTTONDOWN` | |
 | `mouse_right_up` | `UIEVENT_CONTEXTMENU` | duilib 不派发 `WM_RBUTTONUP`；按住右键移出控件再放开不会触发 |
 | `mouse_move` | `UIEVENT_MOUSEMOVE` | 鼠标禁用时不转发 |
-| `focus_in` / `focus_out` | `UIEVENT_SETFOCUS` / `UIEVENT_KILLFOCUS` | |
-| `key_down` / `key_up` | `UIEVENT_KEYDOWN` / `UIEVENT_KEYUP` | payload 只有 sender，暂不携带键码 |
+| `focus_in` / `focus_out` | `UIEVENT_SETFOCUS` / `UIEVENT_KILLFOCUS` | `CPaintManagerUI::SetFocus` 通过 `CControlUI::Event` → `DoEvent` 派发，控件被点击或 `set_focus` 方法调用时触发 |
+| `key_down` / `key_up` | `UIEVENT_KEYDOWN` / `UIEVENT_KEYUP` | 只发给焦点控件；payload 只有 sender，暂不携带键码 |
 
-**duilib 补丁（vendored 源码，必须保留）**：`third_party/duilib/DuiLib/Core/UIDlgBuilder.cpp::_Parse` 原本先 `new CButtonUI`、只有内置分支全落空才问 `IDialogBuilderCallback`，导致 XML 里的 `<Button>` 永远是原生 `CButtonUI`，`attach_event_sink` 的 `dynamic_cast` 失败、DoEvent 通道静默失效（实机上只有 `click` 生效）。补丁把宿主工厂调用提到内置创建之前，并用 `if( pControl == NULL )` 包住内置 switch。回归测试 `tests/test_dui_component_contract.py::test_duilib_host_factory_priority_patch` 断言工厂下标必须小于 `new CButtonUI` 下标。
+**统一挂接点**：`ComponentEventSource` 是非模板基类，只保存 sink 与 user data；`ComponentControl<T>` 继承它并实现事件转发。`attach_event_sink` 用 `dynamic_cast<ComponentEventSource*>` 挂接，不再局限于按钮类型。
 
-生成器侧配套：XML 创建的 `<Button>` 由 `ControlFactory` 返回 `ComponentControl<CButtonUI>`；`_xml_event_components` 判定「XML 创建 + 类在 `EVENT_SINK_CLASSES` + 至少绑定一个 UIEVENT 源事件」才生成 `ControlFactory factory;` 与 `attach_event_sink(control, &SuFrame::OnComponentEvent, this)`；`_render_notify` 跳过所有 `is_uievent_source` 的事件，避免两通道重复触发。
+**工厂覆盖**：`ControlFactory` 包装 `Label`、`Button`、`Edit`、`RichEdit`、`CheckBox`、`Option`、`Combo`、`List` 八类 XML 控件（复选框/单选框/组合框/列表框另有自绘子类），`Container` 与 `Window` 保持原生。生成器 `EVENT_SINK_CLASSES` 与之保持一致；`_xml_event_components` 判定「XML 创建 + 类在 `EVENT_SINK_CLASSES` + 至少绑定一个 UIEVENT 源事件」才生成 `ControlFactory factory;` 与 `attach_event_sink(control, &SuFrame::OnComponentEvent, this)`；`_render_notify` 跳过所有 `is_uievent_source` 的事件，避免两通道重复触发。
 
-实机实证（2026-11-19，x64 `su_931c35.exe`，真实鼠标 + `keybd_event`，事件写入日志）：`mouse_move`、`left_down`、`click`、`left_up`、`dblclick`、`right_down`、`right_up`、`key_down`、`key_up` 全部触发。
+**duilib 补丁（vendored 源码，必须保留）**：`third_party/duilib/DuiLib/Core/UIDlgBuilder.cpp::_Parse` 原本先 `new CButtonUI`、只有内置分支全落空才问 `IDialogBuilderCallback`，导致 XML 里的 `<Button>` 永远是原生 `CButtonUI`、`attach_event_sink` 的 `dynamic_cast` 失败。补丁把宿主工厂调用提到内置创建之前，并用 `if( pControl == NULL )` 包住内置 switch。回归测试 `tests/test_dui_component_contract.py::test_duilib_host_factory_priority_patch` 断言工厂下标必须小于 `new CButtonUI` 下标。
 
-按钮事件按易语言习惯提供 11 项（与用户提供的易语言截图一致），不再受 `组件属性事件表\按钮.txt`（1 项）限制；编辑框、复选框等输入类组件的焦点事件仍走 Notify。
+实机实证（2026-11-19，x64 `su_931c35.exe`，真实鼠标 + `keybd_event`，事件写入日志）：`mouse_move`、`left_down`、`click`、`left_up`、`dblclick`、`right_down`、`right_up`、`key_down`、`key_up` 全部触发（按钮）。
+
+交互十项按易语言习惯提供（与用户提供的易语言截图一致），九类组件声明一致；`click` 仍只给 `CButtonUI` 系（按钮、复选框、单选框）。
 
 窗体事件（13 项，与 `组件属性事件表\窗口.txt` 一致）：创建完毕、可否被关闭、将被销毁、位置被改变、尺寸被改变、被激活、被取消激活、空闲、首次激活、托盘事件、被显示、被隐藏、窗口可否被关闭。其中「空闲」「托盘事件」「窗口可否被关闭」当前只创建子程序并写绑定，生成器不注入调用（消息循环/托盘尚未接入）。
 
 ## 8. 当前边界
 
-- 内置九类组件直接映射 duilib 原生控件；按钮已提供 click、鼠标按下/抬起、双击、右键、鼠标移动、焦点、按键共 11 项事件（DoEvent 通道），其余组件目前只绑定 Notify 事件，标签/图片的 `double_click` 仍不提供（`CLabelUI` 无 DoEvent 转发）。
+- 内置九类组件直接映射 duilib 原生控件；九类组件统一提供交互十项（鼠标按下/抬起/双击/右键/移动、焦点、按键，全部走 DoEvent 通道），`click` 只给按钮/复选框/单选框，文字类保留 `text_changed`、条目类保留 `selection_changed`。`key_down`/`key_up` 只发给焦点控件，标签/图片需先通过 `set_focus` 方法或鼠标点击取得焦点。
+- 组合框、列表不提供控件级字体与文字颜色：文字由条目绘制，只能在 XML 侧用 `itemfont`/`itemtextcolor` 调整（生成器按默认字体写入）。
 - 窗体菜单使用 Win32 菜单栏（`CreateMenu`/`AppendMenuW`），当前仅创建菜单，不绑定菜单命令子程序。
 - 当前生成器仅支持单主窗体；多窗体需要在后续版本扩展。
 - 设计器预览使用 `definition.preview.qt_class`，不保证与 duilib 运行时像素级一致。
