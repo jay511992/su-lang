@@ -57,9 +57,9 @@ from modules.code_punctuation import empty_call_completion, normalize_code_input
 from modules.core_syntax import canonical_flow_command, flow_command_source_name, syntax_by_name
 from modules.flow_commands import flow_command_key, flow_pair_tail
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
+from ui import themes
 from ui.completion import (
     COMPLETION_DETAIL_DELAY_MS,
-    COMPLETION_TOOLTIP_STYLE,
     HASH_REFERENCE_CATEGORIES,
     SmartCompleter,
     avoid_duplicate_call_parentheses,
@@ -563,7 +563,7 @@ class CodeEditor(QPlainTextEdit):
         self.line_number_area = LineNumberArea(self) if create_line_number_area else None
         self.setObjectName("CodeEditor")
         # 只收窄并压暗提示外沿，不覆盖系统提示背景和正文控件样式。
-        self.setStyleSheet(COMPLETION_TOOLTIP_STYLE)
+        self.setStyleSheet(f"QToolTip {{ border: 1px solid {themes.current_palette().tooltip_border}; padding: 3px; }}")
         initial_font = QFont("Consolas", 10)
         self._spaced_layout.set_row_font(initial_font)
         self.setFont(initial_font)
@@ -2188,7 +2188,7 @@ class CodeEditor(QPlainTextEdit):
         """返回擦除原始正文时需要恢复的行背景颜色。"""
         line = self.source_line_number(block.blockNumber())
         if line in self._breakpoint_lines:
-            return QColor("#6b3030")
+            return QColor(themes.current_palette().output_error_bg)
         if (
             self._current_line_highlight_enabled()
             and block == self.textCursor().block()
@@ -2364,7 +2364,7 @@ class CodeEditor(QPlainTextEdit):
         # 使用单像素加减号；平头端帽避免线段端点向外扩展，保证加号
         # 中心到上下左右四个端点的视觉长度完全一致。
         pen = painter.pen()
-        pen.setColor(QColor("#8c8c8c"))
+        pen.setColor(QColor(self._line_number_foreground))
         metrics = self.gutter_metrics()
         pen.setWidth(metrics.pen_width)
         pen.setStyle(Qt.PenStyle.SolidLine)
@@ -2446,7 +2446,7 @@ class CodeEditor(QPlainTextEdit):
             if not block.isValid():
                 continue
             marker = QTextEdit.ExtraSelection()
-            marker.format.setBackground(QColor("#6b3030"))
+            marker.format.setBackground(QColor(themes.current_palette().output_error_bg))
             marker.format.setProperty(QTextCharFormat.Property.FullWidthSelection, True)
             marker.cursor = QTextCursor(block)
             marker.cursor.clearSelection()

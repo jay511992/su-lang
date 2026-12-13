@@ -16,6 +16,7 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.reference_kinds import SUPPORTED_REFERENCE_KINDS
 from model.resources import RESOURCE_KINDS
 from model.source_identity import decode_index_value
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
@@ -211,10 +212,7 @@ class ModelValidator:
                 if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
                     issues.append(ValidationIssue("error", "invalid_reference_field",
                                                   f"模块引用字段 {field_name} 必须是字符串列表", reference.id))
-            if reference.kind not in {
-                "project", "static_library", "dynamic_library", "module_library",
-                "include_directory", "source_directory", "package",
-            }:
+            if reference.kind not in SUPPORTED_REFERENCE_KINDS:
                 issues.append(ValidationIssue("error", "invalid_reference_kind", f"不支持的模块引用类型：{reference.kind}", reference.id))
             try:
                 if isinstance(reference.compile_definitions, list):

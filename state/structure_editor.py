@@ -562,9 +562,11 @@ class AssemblyEditor(StructureEditor):
                 assembly.subroutines.insert(offset, routine)
                 return
             suffix = 1
-            while f"子程序{suffix}" in used:
+            # 易语言把类模块里的子程序称作“方法”，默认名也按方法编号。
+            prefix = "方法" if assembly.is_class else "子程序"
+            while f"{prefix}{suffix}" in used:
                 suffix += 1
-            routine.name = f"子程序{suffix}"
+            routine.name = f"{prefix}{suffix}"
             assembly.subroutines.insert(offset, routine)
 
         if is_blank_name(name):

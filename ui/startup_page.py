@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from storage.recent_projects import RecentProjects
+from ui import themes
 
 
 class _ActionCard(QFrame):
@@ -320,9 +321,7 @@ class StartupWindow(QMainWindow):
         self._apply_style()
 
     def _apply_style(self) -> None:
-        theme_path = Path(__file__).with_name("theme.qss")
-        stylesheet = theme_path.read_text(encoding="utf-8-sig")
-        self.setStyleSheet(stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix()))
+        themes.apply_theme(self, themes.load_theme_id())
 
     def _create_workspace(self):
         if self.workspace is None:

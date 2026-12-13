@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -38,7 +40,14 @@ from PySide6.QtWidgets import (
 )
 
 from model.editor_settings import EditorSettings
-from model.editor_styles import builtin_editor_styles, load_editor_style
+from model.editor_styles import (
+    EditorStyle,
+    builtin_editor_styles,
+    load_editor_style,
+    save_editor_style,
+    style_for_settings,
+)
+from ui import themes
 from ui.font_controls import LimitedFontComboBox
 
 _FLOW_STYLE_LABELS = {
@@ -224,7 +233,7 @@ class _FlowPreview(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(event.rect(), QColor("#1e1e1e"))
+        painter.fillRect(event.rect(), QColor(themes.current_palette().editor_background))
         pen = painter.pen()
         pen.setColor(QColor(self._color))
         pen.setWidth(self._width)
@@ -253,10 +262,14 @@ class EditorOptionsDialog(QDialog):
     settings_applied = Signal(object)
 
     def __init__(self, settings: EditorSettings, parent=None,
-                 apply_callback: Callable[[EditorSettings], None] | None = None):
+                 apply_callback: Callable[[EditorSettings], None] | None = None,
+                 theme_id: str | None = None,
+                 theme_callback: Callable[[str], None] | None = None):
         super().__init__(parent)
         self._initial_settings = settings.normalized()
         self._apply_callback = apply_callback
+        self._theme_callback = theme_callback
+        self._theme_id = theme_id or themes.load_theme_id()
         self._build_ui()
         self.set_settings(self._initial_settings)
 
@@ -348,7 +361,21 @@ class EditorOptionsDialog(QDialog):
         return group, form
 
     def _general_page(self) -> QWidget:
-        page, layout = self._page("常规", "控制编辑器边栏、换行和当前行反馈。")
+        page, layout = self._page("常规", "控制界面主题、编辑器边栏、换行和当前行反馈。")
+        theme_group, theme_form = self._group("界面主题")
+        self.theme_combo = QComboBox()
+        for candidate in themes.theme_ids():
+            self.theme_combo.addItem(themes.theme_display_name(candidate), candidate)
+        index = self.theme_combo.findData(self._theme_id)
+        self.theme_combo.setCurrentIndex(max(0, index))
+        self.theme_combo.setToolTip("切换后即时生效；编辑器配色未自定义时会跟随主题默认值。")
+        self.theme_combo.currentIndexChanged.connect(self._apply_theme_selection)
+        hint = QLabel("主题即时生效并保存；编辑器配色未自定义时会自动换成该主题默认配色。")
+        hint.setObjectName("PanelHint")
+        hint.setWordWrap(True)
+        theme_form.addRow("颜色主题：", self.theme_combo)
+        theme_form.addRow(hint)
+        layout.addWidget(theme_group)
         group, form = self._group("显示")
         self.show_line_numbers = QCheckBox("显示行号")
         self.show_breakpoint_gutter = QCheckBox("显示断点标记栏")
@@ -367,34 +394,50 @@ class EditorOptionsDialog(QDialog):
         layout.addStretch(1)
         return page
 
+    def _apply_theme_selection(self) -> None:
+        """主题下拉切换即时应用；编辑器配色跟随与否由主窗口判断。"""
+        theme_id = str(self.theme_combo.currentData() or "")
+        if not theme_id or theme_id == self._theme_id:
+            return
+        self._theme_id = theme_id
+        if self._theme_callback is not None:
+            self._theme_callback(theme_id)
+
     def _font_page(self) -> QWidget:
         page, layout = self._page(
             "字体和颜色",
             "代码字体和每类语法颜色同时用于源码模式与表格模式中的代码正文。",
         )
         style_group = QGroupBox("编辑器样式")
-        style_form = QHBoxLayout(style_group)
+        style_form = QGridLayout(style_group)
         style_form.setContentsMargins(10, 7, 10, 7)
-        style_form.setSpacing(10)
+        style_form.setHorizontalSpacing(10)
+        style_form.setVerticalSpacing(7)
         self.style_combo = QComboBox()
         self._styles = {style.style_id: style for style in builtin_editor_styles()}
         for style in builtin_editor_styles():
             self.style_combo.addItem(style.name, style.style_id)
         self.style_file = ""
-        self.style_file_button = QPushButton("选择 JSON 样式文件…")
+        self.style_file_button = QPushButton("导入 JSON / 易语言 CLR…")
+        self.style_file_button.setToolTip("导入 SuLang JSON 或易语言 .clr 完整配色")
         self.style_file_button.clicked.connect(self._load_style_file)
+        self.style_export_button = QPushButton("导出当前配色…")
+        self.style_export_button.setToolTip("导出为 SuLang JSON 或易语言 .clr")
+        self.style_export_button.clicked.connect(self._export_style)
         style_label = QLabel("预设样式：")
         style_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        style_form.addWidget(style_label)
-        style_form.addWidget(self.style_combo, 1)
-        style_file_label = QLabel("样式文件：")
+        style_form.addWidget(style_label, 0, 0)
+        style_form.addWidget(self.style_combo, 0, 1, 1, 3)
+        style_file_label = QLabel("配色文件：")
         style_file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        style_form.addWidget(style_file_label)
-        style_form.addWidget(self.style_file_button)
+        style_form.addWidget(style_file_label, 1, 0)
+        style_form.addWidget(self.style_file_button, 1, 1, 1, 2)
+        style_form.addWidget(self.style_export_button, 1, 3)
         self.font_restore_button = QPushButton("恢复默认")
         self.font_restore_button.setToolTip("恢复编辑器样式、字体和颜色默认值")
         self.font_restore_button.clicked.connect(self._restore_font_defaults)
-        style_form.addWidget(self.font_restore_button)
+        style_form.addWidget(self.font_restore_button, 0, 4)
+        style_form.setColumnStretch(1, 1)
         self.style_combo.currentIndexChanged.connect(self._select_style)
         layout.addWidget(style_group)
 
@@ -547,7 +590,7 @@ class EditorOptionsDialog(QDialog):
         values = current.to_dict()
         for field_name in (
             "font_family", "font_size", "line_spacing", "style_id", "style_name", "style_file",
-            "editor_background", "editor_foreground", "line_number_background",
+            "e_language_palette", "editor_background", "editor_foreground", "line_number_background",
             "line_number_foreground", "current_line_background", "selection_background",
             "selection_foreground", "table_background", "table_foreground", "table_grid",
             "table_header_background", "table_header_foreground", "table_selection_background",
@@ -565,29 +608,64 @@ class EditorOptionsDialog(QDialog):
         if style is None:
             return
         self.style_file = ""
+        self._apply_style_to_controls(style)
+
+    def _apply_style_to_controls(self, style: EditorStyle) -> None:
+        """同步完整预设，包括编辑器、表格、语法色和 CLR 原始色表。"""
+        applied = style.to_settings(self.settings())
+        self.e_language_palette = applied.e_language_palette
         for _label, field_name in _STYLE_COLOR_ITEMS:
-            self._style_colors[field_name].set_color(getattr(style, field_name))
+            self._style_colors[field_name].set_color(getattr(applied, field_name))
+        for _label, field_name in _SYNTAX_COLOR_ITEMS:
+            self._syntax_colors[field_name] = getattr(applied, field_name)
+            self.syntax_color_buttons[field_name].set_color(getattr(applied, field_name))
+        for field_name in ("library_type_color", "library_function_color", "system_function_color"):
+            self._syntax_colors[field_name] = getattr(applied, field_name)
+        self.cursor_color.set_color(applied.cursor_color)
+        self._select_syntax_color(self.syntax_color_items.currentItem())
+        self._update_font_preview()
 
     def _load_style_file(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
-            self, "选择编辑器样式", "", "JSON 样式 (*.json);;所有文件 (*.*)"
+            self,
+            "导入代码配色",
+            "",
+            "所有支持的配色 (*.json *.clr);;SuLang JSON 配色 (*.json);;易语言配色 (*.clr);;所有文件 (*.*)",
         )
         if not path:
             return
         try:
             style = load_editor_style(path)
-        except (OSError, ValueError, TypeError) as error:
-            QMessageBox.warning(self, "样式文件无效", str(error))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            QMessageBox.warning(self, "配色文件无效", str(error))
             return
         self._styles[style.style_id] = style
         index = self.style_combo.findData(style.style_id)
         if index < 0:
             self.style_combo.addItem(style.name, style.style_id)
             index = self.style_combo.count() - 1
-        self.style_file = path
         self.style_combo.setCurrentIndex(index)
-        for _label, field_name in _STYLE_COLOR_ITEMS:
-            self._style_colors[field_name].set_color(getattr(style, field_name))
+        self._apply_style_to_controls(style)
+        self.style_file = path
+
+    def _export_style(self) -> None:
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出当前代码配色",
+            f"{self.style_combo.currentText() or 'sulang'}.json",
+            "SuLang JSON 配色 (*.json);;易语言配色 (*.clr)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".clr" if "易语言" in selected_filter else ".json")
+        try:
+            save_editor_style(target, style_for_settings(self.settings()))
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "导出配色失败", str(error))
+            return
+        QMessageBox.information(self, "配色已导出", f"已保存到：\n{target}")
 
     def _select_syntax_color(self, item: QListWidgetItem | None) -> None:
         if item is None:
@@ -624,7 +702,7 @@ class EditorOptionsDialog(QDialog):
         self.font_preview.setStyleSheet(
             f"QTextEdit {{ background: {self._style_colors['editor_background'].color()}; "
             f"color: {self._syntax_colors['text_color']}; "
-            "border: 1px solid #454549; padding: 6px; }}"
+            f"border: 1px solid {themes.current_palette().border_light}; padding: 6px; }}"
         )
         preview_parts = (
             ("程序集", "keyword_color"),
@@ -763,6 +841,7 @@ class EditorOptionsDialog(QDialog):
             "style_id": str(self.style_combo.currentData() or "custom"),
             "style_name": self.style_combo.currentText(),
             "style_file": self.style_file,
+            "e_language_palette": self.e_language_palette,
         }
         values.update({name: button.color() for name, button in self._style_colors.items()})
         values.update(self._syntax_colors)
@@ -774,6 +853,7 @@ class EditorOptionsDialog(QDialog):
 
     def set_settings(self, settings: EditorSettings) -> None:
         settings = settings.normalized()
+        self.e_language_palette = settings.e_language_palette
         function_color = settings.function_color
         if function_color == EditorSettings.defaults().function_color:
             function_color = next(

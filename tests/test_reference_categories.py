@@ -1,0 +1,103 @@
+"""参考、SuLang 模块与 C++ 构建依赖的分类和编辑入口测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from PySide6.QtWidgets import QDialog
+
+from model.ast import ModuleReference, Program
+from model.reference_kinds import (
+    MODULE_CATEGORY,
+    NATIVE_DEPENDENCY_CATEGORY,
+    REFERENCE_CATEGORY,
+    reference_category,
+)
+from modules.manifest import ModuleManifest
+from ui.module_reference_mixin import ModuleReferenceMixin
+from ui.project_dialogs import ModuleReferenceDialog
+from ui.solution_tree import build_modern_solution_tree
+
+
+def test_reference_category_matches_generator_consumption() -> None:
+    assert reference_category("project") == REFERENCE_CATEGORY
+    assert reference_category("module_library") == MODULE_CATEGORY
+    assert reference_category("static_library", "sulang-core-support") == MODULE_CATEGORY
+    assert reference_category("dynamic_library", "sulang-dui") == MODULE_CATEGORY
+    for kind in ("include_directory", "source_directory", "static_library", "dynamic_library", "package"):
+        assert reference_category(kind) == NATIVE_DEPENDENCY_CATEGORY
+
+
+def test_real_static_support_manifest_stays_in_module_table() -> None:
+    manifest_path = Path(__file__).resolve().parents[1] / "lib" / "core_support" / "core_support.sulib"
+    reference = ModuleManifest.load(manifest_path).to_reference()
+    assert reference.kind == "static_library"
+    assert reference.module_id == "sulang-core-support"
+    assert reference_category(reference.kind, reference.module_id) == MODULE_CATEGORY
+
+    root = build_modern_solution_tree(Program(name="支持库分类", module_references=[reference]))
+    by_kind = {item.kind: item for item in root.children}
+    assert by_kind["modules_root"].label == "模块引用表 (1)"
+    assert by_kind["native_dependencies_root"].label == "C++依赖 (0)"
+    assert by_kind["modules_root"].children[0].label == "静态支持库 (1)"
+
+
+def test_native_dialog_restricts_types_to_native_dependencies(qtbot) -> None:
+    dialog = ModuleReferenceDialog(
+        ModuleReference(kind="static_library"),
+        allowed_kinds=("include_directory", "source_directory", "static_library", "dynamic_library", "package"),
+    )
+    qtbot.addWidget(dialog)
+    kinds = [dialog.kind_edit.itemData(index) for index in range(dialog.kind_edit.count())]
+    assert kinds == ["include_directory", "source_directory", "static_library", "dynamic_library", "package"]
+    assert dialog.kind_edit.currentData() == "static_library"
+    assert dialog.windowTitle() == "配置C++依赖"
+    assert dialog.values()["kind"] == "static_library"
+
+
+def test_module_dialog_cannot_change_into_native_library(qtbot) -> None:
+    dialog = ModuleReferenceDialog(ModuleReference(kind="module_library"), allowed_kinds=("module_library",))
+    qtbot.addWidget(dialog)
+    assert dialog.kind_edit.count() == 1
+    assert dialog.kind_edit.currentData() == "module_library"
+    assert dialog.windowTitle() == "配置模块引用"
+
+
+def test_native_group_add_uses_group_kind(monkeypatch) -> None:
+    import ui.module_reference_mixin as mixin_module
+
+    created = []
+
+    class AcceptedDialog:
+        def __init__(self, reference, parent=None, *, allowed_kinds=None):
+            self.reference = reference
+            self.allowed_kinds = allowed_kinds
+            created.append(self)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def values(self):
+            return {"name": "测试静态库", "kind": self.reference.kind, "path": "lib/test.lib"}
+
+    monkeypatch.setattr(mixin_module, "ModuleReferenceDialog", AcceptedDialog)
+    document = SimpleNamespace(add_module_reference=Mock())
+    owner = SimpleNamespace(
+        has_open_project=True,
+        document=document,
+        _refresh_module_references=Mock(),
+    )
+    owner.add_module_reference = lambda **kwargs: ModuleReferenceMixin.add_module_reference(owner, **kwargs)
+
+    ModuleReferenceMixin.add_module_reference_for_node(owner, "native_dependency_group", "static_library")
+
+    assert len(created) == 1
+    assert created[0].reference.kind == "static_library"
+    assert "module_library" not in created[0].allowed_kinds
+    document.add_module_reference.assert_called_once_with(
+        "测试静态库", "static_library", "lib/test.lib",
+        values={"name": "测试静态库", "kind": "static_library", "path": "lib/test.lib"},
+    )
+    owner._refresh_module_references.assert_called_once_with()

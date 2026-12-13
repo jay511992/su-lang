@@ -48,6 +48,7 @@ from model.declarations import is_blank_name
 from model.editor_settings import EditorSettings
 from model.identifiers import is_identifier
 from modules.syntax_registry import SyntaxRegistry
+from ui import themes
 from ui.completion import configure_type_combo_completion
 from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
@@ -93,7 +94,7 @@ class StructureHeaderView(QHeaderView):
         configured_grid = getattr(
             getattr(table, "_editor_settings", None),
             "table_grid",
-            "#515154",
+            themes.current_palette().gridline,
         )
         grid_color = QColor(configured_grid)
         # 通过原生 paintSection 进入 Qt 的表头样式表绘制路径，避免直接
@@ -249,7 +250,7 @@ class CellDelegate(QStyledItemDelegate):
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(160, 160, 160, 153))
+            painter.setBrush(QColor(themes.current_palette().text_muted))
             path = QPainterPath()
             path.moveTo(center.x() - 4, center.y() - 2)
             path.lineTo(center.x() + 4, center.y() - 2)
@@ -455,7 +456,7 @@ class CellDelegate(QStyledItemDelegate):
             default=0,
         )
         view.setUniformItemSizes(True)
-        foreground = str(editor.property("semantic_foreground") or "#4ec9b0")
+        foreground = str(editor.property("semantic_foreground") or themes.current_palette().text)
         view.setStyleSheet(
             f"QAbstractItemView {{ padding: 2px 0; color: {foreground}; selection-color: {foreground}; }}"
             f" QAbstractItemView::item {{ padding: 3px 8px; min-height: {mixed_text_height(editor.font())}px; }}"

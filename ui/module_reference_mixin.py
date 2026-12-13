@@ -7,6 +7,15 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from model.ast import ModuleReference
+from model.reference_kinds import (
+    MODULE_CATEGORY,
+    NATIVE_DEPENDENCY_CATEGORY,
+    REFERENCE_CATEGORY,
+    SUPPORTED_REFERENCE_KINDS,
+    category_label,
+    kinds_for_category,
+    reference_category,
+)
 from modules.compatibility import detect_toolchain
 from modules.syntax_registry import build_syntax_registry
 from ui.project_dialogs import ModuleReferenceDialog
@@ -170,13 +179,17 @@ class ModuleReferenceMixin:
 
     def configure_module_reference(self: MainWindowProtocol, reference_id: str) -> None:
         reference = self._module_reference(reference_id)
-        dialog = ModuleReferenceDialog(reference, self)
+        category = reference_category(reference.kind, reference.module_id)
+        allowed_kinds = kinds_for_category(category)
+        if reference.kind not in allowed_kinds:
+            allowed_kinds = (*allowed_kinds, reference.kind)
+        dialog = ModuleReferenceDialog(reference, self, allowed_kinds=allowed_kinds)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
             self.document.update_module_reference(reference_id, dialog.values())
         except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "配置模块引用失败", str(error))
+            QMessageBox.critical(self, f"配置{category_label(category)}失败", str(error))
             return
         self._refresh_module_references()
 
@@ -187,10 +200,11 @@ class ModuleReferenceMixin:
 
     def remove_module_reference(self: MainWindowProtocol, reference_id: str) -> None:
         reference = self._module_reference(reference_id)
+        label = category_label(reference_category(reference.kind))
         answer = QMessageBox.question(
             self,
-            "移除模块引用",
-            f"确定移除模块引用“{reference.name}”吗？可通过撤销恢复。",
+            f"移除{label}",
+            f"确定移除{label}“{reference.name}”吗？可通过撤销恢复。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -199,21 +213,55 @@ class ModuleReferenceMixin:
         self.document.remove_module_reference(reference_id)
         self._refresh_module_references()
 
-    def add_module_reference(self: MainWindowProtocol) -> None:
+    def add_module_reference_for_node(
+        self: MainWindowProtocol,
+        kind: str,
+        node_id: str,
+    ) -> None:
+        """按项目树分类打开对应的新建对话框。"""
+        categories = {
+            "references_root": REFERENCE_CATEGORY,
+            "reference_group": REFERENCE_CATEGORY,
+            "modules_root": MODULE_CATEGORY,
+            "module_group": MODULE_CATEGORY,
+            "native_dependencies_root": NATIVE_DEPENDENCY_CATEGORY,
+            "native_dependency_group": NATIVE_DEPENDENCY_CATEGORY,
+        }
+        category = categories.get(kind)
+        preferred_kind = node_id if kind.endswith("_group") else ""
+        self.add_module_reference(category=category, preferred_kind=preferred_kind)
+
+    def add_module_reference(
+        self: MainWindowProtocol,
+        category: str | None = None,
+        preferred_kind: str = "",
+    ) -> None:
         if not self.has_open_project:
             return
-        dialog = ModuleReferenceDialog(ModuleReference(), self)
+        allowed_kinds = (
+            kinds_for_category(category)
+            if category is not None
+            else tuple(sorted(SUPPORTED_REFERENCE_KINDS))
+        )
+        initial_kind = (
+            preferred_kind
+            if preferred_kind in allowed_kinds
+            else "project" if category is None and "project" in allowed_kinds else allowed_kinds[0]
+        )
+        reference = ModuleReference(kind=initial_kind)
+        dialog = ModuleReferenceDialog(reference, self, allowed_kinds=allowed_kinds)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         values = dialog.values()
+        label = category_label(category) if category is not None else "项目依赖"
         try:
             self.document.add_module_reference(
-                str(values.get("name") or "模块引用"),
-                str(values.get("kind") or "project"),
+                str(values.get("name") or label),
+                str(values.get("kind") or initial_kind),
                 str(values.get("path") or ""),
                 values=values,
             )
         except (KeyError, ValueError) as error:
-            QMessageBox.critical(self, "模块引用失败", str(error))
+            QMessageBox.critical(self, f"添加{label}失败", str(error))
             return
         self._refresh_module_references()

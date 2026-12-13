@@ -4,6 +4,8 @@ from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem, QWidget
 
+from ui import themes
+
 
 class BreakpointPanel(QTableWidget):
     """Project breakpoints shared by the source and structured code views."""
@@ -57,10 +59,11 @@ class BreakpointPanel(QTableWidget):
                         item.setData(Qt.ItemDataRole.DisplayRole, value)
                         item.setData(Qt.ItemDataRole.UserRole, location)
                         item.setToolTip(code if column == 4 else str(value))
+                        semantic = themes.current_semantic()
                         if column == 0:
-                            item.setForeground(QColor("#f48771" if enabled else "#929298"))
+                            item.setForeground(QColor(semantic.error if enabled else semantic.muted))
                         elif not enabled:
-                            item.setForeground(QColor("#929298"))
+                            item.setForeground(QColor(semantic.muted))
                         if column == 2:
                             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                         self.setItem(row, column, item)

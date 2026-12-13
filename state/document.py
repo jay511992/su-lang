@@ -20,7 +20,7 @@ from model.ast import (
     Variable,
 )
 from model.build_configuration import BuildConfiguration
-from model.data_types import resolve_type, type_label
+from model.data_types import effective_return_type, resolve_type, type_label
 from model.declarations import named_declarations
 from model.identifiers import invalid_declaration_names
 from model.project_templates import PROJECT_METADATA_KEYS
@@ -1392,6 +1392,103 @@ class ProjectDocument:
             program.assemblies[:] = [item for item in program.assemblies if item.id not in owned_assembly_ids]
 
         return self.commit_validated("移除代码文件", operation)
+
+    def rename_assembly(self, assembly_id: str, name: str) -> bool:
+        """重命名程序集或类模块，并同步同名源码文件名。"""
+        new_name = self._normalize_code_file_name(name)
+
+        def operation(program: Program) -> None:
+            assembly = next((item for item in program.assemblies if item.id == assembly_id), None)
+            if assembly is None:
+                raise KeyError(f"找不到程序集：{assembly_id}")
+            if any(item.id != assembly_id and item.name.casefold() == new_name.casefold()
+                   for item in program.assemblies):
+                raise ValueError(f"程序集名称重复：{new_name}")
+            old_name = assembly.name
+            assembly.name = new_name
+            # 只有“独占一个源码文件且文件名随程序集名”时才联动文件，
+            # 避免把用户手工命名的文件强行改成程序集名。
+            for code_file in program.code_files:
+                if code_file.file_kind != "code" or code_file.assembly_ids != [assembly_id]:
+                    continue
+                if code_file.name.casefold() != old_name.casefold():
+                    continue
+                current_path = self._normalized_code_file_path(code_file.relative_path)
+                renamed_path = current_path.with_name(f"{new_name}{SOURCE_SUFFIX}")
+                self._ensure_unique_code_file_path(program, renamed_path, excluding_id=code_file.id)
+                code_file.name = new_name
+                code_file.relative_path = renamed_path.as_posix()
+
+        return self.commit_validated("重命名程序集", operation)
+
+    def delete_assembly(self, assembly_id: str) -> bool:
+        """删除程序集或类模块，并移除仅由它使用的源码文件。"""
+
+        def operation(program: Program) -> None:
+            assembly = next((item for item in program.assemblies if item.id == assembly_id), None)
+            if assembly is None:
+                raise KeyError(f"找不到程序集：{assembly_id}")
+            if not assembly.is_class and sum(not item.is_class for item in program.assemblies) <= 1:
+                raise ValueError("项目至少保留一个程序集")
+            self._ensure_assembly_types_unused(program, assembly)
+            program.assemblies[:] = [item for item in program.assemblies if item.id != assembly_id]
+            remaining_files = []
+            for code_file in program.code_files:
+                if assembly_id not in code_file.assembly_ids:
+                    remaining_files.append(code_file)
+                    continue
+                if code_file.file_kind != "code":
+                    # 系统声明文件不归属单个程序集，理论上不会命中，保留以防误删。
+                    remaining_files.append(code_file)
+                    continue
+                code_file.assembly_ids = [
+                    item for item in code_file.assembly_ids if item != assembly_id
+                ]
+                if code_file.assembly_ids:
+                    remaining_files.append(code_file)
+            program.code_files[:] = remaining_files
+
+        return self.commit_validated("删除程序集", operation)
+
+    @staticmethod
+    def _ensure_assembly_types_unused(program: Program, assembly: Assembly) -> None:
+        """数据类型或类仍被声明引用时拒绝删除，避免留下悬空类型。
+
+        易语言在删除正在使用的数据类型时会提示先解除引用；这里同样在
+        删除前检查变量、成员、参数和返回值，避免生成阶段才暴露未知类型。
+        """
+        owned: set[str] = set()
+        if assembly.is_class:
+            owned.add(assembly.name.casefold())
+        for definition in named_declarations(assembly.type_definitions):
+            owned.add(definition.name.casefold())
+            owned.add(f"{assembly.name}.{definition.name}".casefold())
+        if not owned:
+            return
+        users: list[str] = []
+        for other in program.assemblies:
+            groups: list[tuple[str, Iterable]] = [
+                ("全局变量", other.global_variables),
+                ("类成员" if other.is_class else "程序集变量", other.assembly_variables),
+                *(("类型成员", definition.members) for definition in other.type_definitions),
+            ]
+            for label, items in groups:
+                for item in named_declarations(items):
+                    if type_label(item.type).casefold() in owned:
+                        users.append(f"{label}“{item.name}”")
+            for routine in named_declarations(other.subroutines):
+                if type_label(effective_return_type(routine.return_type)).casefold() in owned:
+                    users.append(f"子程序“{routine.name}”的返回值")
+                for parameter in named_declarations(routine.parameters):
+                    if type_label(parameter.type).casefold() in owned:
+                        users.append(f"参数“{parameter.name}”")
+                for variable in named_declarations(routine.variables):
+                    if type_label(variable.type).casefold() in owned:
+                        users.append(f"局部变量“{variable.name}”")
+        if users:
+            preview = "、".join(users[:5])
+            more = f" 等 {len(users)} 处" if len(users) > 5 else ""
+            raise ValueError(f"该程序集的数据类型仍被使用：{preview}{more}，请先修改这些声明")
 
     _MODULE_REFERENCE_EDITABLE_FIELDS: ClassVar[set[str]] = {
         "name", "kind", "path", "include_dirs", "library_dirs", "libraries",

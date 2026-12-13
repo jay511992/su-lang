@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence, QPalette
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -54,6 +55,7 @@ from storage.project_assets import (
     relative_resource_path,
 )
 from storage.recent_projects import RecentProjects
+from ui import themes
 from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.call_property_editor import CallPropertyTarget
 from ui.code_editor import CodeEditor
@@ -153,6 +155,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.recent_projects = RecentProjects()
         self.editor_settings_store = EditorSettingsStore()
         self.editor_settings = self.editor_settings_store.load()
+        self.theme_id = themes.load_theme_id()
+        themes.set_current_semantic(self.theme_id)
         self.process_runner.active_changed.connect(lambda _active: self._update_debug_actions())
         self.process_runner.command_started.connect(self._on_process_command)
         self.process_runner.output.connect(self._on_process_output)
@@ -1024,7 +1028,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             elif command == "remove_source_folder":
                 self.remove_source_folder(node_id)
             elif command == "add_module_reference":
-                self.add_module_reference()
+                self.add_module_reference_for_node(kind, node_id)
             elif command == "new_form":
                 self.new_form()
             elif command == "new_subroutine":
@@ -1168,6 +1172,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._rename_declaration_node(kind, node_id, value)
         elif kind == "form":
             FormEditor(self.document, node_id).update_form(name=value)
+        elif kind == "assembly":
+            self.document.rename_assembly(node_id, value)
         elif kind == "resource":
             def rename_resource(program) -> None:
                 resource = program.find_resource(node_id)
@@ -1236,6 +1242,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     [item for item in program.forms if item.id != node_id],
                 ),
             )
+        elif kind == "assembly":
+            self.document.delete_assembly(node_id)
         elif kind == "resource":
             self.document.commit_validated(
                 "移除资源",
@@ -1291,6 +1299,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             resource = self.document.program.find_resource(node_id)
             if resource is not None:
                 return resource.name
+        if kind == "assembly":
+            assembly = next((item for item in self.document.program.assemblies if item.id == node_id), None)
+            if assembly is not None:
+                return assembly.name
         for assembly in self.document.program.assemblies:
             groups: tuple[Sequence[Parameter | Variable | TypeDefinition], ...] = (
                 assembly.global_variables,
@@ -1425,7 +1437,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._update_window_title()
 
     def new_code_file_for_node(self, kind: str, node_id: str) -> None:
-        if kind == "program" or kind == "sources_root":
+        if kind in {"program", "sources_root", "assemblies_root"}:
             relative_directory = ""
         elif kind == "source_folder":
             relative_directory = node_id
@@ -1834,6 +1846,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     properties = dict(form.properties)
                     properties[field.split(":", 1)[1]] = value
                     changed = editor.update_form(properties=properties)
+                elif field in {"width", "height"}:
+                    # 属性面板直接改尺寸与拖动边框走同一入口：缩小窗体时同步钳制组件。
+                    numeric = int(float(str(value)))
+                    changed = editor.resize_form(
+                        numeric if field == "width" else form.width,
+                        numeric if field == "height" else form.height,
+                    )
                 else:
                     mapped_field = "title" if field == "text" else field
                     changed = editor.update_form(**{mapped_field: value})
@@ -2139,7 +2158,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def show_options(self) -> None:
         """打开 IDE 级选项，并把修改即时应用到所有代码页。"""
-        dialog = EditorOptionsDialog(self.editor_settings, self, self.apply_editor_settings)
+        dialog = EditorOptionsDialog(
+            self.editor_settings,
+            self,
+            self.apply_editor_settings,
+            theme_id=self.theme_id,
+            theme_callback=self.apply_interface_theme,
+        )
         dialog.exec()
 
     def apply_editor_settings(self, settings: EditorSettings) -> None:
@@ -2734,38 +2759,35 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         event.accept()
 
     def _apply_style(self):
-        palette = self.palette()
-        for role, color in (
-            (QPalette.ColorRole.Window, "#252526"),
-            (QPalette.ColorRole.WindowText, "#d4d4d4"),
-            (QPalette.ColorRole.Base, "#1e1e1e"),
-            (QPalette.ColorRole.AlternateBase, "#29292b"),
-            (QPalette.ColorRole.Text, "#d4d4d4"),
-            (QPalette.ColorRole.Button, "#333337"),
-            (QPalette.ColorRole.ButtonText, "#d4d4d4"),
-            (QPalette.ColorRole.Highlight, "#094771"),
-            (QPalette.ColorRole.HighlightedText, "#ffffff"),
-        ):
-            palette.setColor(role, QColor(color))
-        self.setPalette(palette)
-        theme_path = Path(__file__).with_name("theme.qss")
-        stylesheet = theme_path.read_text(encoding="utf-8-sig")
-        stylesheet = stylesheet.replace("${UI_ASSETS}", (theme_path.parent / "assets").as_posix())
-        style = self.editor_settings
-        # 动态颜色放在主题文件之后，既保留布局规则，又让用户样式覆盖旧版硬编码颜色。
-        stylesheet += (
-            "\n/* 编辑器样式运行时覆盖；字段来自 EditorSettings。 */\n"
-            f"QPlainTextEdit, QPlainTextEdit#CodeEditor {{ background: {style.editor_background}; color: {style.editor_foreground};"
-            f" selection-background-color: {style.selection_background}; selection-color: {style.selection_foreground}; }}\n"
-            f"QTableWidget {{ background: {style.table_background}; color: {style.table_foreground}; gridline-color: {style.table_grid};"
-            f" selection-background-color: {style.table_selection_background}; selection-color: {style.table_selection_foreground}; }}\n"
-            f"QHeaderView::section {{ background: {style.table_header_background}; color: {style.table_header_foreground};"
-            f" border-right: 1px solid {style.table_grid}; border-bottom: 1px solid {style.table_grid}; }}\n"
-            f"QTableView#StructureTable {{ background: {style.table_background}; color: {style.table_foreground};"
-            f" gridline-color: {style.table_grid}; selection-background-color: {style.table_selection_background};"
-            f" selection-color: {style.table_selection_foreground}; }}\n"
-            f"QTableView#StructureTable QHeaderView::section {{ background: {style.table_header_background};"
-            f" color: {style.table_header_foreground}; border-right-color: {style.table_grid}; border-bottom-color: {style.table_grid}; }}"
+        """应用当前界面主题；编辑器配色仍允许用户在选项里单独覆盖。"""
+        palette = themes.apply_theme(
+            self,
+            self.theme_id,
+            themes.with_editor_overrides(self.theme_id, "", self.editor_settings),
         )
-        self.setStyleSheet(stylesheet)
+        self.theme_palette = palette
+
+    def apply_interface_theme(self, theme_id: str) -> None:
+        """切换浅色/深色主题：持久化、刷新界面，编辑器配色未自定义时跟随主题。"""
+        if theme_id not in themes.theme_ids():
+            raise ValueError(f"未知主题：{theme_id}")
+        follow_defaults = any(
+            themes.editor_colors_match_defaults(self.editor_settings, candidate)
+            for candidate in themes.theme_ids()
+        )
+        themes.save_theme_id(theme_id)
+        self.theme_id = theme_id
+        if follow_defaults:
+            defaults = themes.editor_defaults(theme_id)
+            self.editor_settings = replace(
+                self.editor_settings, **defaults  # type: ignore[arg-type]  # defaults 值全为 str
+            )
+            self.editor_settings_store.save(self.editor_settings)
+            for index in range(self.code_tabs.count()):
+                page = self.code_tabs.widget(index)
+                if isinstance(page, TableCodePage):
+                    page.apply_editor_settings(self.editor_settings)
+        themes.set_current_semantic(theme_id)
+        self._apply_style()
+
 

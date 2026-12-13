@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from modules.code_punctuation import normalize_code_spacing
 from modules.core_syntax import CoreSyntax, syntax_by_name
 from modules.debug_output import DEBUG_OUTPUT_COMMANDS
+from ui import themes
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,20 +212,12 @@ class InlineParameterPanel(QFrame):
         self._editors: list[QLineEdit] = []
         self.setObjectName("InlineParameterPanel")
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setStyleSheet(
-            "QFrame#InlineParameterPanel { background: #252526; color: #d7e2ee; "
-            "border: 1px solid #596575; border-radius: 3px; }"
-            "QLabel { color: #d7e2ee; }"
-            "QLabel[paramType='true'] { color: #858585; font-size: 11px; }"
-            "QLineEdit { background: #1e1e1e; color: #f0f0f0; border: 1px solid #454549; "
-            "padding: 3px 5px; min-width: 230px; }"
-            "QPushButton { padding: 3px 12px; }"
-        )
+        self._apply_theme()
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(10, 8, 10, 8)
         self._layout.setSpacing(6)
         self._title = QLabel(self)
-        self._title.setStyleSheet("font-weight: 600; color: #4fc1ff;")
+        self._apply_title_color()
         self._layout.addWidget(self._title)
         self._form = QFormLayout()
         self._form.setContentsMargins(0, 0, 0, 0)
@@ -241,6 +234,23 @@ class InlineParameterPanel(QFrame):
         buttons.addWidget(collapse)
         buttons.addWidget(apply_button)
         self._layout.addLayout(buttons)
+
+    def _apply_theme(self) -> None:
+        palette = themes.current_palette()
+        self.setStyleSheet(
+            f"QFrame#InlineParameterPanel {{ background: {palette.panel_bg}; color: {palette.text}; "
+            f"border: 1px solid {palette.border_light}; border-radius: 3px; }}"
+            f"QLabel {{ color: {palette.text}; }}"
+            f"QLabel[paramType='true'] {{ color: {palette.text_muted}; font-size: 11px; }}"
+            f"QLineEdit {{ background: {palette.input_bg}; color: {palette.text}; "
+            f"border: 1px solid {palette.input_border}; padding: 3px 5px; min-width: 230px; }}"
+            "QPushButton { padding: 3px 12px; }"
+        )
+
+    def _apply_title_color(self) -> None:
+        self._title.setStyleSheet(
+            f"font-weight: 600; color: {themes.current_palette().startup_accent};"
+        )
 
     @property
     def row(self) -> int:
@@ -286,6 +296,8 @@ class InlineParameterPanel(QFrame):
             self.move(max(bounds.left(), x), max(bounds.top(), y))
         else:
             self.move(anchor)
+        self._apply_theme()
+        self._apply_title_color()
         self.show()
         self.raise_()
         if self._editors:

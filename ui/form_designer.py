@@ -77,6 +77,11 @@ HANDLE_MARGIN = HANDLE_SIZE + 3
 FORM_FRAME_BORDER = 1
 FORM_TITLE_BAR_HEIGHT = 32
 FORM_CAPTION_BUTTON_WIDTH = 46
+# 窗体边框上的缩放热区：贴着边框内侧，避免与画布组件争抢点击。
+FRAME_RESIZE_EDGE = 4
+FRAME_RESIZE_CORNER = 10
+# 设计画板：窗体外框放在固定宿主里，留白给边框缩放热区，也避免滚动区居中重排。
+DESIGNER_CANVAS_PADDING = 48
 # 组件类型与图标名称保持独立映射，后续增加专用图标时只需修改这里。
 COMPONENT_ICON_BY_KIND = {
     "label": "component_label",
@@ -1167,6 +1172,12 @@ class FormCanvas(QFrame):
         for x in range(GRID_SIZE, self.width(), GRID_SIZE):
             for y in range(GRID_SIZE, self.height(), GRID_SIZE):
                 painter.drawPoint(x, y)
+        # 右下角画三条斜线，提示窗体外框可以拖动缩放。
+        if self.width() > 24 and self.height() > 24:
+            painter.setPen(QColor("#9AA5B1"))
+            right, bottom = self.width() - 5, self.height() - 5
+            for step in (0, 4, 8):
+                painter.drawLine(right - 10 + step, bottom, right, bottom - 10 + step)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self.preview_mode:
@@ -1310,10 +1321,42 @@ class FormCanvas(QFrame):
         super().contextMenuEvent(event)
 
 
+class FrameResizeGrip(QWidget):
+    """窗体边框上的透明缩放热区，只负责把拖动转交给窗体外框。"""
+
+    def __init__(self, owner: FormWindowFrame, operation: str):
+        super().__init__(owner)
+        self.owner = owner
+        self.operation = operation
+        self.setCursor(RESIZE_CURSOR_BY_HANDLE[operation])
+        self.setToolTip("拖动调整窗体大小")
+        self.setStyleSheet("background: transparent;")
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        self.owner.begin_frame_resize(self.operation, event)
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self.owner.resize_in_progress:
+            return super().mouseMoveEvent(event)
+        self.owner.drag_frame_resize(event)
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mouseReleaseEvent(event)
+        self.owner.finish_frame_resize(event)
+        event.accept()
+
+
 class FormWindowFrame(QFrame):
     """绘制与画布组件风格一致的 Windows/DUI 窗体外框。"""
 
     form_selected = Signal()
+    form_resize_preview = Signal(int, int)
+    form_size_committed = Signal(int, int)
     context_menu_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None):
@@ -1326,26 +1369,149 @@ class FormWindowFrame(QFrame):
         self.form_properties: dict[str, object] = {}
         self.preview_mode = False
         self.canvas = FormCanvas(self)
+        self._form_width = 0
+        self._form_height = 0
+        self._preview_size: tuple[int, int] | None = None
+        self._resize_operation = ""
+        self._resize_press_global = QPoint()
+        self._resize_start_width = 0
+        self._resize_start_height = 0
+        self._resize_grips: dict[str, FrameResizeGrip] = {}
+        for operation in RESIZE_CURSOR_BY_HANDLE:
+            self._resize_grips[operation] = FrameResizeGrip(self, operation)
+
+    @property
+    def resize_in_progress(self) -> bool:
+        return bool(self._resize_operation)
+
+    @property
+    def resize_operation(self) -> str:
+        return self._resize_operation
 
     def set_form(self, form: WindowForm) -> None:
         """同步窗体标题、系统按钮、客户区尺寸和画布位置。"""
         self.form_title = form.title
         self.form_properties = dict(form.properties)
+        self._form_width = int(form.width)
+        self._form_height = int(form.height)
+        self._preview_size = None
         outer_width = form.width + FORM_FRAME_BORDER * 2
         outer_height = form.height + FORM_TITLE_BAR_HEIGHT + FORM_FRAME_BORDER * 2
         self.setFixedSize(outer_width, outer_height)
+        self._apply_canvas_geometry(form.width, form.height)
+        self._layout_resize_grips()
+        self.update()
+
+    def _apply_canvas_geometry(self, width: int, height: int) -> None:
         self.canvas.setGeometry(
             FORM_FRAME_BORDER,
             FORM_FRAME_BORDER + FORM_TITLE_BAR_HEIGHT,
-            form.width,
-            form.height,
+            width,
+            height,
         )
+
+    def apply_preview_size(self, width: int, height: int) -> None:
+        """拖动缩放时只改外框和画布，不写文档；松手后由设计页提交。"""
+        self._preview_size = (int(width), int(height))
+        self.setFixedSize(
+            int(width) + FORM_FRAME_BORDER * 2,
+            int(height) + FORM_TITLE_BAR_HEIGHT + FORM_FRAME_BORDER * 2,
+        )
+        self._apply_canvas_geometry(int(width), int(height))
+        self._layout_resize_grips()
+        self.canvas.update()
         self.update()
+
+    def _layout_resize_grips(self) -> None:
+        width, height = self.width(), self.height()
+        edge, corner = FRAME_RESIZE_EDGE, FRAME_RESIZE_CORNER
+        rects = {
+            "lt": QRect(0, 0, corner, corner),
+            "t": QRect(corner, 0, max(0, width - corner * 2), edge),
+            "rt": QRect(width - corner, 0, corner, corner),
+            "l": QRect(0, corner, edge, max(0, height - corner * 2)),
+            "r": QRect(width - edge, corner, edge, max(0, height - corner * 2)),
+            "lb": QRect(0, height - corner, corner, corner),
+            "b": QRect(corner, height - edge, max(0, width - corner * 2), edge),
+            "rb": QRect(width - corner, height - corner, corner, corner),
+        }
+        for operation, grip in self._resize_grips.items():
+            grip.setGeometry(rects[operation])
+            if not self.preview_mode:
+                grip.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_resize_grips()
+
+    @staticmethod
+    def resized_form_size(
+        operation: str,
+        start_width: int,
+        start_height: int,
+        delta_x: int,
+        delta_y: int,
+    ) -> tuple[int, int]:
+        """按拖动方向换算新的窗体客户区尺寸，并限制在允许范围内。"""
+        width, height = int(start_width), int(start_height)
+        if "l" in operation:
+            width = start_width - delta_x
+        elif "r" in operation:
+            width = start_width + delta_x
+        if "t" in operation:
+            height = start_height - delta_y
+        elif "b" in operation:
+            height = start_height + delta_y
+        return (
+            max(WindowForm.MIN_WIDTH, min(10000, int(width))),
+            max(WindowForm.MIN_HEIGHT, min(10000, int(height))),
+        )
+
+    def begin_frame_resize(self, operation: str, event: QMouseEvent) -> None:
+        if self.preview_mode:
+            return
+        self._resize_operation = operation
+        self._resize_press_global = event.globalPosition().toPoint()
+        width, height = self._preview_size or (self._form_width, self._form_height)
+        self._resize_start_width = width
+        self._resize_start_height = height
+        self.form_selected.emit()
+
+    def drag_frame_resize(self, event: QMouseEvent) -> None:
+        if not self._resize_operation:
+            return
+        delta = event.globalPosition().toPoint() - self._resize_press_global
+        size = self.resized_form_size(
+            self._resize_operation,
+            self._resize_start_width,
+            self._resize_start_height,
+            delta.x(),
+            delta.y(),
+        )
+        if size == self._preview_size:
+            return
+        self._preview_size = size
+        self.form_resize_preview.emit(*size)
+
+    def finish_frame_resize(self, event: QMouseEvent) -> None:
+        del event
+        if not self._resize_operation:
+            return
+        self._resize_operation = ""
+        size = self._preview_size
+        if size is None or size == (self._form_width, self._form_height):
+            return
+        self.form_size_committed.emit(*size)
 
     def set_preview_mode(self, enabled: bool) -> None:
         self.preview_mode = bool(enabled)
         self.canvas.set_preview_mode(enabled)
+        for grip in self._resize_grips.values():
+            grip.setVisible(not self.preview_mode)
+            if not self.preview_mode:
+                grip.raise_()
         self.update()
+
 
     def paintEvent(self, event) -> None:
         del event
@@ -1464,6 +1630,8 @@ class FormDesignerPage(QWidget):
         self.window_frame = FormWindowFrame()
         self.canvas = self.window_frame.canvas
         self.window_frame.form_selected.connect(lambda: self.select_component(""))
+        self.window_frame.form_resize_preview.connect(self._preview_form_size)
+        self.window_frame.form_size_committed.connect(self._commit_form_size)
         self.window_frame.context_menu_requested.connect(
             lambda position: self.show_context_menu("", position)
         )
@@ -1491,11 +1659,16 @@ class FormDesignerPage(QWidget):
         self.canvas.context_menu_requested.connect(self.show_context_menu)
         self.design_toolbar = self._create_design_toolbar()
         QApplication.clipboard().dataChanged.connect(self._update_action_states)
+        self.designer_canvas = QWidget()
+        self.designer_canvas.setObjectName("FormDesignerCanvas")
+        self.window_frame.setParent(self.designer_canvas)
+        self.window_frame.show()
         self.designer_scroll_area = QScrollArea()
         self.designer_scroll_area.setObjectName("FormDesignerScrollArea")
         self.designer_scroll_area.setWidgetResizable(False)
         self.designer_scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.designer_scroll_area.setWidget(self.window_frame)
+        self.designer_scroll_area.setWidget(self.designer_canvas)
+        self.designer_scroll_area.viewport().installEventFilter(self)
         self.designer_scroll_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.toolbox_panel)
@@ -1665,6 +1838,7 @@ class FormDesignerPage(QWidget):
             self.active_component_id,
         )
         self.canvas.set_preview_mode(self.preview_mode)
+        self.sync_canvas_host()
         self._update_action_states()
 
     def reload_components(self) -> None:
@@ -2249,6 +2423,77 @@ class FormDesignerPage(QWidget):
             if module_id and module_id not in requested:
                 requested.add(module_id)
                 self.support_library_requested.emit(module_id)
+
+    def _preview_form_size(self, width: int, height: int) -> None:
+        """拖动窗体边框的实时预览：只改外框，并让被拖的边跟住鼠标。"""
+        frame = self.window_frame
+        old_width, old_height = frame.width(), frame.height()
+        old_x, old_y = frame.x(), frame.y()
+        frame.apply_preview_size(width, height)
+        operation = frame.resize_operation
+        x = old_x + old_width - frame.width() if "l" in operation else old_x
+        y = old_y + old_height - frame.height() if "t" in operation else old_y
+        frame.move(max(0, x), max(0, y))
+        self.sync_canvas_host()
+
+    def sync_canvas_host(self) -> None:
+        """按窗体外框和视口撑开画板，让放大后的窗体仍可滚动查看。"""
+        frame = self.window_frame
+        viewport = self.designer_scroll_area.viewport()
+        padding = DESIGNER_CANVAS_PADDING
+        width = max(
+            viewport.width(),
+            frame.x() + frame.width() + padding,
+            frame.width() + padding * 2,
+        )
+        height = max(
+            viewport.height(),
+            frame.y() + frame.height() + padding,
+            frame.height() + padding * 2,
+        )
+        if self.designer_canvas.width() != width or self.designer_canvas.height() != height:
+            self.designer_canvas.resize(width, height)
+
+    def center_canvas_frame(self) -> None:
+        """空闲状态下把窗体外框居中放在画板里。"""
+        frame = self.window_frame
+        viewport = self.designer_scroll_area.viewport()
+        padding = DESIGNER_CANVAS_PADDING
+        width = max(viewport.width(), frame.width() + padding * 2)
+        height = max(viewport.height(), frame.height() + padding * 2)
+        self.designer_canvas.resize(width, height)
+        frame.move((width - frame.width()) // 2, (height - frame.height()) // 2)
+        # 画板比视口大时把滚动位置也居中，避免窗体一侧被裁掉。
+        self.designer_scroll_area.horizontalScrollBar().setValue(
+            max(0, (width - viewport.width()) // 2)
+        )
+        self.designer_scroll_area.verticalScrollBar().setValue(
+            max(0, (height - viewport.height()) // 2)
+        )
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        if (
+            watched is self.designer_scroll_area.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            # 拖动中不重新居中，否则被拖的边会脱离鼠标。
+            if self.window_frame.resize_in_progress:
+                self.sync_canvas_host()
+            else:
+                self.center_canvas_frame()
+        return super().eventFilter(watched, event)
+
+    def _commit_form_size(self, width: int, height: int) -> None:
+        """松手后把窗体尺寸写入文档；缩小窗体会同时把越界组件拉回客户区。"""
+        form = self.editor.form
+        if (int(form.width), int(form.height)) == (int(width), int(height)):
+            self.refresh_from_document()
+            return
+        if self.editor.resize_form(width, height):
+            self._changed()
+        else:
+            # 提交失败（校验不通过等）时回到文档里的真实尺寸，避免外框停在预览尺寸。
+            self.refresh_from_document()
 
     def _commit_geometries(self, changes: object) -> None:
         if not isinstance(changes, dict):

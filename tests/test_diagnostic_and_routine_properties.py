@@ -249,7 +249,8 @@ def test_error_double_click_selects_only_target_tree_node(qtbot, monkeypatch, ta
         QApplication.processEvents()
 
         assert activations == [(code_file.relative_path, line, 2)]
-        expected_node = (("code_file", code_file.id) if target_state == "closed"
+        # 项目树按易语言风格只展示程序集，代码文件作为程序集节点的定位别名。
+        expected_node = (("assembly", code_file.assembly_ids[0]) if target_state == "closed"
                          else ("subroutine", routines[-1].id))
         assert scroll_targets == ([] if target_state == "collapsed" else [expected_node])
         assert tree.currentItem().data(0, NODE_ROLE) == expected_node

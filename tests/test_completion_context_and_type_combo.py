@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QFont, QPalette, QTextLayout
@@ -15,6 +13,7 @@ from model.resources import ProjectResource
 from modules.code_context import in_protected_code
 from state.document import ProjectDocument
 from state.structure_editor import ResourceEditor
+from ui import themes
 from ui.code_editor import CodeEditor
 from ui.completion import SmartCompleter, _update_line_edit_completion, configure_line_edit_completion
 from ui.declaration_file_page import DeclarationFilePage
@@ -47,10 +46,7 @@ def test_type_cell_click_and_edit_keep_table_colors(qtbot, background):
 
     parent = QWidget()
     qtbot.addWidget(parent)
-    theme_path = Path(__file__).resolve().parents[1] / "ui" / "theme.qss"
-    parent.setStyleSheet(theme_path.read_text(encoding="utf-8").replace(
-        "${UI_ASSETS}", (theme_path.parent / "assets").as_posix(),
-    ))
+    parent.setStyleSheet(themes.render_stylesheet(themes.DARK_PALETTE))
     document = ProjectDocument.create_default()
     routine = next(document.program.all_subroutines())
     routine.parameters = [Parameter(name="输入")]

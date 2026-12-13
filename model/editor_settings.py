@@ -48,6 +48,25 @@ def _bounded_float(value: Any, default: float, minimum: float, maximum: float) -
     return round(min(maximum, max(minimum, number)), 2)
 
 
+def _e_language_palette(value: Any) -> str:
+    """规范化内部 CLR 色表；损坏或异常大的元数据直接丢弃。"""
+    if value is None or value == "":
+        return ""
+    parts = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    if not 1 <= len(parts) <= 1024:
+        return ""
+    numbers: list[str] = []
+    try:
+        for part in parts:
+            number = int(str(part).strip(), 10)
+            if not 0 <= number <= 0xFFFFFFFF:
+                return ""
+            numbers.append(str(number))
+    except (TypeError, ValueError):
+        return ""
+    return ",".join(numbers)
+
+
 @dataclass(frozen=True, slots=True)
 class EditorSettings:
     """跨项目共享的代码编辑器设置。"""
@@ -64,6 +83,8 @@ class EditorSettings:
     style_id: str = "dark"
     style_name: str = "深色（默认）"
     style_file: str = ""
+    # 完整保留导入的易语言整数色表，供再次导出时回写未映射项。
+    e_language_palette: str = ""
     editor_background: str = "#1e1e1e"
     editor_foreground: str = "#d4d4d4"
     line_number_background: str = "#1e1e1e"
@@ -170,6 +191,7 @@ class EditorSettings:
             style_id=style_id,
             style_name=style_name,
             style_file=style_file,
+            e_language_palette=_e_language_palette(values.get("e_language_palette")),
             editor_background=_color(values.get("editor_background"), defaults.editor_background),
             editor_foreground=_color(values.get("editor_foreground"), defaults.editor_foreground),
             line_number_background=_color(values.get("line_number_background"), defaults.line_number_background),
@@ -215,17 +237,11 @@ class EditorSettings:
             flow_command_color=_color(
                 values.get("flow_command_color"), defaults.flow_command_color
             ),
-            system_function_color=_color(
-                values.get("system_function_color"), defaults.system_function_color
-            ),
-            user_function_color=_color(
-                values.get("user_function_color"), defaults.user_function_color
-            ),
+            system_function_color=configured_function_color,
+            user_function_color=configured_function_color,
             builtin_type_color=_color(values.get("builtin_type_color"), defaults.builtin_type_color),
             user_type_color=data_type_color,
-            library_function_color=_color(
-                values.get("library_function_color"), defaults.library_function_color
-            ),
+            library_function_color=configured_function_color,
             library_type_color=data_type_color,
             function_color=configured_function_color,
             operator_color=_color(values.get("operator_color"), defaults.operator_color),

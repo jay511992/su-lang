@@ -16,6 +16,7 @@ from modules.flow_commands import is_flow_tail
 from modules.syntax_registry import SyntaxRegistry
 from state.structure_editor import SECTION_FIELDS, StructureEditor
 from storage.source_identity import visible_value
+from ui import themes
 
 # 作为 rowCount/columnCount 的默认父索引，避免在函数默认参数中重复构造。
 _INVALID_INDEX = QModelIndex()
@@ -194,7 +195,7 @@ class StructureTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.TextAlignmentRole:
                 return Qt.AlignmentFlag.AlignCenter
             if role == Qt.ItemDataRole.ForegroundRole:
-                return QColor("#6a9955")
+                return QColor(themes.current_palette().comment_color)
             return None
         if column.kind == "reserved":
             return None
@@ -205,7 +206,7 @@ class StructureTableModel(QAbstractTableModel):
             if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
                 return RESOURCE_KINDS.get(str(value), str(value))
             if role == Qt.ItemDataRole.ForegroundRole:
-                return QColor("#4ec9b0")
+                return QColor(themes.current_palette().type_color)
             return None
         if column.kind == "readonly":
             if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole):
@@ -225,11 +226,11 @@ class StructureTableModel(QAbstractTableModel):
             return visible_value(value)
         if role == Qt.ItemDataRole.ForegroundRole:
             if column.kind == "type":
-                return QColor("#4ec9b0")
+                return QColor(themes.current_palette().type_color)
             if column.field == "remark":
-                return QColor("#6a9955")
+                return QColor(themes.current_palette().comment_color)
             if column.field == "name":
-                return QColor("#dcdcaa")
+                return QColor(themes.current_palette().keyword_color)
         return None
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
+from ui import themes
 from ui.diagnostic_links import diagnostic_link
 
 DIAGNOSTIC_ROW_HEIGHT = 20
@@ -30,22 +31,23 @@ class DiagnosticHighlighter(QSyntaxHighlighter):
     """只对可见文本块着色，避免为每条日志创建富文本控件。"""
 
     def highlightBlock(self, text: str) -> None:
+        semantic = themes.current_semantic()
         time_match = _TIME.match(text)
         if time_match:
-            self._color(time_match.start(), time_match.end(), "#8b949e")
+            self._color(time_match.start(), time_match.end(), semantic.timestamp)
         for match in _LEVEL.finditer(text):
             label = match.group()
             color = (
-                "#f47067" if label in {"[错误]", "[失败]"} else
-                "#e3b341" if label == "[警告]" else
-                "#56d364" if label in {"[成功]", "[完成]", "[检查]"} else
-                "#79c0ff"
+                semantic.error if label in {"[错误]", "[失败]"} else
+                semantic.warning if label == "[警告]" else
+                semantic.success if label in {"[成功]", "[完成]", "[检查]"} else
+                semantic.link
             )
             self._color(match.start(), match.end(), color)
         link = diagnostic_link(text, 0, entire_line=True)
         if link is not None:
             style = QTextCharFormat()
-            style.setForeground(QColor("#79c0ff"))
+            style.setForeground(QColor(semantic.link))
             style.setFontUnderline(True)
             self.setFormat(link.start, link.end - link.start, style)
 

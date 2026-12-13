@@ -33,15 +33,24 @@ from PySide6.QtWidgets import (
 
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from model.reference_kinds import (
+    MODULE_CATEGORY,
+    NATIVE_DEPENDENCY_CATEGORY,
+    REFERENCE_CATEGORY,
+    category_label,
+    reference_category,
+)
 from model.window_form import component_property_names
 from modules.core_syntax import CORE_SYNTAX, CORE_SYNTAX_CATEGORIES
 from storage.source_identity import visible_value
+from ui import themes
 from ui.breakpoint_panel import BreakpointPanel
 from ui.call_property_editor import CallPropertyEditor, CallPropertyTarget
 from ui.diagnostic_panel import DiagnosticListWidget, DiagnosticTextEdit
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
+from ui.tree_widgets import ConnectableTreeWidget
 
 NODE_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = int(NODE_ROLE) + 1
@@ -109,7 +118,7 @@ class ProjectPanel(QWidget):
         self.tabs.setUsesScrollButtons(False)
         self.tabs.tabBar().setExpanding(True)
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
-        self.tree = QTreeWidget()
+        self.tree = ConnectableTreeWidget()
         self.tree.setObjectName("ProjectTree")
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
@@ -157,7 +166,7 @@ class ProjectPanel(QWidget):
         folder_layout.addWidget(self.filter_hint)
         folder_layout.addWidget(self.tree, 1)
         self.project_tab_index = self.tabs.addTab(folder_page, "项目")
-        self.library_tree = QTreeWidget()
+        self.library_tree = ConnectableTreeWidget()
         self.library_tree.setHeaderHidden(True)
         self.library_tree.setUniformRowHeights(True)
         self.library_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -166,7 +175,7 @@ class ProjectPanel(QWidget):
         self.library_tree.itemChanged.connect(self._support_library_item_changed)
         self.library_tree.currentItemChanged.connect(self._select_library)
         self.library_tree.itemActivated.connect(lambda item, _column: self._select_library(item, None))
-        self.syntax_tree = QTreeWidget()
+        self.syntax_tree = ConnectableTreeWidget()
         self.syntax_tree.setHeaderHidden(True)
         self.syntax_tree.setUniformRowHeights(True)
         self.syntax_tree.currentItemChanged.connect(self._select_syntax)
@@ -708,7 +717,6 @@ class ProjectPanel(QWidget):
         if kind == "program":
             request("new_code_file", "新建代码文件", "code_file")
             request("new_class", "新建类", "type")
-            request("new_source_folder", "新建文件夹", "source_folder")
             request("new_subroutine", "新建子程序", "subroutine")
             if is_dui:
                 request("new_form", "新建窗口", "form")
@@ -727,10 +735,11 @@ class ProjectPanel(QWidget):
             request("configure_environment", "项目环境…\tAlt+Enter", "settings")
             request("refresh_project", "刷新项目", "restart")
 
-        if kind in {"sources_root", "source_folder"}:
+        if kind in {"sources_root", "source_folder", "assemblies_root"}:
             request("new_code_file", "新建代码文件", "code_file")
             request("new_class", "新建类", "type")
-            request("new_source_folder", "新建文件夹", "source_folder")
+            if kind in {"sources_root", "source_folder"}:
+                request("new_source_folder", "新建文件夹", "source_folder")
             if kind == "source_folder":
                 separator()
                 request("rename_source_folder", "重命名文件夹…", "source_folder")
@@ -741,8 +750,20 @@ class ProjectPanel(QWidget):
                     enabled=item is not None and item.childCount() == 0,
                 )
 
-        if kind in {"references_root", "reference_group", "modules_root", "module_group"}:
-            request("add_module_reference", "添加模块引用", "references_root")
+        if kind == "classes_root":
+            request("new_class", "新建类模块", "type")
+
+        if kind in {
+            "references_root", "reference_group", "modules_root", "module_group",
+            "native_dependencies_root", "native_dependency_group",
+        }:
+            if kind in {"references_root", "reference_group"}:
+                label = "添加项目参考"
+            elif kind in {"modules_root", "module_group"}:
+                label = "添加模块引用"
+            else:
+                label = "添加C++依赖"
+            request("add_module_reference", label, "references_root")
 
         if kind == "windows_root" and is_dui:
             request("new_form", "新建窗口", "form")
@@ -752,7 +773,7 @@ class ProjectPanel(QWidget):
             request("add_global_variable", "新建全局变量", "global_variable")
 
         if kind == "types_root":
-            request("open_declaration_file", "打开数据类型表", "type_definition")
+            request("open_declaration_file", "打开自定义数据类型表", "type_definition")
             request("add_type_definition", "新建数据类型", "type_definition")
 
         if kind == "resources_root":
@@ -799,14 +820,18 @@ class ProjectPanel(QWidget):
         if kind in {"assembly", "subroutine"}:
             request("open_code_page", "打开代码页", "subroutine" if kind == "subroutine" else "assembly")
             if kind == "assembly":
-                request("new_subroutine", "新建子程序", "subroutine")
                 assembly = next((item for item in (program.assemblies if program else ()) if item.id == node_id), None)
+                module_label = "类模块" if assembly is not None and assembly.is_class else "程序集"
+                request("new_subroutine", "新建方法" if module_label == "类模块" else "新建子程序", "subroutine")
                 if assembly is not None:
                     request(
                         "add_assembly_variable",
                         "添加类成员" if assembly.is_class else "添加程序集变量",
                         "variable",
                     )
+                separator()
+                request("rename_node", f"重命名{module_label}…", "assembly")
+                request("delete_node", f"删除{module_label}…", "clear")
             else:
                 request("new_subroutine", "在此后新建子程序", "subroutine")
                 request("add_parameter", "添加参数", "parameter")
@@ -842,12 +867,13 @@ class ProjectPanel(QWidget):
             request("delete_node", "删除…", "clear")
 
         if kind == "module_reference":
-            request("configure_module_reference", "配置模块引用…", "references_root")
             reference = next((item for item in self._reference_items(node_id)), None)
+            label = category_label(reference_category(reference.kind, reference.module_id)) if reference is not None else "项目依赖"
+            request("configure_module_reference", f"配置{label}…", "references_root")
             if reference is not None:
-                label = "禁用模块引用" if reference.enabled else "启用模块引用"
-                request("toggle_module_reference", label, "references_root")
-            request("remove_module_reference", "移除模块引用…", "references_root")
+                toggle_label = "禁用" if reference.enabled else "启用"
+                request("toggle_module_reference", f"{toggle_label}{label}", "references_root")
+            request("remove_module_reference", f"移除{label}…", "references_root")
 
         if item is not None and item.childCount():
             separator()
@@ -932,6 +958,19 @@ class ProjectPanel(QWidget):
             root = build_modern_solution_tree(program, self._configuration)
             for category in root.children:
                 self.tree.addTopLevelItem(self._item(category))
+            # 易语言风格树不直接展示文件路径；代码文件键作为程序集节点的
+            # 定位别名，让诊断跳转、代码页同步等按 code_file 定位的逻辑
+            # 与用户看到的程序集节点保持一致。
+            for code_file in program.code_files:
+                if code_file.file_kind != "code":
+                    continue
+                target = next((
+                    self._nodes[("assembly", assembly_id)]
+                    for assembly_id in code_file.assembly_ids
+                    if ("assembly", assembly_id) in self._nodes
+                ), None)
+                if target is not None:
+                    self._nodes[("code_file", code_file.id)] = target
             self._restore_expanded({})
             if selected_data in self._nodes:
                 self.tree.setCurrentItem(self._nodes[selected_data])
@@ -946,7 +985,7 @@ class ProjectPanel(QWidget):
         item.setToolTip(0, node.tooltip or node.label)
         item.setIcon(0, self.icons.icon(node.icon or node.kind, node.muted))
         if node.muted:
-            item.setForeground(0, QColor("#929298"))
+            item.setForeground(0, QColor(themes.current_semantic().muted))
         self._nodes[node.key] = item
         for child in node.children:
             item.addChild(self._item(child))
@@ -1110,16 +1149,24 @@ class PropertyPanel(QWidget):
                                   ("版本", program.schema_version)])
             return
         if kind in {"sources_root", "references_root", "windows_root", "resources_root", "resource_editor",
-                    "global_variables_root", "types_root", "modules_root"}:
+                    "global_variables_root", "types_root", "modules_root", "assemblies_root",
+                    "classes_root", "dll_commands_root", "native_dependencies_root"}:
+            def dependency_count(category: str) -> int:
+                return sum(reference_category(item.kind, item.module_id) == category for item in program.module_references)
+
             root_details: dict[str, tuple[str, list[tuple[str, object]]]] = {
                 "sources_root": ("代码", [("数量", sum(item.file_kind == "code" for item in program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
-                "references_root": ("项目引用", [("数量", sum(item.kind not in {"static_library", "dynamic_library", "module_library", "package"} for item in program.module_references)), ("用途", "包含目录 / 源码目录 / 项目引用")]),
+                "assemblies_root": ("程序集", [("数量", sum(not item.is_class for item in program.assemblies)), ("编辑方式", "展开程序集查看子程序")]),
+                "classes_root": ("类模块", [("数量", sum(item.is_class for item in program.assemblies)), ("编辑方式", "展开类模块查看方法")]),
+                "dll_commands_root": ("DLL命令", [("数量", 0), ("说明", "当前版本暂未提供 DLL 命令声明编辑")]),
+                "references_root": ("参考", [("数量", dependency_count(REFERENCE_CATEGORY)), ("用途", "外部 CMake 项目参考")]),
                 "windows_root": ("窗口", [("数量", len(program.forms)), ("编辑方式", "窗口设计器")]),
-                "resources_root": ("资源", [("数量", len(program.resources)), ("类型", "图标 / 位图 / 光标 / 原始文件")]),
+                "resources_root": ("资源表", [("数量", len(program.resources)), ("类型", "图标 / 位图 / 光标 / 原始文件")]),
                 "resource_editor": ("资源编辑器", [("数量", len(program.resources)), ("用途", "管理项目资源文件和资源 ID")]),
                 "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in program.assemblies)), ("作用域", "工程级声明文件")]),
-                "types_root": ("数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "工程级声明文件")]),
-                "modules_root": ("模块", [("数量", sum(item.kind in {"static_library", "dynamic_library", "module_library", "package"} for item in program.module_references)), ("用途", "C++ 支持库和模块依赖")]),
+                "types_root": ("自定义数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in program.assemblies)), ("作用域", "工程级声明文件")]),
+                "modules_root": ("模块引用表", [("数量", dependency_count(MODULE_CATEGORY)), ("用途", "SuLang 支持库模块和语法候选")]),
+                "native_dependencies_root": ("C++依赖", [("数量", dependency_count(NATIVE_DEPENDENCY_CATEGORY)), ("用途", "包含目录 / 源码目录 / 静态库 / 动态库 / CMake 包")]),
             }
             title, rows = root_details[kind]
             self.display(title, rows)
@@ -1129,7 +1176,7 @@ class PropertyPanel(QWidget):
             files = [item for item in program.code_files if source_path(item.relative_path).is_relative_to(folder)]
             self.display("源码目录", [("相对路径", folder.as_posix()), ("代码文件", len(files)), ("说明", "按工程清单归类，不扫描磁盘")])
             return
-        if kind in {"reference_group", "module_group"}:
+        if kind in {"reference_group", "module_group", "native_dependency_group"}:
             label = REFERENCE_CATEGORIES.get(node_id, (f"其他引用 · {node_id}", ""))[0]
             references = [item for item in program.module_references if item.kind == node_id]
             self.display(label, [("类型", node_id), ("数量", len(references)), ("已启用", sum(item.enabled for item in references))])
@@ -1184,7 +1231,8 @@ class PropertyPanel(QWidget):
         if kind == "module_reference":
             reference = next((item for item in program.module_references if item.id == node_id), None)
             if reference is not None:
-                self.display("模块引用", [("名称", reference.name), ("类型", reference.kind), ("路径", reference.path),
+                category = reference_category(reference.kind, reference.module_id)
+                self.display(category_label(category), [("名称", reference.name), ("类型", reference.kind), ("路径", reference.path),
                                             ("启用", "是" if reference.enabled else "否"),
                                             ("头文件目录", len(reference.include_dirs)), ("库目录", len(reference.library_dirs)),
                                             ("链接库", ", ".join(reference.libraries)),
@@ -1437,29 +1485,17 @@ class SupportLibraryPage(QWidget):
         return escape(text) if text else "<span class='muted'>未填写</span>"
 
     def _theme_css(self) -> str:
-        palette = self.browser.palette()
-        bg_color = palette.color(palette.ColorRole.Base)
-        dark = bg_color.lightness() < 135
-        if dark:
-            # 信息页所有区域与当前编辑标签保持同一背景，只使用文字、边框和强调线区分层次。
-            text = QColor("#b3bdc9").name()
-            border = QColor("#303a48").name()
-            muted = QColor("#8793a2").name()
-            table_text = QColor("#aab5c2").name()
-            label_text = QColor("#9aa7b6").name()
-            description_text = QColor("#8e9baa").name()
-            accent = QColor("#7399bc").name()
-            code_text = QColor("#7fa7cb").name()
-        else:
-            text = QColor("#3f4b5a").name()
-            border = QColor("#909baa").name()
-            muted = QColor("#718096").name()
-            table_text = QColor("#3f4b5a").name()
-            label_text = QColor("#566579").name()
-            description_text = QColor("#64748b").name()
-            accent = QColor("#426f9c").name()
-            code_text = QColor("#356493").name()
-        link = palette.color(palette.ColorRole.Link).name() if palette.color(palette.ColorRole.Link).isValid() else accent
+        p = themes.current_palette()
+        text = p.text
+        border = p.border
+        muted = p.text_muted
+        table_text = p.text
+        label_text = p.text_subtle
+        description_text = p.text_muted
+        accent = p.accent
+        code_text = p.type_color
+        link = self.browser.palette().color(self.browser.palette().ColorRole.Link)
+        link = link.name() if link.isValid() else accent
         return (f"html, body {{ background:transparent; color:{text}; font-family:'Microsoft YaHei UI',sans-serif; margin:0; }} "
                 f"h1 {{margin:0 0 5px;font-size:23px;font-weight:650;}} h2 {{margin:24px 0 10px;font-size:16px;}} "
                 f".hero {{display:flex;justify-content:space-between;align-items:flex-start;padding:10px 2px;margin-bottom:16px;"

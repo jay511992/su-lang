@@ -261,6 +261,28 @@ class FormEditor:
                 return True
         return False
 
+    def resize_form(self, width: int, height: int) -> bool:
+        """调整窗体尺寸，并在缩小时把越界组件钳回客户区。
+
+        与逐组件修改合并到同一个文档事务，缩放一次只产生一条撤销记录。
+        """
+        new_width = max(WindowForm.MIN_WIDTH, min(10000, int(width)))
+        new_height = max(WindowForm.MIN_HEIGHT, min(10000, int(height)))
+
+        def operation(program: Program) -> None:
+            form = self._form(program)
+            if (form.width, form.height) == (new_width, new_height):
+                return
+            form.width = new_width
+            form.height = new_height
+            for component in form.components:
+                component.width = max(16, min(component.width, new_width))
+                component.height = max(16, min(component.height, new_height))
+                component.x = max(0, min(component.x, new_width - component.width))
+                component.y = max(0, min(component.y, new_height - component.height))
+
+        return self.document.commit_validated("调整窗体大小", operation)
+
     def update_form(self, **values) -> bool:
         allowed = {"name", "title", "width", "height", "properties"}
         unknown = set(values) - allowed

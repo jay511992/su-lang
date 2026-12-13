@@ -19,22 +19,37 @@ from PySide6.QtWidgets import (
 )
 
 from model.ast import ModuleReference
+from model.reference_kinds import (
+    SUPPORTED_REFERENCE_KINDS,
+    category_label,
+    reference_category,
+    reference_kind_label,
+)
 from modules.header_parser import HeaderParser
 
 
 class ModuleReferenceDialog(QDialog):
-    def __init__(self, reference: ModuleReference, parent=None):
+    def __init__(
+        self,
+        reference: ModuleReference,
+        parent=None,
+        *,
+        allowed_kinds: tuple[str, ...] | None = None,
+    ):
         super().__init__(parent)
-        self.setWindowTitle("配置模块引用")
+        category = reference_category(reference.kind, reference.module_id)
+        self.setWindowTitle(f"配置{category_label(category)}")
         self.setMinimumWidth(520)
         self.reference = reference
         self.name_edit = QLineEdit(reference.name)
         self.kind_edit = QComboBox()
-        self.kind_edit.addItems([
-            "project", "static_library", "dynamic_library", "module_library",
-            "include_directory", "source_directory", "package",
-        ])
-        self.kind_edit.setCurrentText(reference.kind)
+        kinds = allowed_kinds or tuple(sorted(SUPPORTED_REFERENCE_KINDS))
+        if reference.kind and reference.kind not in kinds:
+            kinds = (*kinds, reference.kind)
+        for kind in kinds:
+            self.kind_edit.addItem(reference_kind_label(kind, category), kind)
+        index = self.kind_edit.findData(reference.kind)
+        self.kind_edit.setCurrentIndex(max(0, index))
         self.path_edit = QLineEdit(reference.path)
         self.includes_edit = QLineEdit(";".join(reference.include_dirs))
         self.library_dirs_edit = QLineEdit(";".join(reference.library_dirs))
@@ -124,7 +139,7 @@ class ModuleReferenceDialog(QDialog):
     def _accept_values(self) -> None:
         """在关闭对话框前验证必填字段，避免无效输入丢失编辑现场。"""
         if not self.name_edit.text().strip():
-            QMessageBox.warning(self, "模块引用无效", "模块引用名称不能为空。")
+            QMessageBox.warning(self, "依赖配置无效", "名称不能为空。")
             self.name_edit.setFocus()
             return
         self.accept()
@@ -134,7 +149,7 @@ class ModuleReferenceDialog(QDialog):
         headers = [self.header_list.item(i).text() for i in range(self.header_list.count())]
         return {
             "name": self.name_edit.text().strip(),
-            "kind": self.kind_edit.currentText(),
+            "kind": str(self.kind_edit.currentData() or self.kind_edit.currentText()),
             "path": self.path_edit.text().strip(),
             "include_dirs": split(self.includes_edit.text()),
             "library_dirs": split(self.library_dirs_edit.text()),

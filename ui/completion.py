@@ -31,16 +31,15 @@ from PySide6.QtWidgets import (
 from modules.code_context import in_protected_code
 from modules.pinyin import pinyin_initials, to_pinyin
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
-from ui.completion_details import COMPLETION_CATEGORY_COLORS, format_completion_detail
+from ui import themes
+from ui.completion_details import format_completion_detail
 from ui.icons import SolutionIcons
 from ui.text_metrics import mixed_text_height
 
 # 显式保留详情格式化的旧导入入口，调用方无需随内部拆分一起修改。
 __all__ = [
-    "COMPLETION_CATEGORY_COLORS",
     "COMPLETION_DETAIL_DELAY_MS",
     "COMPLETION_DETAIL_ROLE",
-    "COMPLETION_TOOLTIP_STYLE",
     "PROJECT_RESOURCE_CATEGORY",
     "SUPPORT_LIBRARY_CONSTANT_CATEGORY",
     "SmartCompleter",
@@ -63,9 +62,19 @@ COMPLETION_PAGE_SIZE = 50
 COMPLETION_DETAIL_ROLE = Qt.ItemDataRole.UserRole + 8
 # 单位毫秒；仅影响悬停详情，避免鼠标经过候选时连续弹出提示。
 COMPLETION_DETAIL_DELAY_MS = 500
-COMPLETION_TOOLTIP_STYLE = (
-    "QToolTip { border: 1px solid #34383d; padding: 3px; }"
-)
+def _popup_stylesheet() -> str:
+    """补全弹窗与详情提示的主题化样式；主题切换后重新生成。"""
+    semantic = themes.current_semantic()
+    return (
+        f"QListView {{ background: {semantic.popup_bg}; color: {semantic.popup_text}; "
+        f"border: 1px solid {semantic.popup_border}; padding: 2px; outline: none; }}"
+        "QListView::item { padding: 0; border: 0; }"
+        f"QListView::item:selected {{ background: {semantic.popup_selected}; }}"
+        f"QListView::item:hover:!selected {{ background: {semantic.popup_hover}; }}"
+        f"QToolTip {{ border: 1px solid {semantic.popup_border}; padding: 3px; }}"
+    )
+
+
 _COMPLETION_IDENTIFIER_PATTERN = r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*"
 _HASH_REFERENCE_PATTERN = rf"(?:{_COMPLETION_IDENTIFIER_PATTERN}|\d+)"
 _COMPLETION_MODEL_CACHE: OrderedDict[
@@ -77,9 +86,11 @@ _COMPLETION_MODEL_CACHE_LIMIT = 32
 
 
 @lru_cache(maxsize=256)
-def _detail_html(detail: str, title: str, category: str, parent: str) -> str:
+def _detail_html(detail: str, title: str, category: str, parent: str, theme_id: str) -> str:
     """详情仅在悬停时生成；别名共享同一张卡片并限制缓存大小。"""
-    return format_completion_detail(detail, title=title, category=category, parent=parent)
+    return format_completion_detail(
+        detail, title=title, category=category, parent=parent, theme_id=theme_id
+    )
 
 
 def avoid_duplicate_call_parentheses(
@@ -323,6 +334,7 @@ class SmartCompleter(QCompleter):
         self._accepting_completion = False
         self._accepted_index: QModelIndex | None = None
         self._popup_configured = False
+        self._popup_theme = ""
         self._entries_signature: tuple | None = None
         self._detail_by_name: dict[str, str] = {}
         self._detail_html_by_name: dict[str, tuple[str, str, str, str]] = {}
@@ -368,7 +380,8 @@ class SmartCompleter(QCompleter):
 
     def _configure_popup(self) -> None:
         """统一设置补全弹窗的视图、委托和配色。"""
-        if self._popup_configured:
+        theme_id = themes.current_theme_id()
+        if self._popup_configured and self._popup_theme == theme_id:
             return
         popup = self.popup()
         popup.setMouseTracking(True)
@@ -377,14 +390,9 @@ class SmartCompleter(QCompleter):
         popup.setMinimumWidth(400)
         popup.setMaximumWidth(400)
         popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        popup.setStyleSheet(
-            "QListView { background: #252526; color: #d7e2ee; border: 1px solid #34373b; padding: 2px; outline: none; }"
-            "QListView::item { padding: 0; border: 0; }"
-            "QListView::item:selected { background: #29445a; }"
-            "QListView::item:hover:!selected { background: #303b47; }"
-            + COMPLETION_TOOLTIP_STYLE
-        )
+        popup.setStyleSheet(_popup_stylesheet())
         self._popup_configured = True
+        self._popup_theme = theme_id
 
     def eventFilter(self, watched, event):
         if watched is self.widget() and event.type() == QEvent.Type.FontChange:
@@ -692,7 +700,9 @@ class SmartCompleter(QCompleter):
     def detail_html_for_name(self, name: str) -> str:
         """返回适合正文悬停显示的彩色候选详情卡片。"""
         payload = self._detail_html_by_name.get(str(name).strip().casefold())
-        return _detail_html(*payload) if payload is not None else ""
+        if payload is None:
+            return ""
+        return _detail_html(*payload, themes.current_theme_id())
 
     def setCompletionPrefix(self, prefix: str) -> None:
         """设置普通查询；普通查询不检索支持库常量。"""
@@ -842,8 +852,9 @@ class _CompletionDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         painter.save()
         painter.setFont(option.font)
+        semantic = themes.current_semantic()
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(option.rect, QColor("#29445a"))
+            painter.fillRect(option.rect, QColor(semantic.popup_selected))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         icon_size = mixed_text_height(option.font)
         if icon:
@@ -863,10 +874,10 @@ class _CompletionDelegate(QStyledItemDelegate):
         parent_rect = option.rect.adjusted(option.rect.width() - category_width - 10, 0, -10, 0)
         name = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(1, name_rect.width()))
         parent = metrics.elidedText(category, Qt.TextElideMode.ElideLeft, max(1, parent_rect.width()))
-        name_color = COMPLETION_CATEGORY_COLORS.get(category, "#d7e2ee")
+        name_color = themes.completion_category_color(themes.current_theme_id(), category)
         painter.setPen(QColor(name_color))
         painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
-        painter.setPen(QColor("#8494a6"))
+        painter.setPen(QColor(semantic.popup_muted))
         painter.drawText(parent_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, parent)
         painter.restore()
 
