@@ -1392,7 +1392,7 @@ class CppGenerator:
 
         # 易语言允许用基类名限定调用基类成员，如 zyJsonValue.取指针()。
         from model.class_symbols import base_class_for
-        current = assembly
+        current: Assembly | None = assembly
         seen: set[str] = set()
         while current is not None and current.id not in seen:
             seen.add(current.id)

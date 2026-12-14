@@ -192,7 +192,21 @@ def test_cancel_terminates_compiler_descendant(tmp_path):
         worker.join(5)
     assert not worker.is_alive()
     assert errors == ["cancelled"]
+    # taskkill /T 与最后一次心跳写入可能重叠：允许有限收敛窗口（上限 1s），
+    # 但要求连续两个心跳周期不再更新，且之后仍保持稳定。
+    # 这样验证的是"进程树确已终止"，而非"取消瞬间没有排队的最后一次写入"。
+    deadline = time.monotonic() + 1.0
+    stable_periods = 0
     timestamp = marker.stat().st_mtime_ns
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        current = marker.stat().st_mtime_ns
+        stable_periods = stable_periods + 1 if current == timestamp else 0
+        timestamp = current
+        if stable_periods >= 2:
+            break
+    else:
+        pytest.fail("取消后心跳仍在持续写入，进程树未被终止")
     time.sleep(0.2)
     assert marker.stat().st_mtime_ns == timestamp
 

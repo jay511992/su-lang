@@ -46,7 +46,14 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
-from modules.call_validation import validate_function_calls
+from model.project_metadata import (
+    KEY_AUTHOR,
+    KEY_MODULE_ASSEMBLY_IDS,
+    KEY_SUBSYSTEM,
+    KEY_TARGET_KIND,
+    KEY_UI_FRAMEWORK,
+)
+from modules.call_validation import CallValidationIssue, validate_function_calls
 from modules.compatibility import compatibility_issues, detect_toolchain
 from modules.reference_sync import refresh_references_from_paths
 from storage.atomic_file import atomic_write_text
@@ -89,7 +96,7 @@ class BuildCommands(list[list[str]]):
 def _excluded_module_assemblies(program: Program) -> set[str]:
     """返回模块引用引入的程序集，模块内部调用诊断不阻断当前工程构建。"""
     excluded: set[str] = set()
-    mapping = program.metadata.get("module_assembly_ids")
+    mapping = program.metadata.get(KEY_MODULE_ASSEMBLY_IDS)
     if isinstance(mapping, dict):
         for values in mapping.values():
             if isinstance(values, list):
@@ -112,7 +119,7 @@ class BuildManager:
         # 函数调用校验缓存：调试链路的 UI 预检与 _compile 会对同一 program
         # 各做一次全量校验。校验是 program + 磁盘依赖的纯函数，用完整输入
         # 签名缓存可消除重复开销，且模块头文件变化会使缓存失效。
-        self._call_validation_cache: dict[str, tuple] | None = None
+        self._call_validation_cache: tuple[str, tuple[CallValidationIssue, ...]] | None = None
 
     def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
                  *, debug_output: bool = False) -> tuple[CppProject, list[Path]]:
@@ -127,7 +134,7 @@ class BuildManager:
         symbol_mode = "hashed" if config.hash_build_symbols else "readable"
         self.generator.debug_output = debug_output
         try:
-            if program.metadata.get("ui_framework") == "dui":
+            if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
                 self._ensure_dui_component_metadata()
                 project = DuiProjectGenerator(self.generator).generate(
                     program, root, source_dir, symbol_mode=symbol_mode,
@@ -137,7 +144,7 @@ class BuildManager:
         finally:
             self.generator.debug_output = False
         generated = project.write_to(source_dir, include_cmake=False)
-        if program.metadata.get("ui_framework") == "dui":
+        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
             # 图片框的图片要编入 EXE：先落到生成目录，rc.exe 才能以相对路径读取。
             generated.extend(materialize_picture_resources(program, root, source_dir))
         return project, generated
@@ -186,7 +193,7 @@ class BuildManager:
         单独解析。
         """
         config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
-        if program.metadata.get("target_kind", "executable") != "executable":
+        if program.metadata.get(KEY_TARGET_KIND, "executable") != "executable":
             return None
         _source_dir, build_dir = config.resolve_directories(project_root)
         suffix = ".exe" if os.name == "nt" else ""
@@ -436,7 +443,7 @@ class BuildManager:
             diagnostics = "\n".join(str(item) for item in project.diagnostics)
             return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
         runtime_files, runtime_error = self._module_runtime_files(program, root)
-        if program.metadata.get("ui_framework") == "dui":
+        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
             # 窗体 XML 以 RCDATA 编入 EXE；同目录仍发布一份，供设计期直接替换布局。
             runtime_files.extend(self._dui_runtime_files(program, root, generated))
         module_sources, source_error = self._module_source_files(program, root)
@@ -448,7 +455,7 @@ class BuildManager:
             )
         environment = tool_environment(root, process_environment(config.environment))
         uses_msvc = (
-            program.metadata.get("ui_framework") == "dui"
+            program.metadata.get(KEY_UI_FRAMEWORK) == "dui"
             or Path(config.compiler).name.casefold() == "cl.exe"
             or (os.name == "nt" and config.auto_toolchain and config.platform in {"Win32", "x64"})
         )
@@ -462,7 +469,7 @@ class BuildManager:
         if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
             fallback = (
                 "DUI 项目必须使用安装了 C++ DUI 组件的 cl.exe。"
-                if program.metadata.get("ui_framework") == "dui"
+                if program.metadata.get(KEY_UI_FRAMEWORK) == "dui"
                 else "普通 MSVC 项目必须使用完整的 cl.exe、C++ 标准库和 Windows SDK 环境。"
             )
             return BuildResult(
@@ -492,7 +499,7 @@ class BuildManager:
                 output_path=self.executable_path(program, root, config),
                 source_files=[],
             )
-        target_kind = str(program.metadata.get("target_kind", "executable"))
+        target_kind = str(program.metadata.get(KEY_TARGET_KIND, "executable"))
         toolchain_runtime_files, toolchain_runtime_error = self._toolchain_runtime_files(
             compiler,
             target_kind,
@@ -673,7 +680,7 @@ class BuildManager:
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
 
-    def _validate_calls_cached(self, program: Program, root: Path) -> tuple:
+    def _validate_calls_cached(self, program: Program, root: Path) -> tuple[CallValidationIssue, ...]:
         """带单人缓存的函数调用校验；输入未变化时直接复用上次诊断。"""
         excluded = _excluded_module_assemblies(program)
         key = self._call_validation_key(program, root, excluded)
@@ -820,7 +827,7 @@ class BuildManager:
         """构建前复核项目引用约束，防止切换配置后误用不兼容二进制库。"""
         toolchain = detect_toolchain(
             config.compiler,
-            uses_dui=program.metadata.get("ui_framework") == "dui",
+            uses_dui=program.metadata.get(KEY_UI_FRAMEWORK) == "dui",
         )
         issues: list[str] = []
         for reference in program.module_references:
@@ -936,7 +943,7 @@ class BuildManager:
         """组装 static/shared/executable 目标的直接编译命令。"""
         if not compiler:
             return [[config.compiler or "c++"]]
-        if program.metadata.get("ui_framework") == "dui":
+        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
             return self._build_msvc_dui_commands(
                 program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
                 environment, force_rebuild=force_rebuild,
@@ -1002,7 +1009,7 @@ class BuildManager:
                 # 导入库先落在编译工作区，成功发布时随 DLL 一起复制到构建目录。
                 command.append(f"-Wl,--out-implib,{output_path.with_suffix('.lib').name}")
             # 窗口项目的自动入口是 WinMain，直接编译时同步选择 Windows GUI 子系统。
-            if target_kind == "executable" and program.metadata.get("subsystem", "console") == "windows":
+            if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
                 command.append("-mwindows")
                 if "-luser32" not in libraries:
                     command.append("-luser32")
@@ -1480,7 +1487,7 @@ class BuildManager:
             for item in libraries
         ]
         sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-        target_kind = str(program.metadata.get("target_kind", "executable"))
+        target_kind = str(program.metadata.get(KEY_TARGET_KIND, "executable"))
         compile_flags, link_flags = self._msvc_configuration_flags(config, output_path)
         if config.name in {"Debug", "RelWithDebInfo"}:
             compile_flags.extend([
@@ -1510,10 +1517,10 @@ class BuildManager:
             # 与 cl /LD 保持一致的 DLL 编译宏；链接阶段再传 /DLL。
             compile_base.append("/D_WINDLL")
         if len(sources) > 1:
-            objects = [compile_root / f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
+            object_paths = [compile_root / f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
             compile_commands = [
                 [*compile_base, "/c", source, f"/Fo{object_path.name}"]
-                for source, object_path in zip(sources, objects, strict=True)
+                for source, object_path in zip(sources, object_paths, strict=True)
             ]
             _source_dir, msvc_cache_root = config.resolve_directories(project_root)
             cache_dir = (
@@ -1536,13 +1543,13 @@ class BuildManager:
             commands.cache = cache
             link_command = [
                 compiler, "/nologo", f"/Fe:{output_path.name}",
-                *[path.name for path in objects], "/link",
+                *[path.name for path in object_paths], "/link",
             ]
             if target_kind in {"shared", "module"}:
                 link_command.extend([
                     "/DLL", f"/IMPLIB:{output_path.with_suffix('.lib').name}",
                 ])
-            if target_kind == "executable" and program.metadata.get("subsystem", "console") == "windows":
+            if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
                 link_command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
             elif target_kind == "executable":
                 link_command.append("/SUBSYSTEM:CONSOLE")
@@ -1559,7 +1566,7 @@ class BuildManager:
             # cl /LD 默认会把导入库写到当前目录；显式指定与 DLL 同名，
             # 发布阶段据此把 .lib 一起复制到 build/lib。
             command.append(f"/IMPLIB:{output_path.with_suffix('.lib').name}")
-        if target_kind == "executable" and program.metadata.get("subsystem", "console") == "windows":
+        if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
             command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
         elif target_kind == "executable":
             command.append("/SUBSYSTEM:CONSOLE")
@@ -1829,7 +1836,7 @@ class BuildManager:
             "headers": headers,
             "files": sorted(dict.fromkeys(files), key=str.casefold),
             "documentation": program.description,
-            "author": str(program.metadata.get("author", "") or ""),
+            "author": str(program.metadata.get(KEY_AUTHOR, "") or ""),
         }
         manifest_path = package_dir / f"{module_id}.sulib"
         atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")

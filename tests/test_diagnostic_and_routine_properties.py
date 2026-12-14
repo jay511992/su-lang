@@ -8,7 +8,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QWidget
 
 from debug.source_map import SourceMap, SourceMapEntry
-from model.ast import ModuleReference, Statement, Subroutine
+from model.ast import DataType, ModuleReference, Parameter, Statement, Subroutine
 from state.document import ProjectDocument
 from ui.call_property_editor import _display_type_name, _ParameterRow
 from ui.diagnostic_links import diagnostic_link
@@ -463,14 +463,14 @@ def test_debug_preflight_and_mouse_double_click_return_to_displayed_line_22(qtbo
     assert page.structured.viewport().rect().contains(cursor_point)
 
 
-@pytest.mark.parametrize("text, tokens", [
-    ('    倒找字节集 (, )', [","]),
-    ('    输出调试文本 ("内容") 22', ["22"]),
-    ('    输出调试文本 ("😀,内容", 123)', ["123"]),
-    ('    输出调试文本 (取文本 (123), 456)', ["456"]),
-    ('    输出调试文本 ("😀大撒大撒", 取主机名 ())、、', ["、"]),
+@pytest.mark.parametrize("text, tokens, strict", [
+    ('    倒找字节集 (, )', [","], False),
+    ('    输出调试文本 ("内容") 22', ["22"], False),
+    ('    检查参数 ("😀,内容", "123")', ['"123"'], True),
+    ('    检查参数 (取文本 (123), "456")', ['"456"'], True),
+    ('    输出调试文本 ("😀大撒大撒", 取主机名 ())、、', ["、"], False),
 ])
-def test_real_validation_columns_survive_table_projection(qtbot, text, tokens):
+def test_real_validation_columns_survive_table_projection(qtbot, text, tokens, strict):
     window = MainWindow()
     qtbot.addWidget(window)
     window.autosave_timer.stop()
@@ -478,6 +478,14 @@ def test_real_validation_columns_survive_table_projection(qtbot, text, tokens):
     document.program.module_references.append(window.module_registry.get("sulang-core-support").to_reference())
     routine = next(document.program.all_subroutines())
     routine.statements = [Statement(text='.如果 (真)'), Statement(text=text), Statement(text='.如果结束 ()')]
+    if strict:
+        # 输出调试文本 已放宽为通用型，多参数类型诊断改由严格的“检查参数”
+        # 子程序承载，保持表情文本与嵌套调用下的列投影覆盖。
+        document.program.assemblies[0].subroutines.append(Subroutine(
+            name="检查参数",
+            parameters=[Parameter(name="参数1", type=DataType("文本型")),
+                        Parameter(name="参数2", type=DataType("整数型"))],
+        ))
     window._refresh_project_syntax_registry()
     window.open_code_file(document.program.code_files[0].id, show_all=True)
     window.show()

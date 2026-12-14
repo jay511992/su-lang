@@ -249,9 +249,9 @@ def validate_function_calls(
                         call_issues = _validate_call(
                             call, specs, resolver, symbols, constant_types, statement.id,
                         ) if specs else []
-                        owner, dot, member = call.name.rpartition(".")
-                        target = object_class(program, assembly, routine, owner) if dot else None
-                        static_class = next((item for item in program.assemblies if item.is_class and item.name == owner), None)
+                        owner_name, dot, member = call.name.rpartition(".")
+                        target = object_class(program, assembly, routine, owner_name) if dot else None
+                        static_class = next((item for item in program.assemblies if item.is_class and item.name == owner_name), None)
                         local_class_method = (
                             not dot and assembly.is_class
                             and find_class_method(program, assembly, call.name) is not None
@@ -756,14 +756,14 @@ def _library_symbols(
                 aliases = [*names]
                 aliases.extend(f"{qualifier}.{name}" for qualifier in qualifiers for name in names)
                 resolver.register(tuple(aliases), spec)
-            for constant in symbols.constants:
-                actual = _constant_type(constant)
+            for library_constant in symbols.constants:
+                actual = _constant_type(library_constant)
                 if actual is None:
                     continue
                 names = tuple(
                     dict.fromkeys(
                         item
-                        for item in (constant.display_name, constant.name)
+                        for item in (library_constant.display_name, library_constant.name)
                         if item
                     )
                 )

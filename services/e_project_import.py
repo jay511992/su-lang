@@ -4,8 +4,10 @@
 `e-packager <https://github.com/aiqinxuancai/e-packager>`_ 把它解包成
 ``src/*.txt`` 代码页、``src/*.xml`` 窗体与固定声明表，再转换为项目模型。
 
-刻意不随项目分发 e-packager 二进制：它属于第三方工具，授权以发行包内文件为准。
-用户需要自行安装，并通过 ``SULANG_E_PACKAGER`` 环境变量或界面选择指定路径。
+解包器上游源码裁剪后随仓库放在 ``third_party/e-packager/``（MIT，来源与裁剪见 ``UPSTREAM.md``），
+内置可执行文件位于 ``tools/vendor/e-packager/``；运行时按「显式路径 →
+``SULANG_E_PACKAGER`` / ``E_PACKAGER`` → 项目内置工具目录」定位，也可用环境变量或界面
+显式指定其他发行版本。第三方工具仍适用其上游许可，见 ``THIRD_PARTY_NOTICES.md``。
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from model.ast import Assembly, Constant, DataType, Program, Subroutine, TypeDefinition, Variable
 from model.component_events import event_definition
@@ -1038,12 +1041,12 @@ def _read_constants(
     return constants
 
 
-def _read_dll_commands(path: Path, warnings: list[str]) -> list[dict[str, object]]:
+def _read_dll_commands(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
     """读取 ``.DLL声明.txt``，保留库名、函数名和参数类型供生成桥接代码。"""
     if not path.is_file():
         return []
-    commands: list[dict[str, object]] = []
-    current: dict[str, object] | None = None
+    commands: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
     for index, line in enumerate(_table_lines(path), 1):
         if line.startswith(".DLL命令 "):
             slots = _split_slots(line[len(".DLL命令 "):], 4)

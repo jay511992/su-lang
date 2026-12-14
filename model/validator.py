@@ -16,6 +16,14 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.project_metadata import (
+    KEY_BUILD_CONFIGURATION,
+    KEY_SOURCE_FOLDERS,
+    KEY_SPLIT_DECLARATION_FILES,
+    KEY_SUBSYSTEM,
+    KEY_TARGET_KIND,
+    KEY_UI_FRAMEWORK,
+)
 from model.reference_kinds import SUPPORTED_REFERENCE_KINDS
 from model.resources import RESOURCE_KINDS
 from model.source_identity import decode_index_value
@@ -82,23 +90,23 @@ class ModelValidator:
         """项目 ID、构建配置、名称、UI 框架与源码目录检查。"""
         check_id(program.id, "项目")
         try:
-            BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+            BuildConfiguration.from_dict(program.metadata.get(KEY_BUILD_CONFIGURATION))
         except ValueError as error:
             issues.append(ValidationIssue("error", "invalid_build_configuration", str(error), program.id))
         self._check_name(program.name, "项目", program.id, issues)
-        ui_framework = program.metadata.get("ui_framework", "")
+        ui_framework = program.metadata.get(KEY_UI_FRAMEWORK, "")
         if not isinstance(ui_framework, str):
             issues.append(ValidationIssue("error", "invalid_ui_framework", "UI 框架必须是文本", program.id))
         elif ui_framework not in {"", "dui"}:
             issues.append(ValidationIssue("error", "invalid_ui_framework", f"不支持的 UI 框架：{ui_framework}", program.id))
         elif ui_framework == "dui":
-            if program.metadata.get("target_kind", "executable") != "executable" or program.metadata.get("subsystem") != "windows":
+            if program.metadata.get(KEY_TARGET_KIND, "executable") != "executable" or program.metadata.get(KEY_SUBSYSTEM) != "windows":
                 issues.append(ValidationIssue("error", "invalid_dui_target", "DUI 项目必须是 Windows 可执行目标", program.id))
             if not program.forms:
                 issues.append(ValidationIssue("error", "missing_form", "DUI 项目至少需要一个窗体", program.id))
             elif len(program.forms) > 1:
                 issues.append(ValidationIssue("error", "multiple_forms", "当前 DUI 生成器暂只支持一个主窗体", program.id))
-        source_folders = program.metadata.get("source_folders", [])
+        source_folders = program.metadata.get(KEY_SOURCE_FOLDERS, [])
         if not isinstance(source_folders, list):
             issues.append(ValidationIssue("error", "invalid_source_folders", "源码目录必须是字符串列表", program.id))
         else:
@@ -332,7 +340,7 @@ class ModelValidator:
                 program.code_files
                 and assembly.id not in referenced_assemblies
                 and not (
-                    program.metadata.get("split_declaration_files")
+                    program.metadata.get(KEY_SPLIT_DECLARATION_FILES)
                     and not assembly.subroutines
                     and assembly.id in declaration_assemblies
                 )

@@ -229,12 +229,12 @@ def merge_e_module(
     for target in (types_target, globals_target):
         if target is None:
             continue
-        code_file = next(
+        declaration_file = next(
             (item for item in merged.code_files if target.id in item.assembly_ids),
             None,
         )
-        if code_file is not None and code_file not in imported_files:
-            declaration_files.append(code_file)
+        if declaration_file is not None and declaration_file not in imported_files:
+            declaration_files.append(declaration_file)
     files = [
         (code_file.relative_path, serializer.serialize_code_file(merged, code_file.id))
         for code_file in [*declaration_files, *imported_files]

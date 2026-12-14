@@ -23,6 +23,19 @@
 
 当前已实现 DUI 窗体设计、结构化编辑、控制台构建调试和 AI 工作流。详细变更、验证结果与已知边界见[任务清单](docs/任务清单.md)；带日期的入口核对报告仅记录当时环境，不作为当前功能状态。
 
+## 项目信息与引用
+
+| 项目 | 内容 |
+| --- | --- |
+| 名称 / 版本 | `sulang-ide` `0.1.0`（准备中，尚未正式发布） |
+| 源码仓库 | <https://github.com/jay511992/su-lang> |
+| 问题反馈 | <https://github.com/jay511992/su-lang/issues> |
+| 许可证 | `MIT`（SPDX），完整文本见 [LICENSE](LICENSE) |
+| 运行环境 | Python >= 3.10、`PySide6>=6.6`；团队开发与本指南使用 Python 3.14 |
+| 依赖与打包元数据 | [pyproject.toml](pyproject.toml)（修改依赖后同步 `requirements*.txt`） |
+
+引用、镜像或二次分发本项目时，请保留 [LICENSE](LICENSE) 与[第三方声明](THIRD_PARTY_NOTICES.md)，并注明仓库来源；二次开发不要求公开衍生源码。
+
 ## 界面预览
 
 **1. 新建项目：选择项目类型、保存位置，或从易项目导入**
@@ -71,7 +84,8 @@ Get-FileHash -LiteralPath 'D:\Downloads\实际下载文件名' -Algorithm SHA256
 
 ## 快速开始
 
-安装 Python 3.14，在源码根目录执行；已有 `.venv` 时直接复用：
+安装 Python 3.14，在源码根目录执行；已有 `.venv` 时直接复用。发行兼容下限为 Python 3.10
+（`pyproject.toml` 与 mypy/ruff 的静态检查目标），团队日常开发与本指南使用 3.14。
 
 ```powershell
 py -3.14 -m venv .venv
@@ -83,8 +97,9 @@ py -3.14 -m venv .venv
 
 AI 助手通过“视图 → AI Agent”（Ctrl+Alt+A）打开，在设置中填写服务地址、模型和 API Key。相关源码上下文会发送到指定服务，费用和数据政策由服务商决定，详见[隐私说明](docs/隐私与数据说明.md)。
 
-# 欢迎加入QQ群谈论项目开发、使用问题、建议反馈等。
-# QQ群: 1124418524
+## 社区与反馈
+
+欢迎加入 QQ 群 1124418524，讨论项目开发、使用问题与建议反馈。
 
 ## 文档与贡献
 
@@ -94,8 +109,22 @@ AI 助手通过“视图 → AI Agent”（Ctrl+Alt+A）打开，在设置中填
 
 当前不承诺完整易语言兼容或跨平台原生构建支持，使用前请备份项目。
 
-## 许可证
+## 许可证与第三方组件
 
-本项目自有代码采用 [MIT 许可证](LICENSE)，允许免费商用、复制、修改、二次开发、分发及闭源发布；分发本项目代码或其重要部分时须保留版权与许可声明。软件按原样提供，不附带担保。
+本项目自有代码采用 [MIT 许可证](LICENSE)，版权声明为 `Copyright (c) 2026 SuLang IDE contributors`，
+允许免费商用、复制、修改、二次开发、分发及闭源发布；分发本项目代码或其重要部分时须保留版权与许可声明。
+软件按原样提供，不附带担保。`pyproject.toml` 使用 SPDX 标识 `MIT`，并把 `LICENSE` 与
+`THIRD_PARTY_NOTICES.md` 列入发行包的许可文件清单；合入的贡献同样以 MIT 提供，详见[贡献指南](CONTRIBUTING.md)。
 
-微软工具链、Qt/PySide6 及其他第三方组件不受本项目 MIT 授权覆盖，须遵守其各自许可，详见[第三方声明](THIRD_PARTY_NOTICES.md)。
+MIT 只覆盖项目自有代码，不能替代第三方组件的独立条款。仓库内随附的第三方源码与致谢：
+
+| 组件 | 上游 | 许可 | 仓库内位置与说明 |
+| --- | --- | --- | --- |
+| duilib | <https://github.com/duilib/duilib> | MIT | `third_party/duilib/`，含 `LICENSE`、`SOURCE.md`（快照与裁剪说明）、`版权说明.txt` |
+| e-packager | <https://github.com/aiqinxuancai/e-packager> | MIT | `third_party/e-packager/`，含 `LICENSE`、`UPSTREAM.md`（上游提交 `11ed4da7` 与裁剪说明） |
+
+运行与构建依赖按各自许可独立适用：Python（PSF 许可）、PySide6/Qt（LGPL/GPL/商业，按实际 wheel 与链接方式核对）、
+可选的 pypinyin（MIT）、MSVC/Windows SDK/CDB（微软条款，不随公开源码仓库分发）、互联网模型 API（服务商条款）。
+完整边界、开发依赖许可及仍需核对的资源见[第三方声明](THIRD_PARTY_NOTICES.md)；分发 wheel、Qt DLL、
+工具链或封装 EXE 前须逐项补齐相应许可证、版权声明与必要的源码获取/替换说明。
+网盘工具链的再分发授权未由本项目确认，详见 [MSVC 下载与配置](docs/MSVC工具链下载与配置.md)。

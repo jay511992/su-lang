@@ -7,7 +7,7 @@
 /.tmp/ export-ignore
 /.github/ export-ignore
 /.trae/ export-ignore
-
+/.workbuddk/ export-ignore
 /build export-ignore
 /dist export-ignore
 /generated export-ignore

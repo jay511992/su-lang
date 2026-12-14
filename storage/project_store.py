@@ -18,6 +18,8 @@ from model.ast import (
     TypeDefinition,
     Variable,
 )
+from model.format_versions import MANIFEST_VERSION as FORMAT_MANIFEST_VERSION
+from model.format_versions import PROJECT_STORE_VERSION as FORMAT_PROJECT_STORE_VERSION
 from model.resources import ProjectResource
 from model.window_form import WindowForm
 from project_formats import project_path
@@ -36,8 +38,8 @@ class ProjectStore:
 
     FORMAT = "sulang-project"
     LEGACY_FORMAT = "eide-project"
-    VERSION = 2
-    MANIFEST_VERSION = 8
+    VERSION = FORMAT_PROJECT_STORE_VERSION
+    MANIFEST_VERSION = FORMAT_MANIFEST_VERSION
 
     @staticmethod
     def _object(value: object, label: str) -> dict:

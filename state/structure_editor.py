@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from typing import Any
+from typing import Any, cast
 
 from model.ast import (
     Assembly,
@@ -536,11 +536,12 @@ class ProjectConstantEditor(StructureEditor):
                 result.update(str(item) for item in values)
         return result
 
-    def _rows(self, routine: Program, section: str) -> list[Any]:
+    def _rows(self, routine: Subroutine | Assembly | TypeDefinition | Program, section: str) -> list[Any]:
         rows = super()._rows(routine, section)
         if section != "constants":
             return rows
-        hidden = self._module_constant_ids(routine)
+        # 父类在 constants 段已校验 routine 必为 Program，此处沿用同一契约。
+        hidden = self._module_constant_ids(cast(Program, routine))
         return [item for item in rows if item.id not in hidden]
 
     def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
@@ -570,7 +571,7 @@ class ProjectConstantEditor(StructureEditor):
             offset = len(visible) if position is None else position
             if not 0 <= offset <= len(visible):
                 raise ValueError("插入位置超出表格范围")
-            node = self._new_row(program, section, blank_name=blank_name)
+            node = cast(Constant, self._new_row(program, section, blank_name=blank_name))
             if offset >= len(visible):
                 program.constants.append(node)
             else:
@@ -605,7 +606,7 @@ class ProjectConstantEditor(StructureEditor):
     def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
         if section != "constants":
             return super().paste_source_rows(section, position, source)
-        parsed = list(self.document.serializer.deserialize_table_rows("constants", source))
+        parsed = [cast(Constant, item) for item in self.document.serializer.deserialize_table_rows("constants", source)]
         if not parsed:
             raise ValueError("粘贴内容中没有可用的常量声明")
         inserted_ids: list[str] = []

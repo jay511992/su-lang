@@ -22,6 +22,14 @@ from model.build_configuration import BuildConfiguration
 from model.data_types import effective_return_type, resolve_type, type_label
 from model.declarations import named_declarations
 from model.identifiers import invalid_declaration_names
+from model.project_metadata import (
+    KEY_BUILD_CONFIGURATION,
+    KEY_CPP_EMBEDS,
+    KEY_DEBUG_BREAKPOINTS,
+    KEY_SOURCE_FOLDERS,
+    KEY_SPLIT_DECLARATION_FILES,
+    KEY_WORKSPACE_SESSION,
+)
 from model.project_templates import PROJECT_METADATA_KEYS
 from model.validator import ModelValidator, ValidationIssue
 from project_formats import (
@@ -129,8 +137,6 @@ class ProjectDocument:
         但属于纯 UI 状态，不应让“仅切换标签页”把项目标记为未保存。比较时
         忽略该键，其余字段保持不变。
         """
-        from model.project_metadata import KEY_WORKSPACE_SESSION
-
         if self.program.metadata.get(KEY_WORKSPACE_SESSION) == \
                 self._clean_program.metadata.get(KEY_WORKSPACE_SESSION):
             self.dirty = self.program != self._clean_program
@@ -265,7 +271,7 @@ class ProjectDocument:
         after.metadata.pop("source_format", None)
         previous = {(str(item.get("file_id")), str(item.get("line"))): item.get("statement_id")
                     for item in self.get_debug_breakpoints() if item.get("statement_id")}
-        incoming = after.metadata.get("debug_breakpoints", [])
+        incoming = after.metadata.get(KEY_DEBUG_BREAKPOINTS, [])
         if isinstance(incoming, list):
             for item in incoming:
                 if isinstance(item, dict) and not item.get("statement_id"):
@@ -321,7 +327,7 @@ class ProjectDocument:
         return mask_index_values(self.serializer.serialize(self._serialization_program()))
 
     def get_build_configuration(self) -> BuildConfiguration:
-        return BuildConfiguration.from_dict(self.program.metadata.get("build_configuration"))
+        return BuildConfiguration.from_dict(self.program.metadata.get(KEY_BUILD_CONFIGURATION))
 
     def set_build_configuration(self, configuration: BuildConfiguration) -> bool:
         configuration.validate()
@@ -329,7 +335,7 @@ class ProjectDocument:
             return False
 
         def operation(program: Program) -> None:
-            program.metadata["build_configuration"] = configuration.to_dict()
+            program.metadata[KEY_BUILD_CONFIGURATION] = configuration.to_dict()
 
         return self.commit_validated("更新构建和运行环境", operation)
 
@@ -356,15 +362,15 @@ class ProjectDocument:
 
     def set_workspace_session(self, session: dict[str, object]) -> bool:
         """保存内容区标签会话，不写入撤销栈。"""
-        if self.program.metadata.get("workspace_session") == session:
+        if self.program.metadata.get(KEY_WORKSPACE_SESSION) == session:
             return False
-        self.program.metadata["workspace_session"] = deepcopy(session)
+        self.program.metadata[KEY_WORKSPACE_SESSION] = deepcopy(session)
         self._refresh_dirty_state()
         return True
 
     def write_source(self, source: str) -> None:
         parsed = self.serializer.deserialize(source)
-        for key in ("build_configuration", "debug_breakpoints", *PROJECT_METADATA_KEYS, "source_folders"):
+        for key in (KEY_BUILD_CONFIGURATION, KEY_DEBUG_BREAKPOINTS, *PROJECT_METADATA_KEYS, KEY_SOURCE_FOLDERS):
             if key in self.program.metadata:
                 parsed.metadata[key] = deepcopy(self.program.metadata[key])
         self._preserve_program_ids(self.program, parsed)
@@ -831,7 +837,7 @@ class ProjectDocument:
                 old_assemblies[index] if index < len(old_assemblies) else None,
             )
             if old_assembly is not None:
-                if program.metadata.get("split_declaration_files") and not new_assembly.is_class:
+                if program.metadata.get(KEY_SPLIT_DECLARATION_FILES) and not new_assembly.is_class:
                     # 函数文件不再重复保存全局变量和数据类型；载入函数文件
                     # 时保留清单索引或已载入声明文件中的对应节点。
                     new_assembly.global_variables = deepcopy(old_assembly.global_variables)
@@ -848,7 +854,7 @@ class ProjectDocument:
         code_file.assembly_ids = [assembly.id for assembly in replacements]
         # 旧版伪 C++ 文件允许导入，但导入后统一迁移为易源码项目。
         program.metadata.pop("source_format", None)
-        parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get("cpp_embeds", [])]
+        parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get(KEY_CPP_EMBEDS, [])]
         ProjectDocument._preserve_cpp_embed_ids(code_file.cpp_embeds, parsed_embeds)
         code_file.cpp_embeds = parsed_embeds
         program.name = program.name or parsed.name
@@ -1155,7 +1161,7 @@ class ProjectDocument:
 
     def create_source_folder(self, relative_path: str) -> str:
         normalized = self._normalize_source_folder(relative_path)
-        folders = self.program.metadata.get("source_folders", [])
+        folders = self.program.metadata.get(KEY_SOURCE_FOLDERS, [])
         if not isinstance(folders, list):
             raise ValueError("源码目录索引格式无效")  # noqa: TRY004
         if normalized in folders:
@@ -1193,7 +1199,7 @@ class ProjectDocument:
             return normalized
 
         def operation(program: Program) -> None:
-            folders = program.metadata.get("source_folders", [])
+            folders = program.metadata.get(KEY_SOURCE_FOLDERS, [])
             if not isinstance(folders, list) or not any(
                 self._path_key(item) == self._path_key(source)
                 for item in folders
@@ -1208,7 +1214,7 @@ class ProjectDocument:
             path_keys = [self._path_key(item) for item in updated_paths]
             if len(path_keys) != len(set(path_keys)):
                 raise ValueError(f"目标文件夹中存在同名代码文件：{target}")
-            program.metadata["source_folders"] = sorted(
+            program.metadata[KEY_SOURCE_FOLDERS] = sorted(
                 updated_folders,
                 key=lambda item: (item.casefold().count("/"), item.casefold()),
             )
@@ -1254,7 +1260,7 @@ class ProjectDocument:
         prefix = source.casefold() + "/"
 
         def operation(program: Program) -> None:
-            folders = program.metadata.get("source_folders", [])
+            folders = program.metadata.get(KEY_SOURCE_FOLDERS, [])
             if not isinstance(folders, list):
                 raise ValueError("源码目录索引格式无效")  # noqa: TRY004
             if any(
@@ -1274,7 +1280,7 @@ class ProjectDocument:
             ]
             if len(remaining) == len(folders):
                 raise KeyError(f"找不到源码文件夹：{source}")
-            program.metadata["source_folders"] = remaining
+            program.metadata[KEY_SOURCE_FOLDERS] = remaining
 
         return self.commit_validated("移除空源码文件夹", operation)
 

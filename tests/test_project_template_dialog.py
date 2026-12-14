@@ -15,7 +15,7 @@ class _Settings:
     def value(self, key: str, default=None):
         return self.values.get(key, default)
 
-    def setValue(self, key: str, value) -> None:  # noqa: N802 - QSettings 接口
+    def setValue(self, key: str, value) -> None:  # QSettings 接口命名
         self.values[key] = str(value)
 
     def sync(self) -> None:

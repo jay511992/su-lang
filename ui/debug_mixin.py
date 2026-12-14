@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
@@ -697,7 +697,7 @@ class DebugMixin:
             QTimer.singleShot(0, _restore_editor_focus)
         self.statusBar().showMessage(message.splitlines()[0], 7000)
 
-    def _error_restore_focus(self: DebugHostProtocol):
+    def _error_restore_focus(self: DebugHostProtocol) -> Any:
         """返回报错前应恢复的编辑控件，覆盖表格活动单元格。"""
         focused = QApplication.focusWidget()
         try:

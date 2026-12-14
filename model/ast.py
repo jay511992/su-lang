@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from model.format_versions import SCHEMA_VERSION
 from project_formats import SOURCE_SUFFIX
 
-SCHEMA_VERSION = 6
 CODE_FILE_KINDS = {"code", "globals", "types", "resources"}
 
 if TYPE_CHECKING:

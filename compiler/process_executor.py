@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
+from typing import Any
 
 
 class BuildCancelled(Exception):
@@ -114,18 +115,27 @@ class CancellationToken:
             self._sealed = True
 
 
-def terminate_process_tree(process: subprocess.Popen[str]) -> None:
-    """在工作线程终止进程树，所有等待都有上限。"""
+def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
+    """在工作线程终止进程树，所有等待都有上限；只使用进程句柄，与输出流类型无关。"""
     if os.name == "nt":
         if process.poll() is None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    capture_output=True, timeout=1.0, check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            # taskkill /T 需要枚举后代；高负载下首次调用可能未覆盖刚派生的子进程。
+            # 重试一次并确认直接子进程退出，最后仍交由 kill/wait 兜底。
+            for _attempt in range(2):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        capture_output=True, timeout=1.0, check=False,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    process.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    pass
+                if process.poll() is not None:
+                    break
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)  # type: ignore[attr-defined]  # 仅 POSIX 分支使用
@@ -167,7 +177,7 @@ class ProcessExecutor:
                             command, timeout, output=decode_process_output(output.read()),
                         )
                     try:
-                        process.wait(timeout=min(0.05, remaining))
+                        process.wait(timeout=min(0.01, remaining))
                         token.check()
                         output.seek(0)
                         stdout = decode_process_output(output.read())

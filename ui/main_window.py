@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -38,7 +38,7 @@ from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
-from model.ast import Parameter, Program, TypeDefinition, Variable
+from model.ast import Assembly, Parameter, Program, TypeDefinition, Variable
 from model.editor_settings import EditorSettings
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
 from modules.core_syntax import syntax_by_name
@@ -296,8 +296,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         program = self.document.program
         if getattr(self, "_validation_source_cache_program", None) is not program:
             self._validation_source_cache_program = program
-            self._validation_line_ranges = {}
-            self._validation_source_lines = {}
+            self._validation_line_ranges: dict[str, dict[str, tuple[int, int]]] = {}
+            self._validation_source_lines: dict[str, list[str]] = {}
         return self._validation_line_ranges, self._validation_source_lines
 
     def _project_validation_errors(self) -> list[str]:
@@ -324,6 +324,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def _run_project_validation(self, excluded: set[str]):
         """调用文档预检；测试替换的无参校验函数保持兼容。"""
         validate = self.document.validate
+        parameters: Mapping[str, inspect.Parameter] = {}
         try:
             parameters = inspect.signature(validate).parameters
         except (TypeError, ValueError):
@@ -905,9 +906,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def _show_module_reference(self, reference_id: str) -> None:
         """选中模块引用时展示模块清单、公开符号和可编辑入口。"""
         reference = self._module_reference(reference_id)
-        manifest = self._manifest_for_reference(reference)
+        manifest: ModuleManifest | SimpleNamespace | None = self._manifest_for_reference(reference)
         if manifest is None and reference.kind == "module_library":
-            # 模块目录未生成 .sulib 时仍可查看当前工程内已导入的声明接口。
+            # 模块目录未生成 .sulib 时仍可查看当前工程内已导入的声明接口；
+            # 该替身只提供下方展示所需的同名字段，与清单按鸭子类型兼容。
             manifest = SimpleNamespace(
                 name=reference.name,
                 id=reference.module_id,
@@ -1015,6 +1017,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def _show_module_assembly(self, node_id: str, *, function: bool) -> None:
         """在模块树中只展示程序集或函数声明，不打开模块源码页。"""
         found = self.document.program.find_subroutine(node_id)
+        assembly: Assembly | None
+        routine: Any
         if found is not None:
             assembly, routine = found
         else:

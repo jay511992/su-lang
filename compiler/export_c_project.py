@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from compiler.cpp_generator import CppGenerator
 from compiler.dui_generator import DuiProjectGenerator
 from model.ast import Program
+from model.project_metadata import KEY_TARGET_KIND, KEY_UI_FRAMEWORK
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,16 +32,16 @@ class CProjectExporter:
     TARGETS = frozenset({"executable", "static", "shared", "module"})
 
     def export(self, program: Program, options: ExportProjectOptions) -> ExportProjectResult:
-        target_kind = options.target_kind or str(program.metadata.get("target_kind", "executable"))
+        target_kind = options.target_kind or str(program.metadata.get(KEY_TARGET_KIND, "executable"))
         if target_kind not in self.TARGETS:
             raise ValueError(f"不支持的 C++ 项目类型：{target_kind}")
         output = options.output_dir.resolve()
         if output.exists() and not output.is_dir():
             raise ValueError(f"导出目录必须是文件夹：{output}")
         export_program = deepcopy(program)
-        export_program.metadata["target_kind"] = target_kind
+        export_program.metadata[KEY_TARGET_KIND] = target_kind
         generator = CppGenerator()
-        if export_program.metadata.get("ui_framework") == "dui":
+        if export_program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
             project = DuiProjectGenerator(generator).generate(export_program, output.parent, output)
         else:
             project = generator.generate(export_program, output.parent, output)

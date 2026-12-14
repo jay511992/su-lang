@@ -53,3 +53,48 @@ def test_execute_stops_after_failed_command(tmp_path):
     assert not result.success
     assert calls == [["cmake-test", "--configure"], ["cmake-test", "--build"]]
     assert any(item.code == "build_failed" for item in result.diagnostics)
+
+
+def test_execute_plan_dry_run_uses_real_plan(tmp_path):
+    """BuildManager.execute_plan 是连接器的生产入口：预演返回 plan 的真实命令。"""
+    from compiler.build_manager import BuildManager
+
+    manager = BuildManager()
+    configuration = BuildConfiguration(auto_toolchain=False)
+    plan = manager.plan(tmp_path, configuration, "build")
+    calls: list[list[str]] = []
+
+    def runner(command, **_kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    result = manager.execute_plan(tmp_path, configuration, "build", runner=runner)
+
+    assert result.success and not calls
+    assert [list(command) for command in plan.commands] == result.commands
+    assert "预演模式" in result.output
+
+
+def test_execute_plan_runs_connector_backend(tmp_path):
+    """非预演时计划交给 CompilerConnector 执行，runner 可作可替换后端。"""
+    from compiler.build_manager import BuildManager
+
+    configuration = BuildConfiguration(auto_toolchain=False)
+    manager = BuildManager()
+    plan = manager.plan(tmp_path, configuration, "build")
+    calls: list[list[str]] = []
+
+    def runner(command, **_kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout=f"step {len(calls)}", stderr="")
+
+    result = manager.execute_plan(
+        tmp_path, configuration, "build",
+        dry_run=False, cmake_executable="cmake-test", runner=runner,
+    )
+
+    assert result.success
+    assert len(calls) == len(plan.commands)
+    assert all(command[0] == "cmake-test" for command in calls)
+    assert calls[-1][1:] == list(plan.commands[-1])[1:]
+    assert result.output == "\n".join(f"step {index}" for index in range(1, len(calls) + 1))
