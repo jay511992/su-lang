@@ -1,26 +1,48 @@
 {
   "id": "testlib",
   "name": "SuLang 测试支持库",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
   "ide_version": ">=0.1,<1.0",
-  "abi": "source",
+  "abi": "msvc",
   "author": "SuLang IDE",
   "homepage": "https://example.invalid/sulang/testlib",
-  "description": "用于验证 .sulib 加载、头文件解析、代码补全和编译参数传递。",
+  "description": "用于验证 .sulib 加载、头文件解析、代码补全和编译参数传递，以 MSVC 预编译静态库交付。",
   "kind": "static",
-  "systems": ["windows-x64", "windows-x86", "native"],
-  "toolchains": ["msvc", "mingw", "gcc", "clang"],
-  "configurations": ["Debug", "Release", "RelWithDebInfo", "MinSizeRel"],
-  "files": ["include/testlib.h", "src/testlib.cpp"],
-  "headers": ["include/testlib.h"],
-  "sources": ["src/testlib.cpp"],
-  "include_dirs": ["include"],
-  "library_dirs": [],
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "msvc"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/testlib.h",
+    "lib/testlib_x64.lib",
+    "lib/testlib_x86.lib"
+  ],
+  "headers": [
+    "include/testlib.h"
+  ],
+  "sources": [],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [
+    "lib"
+  ],
   "libraries": [],
   "runtime_files": [],
-  "compile_definitions": ["SULANG_TESTLIB=1"],
+  "compile_definitions": [
+    "SULANG_TESTLIB=1"
+  ],
   "dependencies": [],
-  "documentation": "用于 IDE 开发测试，不提供外部二进制依赖。"
+  "documentation": "用于 IDE 开发测试，提供 x64/x86 静态库；源码随库保留在版本库。"
 }

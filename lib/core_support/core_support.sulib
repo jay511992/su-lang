@@ -1,11 +1,11 @@
 {
   "id": "sulang-core-support",
-  "name": "SuLang 核心支持库",
-  "version": "1.0.0",
+  "name": "核心支持库",
+  "version": "1.1.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
   "ide_version": ">=0.1,<1.0",
-  "abi": "source",
+  "abi": "msvc",
   "author": "SuLang IDE",
   "description": "提供文本、字节集、数值、时间、文件、磁盘、网络及 Windows 系统基础能力。",
   "kind": "static",
@@ -36,8 +36,7 @@
     "windows-x86"
   ],
   "toolchains": [
-    "msvc",
-    "mingw"
+    "msvc"
   ],
   "configurations": [
     "Debug",
@@ -64,24 +63,9 @@
     "include/system.h",
     "include/bytes.h",
     "include/types.h",
-    "src/text.cpp",
-    "src/bytes.cpp",
-    "src/numeric.cpp",
-    "src/time.cpp",
-    "src/environment.cpp",
-    "src/disk.cpp",
-    "src/network.cpp",
-    "src/system.cpp",
-    "src/debug.cpp",
-    "src/console.cpp",
-    "src/media.cpp",
-    "src/other.cpp",
-    "src/file.cpp",
-    "src/constants.cpp",
-    "src/variables.cpp",
-    "src/arrays.cpp",
-    "src/pinyin.cpp",
-    "README.md"
+    "README.md",
+    "lib/core_support_x64.lib",
+    "lib/core_support_x86.lib"
   ],
   "headers": [
     "include/variables.h",
@@ -102,29 +86,13 @@
     "include/system.h",
     "include/bytes.h"
   ],
-  "sources": [
-    "src/text.cpp",
-    "src/bytes.cpp",
-    "src/numeric.cpp",
-    "src/time.cpp",
-    "src/environment.cpp",
-    "src/disk.cpp",
-    "src/network.cpp",
-    "src/system.cpp",
-    "src/debug.cpp",
-    "src/console.cpp",
-    "src/media.cpp",
-    "src/other.cpp",
-    "src/file.cpp",
-    "src/constants.cpp",
-    "src/variables.cpp",
-    "src/arrays.cpp",
-    "src/pinyin.cpp"
-  ],
+  "sources": [],
   "include_dirs": [
     "include"
   ],
-  "library_dirs": [],
+  "library_dirs": [
+    "lib"
+  ],
   "libraries": [
     "ws2_32",
     "iphlpapi",

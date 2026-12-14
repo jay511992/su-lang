@@ -1,6 +1,42 @@
-# SuLang 核心支持库
+# 核心支持库
 
-本支持库由 IDE 内置加载器直接读取 `.sulib` 清单和分类头文件。它是源码支持库：用户将它加入项目后，`src` 中声明的 C++ 源码会随当前项目一起编译，不依赖预生成 DLL。
+本支持库由 IDE 内置加载器读取 `.sulib` 清单和分类头文件。实现已编译为 **MSVC 预编译静态库**：项目只包含 `include/` 头文件并链接 `lib/core_support_x64.lib` 或 `lib/core_support_x86.lib`，不再把 `src/*.cpp` 加入项目编译，也不需要 DLL 或额外运行时。
+
+`include/types.h` 会根据 `_M_X64` / `_M_IX86` 自动写入对应的 `#pragma comment(lib, ...)`，清单只负责把 `lib` 目录加入链接搜索路径。
+
+## 静态库构建
+
+```powershell
+# x64
+cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /DSULANG_CORE_SUPPORT=1 /DNOMINMAX /Foobj64\ src\*.cpp
+lib.exe /nologo /OUT:lib\core_support_x64.lib obj64\*.obj
+
+# x86：换成 x86 的 cl.exe 和 obj32 目录
+lib.exe /nologo /OUT:lib\core_support_x86.lib obj32\*.obj
+```
+
+- 静态库按 `/MT`（静态 CRT）编译，与 SuLang 直接 MSVC 构建保持一致；用 `/MD` 或 CMake 默认运行库链接时需改为 `MultiThreaded`，否则会报 `LNK2038`。
+- `src/` 随库提交到版本库，避免实现丢失；`obj64/`、`obj32/` 及 `*.obj`、`*.pdb` 由 `.gitignore` 排除。
+- 发布和校验只分发 `include/`、`lib/*.lib`、`core_support.sulib` 和本说明。
+
+## C++ 直接调用
+
+```cpp
+#include "text.h"
+#include <cstdio>
+
+int main()
+{
+    std::printf("%d\n", CoreTextLength("中文AB"));
+    return 0;
+}
+```
+
+```powershell
+cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_32.lib iphlpapi.lib winmm.lib user32.lib shell32.lib gdi32.lib advapi32.lib
+```
+
+`types.h` 会自动链接 `core_support_x64.lib` / `core_support_x86.lib`，无需手动写出库文件名；系统库仍需按上面的链接参数提供。
 
 ## 分类规则
 
@@ -17,13 +53,14 @@
 
 ## 构建依赖
 
-支持 Windows x86/x64，工具链为 MSVC 或 MinGW，语言标准为 C++20。清单自动链接 `ws2_32`、`iphlpapi`、`winmm`、`user32`、`shell32` 和 `gdi32`。
+支持 Windows x86/x64，工具链为 MSVC，语言标准为 C++17 及以上。静态库依赖系统库 `ws2_32`、`iphlpapi`、`winmm`、`user32`、`shell32`、`gdi32` 和 `advapi32`。
 
 ## 验证
 
 在项目根目录运行：
 
 ```powershell
-.\.venv\Scripts\python.exe tools\validate_support_library.py lib\core_support --compiler tools\mingw64\bin\g++.exe
-.\.venv\Scripts\python.exe -m pytest tests\test_core_support_library.py -q
+.\.venv\Scripts\python.exe tools\validate_support_library.py lib\core_support --compiler cl
 ```
+
+已使用 x64 与 x86 两个架构的最小 SuLang 项目完成引用、构建和运行验证；项目只编译生成的源文件并链接静态库。

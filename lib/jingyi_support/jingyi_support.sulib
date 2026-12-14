@@ -1,0 +1,88 @@
+{
+  "id": "jingyi-support",
+  "name": "扩展支持库1（兼容精易模块）",
+  "version": "0.3.0",
+  "manifest_version": 2,
+  "api_version": "1.0.0",
+  "ide_version": ">=0.1,<1.0",
+  "abi": "msvc",
+  "author": "SuLang",
+  "description": "扩展支持库1：文本、编码、字节集、文件、目录、系统、进程、窗口 8 个分类共 283 个命令，以 MSVC 预编译静态库加头文件方式提供。",
+  "kind": "static",
+  "capabilities": [
+    "symbol_categories"
+  ],
+  "header_categories": {
+    "include/jingyi_text.h": "文本操作",
+    "include/jingyi_encoding.h": "编码转换",
+    "include/jingyi_bytes.h": "字节集操作",
+    "include/jingyi_file.h": "文件操作",
+    "include/jingyi_directory.h": "目录操作",
+    "include/jingyi_system.h": "系统信息",
+    "include/jingyi_process.h": "进程操作",
+    "include/jingyi_window.h": "窗口操作"
+  },
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "msvc"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/jingyi_types.h",
+    "include/jingyi_text.h",
+    "include/jingyi_encoding.h",
+    "include/jingyi_bytes.h",
+    "include/jingyi_file.h",
+    "include/jingyi_directory.h",
+    "include/jingyi_system.h",
+    "include/jingyi_process.h",
+    "include/jingyi_window.h",
+    "include/jingyi_internal.h",
+    "lib/jingyi_support_x64.lib",
+    "lib/jingyi_support_x86.lib",
+    "README.md"
+  ],
+  "headers": [
+    "include/jingyi_text.h",
+    "include/jingyi_encoding.h",
+    "include/jingyi_bytes.h",
+    "include/jingyi_file.h",
+    "include/jingyi_directory.h",
+    "include/jingyi_system.h",
+    "include/jingyi_process.h",
+    "include/jingyi_window.h"
+  ],
+  "sources": [],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [
+    "lib"
+  ],
+  "libraries": [
+    "kernel32",
+    "user32",
+    "gdi32",
+    "shell32",
+    "ole32",
+    "advapi32",
+    "psapi",
+    "iphlpapi"
+  ],
+  "runtime_files": [],
+  "compile_definitions": [
+    "SULANG_JINGYI_SUPPORT=1",
+    "NOMINMAX",
+    "WIN32_LEAN_AND_MEAN"
+  ],
+  "dependencies": [],
+  "documentation": "README.md"
+}
