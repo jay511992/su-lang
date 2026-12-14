@@ -17,7 +17,7 @@ dist/
 精易模块/
 组件事件列表/
 核心支持库/
-.workbuddk/
+.workbuddy/
 # 本地创建的速语言项目和生成目录；Python 的 debug 包仍需跟踪源码。
 *.eproj
 *.e
