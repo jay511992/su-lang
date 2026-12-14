@@ -16,7 +16,7 @@ SuLang 将公共工具保存在 IDE 旁的 `tools`，将每个项目的生成文
 
 F5 会先检查并构建当前配置，成功后启动调试；Ctrl+F5 运行当前配置已有产物，不自动构建。如果还没有对应产物，需先构建。静态库、动态库和模块项目没有自动启动程序，需要指定用于加载或测试它们的可执行程序。
 
-MSVC/CDB 调试控制台项目时会打开独立控制台窗口，`标准输出` 和 `标准输入` 在该窗口中交互；`调试输出`、`输出调试文本` 仍显示在 IDE 底部“输出”页，中文通过独立调试通道传回。更新 IDE 后请重新启动 IDE 再按 F5，生成的调试输出头文件变化会触发对应程序重建。MFC 项目仍显示自身主窗体。
+MSVC/CDB 调试控制台项目时会打开独立控制台窗口，`标准输出` 和 `标准输入` 在该窗口中交互；`调试输出`、`输出调试文本` 仍显示在 IDE 底部“输出”页，中文通过独立调试通道传回。更新 IDE 后请重新启动 IDE 再按 F5，生成的调试输出头文件变化会触发对应程序重建。DUI 窗口项目仍显示自身主窗体。
 
 ## 工具目录与安装命令
 
@@ -52,8 +52,8 @@ MFC 环境不会由 IDE 自动下载安装。用户可按下载说明单独安�
 ```
 
 收集器先写入临时目录并检查 `cl.exe`、MFC、SDK、资源编译器和 CDB，完整后才替换
-`tools/msvc`。清单只记录 MSVC 与 Windows SDK 版本，不记录开发机安装路径。IDE 构建 MFC
-项目时优先使用 `tools/msvc`，目录不完整时才回退到本机 Visual Studio。请仅从已获许可的本机
+`tools/msvc`。清单只记录 MSVC 与 Windows SDK 版本，不记录开发机安装路径。IDE 构建 DUI
+窗口项目时优先使用 `tools/msvc`，目录不完整时才回退到本机 Visual Studio。请仅从已获许可的本机
 安装收集，并在发布前核对所用 Visual Studio、MFC、Windows SDK 和调试工具的再分发条款。
 
 MSVC/CDB 由 `tools/collect_msvc_environment.py` 从本机已安装并获许可的 Visual Studio、MFC、Windows SDK 和 Debugging Tools 收集。CMake、Ninja、MinGW/GDB 不再作为 IDE 内置工具安装；需要时在项目配置中提供外部路径。
@@ -95,11 +95,11 @@ MSVC/CDB 由 `tools/collect_msvc_environment.py` 从本机已安装并获许可�
 
 ## 自动与手动配置兼容
 
-`auto_toolchain=true` 对应“使用 IDE 管理的工具链（推荐）”。Windows 下完整的 IDE 工具包可用时，Win32 和 x64 普通控制台/C++ 项目都使用随附 MSVC/CDB：Win32 解析 `tools/msvc/compiler/bin/HostX64/x86/cl.exe` 与 `tools/msvc/debuggers/x86/cdb.exe`，x64 解析 `tools/msvc/compiler/bin/HostX64/x64/cl.exe` 与 `tools/msvc/debuggers/x64/cdb.exe`，并加载对应标准库、Windows SDK、链接器和调试环境。Debug/RelWithDebInfo 的 PDB 保存在 EXE 旁边，不把 DWARF 调试段写入 EXE。项目只保存平台和托管模式，工具绝对路径在本机运行时解析，随 IDE 移动后仍然有效。当前未提供 ARM64 托管工具链，选择 ARM64 时会给出明确错误。MFC 窗口项目继续自动使用 `tools/msvc`。
+`auto_toolchain=true` 对应“使用 IDE 管理的工具链（推荐）”。Windows 下完整的 IDE 工具包可用时，Win32 和 x64 普通控制台/C++ 项目都使用随附 MSVC/CDB：Win32 解析 `tools/msvc/compiler/bin/HostX64/x86/cl.exe` 与 `tools/msvc/debuggers/x86/cdb.exe`，x64 解析 `tools/msvc/compiler/bin/HostX64/x64/cl.exe` 与 `tools/msvc/debuggers/x64/cdb.exe`，并加载对应标准库、Windows SDK、链接器和调试环境。Debug/RelWithDebInfo 的 PDB 保存在 EXE 旁边，不把 DWARF 调试段写入 EXE。项目只保存平台和托管模式，工具绝对路径在本机运行时解析，随 IDE 移动后仍然有效。当前未提供 ARM64 托管工具链，选择 ARM64 时会给出明确错误。DUI 窗口项目继续自动使用 `tools/msvc`。
 
 关闭自动模式后，使用项目选定的生成器、编译器和调试器。保存过工具路径或生成器但尚无 `auto_toolchain` 字段的旧项目按手动模式读取，以保留原来的配置；可以在环境对话框中主动切换到自动模式。旧项目显式的 `build`、`generated/cpp` 等目录也继续使用，不会移动已有文件。
 
-Visual Studio 生成器使用 MSVC 工具链，自定义 GCC/Clang 编译器使用 Ninja。MinGW 调试使用 GDB 或 `lldb-mi`；普通 MSVC 与 MFC 项目按目标平台使用 x86/x64 CDB 读取 PDB。普通 `lldb.exe` 不等同于 MI 调试器。使用手动配置时，应确保编译器产物和调试器兼容。
+Visual Studio 生成器使用 MSVC 工具链，自定义 GCC/Clang 编译器使用 Ninja。MinGW 调试使用 GDB 或 `lldb-mi`；普通 MSVC 与 DUI 项目按目标平台使用 x86/x64 CDB 读取 PDB。普通 `lldb.exe` 不等同于 MI 调试器。使用手动配置时，应确保编译器产物和调试器兼容。
 
 IDE 为构建、运行和调试子进程加入完整工具目录，以便查找可执行文件与依赖 DLL，也接受项目环境变量覆盖。系统 PATH、注册表和全局环境不变，不需要管理员安装。
 

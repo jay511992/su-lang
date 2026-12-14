@@ -131,7 +131,7 @@ def test_sse_assembles_fragmented_tool_arguments(server):
     deltas = [
         {"content": "正在读取"},
         {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read_source", "arguments": '{"pa'}}]},
-        {"tool_calls": [{"index": 0, "function": {"arguments": 'th":"主.su"}'}}]},
+        {"tool_calls": [{"index": 0, "id": "call_1", "function": {"arguments": 'th":"主.su"}'}}]},
     ]
     lines = [json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) for delta in deltas]
     lines.append(json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}))
@@ -146,6 +146,42 @@ def test_sse_assembles_fragmented_tool_arguments(server):
     assert provider.last_trace.response_format == "sse"
     assert provider.last_trace.sse_events == 4
     assert provider.last_trace.tool_argument_fragments == 2
+
+
+def test_sse_multiline_event_and_done_without_finish_reason(server):
+    url, state, *_ = server
+    state["type"] = "text/event-stream"
+    payload = json.dumps(
+        {"choices": [{"index": 0, "delta": {"content": "完成"}, "finish_reason": None}]}, indent=2,
+    )
+    state["body"] = (
+        "\n".join("data: " + line for line in payload.splitlines()) + "\r\n\r\n"
+        + ": heartbeat\n\n"
+        + "data: [DONE]\r\n\r\n"
+    ).encode()
+    output = []
+    provider = CompatibleProvider(ProviderConfig(url, "test"))
+    result = provider.complete([], [], Event(), output.append)
+
+    assert result["content"] == "完成"
+    assert output == ["完成"]
+    assert result["_usage"]["requests"] == 1
+    assert provider.last_trace.sse_events == 1
+
+
+def test_sse_rejects_conflicting_tool_call_ids(server):
+    url, state, *_ = server
+    state["type"] = "text/event-stream"
+    deltas = [
+        {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read_source", "arguments": ""}}]},
+        {"tool_calls": [{"index": 0, "id": "call_2", "function": {"arguments": "{}"}}]},
+    ]
+    lines = [json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) for delta in deltas]
+    state["body"] = ("\n\n".join("data: " + line for line in lines) + "\n\n").encode()
+    provider = CompatibleProvider(ProviderConfig(url, "test"))
+
+    with pytest.raises(ValueError, match="ID 在流式分片中发生变化"):
+        provider.complete([], [], Event(), lambda _: None)
 
 
 def test_incomplete_stream_and_http_errors_do_not_leak_response_body(server):

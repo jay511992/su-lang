@@ -40,6 +40,7 @@ from ui.text_metrics import mixed_text_height
 __all__ = [
     "COMPLETION_DETAIL_DELAY_MS",
     "COMPLETION_DETAIL_ROLE",
+    "PROJECT_CONSTANT_CATEGORY",
     "PROJECT_RESOURCE_CATEGORY",
     "SUPPORT_LIBRARY_CONSTANT_CATEGORY",
     "SmartCompleter",
@@ -52,10 +53,12 @@ __all__ = [
 ]
 
 SUPPORT_LIBRARY_CONSTANT_CATEGORY = "支持库常量"
+PROJECT_CONSTANT_CATEGORY = "项目常量"
 PROJECT_RESOURCE_CATEGORY = "项目资源"
-# 井号引用只允许支持库常量和项目资源；数据类型走普通标识符补全。
+# 井号引用只允许支持库常量、项目常量和项目资源；数据类型走普通标识符补全。
 HASH_REFERENCE_CATEGORIES = (
     SUPPORT_LIBRARY_CONSTANT_CATEGORY,
+    PROJECT_CONSTANT_CATEGORY,
     PROJECT_RESOURCE_CATEGORY,
 )
 COMPLETION_PAGE_SIZE = 50
@@ -617,6 +620,7 @@ class SmartCompleter(QCompleter):
                 "支持库函数": "library_function",
                 "支持库类型": "type_definition",
                 "支持库常量": "library_constant",
+                "项目常量": "library_constant",
                 "项目资源": "resource",
                 "项目符号": "code_file",
                 "程序集": "assembly",

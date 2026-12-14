@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PySide6.QtGui import QPalette
 
 from compiler.dui_generator import DuiProjectGenerator
 from model.ast import DataType, Subroutine
@@ -288,3 +289,159 @@ def test_picture_property_row_offers_browse_and_clear(qtbot, builtin_components)
     widget._image_edit.editingFinished.emit()
     assert changed[-1] == ("form_component", "pic_1", "property:image", "resources/new.png")
 
+
+def test_classic_property_grid_and_target_selector(qtbot, builtin_components) -> None:
+    """窗体组件属性使用易语言式双列网格，顶部可切换窗体与组件。"""
+    from ui.form_property_editor import FormPropertyEditor
+
+    program = create_project("window", "经典属性栏")
+    form = program.forms[0]
+    form.components.append(WindowComponent(
+        id="button_1", kind="button", name="按钮1", text="按钮1",
+        x=12, y=16, width=120, height=88,
+    ))
+    widget = FormPropertyEditor()
+    qtbot.addWidget(widget)
+    widget.show_node(program, "form_component", "button_1")
+
+    table = widget.property_table
+    assert table.columnCount() == 2
+    assert table.horizontalHeader().isHidden()
+    assert table.verticalHeader().isHidden()
+    assert table.cellWidget(widget._row_indices["core:name"], 1) is widget.name_edit
+    assert table.cellWidget(widget._row_indices["core:x"], 1) is widget.x_spin
+    assert widget._dynamic_rows["core:x"][0].text() == "左边"
+    assert widget._dynamic_rows["core:y"][0].text() == "顶边"
+    assert widget._component_checks["visible"].text() == "真"
+    assert widget.target.count() == 2
+    assert tuple(widget.target.currentData()) == ("form_component", "button_1")
+    assert "按钮1" in widget.target.currentText()
+    assert widget.event_binding is not None
+    assert widget.event_binding.currentIndex() == -1
+    assert widget.event_binding.placeholderText() == "在此处选择加入事件处理子程序"
+
+    combos = (
+        widget.target,
+        widget.event_binding,
+        widget._component_checks["visible"],
+        widget._font_family_combo,
+        *widget._form_checks.values(),
+    )
+    for combo in combos:
+        assert "combobox-popup: 0" in combo.styleSheet()
+        assert "QComboBox QAbstractItemView::item:hover:!selected" in combo.styleSheet()
+        expected_bg = (
+            widget._editor_settings.table_header_background
+            if combo is widget.target else widget._editor_settings.table_background
+        )
+        expected_fg = (
+            widget._editor_settings.table_header_foreground
+            if combo is widget.target else widget._editor_settings.table_foreground
+        )
+        palette = combo.view().palette()
+        assert palette.color(QPalette.ColorRole.Base).name() == expected_bg
+        assert palette.color(QPalette.ColorRole.Text).name() == expected_fg
+        assert palette.color(QPalette.ColorRole.Highlight).name() == widget._editor_settings.table_selection_background
+        assert palette.color(QPalette.ColorRole.HighlightedText).name() == widget._editor_settings.table_selection_foreground
+
+    selected: list[tuple[str, str]] = []
+    widget.target_selected.connect(lambda kind, node_id: selected.append((kind, node_id)))
+    widget.target.activated[int].emit(0)
+    assert selected == [("form", form.id)]
+
+
+def test_property_target_selector_synchronizes_main_window(qtbot, builtin_components) -> None:
+    """属性栏对象下拉会同步打开设计器并切换项目树/属性页目标。"""
+    from ui.main_window import MainWindow
+
+    program = create_project("window", "属性栏对象切换")
+    form = program.forms[0]
+    form.components.append(WindowComponent(
+        id="button_1", kind="button", name="按钮1", text="按钮1",
+        x=12, y=16, width=120, height=32,
+    ))
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = ProjectDocument(program)
+    window.refresh_project_tree()
+    window.property_panel.show_node(program, "form_component", "button_1")
+
+    window.property_panel.form_editor.target.activated[int].emit(0)
+
+    assert window.property_panel.selection == ("form", form.id)
+    assert window.property_panel.form_editor.selection == ("form", form.id)
+    assert window.code_tabs.currentWidget().form_id == form.id
+    window.close()
+
+
+def test_readonly_property_panel_uses_same_classic_grid(qtbot) -> None:
+    """普通项目属性也使用易语言属性表标题与属性项配色。"""
+    from ui.panels import PropertyPanel
+
+    panel = PropertyPanel()
+    qtbot.addWidget(panel)
+    panel.display("项目", [("名称", "示例项目"), ("程序集", 2)])
+    style = panel._editor_settings
+    assert panel.table.horizontalHeader().isHidden()
+    assert panel.table.item(0, 0).background().color().name() == style.table_header_background
+    assert panel.table.item(0, 0).foreground().color().name() == style.table_header_foreground
+    assert panel.table.item(0, 1).background().color().name() == style.table_background
+    assert panel.table.item(0, 1).foreground().color().name() == style.table_foreground
+    assert panel.table.item(0, 0).text() == "名称"
+    assert panel.table.item(0, 1).text() == "示例项目"
+
+
+def test_property_panel_matches_real_e_language_property_grid_colors(qtbot, builtin_components) -> None:
+    """真实 5.71 黑色 CLR 的属性表标题/属性项同时驱动两种属性表。"""
+    from model.e_language_colors import e_language_property_grid_colors
+    from model.editor_styles import load_editor_style
+    from ui.panels import PropertyPanel
+
+    settings = load_editor_style(ROOT / "5.71黑色.clr").to_settings()
+    expected = e_language_property_grid_colors(settings)
+    assert expected.table_grid == "#606060"
+    assert expected.table_header_foreground == "#008080"
+    assert expected.table_header_background == "#1b1b1b"
+    assert expected.table_foreground == "#c0c0c0"
+    assert expected.table_background == "#1b1b1b"
+    assert expected.table_selection_foreground == "#ff8000"
+    assert expected.table_selection_background == "#606060"
+    assert expected.disabled_foreground == "#606060"
+    assert expected.selection_disabled_foreground == "#ff8000"
+    program = create_project("window", "CLR属性栏")
+    program.forms[0].components.append(WindowComponent(
+        id="button_1", kind="button", name="按钮1", text="按钮1",
+        x=12, y=16, width=120, height=32,
+    ))
+    panel = PropertyPanel()
+    qtbot.addWidget(panel)
+    panel.show_node(program, "form_component", "button_1")
+    panel.apply_editor_settings(settings)
+
+    editor = panel.form_editor
+    assert editor._editor_settings == expected
+    assert editor.target.view().palette().color(QPalette.ColorRole.Base).name() == expected.table_header_background
+    assert editor.target.view().palette().color(QPalette.ColorRole.Text).name() == expected.table_header_foreground
+    boolean = editor._component_checks["visible"]
+    assert boolean.view().palette().color(QPalette.ColorRole.Base).name() == expected.table_background
+    assert boolean.view().palette().color(QPalette.ColorRole.Text).name() == expected.table_foreground
+    assert expected.table_header_background in editor._dynamic_rows["core:name"][0].styleSheet()
+    assert expected.table_grid in editor.property_table.styleSheet()
+    assert expected.table_selection_background in editor.property_table.styleSheet()
+
+    name_row = editor._row_indices["core:name"]
+    editor.property_table.setCurrentCell(name_row, 0)
+    assert expected.table_selection_background in editor._dynamic_rows["core:name"][0].styleSheet()
+    assert expected.table_selection_foreground in editor._dynamic_rows["core:name"][0].styleSheet()
+    editor.x_spin.setEnabled(False)
+    editor._update_row_colors()
+    assert expected.disabled_foreground in editor._dynamic_rows["core:x"][0].styleSheet()
+    disabled_text = boolean.view().palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)
+    assert disabled_text.name() == expected.disabled_foreground
+
+    panel.display("项目", [("名称", "CLR属性栏")])
+    assert panel.table.item(0, 0).background().color().name() == expected.table_header_background
+    assert panel.table.item(0, 0).foreground().color().name() == expected.table_header_foreground
+    assert panel.table.item(0, 1).background().color().name() == expected.table_background
+    assert panel.table.item(0, 1).foreground().color().name() == expected.table_foreground

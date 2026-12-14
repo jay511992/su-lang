@@ -19,7 +19,7 @@ from model.class_symbols import class_for_type
 from model.declarations import named_declarations
 from model.editor_settings import EditorSettings
 from model.editor_symbols import collect_editor_symbols
-from model.window_form import component_definitions
+from model.window_form import BUNDLED_COMPONENT_MODULE_ID, component_definitions
 from modules.code_punctuation import empty_call_completion
 from modules.pinyin import search_keys
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
@@ -29,7 +29,7 @@ from storage.source_identity import visible_value
 from storage.source_serializer import SourceSerializer
 from ui.class_completion import class_completion_entries
 from ui.code_editor import CodeEditor
-from ui.completion import PROJECT_RESOURCE_CATEGORY
+from ui.completion import PROJECT_CONSTANT_CATEGORY, PROJECT_RESOURCE_CATEGORY
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_code_page import TableCodePage
 from ui.table_view import StructureTableView
@@ -450,8 +450,8 @@ class CodePage(TableCodePage):
                 text = block.text().strip()
                 if not routine_name and text.startswith(".子程序 "):
                     routine_name = text[len(".子程序 "):].split(",", 1)[0].split("//", 1)[0].strip()
-                if text.startswith(".程序集 "):
-                    name = text[len(".程序集 "):].split(",", 1)[0].split("//", 1)[0].strip()
+                if text.startswith((".程序集 ", ".类模块 ")):
+                    name = text.split(maxsplit=1)[1].split(",", 1)[0].split("//", 1)[0].strip()
                     assembly = next((item for item in self.document.program.assemblies if item.name == name), None)
                     if assembly is not None:
                         routine = next((item for item in assembly.subroutines if item.name == routine_name), None)
@@ -546,10 +546,23 @@ class CodePage(TableCodePage):
             for reference in self.document.program.module_references
             if reference.enabled and reference.module_id
         }
+        # 窗体已存在的组件必须始终可补全：导入工程和旧工程通常没有模块引用，
+        # 只按引用开关过滤会把组件实例、属性和方法全部隐藏。内置 DUI 组件
+        # 随 IDE 分发，不依赖项目引用。
+        used_kinds = {
+            component.kind
+            for form in self.document.program.forms
+            for component in form.components
+        }
         definitions = {
             definition.key: definition
             for definition in component_definitions()
-            if not definition.module_id or definition.module_id in enabled_ids
+            if (
+                not definition.module_id
+                or definition.module_id == BUNDLED_COMPONENT_MODULE_ID
+                or definition.module_id in enabled_ids
+                or definition.key in used_kinds
+            )
         }
         entries: list[tuple] = []
         for form in self.document.program.forms:
@@ -642,6 +655,49 @@ class CodePage(TableCodePage):
             lines.append(f"说明：{interface.description}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _module_hidden_symbol_names(
+        program,
+    ) -> tuple[set[str], set[str], set[str]]:
+        """返回模块来源中未公开的函数、常量和类型名称。"""
+        if program is None:
+            return set(), set(), set()
+        module_assembly_ids: set[str] = set()
+        for ids in (program.metadata.get("module_assembly_ids") or {}).values():
+            if isinstance(ids, list):
+                module_assembly_ids.update(ids)
+        module_constant_ids: set[str] = set()
+        for ids in (program.metadata.get("module_constant_ids") or {}).values():
+            if isinstance(ids, list):
+                module_constant_ids.update(ids)
+        module_type_ids: set[str] = set()
+        for ids in (program.metadata.get("module_type_ids") or {}).values():
+            if isinstance(ids, list):
+                module_type_ids.update(ids)
+        functions = {
+            routine.name.casefold()
+            for assembly in program.assemblies
+            if assembly.id in module_assembly_ids
+            for routine in assembly.subroutines
+            if not routine.is_public and routine.name.strip()
+        }
+        constants = {
+            constant.name.casefold()
+            for constant in program.constants
+            if constant.id in module_constant_ids
+            and not constant.is_public
+            and constant.name.strip()
+        }
+        types = {
+            definition.name.casefold()
+            for assembly in program.assemblies
+            for definition in assembly.type_definitions
+            if definition.id in module_type_ids
+            and not definition.is_public
+            and definition.name.strip()
+        }
+        return functions, constants, types
+
     @classmethod
     def _symbol_completion_entries(
         cls,
@@ -660,6 +716,7 @@ class CodePage(TableCodePage):
             (symbols.local_variables, "局部变量", "当前函数"),
             (symbols.global_variables, "全局变量", "当前程序集"),
             (symbols.member_variables, "成员变量", "项目类型"),
+            (symbols.constants, PROJECT_CONSTANT_CATEGORY, "常量表"),
             (symbols.resources, PROJECT_RESOURCE_CATEGORY, "项目资源"),
         )
         local_only = shared_entries is not None
@@ -667,6 +724,11 @@ class CodePage(TableCodePage):
             categories = tuple(item for item in categories if item[1] in {"参数", "局部变量"})
         entries: list[tuple] = list(shared_entries or ())
         seen: set[tuple[str, str]] = set()
+        hidden_functions, hidden_constants, hidden_types = (
+            cls._module_hidden_symbol_names(program)
+            if program is not None and not local_only
+            else (set(), set(), set())
+        )
         details = cls._project_symbol_completion_details(program, routine_id, local_only=local_only)
         variable_info = cls._project_variable_completion_info(program, routine_id, local_only=local_only)
         functions_by_name: dict[str, Subroutine] = {}
@@ -678,6 +740,13 @@ class CodePage(TableCodePage):
                 value = str(name).strip()
                 key = value, category
                 if not value or key in seen:
+                    continue
+                folded = value.casefold()
+                if category == "函数" and folded in hidden_functions:
+                    continue
+                if category == "类型" and folded in hidden_types:
+                    continue
+                if category == PROJECT_CONSTANT_CATEGORY and folded in hidden_constants:
                     continue
                 seen.add(key)
                 insert_text = value
@@ -744,6 +813,11 @@ class CodePage(TableCodePage):
         if routine_id:
             selected = program.find_subroutine(routine_id)
             routines = (selected[1],) if selected is not None else ()
+            if selected is not None and selected[0].is_class:
+                from model.class_symbols import class_fields
+
+                for _owner, field in class_fields(program, selected[0]):
+                    register("成员变量", field)
         else:
             routines = tuple(program.all_subroutines())
         for routine in routines:
@@ -767,6 +841,13 @@ class CodePage(TableCodePage):
             return {}
         details: dict[tuple[str, str], str] = {}
         selected_routine = program.find_subroutine(routine_id) if routine_id else None
+        if not local_only:
+            for constant in program.constants:
+                details[(PROJECT_CONSTANT_CATEGORY, constant.name)] = (
+                    f"常量：{constant.name}\n值：{constant.value or '空'}"
+                    f"\n作用域：{'公开' if constant.is_public else '私有'}"
+                    f"\n说明：{constant.remark or '未填写'}"
+                )
         for assembly in (() if local_only else program.assemblies):
             details[("程序集", assembly.name)] = (
                 f"程序集：{assembly.name}\n说明：{assembly.remark or '未填写'}"
@@ -809,7 +890,17 @@ class CodePage(TableCodePage):
                         f"\n所属类型：{definition.name}\n说明：{member.remark or '未填写'}"
                     )
         if selected_routine is not None:
-            _assembly, routine = selected_routine
+            assembly, routine = selected_routine
+            if assembly.is_class:
+                from model.class_symbols import class_fields
+
+                for owner, field in class_fields(program, assembly):
+                    type_name = field.type.qualified_name or field.type.name
+                    details[("成员变量", field.name)] = (
+                        f"类成员：{field.name}\n类型：{type_name}"
+                        f"{'数组' if field.is_array else ''}"
+                        f"\n所属类：{owner.name}\n说明：{field.remark or '未填写'}"
+                    )
             for parameter in routine.parameters:
                 type_name = parameter.type.qualified_name or parameter.type.name
                 modifiers = []

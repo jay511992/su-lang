@@ -70,6 +70,7 @@ _SYNTAX_COLOR_ITEMS = (
     ("局部量", "local_variable_color"),
     ("全局量", "global_variable_color"),
     ("成员", "member_variable_color"),
+    ("组件", "component_color"),
     ("程序集", "assembly_color"),
     ("字符串", "string_color"),
     ("数字", "number_color"),
@@ -598,6 +599,7 @@ class EditorOptionsDialog(QDialog):
             "system_function_color", "user_function_color", "builtin_type_color", "user_type_color",
             "library_function_color", "library_type_color", "operator_color", "constant_color",
             "parameter_color", "local_variable_color", "global_variable_color", "member_variable_color",
+            "component_color",
             "assembly_color", "string_color", "number_color", "comment_color",
         ):
             values[field_name] = getattr(defaults, field_name)

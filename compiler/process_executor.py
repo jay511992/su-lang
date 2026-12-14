@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import locale
 import os
 import signal
 import subprocess
 import threading
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
@@ -13,6 +15,70 @@ from time import monotonic
 
 class BuildCancelled(Exception):
     """任务收到取消请求，调用方负责回收暂存资源。"""
+
+
+def _windows_code_page(kind: str) -> str:
+    """读取 Windows 当前 ANSI/OEM 代码页，用于解码本地化编译器输出。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        code_page = (
+            kernel32.GetACP() if kind == "acp" else kernel32.GetOEMCP()
+        )
+    except (AttributeError, OSError, ValueError):
+        return ""
+    return f"cp{int(code_page)}" if code_page else ""
+
+
+@lru_cache(maxsize=1)
+def _output_encodings() -> tuple[str, ...]:
+    """按可能性排列子进程输出编码，优先 UTF-8，再回退到系统代码页。"""
+    candidates = [
+        "utf-8-sig",
+        locale.getpreferredencoding(False),
+        _windows_code_page("acp"),
+        _windows_code_page("oem"),
+        "gb18030",
+        "utf-8",
+    ]
+    encodings: list[str] = []
+    seen: set[str] = set()
+    for encoding in candidates:
+        normalized = encoding.strip() if encoding else ""
+        if not normalized:
+            continue
+        key = normalized.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        encodings.append(normalized)
+    return tuple(encodings)
+
+
+def decode_process_output(data: bytes | str | None) -> str:
+    """解码编译器/构建工具输出，避免中文 Windows 下 GBK 错误信息乱码。
+
+    编译器通常按当前 ANSI 代码页（简体中文为 cp936）向重定向文件写入
+    错误信息，而 IDE 之前一律按 UTF-8 解码，导致中文变成替换字符。这里
+    先尝试 UTF-8，再按系统区域设置和 Windows 代码页严格解码，最后才用
+    替换字符兜底，保证英文/UTF-8 输出不受影响。
+    """
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    raw = bytes(data)
+    if not raw:
+        return ""
+    for encoding in _output_encodings():
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 class CancellationToken:
@@ -87,7 +153,7 @@ class ProcessExecutor:
         with TemporaryFile() as output:
             process = subprocess.Popen(
                 command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
-                text=True, start_new_session=os.name != "nt",
+                start_new_session=os.name != "nt",
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             deadline = monotonic() + timeout
@@ -97,12 +163,14 @@ class ProcessExecutor:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         output.seek(0)
-                        raise subprocess.TimeoutExpired(command, timeout, output=output.read())
+                        raise subprocess.TimeoutExpired(
+                            command, timeout, output=decode_process_output(output.read()),
+                        )
                     try:
                         process.wait(timeout=min(0.05, remaining))
                         token.check()
                         output.seek(0)
-                        stdout = output.read().decode("utf-8", errors="replace")
+                        stdout = decode_process_output(output.read())
                         return subprocess.CompletedProcess(command, process.returncode, stdout, "")
                     except subprocess.TimeoutExpired:
                         continue

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -214,10 +215,36 @@ class HeaderParser:
         type_buffer = ""
         type_brace_depth = 0
         declaration_line = 1
+        namespace_stack: list[str] = []
+        pending_namespace = ""
 
         lines = text.splitlines()
         for line_number, line in enumerate(lines, 1):
             stripped = line.strip()
+
+            # 支持库导出函数可能声明在 namespace 内。生成的代码必须使用
+            # “命名空间::符号”才能找到声明；这里记录作用域并拼进符号名。
+            namespace_match = re.match(
+                r"namespace\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*(\{)?$",
+                stripped,
+            )
+            if namespace_match:
+                if namespace_match.group(2):
+                    namespace_stack.extend(namespace_match.group(1).split("::"))
+                    pending_namespace = ""
+                else:
+                    pending_namespace = namespace_match.group(1)
+                continue
+            if pending_namespace and stripped == "{":
+                namespace_stack.extend(pending_namespace.split("::"))
+                pending_namespace = ""
+                continue
+            if namespace_stack and stripped.startswith("}") and "namespace" in stripped:
+                namespace_stack.clear()
+                continue
+            if namespace_stack and stripped == "}":
+                namespace_stack.pop()
+                continue
 
             if type_buffer:
                 type_buffer += " " + stripped
@@ -329,7 +356,10 @@ class HeaderParser:
                 continue
 
             # 尝试解析函数声明
-            func = self._try_parse_function(buffer, pending_meta, pending_params, pending_param_names)
+            func = self._try_parse_function(
+                buffer, pending_meta, pending_params, pending_param_names,
+                namespace="::".join(namespace_stack),
+            )
             if func is not None:
                 symbols.functions.append(func)
                 pending_meta = {}
@@ -341,6 +371,8 @@ class HeaderParser:
 
             # 尝试解析类型定义
             typ = self._try_parse_type(buffer, pending_meta)
+            if typ is not None and namespace_stack:
+                typ = replace(typ, name=f"{'::'.join(namespace_stack)}::{typ.name}")
             if typ is not None:
                 symbols.types.append(typ)
                 pending_meta = {}
@@ -604,7 +636,8 @@ class HeaderParser:
                 return "meta", key
         return None
 
-    def _try_parse_function(self, text: str, meta: dict[str, str], params: dict[str, str], param_names: dict[str, str] | None = None) -> LibraryFunction | None:
+    def _try_parse_function(self, text: str, meta: dict[str, str], params: dict[str, str], param_names: dict[str, str] | None = None,
+                            namespace: str = "") -> LibraryFunction | None:
         """尝试将文本解析为函数声明。"""
         text = _strip_comment(text)
         if not text.endswith(";"):
@@ -614,6 +647,8 @@ class HeaderParser:
             return None
         return_type = (match.group(1) or "").strip()
         name = match.group(2)
+        if namespace:
+            name = f"{namespace}::{name}"
         param_text = match.group(3)
         # 跳过 main 等非库导出函数
         if name in {"main", "operator new", "operator delete"}:

@@ -49,13 +49,17 @@ def test_debug_output_is_available_in_core_functions():
     assert {item[1] for item in entries if item[6] == "核心函数"} == names
 
 
-def test_debug_output_validates_all_text_arguments():
+def test_debug_output_accepts_scalar_arguments_and_rejects_arrays():
     program = _program('输出调试文本（"标题", 1, "结束"）', '调试输出（1, 真, "文字"）')
+    assert not validate_function_calls(program)
+    routine = program.assemblies[0].subroutines[0]
+    routine.variables = [Variable(name="列表", type=DataType("文本型"), is_array=True)]
+    routine.statements = [Statement(text="输出调试文本（列表）")]
     issues = validate_function_calls(program)
     assert len(issues) == 1
     assert issues[0].code == "call_argument_type"
-    assert "第 2 个参数" in issues[0].message
-    program.assemblies[0].subroutines[0].statements = [Statement(text="调试输出（）")]
+    assert "不支持数组" in issues[0].message
+    routine.statements = [Statement(text="调试输出（）")]
     assert validate_function_calls(program)[0].code == "call_argument_count"
 
 
@@ -69,9 +73,7 @@ def test_debug_output_checks_declared_text_variables():
     program = _program('输出调试文本（"前缀", 数值）')
     routine = program.assemblies[0].subroutines[0]
     routine.variables = [Variable(name="数值", type=DataType("整数型"))]
-    issues = validate_function_calls(program)
-    assert len(issues) == 1
-    assert issues[0].code == "call_argument_type"
+    assert not validate_function_calls(program)
 
 
 def test_inline_parameter_panel_keeps_all_variadic_values():

@@ -86,6 +86,31 @@ def test_project_symbols_rehighlight_without_edit_notifications(qtbot):
     widget.stop_deferred_updates()
 
 
+def test_component_names_use_component_color(qtbot):
+    """窗体组件实例名按独立组件色着色，并在颜色更新后立即生效。"""
+    from PySide6.QtGui import QColor
+
+    from model.editor_settings import EditorSettings
+    from model.editor_symbols import EditorSymbolSet
+    from ui.table_code_editor import TableCodeEditor
+
+    widget = TableCodeEditor(embedded=True)
+    qtbot.addWidget(widget)
+    widget.apply_editor_settings(EditorSettings(component_color="#123456"))
+    widget.set_project_symbols(EditorSymbolSet(components=("按钮1",)))
+    widget.setPlainText("按钮1.内容 = \"222\"")
+    QApplication.processEvents()
+
+    formats = widget.document().firstBlock().layout().formats()
+    assert any(
+        item.start == 0
+        and item.length == len("按钮1")
+        and item.format.foreground().color() == QColor("#123456")
+        for item in formats
+    )
+    widget.stop_deferred_updates()
+
+
 def test_completion_insertion_rehighlights_candidate_block_immediately(qtbot):
     """表格正文确认候选后，插入文本所在块应立即获得语法颜色。"""
     from model.editor_symbols import EditorSymbolSet

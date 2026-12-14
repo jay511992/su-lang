@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from model.ast import ModuleReference
 from model.reference_kinds import (
     MODULE_CATEGORY,
     NATIVE_DEPENDENCY_CATEGORY,
     REFERENCE_CATEGORY,
+    SUPPORT_LIBRARY_CATEGORY,
     SUPPORTED_REFERENCE_KINDS,
     category_label,
     kinds_for_category,
     reference_category,
 )
 from modules.compatibility import detect_toolchain
+from modules.manifest import ModuleManifest
 from modules.syntax_registry import build_syntax_registry
-from ui.project_dialogs import ModuleReferenceDialog
+from storage.atomic_file import atomic_write_text
+from ui.project_dialogs import ModuleManifestEditorDialog, ModuleReferenceDialog
 
 if TYPE_CHECKING:
     from ui.main_window_protocol import MainWindowProtocol
@@ -156,7 +163,19 @@ class ModuleReferenceMixin:
                 if item.id in existing_references and not existing_references[item.id].enabled
             ]
             if not references and not disabled_references:
-                self.statusBar().showMessage(f"支持库“{manifest.name}”已在当前项目中", 3000)
+                existing = existing_references.get(manifest.id)
+                changed = (
+                    self._synchronize_existing_reference(existing, manifest)
+                    if existing is not None
+                    else False
+                )
+                if changed:
+                    self._refresh_module_references()
+                    self.statusBar().showMessage(
+                        f"支持库“{manifest.name}”的引用路径已更新", 3000
+                    )
+                else:
+                    self.statusBar().showMessage(f"支持库“{manifest.name}”已在当前项目中", 3000)
                 return
             self.document.add_module_references(
                 references,
@@ -176,6 +195,138 @@ class ModuleReferenceMixin:
             "已加入支持库：" + "、".join(changed_names)
         )
         self.statusBar().showMessage(f"已加入支持库“{manifest.name}”", 3000)
+
+    def _synchronize_existing_reference(
+        self: MainWindowProtocol,
+        reference: ModuleReference,
+        manifest: ModuleManifest,
+    ) -> bool:
+        """重导入或重新发现同一模块时，把项目引用刷新到最新清单路径。"""
+        replacement = manifest.to_reference()
+        values = {
+            field_name: getattr(replacement, field_name)
+            for field_name in (
+                "kind", "path", "include_dirs", "library_dirs", "libraries",
+                "compile_definitions", "headers", "sources", "runtime_files",
+                "module_id", "module_version", "module_api_version",
+                "module_ide_version", "module_manifest_version", "module_abi",
+                "module_capabilities", "module_systems", "module_toolchains",
+                "module_configurations", "module_component_mode",
+                "module_component_runtime", "module_component_entry",
+            )
+            if getattr(reference, field_name, None) != getattr(replacement, field_name)
+        }
+        if not values:
+            return False
+        self.document.update_module_reference(reference.id, values)
+        return True
+
+    def _register_imported_manifest(
+        self: MainWindowProtocol,
+        manifest: ModuleManifest,
+    ) -> None:
+        """导入的清单替换同 ID 的旧注册，避免继续引用已移动的模块。"""
+        existing = self.module_registry.get(manifest.id)
+        if existing is None:
+            self.module_registry.register(manifest)
+            return
+        if existing == manifest:
+            return
+        # 同一模块重新构建后清单内容会变化；显式导入必须以用户选中的
+        # .sulib 为准，不能继续复用内存里的旧清单。
+        self.module_registry.unregister(manifest.id)
+        self.module_registry.register(manifest)
+
+    def import_sulang_module(
+        self: MainWindowProtocol,
+        category: str | None = None,
+    ) -> None:
+        """从 .sulib 清单导入速语言模块或 C++ 支持库。"""
+        if not self.has_open_project:
+            return
+        target = "支持库" if category == SUPPORT_LIBRARY_CATEGORY else "SuLang 模块"
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            f"导入{target}",
+            str(self.current_file.parent if self.current_file else ""),
+            "SuLang 模块 (*.sulib *.sumod);;所有文件 (*.*)",
+        )
+        if not file_name:
+            return
+        try:
+            manifest = ModuleManifest.load(file_name)
+            if category == SUPPORT_LIBRARY_CATEGORY and manifest.kind == "module":
+                raise ValueError("这是速语言模块，请从“模块引用表”导入。")
+            if category == MODULE_CATEGORY and manifest.kind != "module":
+                raise ValueError("这是 C++ 支持库，请从“支持库引用”导入。")
+            self._register_imported_manifest(manifest)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            QMessageBox.critical(self, f"导入{target}失败", str(error))
+            return
+        self.add_support_library(manifest.id)
+
+    def import_support_library(self: MainWindowProtocol) -> None:
+        """只允许从支持库分类导入 C++ 封装的 .sulib。"""
+        self.import_sulang_module(SUPPORT_LIBRARY_CATEGORY)
+
+    def _module_manifest_path(self: MainWindowProtocol, module_id: str) -> Path | None:
+        manifest = self.module_registry.get(module_id)
+        if manifest is None:
+            return None
+        root = Path(manifest.root)
+        preferred = root / f"{module_id}.sulib"
+        if preferred.is_file():
+            return preferred
+        return next(iter(sorted(root.glob("*.sulib"))), None)
+
+    def edit_sulang_module(self: MainWindowProtocol, module_id: str) -> None:
+        """在 IDE 内直接编辑模块清单，保存前校验 JSON 与模块 ID。"""
+        path = self._module_manifest_path(module_id)
+        if path is None:
+            QMessageBox.warning(self, "编辑模块", "找不到模块清单文件。")
+            return
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            QMessageBox.critical(self, "读取模块清单失败", str(error))
+            return
+        dialog = ModuleManifestEditorDialog(path, text, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        edited_text = dialog.text()
+        if not edited_text.strip():
+            QMessageBox.warning(self, "编辑模块", "模块清单不能为空。")
+            return
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", suffix=".sulib", dir=path.parent,
+                delete=False,
+            ) as handle:
+                handle.write(edited_text)
+                temporary = Path(handle.name)
+            edited = ModuleManifest.load(temporary)
+            if edited.id != module_id:
+                raise ValueError("模块 ID 不能修改，否则现有引用会失效。")
+            atomic_write_text(path, edited_text if edited_text.endswith("\n") else f"{edited_text}\n")
+        except (OSError, TypeError, ValueError) as error:
+            QMessageBox.critical(self, "保存模块清单失败", str(error))
+            return
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self._reload_support_library_registry(self.current_file.parent if self.current_file else None)
+        self._refresh_project_syntax_registry()
+        self._show_support_library(module_id)
+        self.statusBar().showMessage("模块清单已保存，重新构建后生效", 4000)
+
+    def open_sulang_module_directory(self: MainWindowProtocol, module_id: str) -> None:
+        """在系统文件管理器中定位模块目录，便于查看头文件、库和 DLL。"""
+        manifest = self.module_registry.get(module_id)
+        if manifest is None or not Path(manifest.root).is_dir():
+            QMessageBox.warning(self, "打开模块目录", "模块目录不存在。")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(manifest.root))))
 
     def configure_module_reference(self: MainWindowProtocol, reference_id: str) -> None:
         reference = self._module_reference(reference_id)
@@ -200,7 +351,7 @@ class ModuleReferenceMixin:
 
     def remove_module_reference(self: MainWindowProtocol, reference_id: str) -> None:
         reference = self._module_reference(reference_id)
-        label = category_label(reference_category(reference.kind))
+        label = category_label(reference_category(reference.kind, reference.module_id))
         answer = QMessageBox.question(
             self,
             f"移除{label}",
@@ -224,6 +375,8 @@ class ModuleReferenceMixin:
             "reference_group": REFERENCE_CATEGORY,
             "modules_root": MODULE_CATEGORY,
             "module_group": MODULE_CATEGORY,
+            "support_libraries_root": SUPPORT_LIBRARY_CATEGORY,
+            "support_library_group": SUPPORT_LIBRARY_CATEGORY,
             "native_dependencies_root": NATIVE_DEPENDENCY_CATEGORY,
             "native_dependency_group": NATIVE_DEPENDENCY_CATEGORY,
         }
@@ -237,6 +390,11 @@ class ModuleReferenceMixin:
         preferred_kind: str = "",
     ) -> None:
         if not self.has_open_project:
+            return
+        # SuLang 模块和支持库都由 .sulib 清单生成完整构建字段；普通
+        # “路径+链接库”对话框无法绑定 module_id，会产生无法解析的空引用。
+        if category in {MODULE_CATEGORY, SUPPORT_LIBRARY_CATEGORY}:
+            self.import_sulang_module(category)
             return
         allowed_kinds = (
             kinds_for_category(category)

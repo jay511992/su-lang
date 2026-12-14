@@ -84,7 +84,18 @@ class FunctionSpec:
 
     @property
     def minimum_arguments(self) -> int:
-        return sum(1 for item in self.parameters if not item.has_default)
+        """返回必须传入的实参个数。
+
+        易语言里标记为“可空”的参数可以省略，等价于带默认值；可空参数
+        若出现在中间，也必须把它之前的必填参数全部传入，因此取最后一个
+        必填参数的位置，而不是简单统计必填参数数量。
+        """
+        required = [
+            index + 1
+            for index, item in enumerate(self.parameters)
+            if not item.has_default and not item.is_nullable
+        ]
+        return max(required, default=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,10 +153,23 @@ class _FunctionResolver:
 def validate_function_calls(
     program: Program,
     project_root: str | Path | None = None,
+    *,
+    excluded_assembly_ids: set[str] | frozenset[str] | None = None,
 ) -> tuple[CallValidationIssue, ...]:
-    """校验项目函数及已启用支持库函数的调用参数。"""
-    from model.class_symbols import LIFECYCLE_METHODS, object_class, resolve_method
+    """校验项目函数及已启用支持库函数的调用参数。
 
+    ``excluded_assembly_ids`` 用于跳过模块引用引入的外部程序集；模块代码
+    仍参与符号解析与编译，只是不把模块内部的调用诊断抛给当前项目。
+    """
+    from model.class_symbols import (
+        LIFECYCLE_METHODS,
+        class_ancestors,
+        find_class_method,
+        object_class,
+        resolve_method,
+    )
+
+    excluded = frozenset(excluded_assembly_ids or ())
     library_resolver, constant_types = _library_symbols(program, project_root)
     qualified_project = _FunctionResolver()
     for assembly in program.assemblies:
@@ -157,11 +181,25 @@ def validate_function_calls(
 
     issues: list[CallValidationIssue] = []
     for assembly in program.assemblies:
+        if assembly.id in excluded:
+            continue
         assembly_resolver = _FunctionResolver()
         if not assembly.is_class:
             for routine in named_declarations(assembly.subroutines):
                 spec = _project_function_spec(routine)
                 assembly_resolver.register((routine.name, f"{assembly.name}.{routine.name}"), spec)
+        else:
+            # 类模块内部允许直接调用本类及基类方法（隐式 this）。此前未注册
+            # 类内方法，工厂方法如“_创建自值类型 (...)”会被误判成必须
+            # 通过对象调用；生命周期方法仍由运行时自动调用，不参与解析。
+            for owner in (assembly, *class_ancestors(program, assembly)):
+                for routine in named_declarations(owner.subroutines):
+                    if routine.name in LIFECYCLE_METHODS:
+                        continue
+                    spec = _project_function_spec(routine)
+                    assembly_resolver.register(
+                        (routine.name, f"{owner.name}.{routine.name}"), spec
+                    )
         assembly_resolver.extend(qualified_project)
         assembly_resolver.extend(library_resolver)
         for routine in named_declarations(assembly.subroutines):
@@ -216,7 +254,7 @@ def validate_function_calls(
                         static_class = next((item for item in program.assemblies if item.is_class and item.name == owner), None)
                         local_class_method = (
                             not dot and assembly.is_class
-                            and any(item.name == call.name for item in assembly.subroutines)
+                            and find_class_method(program, assembly, call.name) is not None
                         )
                         if not specs and (target is not None or static_class is not None
                                           or local_class_method
@@ -287,10 +325,10 @@ def _validate_debug_output_call(
         if call.name != DEBUG_OUTPUT_TEXT:
             continue
         actual = _infer_expression_type(argument, resolver, symbols, constant_types)
-        if actual is not None and (actual.name != "文本型" or actual.is_array):
+        if actual is not None and actual.is_array:
             issues.append(CallValidationIssue(
                 "call_argument_type",
-                f"调用“{call.name}”的第 {index} 个参数需要文本型，实际 {actual.label}",
+                f"调用“{call.name}”的第 {index} 个参数不支持数组",
                 statement_id,
                 call.argument_starts[index - 1] + 1,
             ))
@@ -458,6 +496,9 @@ def _validate_call(
             parameter = spec.parameters[index]
             actual = actual_types[index]
             if not argument.strip():
+                # 可空参数留空等价于省略，不应报“参数不能为空”。
+                if parameter.is_nullable:
+                    continue
                 candidate_issues.append(CallValidationIssue(
                     "call_argument_empty",
                     f"调用“{call.name}”的第 {index + 1} 个参数“{parameter.label}”不能为空",
@@ -562,9 +603,9 @@ def _types_compatible(parameter: ParameterSpec, actual: ValueType) -> bool:
     if expected == actual.name:
         return True
     if expected in _NUMERIC_RANK and actual.name in _NUMERIC_RANK:
-        if parameter.is_by_ref:
-            return False
-        return _NUMERIC_RANK[actual.name] <= _NUMERIC_RANK[expected]
+        # 易语言数值参数允许隐式转换（如整数传给字节型参数），只有引用
+        # 参数才要求类型完全一致，否则模块里的字节写入辅助函数会被误报。
+        return not parameter.is_by_ref
     return _type_key(expected) == _type_key(actual.name)
 
 
@@ -576,6 +617,8 @@ def _project_function_spec(routine: Subroutine) -> FunctionSpec:
             is_array=item.is_array,
             is_by_ref=item.is_by_ref,
             is_nullable=item.is_nullable,
+            # 易语言“可空”参数允许调用时直接省略。
+            has_default=item.is_nullable,
         )
         for item in named_declarations(routine.parameters)
     )
@@ -657,13 +700,13 @@ def _routine_symbols(
         )
     for variable in named_declarations(routine.variables):
         register(variable.name, variable.type, variable.is_array)
-    from model.class_symbols import class_for_type, scope_variables
+    from model.class_symbols import class_fields, class_for_type, scope_variables
 
     for name, scoped_variable in scope_variables(program, assembly, routine).items():
         register(name, scoped_variable.type, scoped_variable.is_array)
         target = class_for_type(program, scoped_variable.type)
         if target is not None and not scoped_variable.is_array:
-            for field in named_declarations(target.assembly_variables):
+            for _owner, field in class_fields(program, target):
                 register(f"{name}.{field.name}", field.type, field.is_array)
     return result
 
@@ -679,6 +722,13 @@ def _library_symbols(
             continue
         for name in resource_reference_names(resource):
             constants[f"#{name}".casefold()] = ValueType("整数型")
+    for constant in program.constants:
+        actual = _constant_type(LibraryConstant(
+            name=constant.name,
+            value=constant.value,
+        ))
+        if actual is not None and constant.name:
+            constants[f"#{constant.name}".casefold()] = actual
     parser = HeaderParser()
     seen_headers: set[Path] = set()
     for reference in program.module_references:

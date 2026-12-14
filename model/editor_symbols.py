@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from model.ast import Program
+from model.class_symbols import class_fields
 from model.declarations import named_declarations
 from model.resources import resource_reference_names
 from model.source_identity import visible_value
@@ -29,6 +30,7 @@ class EditorSymbolSet:
     local_variables: tuple[str, ...] = ()
     global_variables: tuple[str, ...] = ()
     member_variables: tuple[str, ...] = ()
+    components: tuple[str, ...] = ()
     library_functions: tuple[str, ...] = ()
     library_types: tuple[str, ...] = ()
     constants: tuple[str, ...] = ()
@@ -47,6 +49,20 @@ def collect_editor_symbols(
         for assembly in program.assemblies
         for routine in named_declarations(assembly.subroutines)
         if selected_routines is None or routine.id in selected_routines
+    ]
+    selected_classes = (
+        [
+            assembly for assembly in program.assemblies
+            if assembly.is_class and any(
+                routine.id in selected_routines for routine in assembly.subroutines
+            )
+        ]
+        if selected_routines is not None else []
+    )
+    class_member_names = [
+        field.name
+        for assembly in selected_classes
+        for _owner, field in class_fields(program, assembly)
     ]
     return EditorSymbolSet(
         assemblies=_names(assembly.name for assembly in program.assemblies if not assembly.is_class),
@@ -77,11 +93,21 @@ def collect_editor_symbols(
             if not assembly.is_class
             for variable in (*assembly.global_variables, *assembly.assembly_variables)
         ),
-        member_variables=_names(
-            member.name
-            for assembly in program.assemblies
-            for type_definition in named_declarations(assembly.type_definitions)
-            for member in type_definition.members
+        member_variables=_names([
+            *(member.name
+              for assembly in program.assemblies
+              for type_definition in named_declarations(assembly.type_definitions)
+              for member in type_definition.members),
+            *class_member_names,
+        ]),
+        components=_names(
+            component.name
+            for form in program.forms
+            for component in form.components
+        ),
+        constants=_names(
+            constant.name
+            for constant in program.constants
         ),
         resources=_names(
             name for resource in program.resources

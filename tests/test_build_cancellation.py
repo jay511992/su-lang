@@ -266,3 +266,51 @@ def test_late_stop_after_publication_still_prevents_debug_launch():
     DebugMixin._finish_debug_build(window, BuildResult(True, False))
     assert not window._launch_after_build and not window._start_debug_after_build
     assert "停止自动启动" in messages[0]
+
+
+def test_shutdown_build_worker_without_active_task():
+    """无线程时 shutdown 是幂等的，并复位构建状态标志。"""
+    from types import SimpleNamespace
+
+    from ui.build_mixin import BuildMixin
+
+    window = SimpleNamespace(_build_worker=None, _build_task_active=True)
+    assert BuildMixin._shutdown_build_worker(window)
+    assert window._build_worker is None and not window._build_task_active
+
+
+def test_shutdown_build_worker_timeout_keeps_window():
+    """清理超时不得释放运行中的 QThread 宿主引用。"""
+    from types import SimpleNamespace
+
+    from ui.build_mixin import BuildMixin
+
+    interrupted = []
+
+    def wait(_timeout):
+        return False
+
+    worker = SimpleNamespace(isRunning=lambda: True, requestInterruption=lambda: interrupted.append(True),
+                             wait=wait)
+    window = SimpleNamespace(_build_worker=worker, _build_task_active=True)
+    assert not BuildMixin._shutdown_build_worker(window, timeout_ms=10)
+    assert interrupted and window._build_worker is worker and window._build_task_active
+
+
+def test_shutdown_build_worker_waits_and_releases(qtbot, tmp_path):
+    """真实 QThread 结束后，shutdown 等待并释放引用，不依赖事件循环投递 deleteLater。"""
+    from types import SimpleNamespace
+
+    from ui.build_mixin import BuildMixin, _BuildWorker
+
+    window = SimpleNamespace(_build_worker=None, _build_task_active=False)
+    worker = _BuildWorker(BuildService(), Program.create_default(), tmp_path,
+                          BuildConfiguration(auto_toolchain=False), "build")
+    worker.requestInterruption()
+    window._build_worker = worker
+    window._build_task_active = True
+    with qtbot.waitSignal(worker.finished, timeout=5000):
+        worker.start()
+    assert BuildMixin._shutdown_build_worker(window)
+    assert window._build_worker is None and not window._build_task_active
+    assert not worker.isRunning()

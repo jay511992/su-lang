@@ -226,11 +226,46 @@ class DuiProjectGenerator:
             "",
             *handler_bodies,
             "",
+            *self._render_component_bridge(),
+            "",
             *self._render_final_message(form_class, components, dynamic_ids),
             "",
             *self._render_main(program, form, form_class, startup_call),
             "",
         ]).replace("\n\n\n", "\n\n")
+
+    @staticmethod
+    def _render_component_bridge() -> list[str]:
+        """供导入的易语言“组件名.属性”语句调用的运行期桥。
+
+        生成子程序是命名空间内的自由函数，没有窗口对象；桥按控件名查登记表。
+        """
+        return [
+            "namespace sulang { namespace component_bridge {",
+            "void set_text(const char* name, const char* text) {",
+            "    DuiLib::CControlUI* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control == nullptr) { return; }",
+            "    const std::wstring value = sulang::dui::utf8_to_wide(text);",
+            "    if (auto* edit = dynamic_cast<DuiLib::CEditUI*>(control)) {",
+            "        edit->SetText(value.c_str());",
+            "    } else {",
+            "        control->SetAttribute(_T(\"text\"), value.c_str());",
+            "    }",
+            "    control->Invalidate();",
+            "}",
+            "inline void set_text(const char* name, const std::string& text) { set_text(name, text.c_str()); }",
+            "void set_visible(const char* name, bool visible) {",
+            "    DuiLib::CControlUI* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control == nullptr) { return; }",
+            "    control->SetVisible(visible);",
+            "}",
+            "void set_enabled(const char* name, bool enabled) {",
+            "    DuiLib::CControlUI* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control == nullptr) { return; }",
+            "    control->SetEnabled(enabled);",
+            "}",
+            "}}  // namespace sulang::component_bridge",
+        ]
 
     def _render_handle_message(
         self,
@@ -406,6 +441,10 @@ class DuiProjectGenerator:
                     f"    {member}.api->set_event_sink({member}.instance, "
                     f"&{form_class}::OnComponentEvent, this);"
                 )
+                lines.append(
+                    f"    sulang::dui::register_control({member}.instance, "
+                    f"sulang::dui::utf8_to_wide(\"{self._narrow(item.name)}\"));"
+                )
                 continue
             if item.id in code_ids:
                 # 源码模式自定义控件由支持库 C++ 类创建，duilib 无法识别其 XML 标签。
@@ -431,6 +470,10 @@ class DuiProjectGenerator:
                         definition, item, project_root
                     )
                 )
+                lines.append(
+                    f"    sulang::dui::register_control({member}, "
+                    f"sulang::dui::utf8_to_wide(\"{self._narrow(item.name)}\"));"
+                )
                 continue
             lines.append(f"    control = m_pm.FindControl(_T(\"{name}\"));")
             lines.append("    if (control != nullptr) {")
@@ -451,6 +494,10 @@ class DuiProjectGenerator:
                     "        sulang::dui::attach_event_sink(control, "
                     f"&{form_class}::OnComponentEvent, this);"
                 )
+            lines.append(
+                f"        sulang::dui::register_control(control, "
+                f"sulang::dui::utf8_to_wide(\"{self._narrow(item.name)}\"));"
+            )
             lines.append("    }")
         if menu_items:
             lines.extend(self._menu_create_lines(menu_items))
@@ -615,6 +662,7 @@ class DuiProjectGenerator:
         components = sorted(form.components, key=lambda item: (item.z_order, item.id))
         # duilib 的 CDialogBuilder::_Parse 只把第一个子控件作为根返回；pParent 为空时其余子控件不会被
     # 挂载，因此必须用一个容器包住全部控件，再由 CPaintManagerUI 在 WM_SIZE 时把它铺满客户区。
+        background = str(form.properties.get("background_color") or "#FFFFFFFF")
         lines = [
             '<?xml version="1.0" encoding="utf-8"?>',
             "<!-- 由 SuLang IDE 生成；控件位置来自窗体设计器。 -->",
@@ -622,7 +670,7 @@ class DuiProjectGenerator:
                 f'<Window size="{form.width},{form.height}" caption="0,0,0,0" sizebox="4,4,4,4" '
                 f'mininfo="240,160" maxinfo="0,0">'
             ),
-            f'  <Container name="{ROOT_CONTAINER_NAME}" bkcolor="#FFFFFFFF">',
+            f'  <Container name="{ROOT_CONTAINER_NAME}" bkcolor="{background}">',
         ]
         for item in components:
             lines.extend(self._xml_component(program, item))
@@ -945,6 +993,11 @@ class DuiProjectGenerator:
                 value = defaults[property_name]
             else:
                 continue
+            if property_name in {"background_color", "text_color"} and str(value).strip().lower() in {
+                "", "transparent", "none",
+            }:
+                # 易语言“默认底色”透出窗体背景，不能写成实际颜色。
+                continue
             values.append((property_name, value))
         return values
 
@@ -1082,3 +1135,5 @@ class DuiProjectGenerator:
     def _wide(value: str) -> str:
         escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
         return f'L"{escaped}"'
+
+

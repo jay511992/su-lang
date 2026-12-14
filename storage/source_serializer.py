@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import re
 from collections.abc import Sequence
 from copy import copy
@@ -7,6 +8,7 @@ from typing import ClassVar, Literal, TypeAlias, overload
 
 from model.ast import (
     Assembly,
+    Constant,
     CppEmbed,
     DataType,
     Parameter,
@@ -38,7 +40,36 @@ from modules.core_syntax import (
     normalize_flow_command_line,
 )
 
-TableRow: TypeAlias = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement | ProjectResource
+TableRow: TypeAlias = Assembly | Subroutine | Parameter | Variable | TypeDefinition | Statement | ProjectResource | Constant
+
+# 易模块解包后会在声明末尾追加内部定位标记，例如
+# ``_-@M<程序集_Json>``、``_-@S<JsonDoc_Create>``。它不是用户备注，
+# 解析时必须忽略，否则真实模块会被判为“不支持的程序集标志”。
+_INTERNAL_DECLARATION_MARKER = re.compile(r"^_-@[A-Za-z]+<.*>$")
+
+
+def _is_internal_declaration_marker(value: str) -> bool:
+    return bool(_INTERNAL_DECLARATION_MARKER.match(re.sub(r"\s+", "", value)))
+
+
+def _parse_assembly_flags(flags: list[str], is_class: bool) -> tuple[bool, str, list[str]]:
+    """分离易工程声明中的类身份、基类和保留标志。"""
+    base_class = ""
+    extra_flags: list[str] = []
+    for flag in flags:
+        if not flag or flag in {"类", "公开", "文档"}:
+            continue
+        if _is_internal_declaration_marker(flag):
+            continue
+        if flag.startswith("<") and flag.endswith(">"):
+            is_class = True
+            continue
+        if not base_class:
+            base_class = flag
+            is_class = True
+        else:
+            extra_flags.append(flag)
+    return is_class, base_class, extra_flags
 
 
 class SourceSerializer:
@@ -324,9 +355,10 @@ class SourceSerializer:
         return lines
 
     def _assembly_line(self, assembly: Assembly) -> str:
-        """类标记显式保存，删除生命周期方法后仍保留对象语义。"""
+        """类标记与基类显式保存，删除生命周期方法后仍保留继承语义。"""
         directive = ".类模块" if assembly.is_class else ".程序集"
-        return f"{directive} {assembly.name}" + self._remark(assembly.remark)
+        base = f", {assembly.base_class.strip()}" if assembly.is_class and assembly.base_class.strip() else ""
+        return f"{directive} {assembly.name}{base}" + self._remark(assembly.remark)
 
     def serialize_subroutine(
         self,
@@ -407,6 +439,20 @@ class SourceSerializer:
                 lines.extend(self.serialize_table_rows("members", row.members).splitlines())
             elif section == "resources" and isinstance(row, ProjectResource):
                 lines.append(self._resource_line(row))
+            elif section == "constants" and isinstance(row, Constant):
+                value = row.value.strip()
+                if not (
+                    len(value) >= 2
+                    and value[0] in {'"', "“"}
+                    and value[-1] in {'"', "”"}
+                ):
+                    value = f'"{value}"'
+                slots = [row.name, value]
+                if row.is_public:
+                    slots.append("公开")
+                if row.remark:
+                    slots.append(row.remark)
+                lines.append(".常量 " + ", ".join(slots))
             elif section == "statements" and isinstance(row, Statement):
                 lines.extend(self.statement_source(row).split("\n"))
             else:
@@ -453,6 +499,7 @@ class SourceSerializer:
             "assembly_variables": ".类成员" if is_class else ".程序集变量",
             "type_definitions": ".数据类型",
             "members": ".成员",
+            "constants": ".常量",
         }
         if section == "resources":
             parsed_resources: list[ProjectResource] = []
@@ -498,10 +545,13 @@ class SourceSerializer:
                 if not content:
                     raise ValueError(f"第 {line_number} 行：程序集名称不能为空")
                 fields = [value.strip() for value in content.split(",")]
+                is_class = directive == ".类模块" or "类" in fields[1:]
+                is_class, base_class, _extra = _parse_assembly_flags(fields[1:], is_class)
                 node: TableRow = Assembly(
                     name=fields[0],
                     remark=remark,
-                    is_class=directive == ".类模块" or "类" in fields[1:],
+                    is_class=is_class,
+                    base_class=base_class,
                 )
             elif section == "declaration":
                 node = self._parse_subroutine_declaration(content, remark, line_number)
@@ -519,6 +569,8 @@ class SourceSerializer:
                 )
             elif section == "members":
                 node = self._parse_member_declaration(content, remark, line_number)
+            elif section == "constants":
+                node = self._parse_constant_declaration(content, remark, line_number)
             else:
                 node = self._parse_type_definition(content, remark, line_number)
                 current_type = node
@@ -590,6 +642,17 @@ class SourceSerializer:
                 continue
             if line == self.VERSION_LINE:
                 continue
+            if line.startswith(".'"):
+                # e-packager 会把部分原生流程指令保留为「.' 判断循环首…」
+                # 形式的注释行；按整行注释接收，避免整页导入失败。
+                if current_subroutine is not None:
+                    current_subroutine.statements.append(Statement(
+                        kind="raw",
+                        text=preserved,
+                        source_position=SourcePosition(line_index + 1, 1),
+                    ))
+                    subroutine_body_started = True
+                continue
             cpp_begin = next((marker for marker in self.CPP_BEGIN_MARKERS if line.startswith(marker)), None)
             if cpp_begin is not None:
                 name = line[len(cpp_begin):].strip()
@@ -644,12 +707,19 @@ class SourceSerializer:
                 name = fields[0]
                 if not name:
                     raise ValueError(f"第 {line_index + 1} 行：名称不能为空")
-                if any(value not in {"", "类"} for value in fields[1:]):
-                    raise ValueError(f"第 {line_index + 1} 行：不支持的程序集标志")
+                flags = fields[1:]
+                is_class = is_class_directive or any(
+                    flag in {"类", "<对象>", "公开", "文档"} for flag in flags
+                )
+                is_class, base_class, extra_flags = _parse_assembly_flags(flags, is_class)
+                if extra_flags:
+                    note = "程序集标志：" + "、".join(extra_flags)
+                    remark = f"{remark}；{note}" if remark else note
                 current_assembly = Assembly(
                     name=name,
                     remark=remark,
-                    is_class=is_class_directive or "类" in fields[1:],
+                    is_class=is_class,
+                    base_class=base_class,
                 )
                 program.assemblies.append(current_assembly)
                 current_subroutine = None
@@ -1168,7 +1238,12 @@ class SourceSerializer:
         """保留空名称占位行；填写名称后才校验声明类型及标志。"""
         parts = [part.strip() for part in value.split(",")]
         if directive == ".子程序" and len(parts) >= 4:
-            remark = remark or ", ".join(parts[3:])
+            extra_parts = [
+                part for part in parts[3:]
+                if part and not _is_internal_declaration_marker(part)
+            ]
+            if extra_parts:
+                remark = remark or ", ".join(extra_parts)
             parts = parts[:3]
         allowed = {
             ".子程序": {"公开", "易包"},
@@ -1183,9 +1258,21 @@ class SourceSerializer:
             else ""
         )
         flag_start = 2 if has_second_field and parts[1] not in allowed else 1
-        flags = [flag for flag in parts[flag_start:] if flag]
-        if parts[0] and any(flag not in allowed for flag in flags):
-            raise ValueError(f"第 {line_number} 行：{directive} 包含不支持的声明标志")
+        flags: list[str] = []
+        extra_remarks: list[str] = []
+        for part in parts[flag_start:]:
+            tokens = part.split()
+            if not tokens:
+                continue
+            if all(token in allowed for token in tokens):
+                flags.extend(tokens)
+            else:
+                # 易工程导出的声明没有 // 备注分隔符，第四段起通常是
+                # 参数说明或局部变量初值（如 "0"），按备注保留而不是报错。
+                extra_remarks.append(part)
+        if extra_remarks:
+            extra_text = "，".join(extra_remarks)
+            remark = f"{remark}；{extra_text}" if remark else extra_text
         if parts[0] and len(set(flags)) != len(flags):
             raise ValueError(f"第 {line_number} 行：声明标志重复")
         if parts[0] and type_name == "无返回值" and directive != ".子程序":
@@ -1544,6 +1631,29 @@ class SourceSerializer:
                 # 旧版本允许自定义类别名称；保留该兼容行为，表格不再暴露类别编辑列。
                 kind = field
         return TypeDefinition(name=parts[0], kind=kind, is_public=is_public, remark=remark)
+
+    @staticmethod
+    def _parse_constant_declaration(
+        value: str, remark: str, line_number: int
+    ) -> Constant:
+        """.常量 名称, 值, 公开, 备注；值允许带英文引号。"""
+        try:
+            slots = [part.strip() for part in next(csv.reader([value]))]
+        except csv.Error as error:
+            raise ValueError(f"第 {line_number} 行：常量声明无法解析：{error}") from error
+        if not slots or not slots[0]:
+            raise ValueError(f"第 {line_number} 行：常量名称不能为空")
+        raw_value = slots[1] if len(slots) > 1 else ""
+        if len(raw_value) >= 2 and raw_value[0] in {'"', "“"} and raw_value[-1] in {'"', "”"}:
+            raw_value = raw_value[1:-1]
+        public_flag = slots[2] if len(slots) > 2 else ""
+        constant_remark = slots[3] if len(slots) > 3 else remark
+        return Constant(
+            name=slots[0],
+            value=raw_value,
+            is_public=public_flag in {"公开", "是", "1", "true", "True"},
+            remark=constant_remark,
+        )
 
     def _split_remark(self, line: str) -> tuple[str, str]:
         match = re.search(r"\s+//\s*", line)

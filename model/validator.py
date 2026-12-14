@@ -46,8 +46,13 @@ class ModelValidator:
         *,
         validate_calls: bool = True,
         validate_return_values: bool = True,
+        excluded_call_assembly_ids: set[str] | frozenset[str] | None = None,
     ) -> list[ValidationIssue]:
-        """校验项目结构，并按阶段检查调用参数和返回值完整性。"""
+        """校验项目结构，并按阶段检查调用参数和返回值完整性。
+
+        各阶段按诊断产生的顺序依次执行；拆分仅为提升可维护性，不改变任何
+        校验语义或诊断顺序。阶段方法为内部实现，外部仍只调用本入口。
+        """
         issues: list[ValidationIssue] = []
         ids: set[str] = set()
 
@@ -59,6 +64,22 @@ class ModelValidator:
             else:
                 ids.add(node_id)
 
+        self._check_project_core(program, check_id, issues)
+        self._check_code_files(program, check_id, issues)
+        self._check_resources(program, project_root, check_id, issues)
+        self._check_module_references(program, check_id, issues)
+        self._check_forms(program, check_id, issues)
+        referenced_assemblies, declaration_assemblies = self._check_assembly_references(program, issues)
+        self._check_assemblies(
+            program, referenced_assemblies, declaration_assemblies, check_id, ids, issues,
+            validate_return_values,
+        )
+        self._check_class_dependencies(program, issues)
+        self._check_calls(program, project_root, excluded_call_assembly_ids, validate_calls, issues)
+        return issues
+
+    def _check_project_core(self, program: Program, check_id, issues: list[ValidationIssue]) -> None:
+        """项目 ID、构建配置、名称、UI 框架与源码目录检查。"""
         check_id(program.id, "项目")
         try:
             BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
@@ -94,6 +115,9 @@ class ModelValidator:
                     issues.append(ValidationIssue("error", "duplicate_source_folder", f"源码目录重复：{folder}", program.id))
                 else:
                     folder_paths.add(normalized.casefold())
+
+    def _check_code_files(self, program: Program, check_id, issues: list[ValidationIssue]) -> None:
+        """代码文件类型、路径、程序集归属与 C++ 嵌入检查。"""
         file_names: set[str] = set()
         file_paths: set[str] = set()
         file_ids: set[str] = set()
@@ -142,6 +166,10 @@ class ModelValidator:
                     issues.append(ValidationIssue("error", "invalid_embed_mode", f"不支持的 C++ 嵌入模式：{embed.mode}", embed.id))
                 if embed.mode == "file" and not embed.path.strip():
                     issues.append(ValidationIssue("error", "empty_embed_path", f"C++ 嵌入文件路径不能为空：{embed.name}", embed.id))
+
+    def _check_resources(self, program: Program, project_root, check_id,
+                         issues: list[ValidationIssue]) -> None:
+        """资源的类型、路径、文件存在性与资源 ID 检查。"""
         resource_names: set[str] = set()
         resource_identifiers: set[str] = set()
         for resource in named_declarations(program.resources):
@@ -178,6 +206,10 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "duplicate_resource_id", f"资源 ID 重复：{identifier}", resource.id))
             else:
                 resource_identifiers.add(identifier.casefold())
+
+    def _check_module_references(self, program: Program, check_id,
+                                 issues: list[ValidationIssue]) -> None:
+        """模块引用字段类型、类型合法性与构建字段检查。"""
         reference_names: set[str] = set()
         for reference in program.module_references:
             check_id(reference.id, "模块引用")
@@ -229,6 +261,9 @@ class ModelValidator:
                 issues.append(ValidationIssue(
                     "error", "invalid_reference_build_field", str(error), reference.id,
                 ))
+
+    def _check_forms(self, program: Program, check_id, issues: list[ValidationIssue]) -> None:
+        """窗体标题/尺寸、组件几何、事件目标检查。"""
         form_names: set[str] = set()
         subroutine_ids = {item.id for item in program.all_subroutines()}
         for form in program.forms:
@@ -258,7 +293,11 @@ class ModelValidator:
                         issues.append(ValidationIssue("error", "invalid_component_event", f"组件 {component.name} 不支持事件 {event_name}", component.id))
                     elif target_id and target_id not in subroutine_ids:
                         issues.append(ValidationIssue("error", "missing_event_target", f"组件事件目标子程序不存在：{component.name}", component.id))
-        assembly_names: set[str] = set()
+
+    def _check_assembly_references(
+        self, program: Program, issues: list[ValidationIssue],
+    ) -> tuple[set[str], set[str]]:
+        """检查代码文件对程序集的引用，返回被引用与声明文件程序集集合。"""
         referenced_assemblies: set[str] = set()
         declaration_assemblies = {
             assembly_id
@@ -276,6 +315,15 @@ class ModelValidator:
                     issues.append(ValidationIssue("error", "duplicate_assembly_reference", f"程序集被多个代码文件引用：{assembly_id}", code_file.id))
                 else:
                     referenced_assemblies.add(assembly_id)
+
+        return referenced_assemblies, declaration_assemblies
+
+    def _check_assemblies(
+        self, program: Program, referenced_assemblies: set[str], declaration_assemblies: set[str],
+        check_id, ids: set[str], issues: list[ValidationIssue], validate_return_values: bool,
+    ) -> None:
+        """程序集、类继承、数据类型、子程序与返回值检查。"""
+        assembly_names: set[str] = set()
         for assembly in program.assemblies:
             check_id(assembly.id, "程序集")
             self._check_name(assembly.name, "程序集", assembly.id, issues)
@@ -298,11 +346,22 @@ class ModelValidator:
                 issues,
             )
             if assembly.is_class:
-                from model.class_symbols import LIFECYCLE_METHODS
+                from model.class_symbols import LIFECYCLE_METHODS, base_class_for
                 from model.data_types import BUILTIN_TYPE_NAMES
 
                 if assembly.name in {*BUILTIN_TYPE_NAMES, "无返回值", "通用型"}:
                     issues.append(ValidationIssue("error", "class_name_conflict", "类名不能与内置类型相同", assembly.id))
+                if assembly.base_class:
+                    base = base_class_for(program, assembly)
+                    if base is None:
+                        issues.append(ValidationIssue(
+                            "error", "class_base_missing",
+                            f"基类“{assembly.base_class}”不存在或不是类模块", assembly.id,
+                        ))
+                    elif base.id == assembly.id:
+                        issues.append(ValidationIssue(
+                            "error", "class_base_cycle", "类模块不能继承自身", assembly.id,
+                        ))
                 field_names = {item.name for item in named_declarations(assembly.assembly_variables)}
                 for method in named_declarations(assembly.subroutines):
                     if method.name in field_names or method.name == assembly.name:
@@ -377,12 +436,20 @@ class ModelValidator:
                                 f"函数“{subroutine.name}”的返回语句必须提供 {return_type} 值",
                                 node.statement_id or subroutine.id,
                             ))
+
+    def _check_class_dependencies(self, program: Program, issues: list[ValidationIssue]) -> None:
+        """类继承/取值依赖环检查。"""
         from model.class_symbols import class_dependency_order
 
         try:
             class_dependency_order(program)
         except ValueError as error:
-            issues.append(ValidationIssue("error", "class_value_cycle", str(error), program.id))
+            code = "class_inheritance_cycle" if "循环继承" in str(error) else "class_value_cycle"
+            issues.append(ValidationIssue("error", code, str(error), program.id))
+
+    def _check_calls(self, program: Program, project_root, excluded_call_assembly_ids,
+                     validate_calls: bool, issues: list[ValidationIssue]) -> None:
+        """函数调用校验，把调用诊断投影为 ValidationIssue。"""
         if validate_calls:
             issues.extend(
                 ValidationIssue(
@@ -392,9 +459,13 @@ class ModelValidator:
                     issue.statement_id,
                     column=issue.column,
                 )
-                for issue in validate_function_calls(program, project_root)
+                for issue in validate_function_calls(
+                    program,
+                    project_root,
+                    excluded_assembly_ids=excluded_call_assembly_ids,
+                )
             )
-        return issues
+
 
     _WINDOWS_RESERVED_NAMES = frozenset({
         "CON", "PRN", "AUX", "NUL",

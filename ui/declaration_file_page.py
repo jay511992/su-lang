@@ -293,11 +293,13 @@ class DeclarationFilePage(TableCodePage):
         for assembly in self.document.program.assemblies:
             if assembly.id not in assembly_ids:
                 continue
-            if self.file_kind == "types" and assembly.type_definitions:
+            if self.file_kind == "types":
+                # 数据类型页只为真正含有类型的程序集建块；没有类型的程序集
+                # 不应生成一张只有表头的空表，否则会堆出一排“类型名称”空白块。
                 desired.extend((
                     (assembly.id, definition.id, True), bool(definition.members)
                 ) for definition in assembly.type_definitions)
-            else:
+            elif assembly.global_variables:
                 desired.append(((assembly.id, assembly.id, False), False))
         if not desired:
             desired.append((("", self.code_file_id, False), False))

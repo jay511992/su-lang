@@ -28,6 +28,37 @@ from model.reference_kinds import (
 from modules.header_parser import HeaderParser
 
 
+class ModuleManifestEditorDialog(QDialog):
+    """直接编辑模块清单 JSON，保存前由调用方做结构校验。"""
+
+    def __init__(self, manifest_path: Path, text: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"编辑模块清单 - {manifest_path.name}")
+        self.resize(760, 560)
+        self.editor = QTextEdit()
+        self.editor.setAcceptRichText(False)
+        self.editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.editor.setPlainText(text)
+        font = self.editor.font()
+        font.setFamily("Consolas")
+        self.editor.setFont(font)
+        self.path_label = QLabel(str(manifest_path))
+        self.path_label.setObjectName("MutedLabel")
+        self.path_label.setWordWrap(True)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.path_label)
+        layout.addWidget(self.editor, 1)
+        layout.addWidget(buttons)
+
+    def text(self) -> str:
+        return self.editor.toPlainText()
+
+
 class ModuleReferenceDialog(QDialog):
     def __init__(
         self,

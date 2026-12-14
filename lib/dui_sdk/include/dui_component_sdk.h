@@ -117,6 +117,48 @@ inline std::string wide_to_utf8(const wchar_t* text) {
     return result;
 }
 
+// ------------------------------------------------------------------ 控件登记表
+//
+// 易语言源码里可以直接写 ``编辑框1.内容 ＝ “222”``。SuLang 生成的是自由函数，
+// 没有窗口对象，因此由窗口初始化时把控件按名称登记到进程级表里，转换后的语句
+// 通过名称查找控件。DUI 只有一个主窗体，重复创建同名控件时后登记者覆盖前者。
+
+inline std::unordered_map<std::wstring, DuiLib::CControlUI*>& control_registry() {
+    static std::unordered_map<std::wstring, DuiLib::CControlUI*> controls;
+    return controls;
+}
+
+inline void register_control(DuiLib::CControlUI* control, const std::wstring& alias = {}) {
+    if (control == nullptr) {
+        return;
+    }
+    const std::wstring name = control->GetName().GetData();
+    if (!name.empty()) {
+        control_registry()[name] = control;
+    }
+    if (!alias.empty()) {
+        control_registry()[alias] = control;
+    }
+}
+
+inline void unregister_control(DuiLib::CControlUI* control) {
+    if (control == nullptr) {
+        return;
+    }
+    for (auto it = control_registry().begin(); it != control_registry().end();) {
+        if (it->second == control) {
+            it = control_registry().erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+inline DuiLib::CControlUI* find_control(const std::wstring& name) {
+    const auto it = control_registry().find(name);
+    return it == control_registry().end() ? nullptr : it->second;
+}
+
 inline bool json_bool(const char* value_json, bool& value) {
     if (value_json == nullptr) {
         return false;

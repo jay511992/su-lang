@@ -62,3 +62,15 @@ def test_history_shares_only_unchanged_serialized_subtrees():
     first, second = document.history.past
     assert first._after is second._before
     assert first._before["assemblies"] is second._after["assemblies"]
+
+
+def test_workspace_session_does_not_mark_document_dirty():
+    """切换工作区标签只更新会话，不应把项目标记为未保存。"""
+    document = ProjectDocument.create_default()
+    assert not document.dirty
+    assert document.set_workspace_session({"active": "主.su"})
+    assert not document.dirty
+    # 真实项目改动仍需触发脏标记。
+    document.program.name = "改名"
+    document._refresh_dirty_state()
+    assert document.dirty

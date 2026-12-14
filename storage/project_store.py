@@ -8,6 +8,7 @@ from pathlib import Path
 from model.ast import (
     Assembly,
     CodeFile,
+    Constant,
     DataType,
     ModuleReference,
     Parameter,
@@ -36,7 +37,7 @@ class ProjectStore:
     FORMAT = "sulang-project"
     LEGACY_FORMAT = "eide-project"
     VERSION = 2
-    MANIFEST_VERSION = 7
+    MANIFEST_VERSION = 8
 
     @staticmethod
     def _object(value: object, label: str) -> dict:
@@ -130,6 +131,7 @@ class ProjectStore:
             "source_index": [self._source_index_entry(assembly) for assembly in program.assemblies],
             "code_files": [self._code_file_manifest_entry(item) for item in program.code_files],
             "forms": [item.to_dict() for item in program.forms],
+            "constants": [item.to_dict() for item in program.constants],
             # 资源的名称、类型、路径和备注只保存在资源.su；项目清单仅保留
             # 稳定 ID 与不可逆指纹，供载入源码后恢复界面引用。
             "resource_index": [
@@ -184,6 +186,7 @@ class ProjectStore:
         assemblies = self._object_list(payload.get(source_index_key, []), source_index_label)
         code_files = self._object_list(payload.get("code_files", []), "代码文件")
         forms = self._object_list(payload.get("forms", []), "窗体")
+        constants = self._object_list(payload.get("constants", []), "常量")
         resource_index = self._object_list(
             payload.get("resource_index", payload.get("resources", [])),
             "资源索引",
@@ -209,6 +212,7 @@ class ProjectStore:
             code_files=[CodeFile.from_dict(item) for item in code_files],
             forms=[WindowForm.from_dict(item) for item in forms],
             resources=[self._resource_from_manifest_index(item) for item in resource_index],
+            constants=[Constant.from_dict(item) for item in constants],
         )
         if not program.id:
             program.id = Program().id
@@ -221,6 +225,7 @@ class ProjectStore:
             "id": assembly.id,
             "fingerprint": name_fingerprint(assembly.name),
             "is_class": assembly.is_class,
+            "base_class": assembly.base_class,
             "global_variables": [
                 {"id": variable.id, "fingerprint": name_fingerprint(variable.name)}
                 for variable in assembly.global_variables

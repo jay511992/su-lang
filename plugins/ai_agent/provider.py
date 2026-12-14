@@ -336,25 +336,19 @@ class CompatibleProvider:
         calls: dict[int, dict] = {}
         size = 0
         finished = False
+        done = False
         events = 0
         argument_fragments = 0
         usage: dict = {}
         deadline = monotonic() + self.config.timeout
-        while not stop.is_set():
-            if monotonic() >= deadline:
-                raise ValueError("本轮模型响应超时，请缩小任务或重试")
-            line = response.readline(MAX_RESPONSE_BYTES + 1)
-            size += len(line)
-            if size > MAX_RESPONSE_BYTES:
-                raise ValueError("模型响应超过大小限制")
-            if not line:
-                break
-            if not line.startswith(b"data:"):
-                continue
-            value = line[5:].strip()
-            if value == b"[DONE]":
-                break
-            data = json.loads(value)
+
+        def consume(raw: bytes) -> None:
+            nonlocal done, events, argument_fragments, finished, usage
+            if raw == b"[DONE]":
+                # 部分兼容服务不发送 finish_reason；[DONE] 仍是明确的正常结束标记。
+                done = True
+                return
+            data = json.loads(raw)
             if isinstance(data.get("usage"), dict):
                 usage = data["usage"]
             events += 1
@@ -380,18 +374,50 @@ class CompatibleProvider:
                     emit(text)
                 for fragment in delta.get("tool_calls", []):
                     index = int(fragment["index"])
+                    if index < 0:
+                        raise ValueError("模型工具调用索引无效")
                     call = calls.setdefault(index, {"id": "", "type": "function", "function": {
                         "name": "", "arguments": "",
                     }})
-                    call["id"] += fragment.get("id") or ""
+                    incoming_id = fragment.get("id") or ""
+                    if incoming_id:
+                        # 有些服务会在每个分片重复完整 ID，而不是仅在首分片发送。
+                        if call["id"] and call["id"] != incoming_id:
+                            raise ValueError("模型工具调用 ID 在流式分片中发生变化")
+                        call["id"] = incoming_id
                     for key in ("name", "arguments"):
                         value = fragment.get("function", {}).get(key) or ""
                         call["function"][key] += value
                         if key == "arguments" and value:
                             argument_fragments += 1
+
+        data_lines: list[bytes] = []
+        while not stop.is_set() and not done:
+            if monotonic() >= deadline:
+                raise ValueError("本轮模型响应超时，请缩小任务或重试")
+            line = response.readline(MAX_RESPONSE_BYTES + 1)
+            size += len(line)
+            if size > MAX_RESPONSE_BYTES:
+                raise ValueError("模型响应超过大小限制")
+            if not line:
+                break
+            line = line.rstrip(b"\r\n")
+            if not line:
+                if data_lines:
+                    consume(b"\n".join(data_lines))
+                    data_lines = []
+                continue
+            if line.startswith(b":"):
+                continue  # SSE 注释/心跳
+            field, separator, value = line.partition(b":")
+            if not separator or field != b"data":
+                continue
+            data_lines.append(value[1:] if value.startswith(b" ") else value)
+        if data_lines and not done:
+            consume(b"\n".join(data_lines))
         if stop.is_set():
             raise CancelledError()
-        if not finished:
+        if not finished and not done:
             raise ValueError("模型流意外中断，未生成可应用的变更")
         if not content and not calls:
             raise ValueError("模型返回了空响应，请检查模型是否支持工具调用")

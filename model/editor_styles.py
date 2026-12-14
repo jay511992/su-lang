@@ -23,7 +23,7 @@ _SURFACE_COLOR_FIELDS: tuple[str, ...] = (
 _SYNTAX_COLOR_FIELDS: tuple[str, ...] = (
     "text_color", "keyword_color", "flow_command_color", "function_color", "builtin_type_color",
     "user_type_color", "constant_color", "parameter_color", "local_variable_color",
-    "global_variable_color", "member_variable_color", "assembly_color",
+    "global_variable_color", "member_variable_color", "component_color", "assembly_color",
     "string_color", "number_color", "comment_color", "operator_color",
 )
 STYLE_COLOR_FIELDS: tuple[str, ...] = _SURFACE_COLOR_FIELDS + _SYNTAX_COLOR_FIELDS
@@ -60,6 +60,7 @@ class EditorStyle:
     local_variable_color: str = ""
     global_variable_color: str = ""
     member_variable_color: str = ""
+    component_color: str = ""
     assembly_color: str = ""
     string_color: str = ""
     number_color: str = ""
@@ -109,7 +110,7 @@ _DARK = EditorStyle(
     text_color="#d4d4d4", keyword_color="#c586c0", flow_command_color="#c586c0",
     function_color="#4fc1ff", builtin_type_color="#4ec9b0", user_type_color="#4ec9b0",
     constant_color="#d7ba7d", parameter_color="#9cdcfe", local_variable_color="#9cdcfe",
-    global_variable_color="#4fc1ff", member_variable_color="#9cdcfe",
+    global_variable_color="#4fc1ff", member_variable_color="#9cdcfe", component_color="#9cdcfe",
     assembly_color="#4ec9b0", string_color="#ce9178", number_color="#b5cea8", comment_color="#6a9955",
     operator_color="#d4d4d4", cursor_color="#00e5ff",
 )
@@ -124,7 +125,7 @@ _LIGHT = EditorStyle(
     text_color="#202124", keyword_color="#0000ff", flow_command_color="#0000ff",
     function_color="#795e26", builtin_type_color="#267f99", user_type_color="#267f99",
     constant_color="#0000ff", parameter_color="#001080", local_variable_color="#001080",
-    global_variable_color="#267f99", member_variable_color="#267f99",
+    global_variable_color="#267f99", member_variable_color="#267f99", component_color="#001080",
     assembly_color="#267f99", string_color="#a31515", number_color="#098658", comment_color="#008000",
     operator_color="#202124", cursor_color="#202124",
 )

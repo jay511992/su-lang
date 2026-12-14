@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,6 +181,23 @@ def reset_component_definitions() -> None:
     COMPONENT_DEFINITION_BY_KEY.clear()
     COMPONENT_DEFINITION_BY_KEY.update({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS})
     COMPONENT_DEFINITIONS[:] = _BUILTIN_COMPONENT_DEFINITIONS
+
+
+@contextmanager
+def isolated_component_definitions():
+    """临时隔离组件注册表的变更，退出时自动恢复到进入时的状态。
+
+    供项目切换与测试使用，避免依赖手动调用 :func:`reset_component_definitions`
+    造成状态泄漏。进入时保存快照；退出时无论正常或异常都精确还原。
+    """
+    snapshot = tuple(COMPONENT_DEFINITIONS)
+    saved_by_key = dict(COMPONENT_DEFINITION_BY_KEY)
+    try:
+        yield
+    finally:
+        COMPONENT_DEFINITIONS[:] = snapshot
+        COMPONENT_DEFINITION_BY_KEY.clear()
+        COMPONENT_DEFINITION_BY_KEY.update(saved_by_key)
 
 DEFAULT_FORM_PROPERTIES: dict[str, Any] = {
     "resizable": True,

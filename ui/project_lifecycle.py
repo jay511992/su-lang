@@ -11,13 +11,22 @@ from compiler.environment import ide_application_root
 from model.project_templates import create_project, template_by_id
 from modules.compatibility import detect_toolchain
 from modules.reference_sync import (
+    discover_reference_manifests,
     initialize_default_support_libraries,
     synchronize_module_references,
 )
 from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, project_path
+from services.e_module_import import EModuleImportError
+from services.e_module_import import import_e_module as import_e_module_file
+from services.e_project_import import (
+    E_PROJECT_TEMPLATE_ID,
+    EProjectImportError,
+    import_e_project,
+)
 from state.document import ProjectDocument
+from storage.atomic_file import atomic_write_text
 from ui.form_designer import FormDesignerPage
-from ui.project_template_dialog import ProjectTemplateDialog
+from ui.project_template_dialog import ProjectTemplateDialog, project_target_error
 from ui.resource_editor import ResourceEditorPage
 from ui.table_code_page import TableCodePage
 
@@ -53,6 +62,19 @@ class ProjectLifecycleMixin:
         else:
             self.module_registry = self.module_loader.discover(normalized_directories)
             self._module_registry_directories = normalized_directories
+        # 模块可以放在任意目录，只通过项目引用记录路径；发现全局目录后
+        # 再把引用清单注册进来，保证重新打开项目时仍能查看和参与构建。
+        if project_root is not None and hasattr(self, "document"):
+            referenced, _diagnostics = discover_reference_manifests(
+                self.document.program, project_root,
+            )
+            for manifest in referenced.values():
+                if manifest.id in self.module_registry.modules:
+                    continue
+                try:
+                    self.module_registry.register(manifest)
+                except (OSError, ValueError) as error:
+                    self.module_registry.diagnostics.append(str(error))
         if hasattr(self, "support_library_page"):
             self.support_library_page.registry = self.module_registry
         if hasattr(self, "project_panel"):
@@ -229,18 +251,30 @@ class ProjectLifecycleMixin:
             values = dialog.values()
             template_id, name = values[:2]
             location = Path(values[2]).expanduser().resolve() if len(values) > 2 else None
-            program = create_project(template_id, name)
+            source = values[3] if len(values) > 3 else ""
+            project_file = location / name / f"{name}{PROJECT_SUFFIX}" if location is not None else None
+            target_error = project_target_error(location, name) if location is not None else None
+            if target_error is not None:
+                QMessageBox.warning(self, "新建项目", target_error)
+                return False
+            if not self._confirm_discard_or_save():
+                return False
+            warnings: list[str] = []
+            if template_id == E_PROJECT_TEMPLATE_ID:
+                if project_file is None:
+                    raise ValueError("从易项目创建需要指定项目保存位置")
+                imported = import_e_project(source, project_file.parent, name)
+                program = imported.program
+                warnings = imported.warnings
+                template_name = "从易项目创建"
+            else:
+                program = create_project(template_id, name)
+                template_name = template_by_id(template_id).name
             program, _default_references = initialize_default_support_libraries(
                 program,
                 self.module_registry,
             )
             document = self.project_service.create(program)
-            project_file = location / name / f"{name}{PROJECT_SUFFIX}" if location is not None else None
-            if project_file is not None and project_file.exists():
-                QMessageBox.warning(self, "新建项目", f"项目已存在，未覆盖：{project_file}")
-                return False
-            if not self._confirm_discard_or_save():
-                return False
             if project_file is not None:
                 self.project_service.save(document, project_file)
             self._activate_project_document(
@@ -248,13 +282,79 @@ class ProjectLifecycleMixin:
                 recent_path=project_file,
                 discover_root=project_file.parent if project_file is not None else None,
             )
-            self.output_message(f"已新建项目：{name}（{template_by_id(template_id).name}）")
+            self.output_message(f"已新建项目：{name}（{template_name}）")
+            if warnings:
+                self.output_panel.errors.appendPlainText(
+                    "易项目导入提示：\n" + "\n".join(f"· {line}" for line in warnings)
+                )
+                self.show_output_tab("错误列表")
             return True
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, EProjectImportError) as error:
             QMessageBox.warning(self, "新建项目失败", str(error))
             return False
         finally:
             dialog.deleteLater()
+
+    def import_e_module(self: MainWindowProtocol) -> bool:
+        """解包易模块并把代码并入当前项目，同时在模块引用表登记。"""
+        if self._execution_active():
+            return False
+        if self.document is None or self.current_file is None:
+            QMessageBox.warning(self, "导入易模块", "请先保存当前项目，再导入易模块。")
+            return False
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            "从易模块解包并引用",
+            "",
+            "易模块/易工程 (*.ec *.e);;所有文件 (*.*)",
+        )
+        if not file_name:
+            return False
+        root = self._project_root().resolve()
+        try:
+            self.sync_all_pages(validate=False)
+            result = import_e_module_file(file_name, self.document.program, root)
+            written: list[tuple[Path, str | None]] = []
+            try:
+                for relative, source in result.files:
+                    target = (root / relative).resolve()
+                    if target != root and root not in target.parents:
+                        raise ValueError(f"模块源码路径越界：{relative}")
+                    previous = (
+                        target.read_text(encoding="utf-8")
+                        if target.is_file()
+                        else None
+                    )
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(target, source)
+                    written.append((target, previous))
+            except (OSError, ValueError):
+                for target, previous in reversed(written):
+                    if previous is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        atomic_write_text(target, previous)
+                raise
+            self.document.replace_program(
+                result.program,
+                f"导入易模块：{result.module_name}",
+            )
+            self.refresh_project_tree()
+            if result.code_file_ids:
+                self.open_code_file(result.code_file_ids[0])
+            self.output_message(
+                f"已导入易模块：{result.module_name}（{result.directory}）"
+            )
+            if result.warnings:
+                self.output_panel.errors.appendPlainText(
+                    "易模块导入提示：\n"
+                    + "\n".join(f"· {line}" for line in result.warnings)
+                )
+                self.show_output_tab("错误列表")
+            return True
+        except (OSError, ValueError, EProjectImportError, EModuleImportError) as error:
+            QMessageBox.warning(self, "导入易模块失败", str(error))
+            return False
 
     def open_project(self: MainWindowProtocol) -> None:
         if self._execution_active():

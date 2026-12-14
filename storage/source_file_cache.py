@@ -27,8 +27,8 @@ class SourceFileCache:
         elif code_file.file_kind == "types":
             content = [item.type_definitions for item in assemblies]
         elif program.metadata.get("split_declaration_files"):
-            content = [(item.name, item.remark, item.is_class, item.assembly_variables,
-                        item.subroutines) for item in assemblies]
+            content = [(item.name, item.remark, item.is_class, item.base_class,
+                        item.assembly_variables, item.subroutines) for item in assemblies]
         else:
             content = assemblies
         key = (code_file, bool(program.metadata.get("split_declaration_files")), content)

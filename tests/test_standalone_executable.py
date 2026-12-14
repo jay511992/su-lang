@@ -127,7 +127,7 @@ def test_msvc_dui_build_profiles_distinguish_symbols_and_optimization(tmp_path: 
     program = create_project("window", name="窗口构建配置测试")
     compiler = Path("cl.exe")
     debug = _commands_for(program, compiler, configuration="Debug", root=tmp_path)
-    assert any({"/Zi", "/Od"} <= set(command) for command in debug)
+    assert any({"/Z7", "/Od"} <= set(command) for command in debug)
     assert any({"/DEBUG", "/OPT:NOICF"} <= set(command) for command in debug)
 
     release = _commands_for(program, compiler, configuration="Release", root=tmp_path)
@@ -136,7 +136,7 @@ def test_msvc_dui_build_profiles_distinguish_symbols_and_optimization(tmp_path: 
     assert not any("/DEBUG" in command for command in release)
 
     rel_with_debug = _commands_for(program, compiler, configuration="RelWithDebInfo", root=tmp_path)
-    assert any({"/Zi", "/O2", "/DNDEBUG"} <= set(command) for command in rel_with_debug)
+    assert any({"/Z7", "/O2", "/DNDEBUG"} <= set(command) for command in rel_with_debug)
     assert any({"/DEBUG", "/OPT:NOICF"} <= set(command) for command in rel_with_debug)
 
     minimum_size = _commands_for(program, compiler, configuration="MinSizeRel", root=tmp_path)
@@ -156,13 +156,14 @@ def test_msvc_dui_compiles_duilib_and_host_with_separate_encoding_rules(tmp_path
     duilib = next(command for command in commands if any("duilib_src" in item for item in command))
     assert "/std:c++17" in duilib
     assert "/utf-8" not in duilib
-    host = next(command for command in commands if "main.cpp" in command)
+    host = next(command for command in commands if "main.cpp" in command and "/c" in command)
     assert {"/std:c++20", "/utf-8", "/wd4828"} <= set(host)
     # 窗体 XML 以 RCDATA 编入 EXE：rc.exe 产出 .res，链接命令必须把它作为输入。
     resource_command = next(command for command in commands if Path(command[0]).name.casefold() == "rc.exe")
     assert any(item.endswith("SuDuiResources.rc") for item in resource_command)
     assert any(item.endswith("SuDuiResources.res") for item in resource_command)
-    assert any(item.endswith("SuDuiResources.res") for item in host)
+    link = next(command for command in commands if "/link" in command)
+    assert any(item.endswith("SuDuiResources.res") for item in link)
     assert not any("uafxcw" in item or "_AFXDLL" in item for command in commands for item in command)
 
 

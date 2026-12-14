@@ -40,21 +40,17 @@ ui = ["theme.qss", "assets/*.svg"]
 # lib 是随附 C++ 支持库，tools 下的大型工具链不进入 wheel。
 "share/sulang-ide" = ["docs/RELEASE_ENVIRONMENT.json"]
 "share/sulang-ide/templates" = ["templates/*.json", "templates/README.md"]
-"share/sulang-ide/templates/mfc_component_library" = ["templates/mfc_component_library/README.md"]
-"share/sulang-ide/templates/mfc_component_library/my_component" = ["templates/mfc_component_library/my_component/*.sulib", "templates/mfc_component_library/my_component/*.json"]
-"share/sulang-ide/templates/mfc_component_library/my_component/include" = ["templates/mfc_component_library/my_component/include/*.h"]
-"share/sulang-ide/templates/mfc_component_library/my_component/src" = ["templates/mfc_component_library/my_component/src/*.cpp"]
+# MFC 组件库与控件库已迁移到 DUI；旧 data-files 条目指向不存在的目录，
+# 安装时会生成空匹配告警，故移除。DUI 模板随 templates/*.json 一并打包。
 "share/sulang-ide/lib/testlib/include" = ["lib/testlib/include/*"]
-"share/sulang-ide/lib/testlib/src" = ["lib/testlib/src/*"]
+"share/sulang-ide/lib/testlib/lib" = ["lib/testlib/lib/*.lib"]
 "share/sulang-ide/lib/testlib" = ["lib/testlib/*.sulib"]
-"share/sulang-ide/lib/mfc_controls" = ["lib/mfc_controls/*.sulib", "lib/mfc_controls/*.json"]
-"share/sulang-ide/lib/mfc_controls/include" = ["lib/mfc_controls/include/*.h"]
-"share/sulang-ide/lib/mfc_controls/src" = ["lib/mfc_controls/src/*.cpp"]
-"share/sulang-ide/lib/mfc_sdk" = ["lib/mfc_sdk/*.sulib"]
-"share/sulang-ide/lib/mfc_sdk/include" = ["lib/mfc_sdk/include/*.h"]
 "share/sulang-ide/lib/core_support" = ["lib/core_support/*.sulib", "lib/core_support/README.md"]
 "share/sulang-ide/lib/core_support/include" = ["lib/core_support/include/*.h"]
-"share/sulang-ide/lib/core_support/src" = ["lib/core_support/src/*.cpp"]
+"share/sulang-ide/lib/core_support/lib" = ["lib/core_support/lib/*.lib"]
+"share/sulang-ide/lib/jingyi_support" = ["lib/jingyi_support/*.sulib", "lib/jingyi_support/README.md"]
+"share/sulang-ide/lib/jingyi_support/include" = ["lib/jingyi_support/include/*.h"]
+"share/sulang-ide/lib/jingyi_support/lib" = ["lib/jingyi_support/lib/*.lib"]
 
 [tool.pytest.ini_options]
 # 日常只传本次改动相关测试路径；全量与覆盖率由 CI、发布或复杂改动承担。

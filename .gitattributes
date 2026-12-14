@@ -4,6 +4,10 @@
 /.venv export-ignore
 /.sulang export-ignore
 /.tmp-* export-ignore
+/.tmp/ export-ignore
+/.github/ export-ignore
+/.trae/ export-ignore
+
 /build export-ignore
 /dist export-ignore
 /generated export-ignore
@@ -12,3 +16,7 @@
 /tools/mingw64 export-ignore
 /tools/cmake export-ignore
 /tools/ninja export-ignore
+/解包测试易项目 export-ignore
+/精易模块 export-ignore
+/组件事件列表 export-ignore
+/核心支持库 export-ignore

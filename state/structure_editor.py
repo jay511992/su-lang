@@ -5,7 +5,17 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any
 
-from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.ast import (
+    Assembly,
+    Constant,
+    DataType,
+    Parameter,
+    Program,
+    Statement,
+    Subroutine,
+    TypeDefinition,
+    Variable,
+)
 from model.data_types import resolve_type
 from model.declarations import is_blank_name, named_declarations
 from model.identifiers import is_identifier
@@ -13,7 +23,7 @@ from model.resources import RESOURCE_DIRECTIVE_KINDS, ProjectResource, normalize
 from state.document import ProjectDocument
 
 SECTION_FIELDS = {
-    "assembly": ("name", "remark"),
+    "assembly": ("name", "base_class", "remark"),
     "assembly_variables": ("name", "type", "is_static", "is_array", "remark"),
     "global_variables": ("name", "type", "is_static", "is_array", "remark"),
     "declaration": ("name", "return_type", "is_public", "remark"),
@@ -21,6 +31,7 @@ SECTION_FIELDS = {
     "variables": ("name", "type", "is_static", "is_array", "remark"),
     "type_definitions": ("name", "is_public", "remark"),
     "members": ("name", "type", "is_array", "remark"),
+    "constants": ("name", "value", "is_public", "remark"),
     "statements": ("text",),
     "resources": ("name", "kind", "resource_id", "path", "is_public", "remark"),
 }
@@ -47,6 +58,10 @@ class StructureEditor(ABC):
         raise NotImplementedError
 
     def _rows(self, routine: Subroutine | Assembly | TypeDefinition | Program, section: str) -> list[Any]:
+        if section == "constants":
+            if not isinstance(routine, Program):
+                raise ValueError("常量表必须属于项目")
+            return routine.constants
         if section == "resources":
             if not isinstance(routine, Program):
                 raise ValueError("资源表必须属于项目")
@@ -80,7 +95,7 @@ class StructureEditor(ABC):
             raise ValueError("单元格只能包含一行；多行代码请使用粘贴或插入代码行")
         elif field in {"type", "return_type"}:
             value = resolve_type(program, value, getattr(node, field), field == "return_type")
-        elif field == "name":
+        elif field in {"name", "base_class"}:
             value = value.strip()
         elif section == "resources" and field == "kind":
             value = normalize_resource_kind(value)
@@ -109,11 +124,15 @@ class StructureEditor(ABC):
                         setattr(reference, type_field, DataType(value, value, True))
                     if data_type.is_custom and data_type.qualified_name.startswith(prefix):
                         setattr(reference, type_field, DataType(data_type.name, value + "." + data_type.qualified_name[len(prefix):], True))
+                if node.is_class:
+                    for assembly in program.assemblies:
+                        if assembly.base_class == node.name:
+                            assembly.base_class = value
         setattr(node, field, value)
 
     def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
         if (
-            field == "name"
+            field in {"name", "base_class"}
             and isinstance(value, str)
             and not is_blank_name(value)
             and not is_identifier(value.strip())
@@ -145,11 +164,19 @@ class StructureEditor(ABC):
 
     def _new_row(
         self,
-        routine: Subroutine | Assembly | TypeDefinition,
+        routine: Subroutine | Assembly | TypeDefinition | Program,
         section: str,
         *,
         blank_name: bool = False,
-    ) -> Statement | Parameter | Variable | TypeDefinition | ProjectResource:
+    ) -> Statement | Parameter | Variable | TypeDefinition | ProjectResource | Constant:
+        if section == "constants":
+            if not isinstance(routine, Program):
+                raise ValueError("常量表必须属于项目")
+            used = {node.name for node in routine.constants}
+            suffix = 1
+            while f"常量{suffix}" in used:
+                suffix += 1
+            return Constant(name="" if blank_name else f"常量{suffix}")
         if section == "resources":
             return ProjectResource()
         if section == "statements":
@@ -490,6 +517,145 @@ class ResourceEditor(StructureEditor):
             return super().serialize_rows(section, node_ids)
         rows = [item for item in self.document.program.resources if item.id in set(node_ids)]
         return self.document.serializer.serialize_table_rows("resources", rows)
+
+
+class ProjectConstantEditor(StructureEditor):
+    """工程常量表命令适配器；模块常量只读，不进入工程常量表。"""
+
+    def _scope(self, program: Program) -> Program:
+        return program
+
+    def _module_constant_ids(self, program: Program | None = None) -> set[str]:
+        source = program or self.document.program
+        mapping = source.metadata.get("module_constant_ids")
+        if not isinstance(mapping, dict):
+            return set()
+        result: set[str] = set()
+        for values in mapping.values():
+            if isinstance(values, (list, tuple, set)):
+                result.update(str(item) for item in values)
+        return result
+
+    def _rows(self, routine: Program, section: str) -> list[Any]:
+        rows = super()._rows(routine, section)
+        if section != "constants":
+            return rows
+        hidden = self._module_constant_ids(routine)
+        return [item for item in rows if item.id not in hidden]
+
+    def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
+        if section == "constants" and field == "name" and isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized and any(
+                item.id != node_id and item.name.strip().casefold() == normalized
+                for item in self.document.program.constants
+            ):
+                raise ValueError(f"名称重复：{value.strip()}")
+        return super().update_field(section, node_id, field, value)
+
+    def insert_row(
+        self,
+        section: str,
+        position: int | None = None,
+        *,
+        blank_name: bool = False,
+    ) -> str:
+        if section != "constants":
+            return super().insert_row(section, position, blank_name=blank_name)
+        inserted_id = ""
+
+        def operation(program: Program) -> None:
+            nonlocal inserted_id
+            visible = self._rows(program, section)
+            offset = len(visible) if position is None else position
+            if not 0 <= offset <= len(visible):
+                raise ValueError("插入位置超出表格范围")
+            node = self._new_row(program, section, blank_name=blank_name)
+            if offset >= len(visible):
+                program.constants.append(node)
+            else:
+                anchor = visible[offset]
+                program.constants.insert(program.constants.index(anchor), node)
+            inserted_id = node.id
+
+        if blank_name:
+            self.document.commit("插入表格行", operation)
+        else:
+            self._commit("插入表格行", operation)
+        return inserted_id
+
+    def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
+        if section != "constants":
+            return super().delete_rows(section, node_ids)
+        requested = set(node_ids)
+
+        def operation(program: Program) -> None:
+            hidden = self._module_constant_ids(program)
+            if requested & hidden:
+                raise ValueError("模块常量只读，不能在工程常量表中删除")
+            existing = {item.id for item in program.constants}
+            if not requested.issubset(existing):
+                raise KeyError("待删除的表格行已不存在")
+            program.constants[:] = [
+                item for item in program.constants if item.id not in requested
+            ]
+
+        return self._commit("删除表格行", operation)
+
+    def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
+        if section != "constants":
+            return super().paste_source_rows(section, position, source)
+        parsed = list(self.document.serializer.deserialize_table_rows("constants", source))
+        if not parsed:
+            raise ValueError("粘贴内容中没有可用的常量声明")
+        inserted_ids: list[str] = []
+
+        def operation(program: Program) -> None:
+            nonlocal inserted_ids
+            visible = self._rows(program, section)
+            if not 0 <= position <= len(visible):
+                raise ValueError("粘贴行超出范围")
+            used = {item.name.strip().casefold() for item in program.constants}
+            nodes = deepcopy(parsed)
+            for node in nodes:
+                normalized = node.name.strip().casefold()
+                if normalized in used:
+                    raise ValueError(f"名称重复：{node.name.strip()}")
+                used.add(normalized)
+            anchor = visible[position] if position < len(visible) else None
+            offset = program.constants.index(anchor) if anchor is not None else len(program.constants)
+            program.constants[offset:offset] = nodes
+            inserted_ids = [node.id for node in nodes]
+
+        self._commit("粘贴易源码行", operation)
+        return inserted_ids
+
+    def move_row(self, section: str, node_id: str, direction: int) -> bool:
+        if section != "constants":
+            return super().move_row(section, node_id, direction)
+        if direction not in {-1, 1}:
+            raise ValueError("不支持的行移动操作")
+
+        def operation(program: Program) -> None:
+            visible = self._rows(program, section)
+            index = next(
+                (offset for offset, item in enumerate(visible) if item.id == node_id),
+                -1,
+            )
+            if index < 0:
+                raise KeyError(f"找不到表格行：{node_id}")
+            target = index + direction
+            if not 0 <= target < len(visible):
+                return
+            node = visible[index]
+            anchor = visible[target]
+            program.constants.remove(node)
+            if direction > 0:
+                program.constants.insert(program.constants.index(anchor) + 1, node)
+            else:
+                program.constants.insert(program.constants.index(anchor), node)
+
+        return self._commit("移动表格行", operation)
 
 
 class SubroutineEditor(StructureEditor):

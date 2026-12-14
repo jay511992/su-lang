@@ -133,6 +133,42 @@ def test_cancellation_and_round_limit_do_not_return_partial_change():
         AgentEngine(provider, max_rounds=1).run("任务", workspace(), [], Event(), lambda *_: None)
 
 
+def test_invalid_json_arguments_reject_whole_batch_and_return_repairable_errors():
+    current = workspace()
+    first = tool("create_source", {"path": "不应创建.su", "source": ".版本 2\n.程序集 新\n"})
+    first["tool_calls"].append({
+        "id": "bad-json", "type": "function",
+        "function": {"name": "read_source", "arguments": '{"path":'},
+    })
+    provider = ScriptedProvider([first, {"role": "assistant", "content": "参数有误，未修改项目"}])
+    events = []
+
+    result = AgentEngine(provider).run("测试参数修复", current, [], Event(), lambda *event: events.append(event))
+
+    assert not result.changes.changes
+    assert not any(kind == "tool" for kind, _payload in events)
+    tool_results = [message for message in provider.received[1] if message.get("role") == "tool"]
+    assert len(tool_results) == 2
+    for message in tool_results:
+        payload = json.loads(message["content"])
+        assert payload["batch_executed"] is False
+        assert payload["retryable"] is True
+
+
+def test_tool_arguments_accept_already_decoded_object():
+    current = workspace()
+    call = tool("list_files", {})
+    call["tool_calls"][0]["function"]["arguments"] = {}
+    provider = ScriptedProvider([call, {"role": "assistant", "content": "读取完成"}])
+
+    result = AgentEngine(provider).run("列出文件", current, [], Event(), lambda *_: None)
+
+    assert not result.changes.changes
+    assert provider.received[1][-1]["role"] == "tool"
+    payload = json.loads(provider.received[1][-1]["content"])
+    assert isinstance(payload, list) and payload
+
+
 @pytest.mark.parametrize("bad_call", [
     {"id": "create_source", "function": {"name": "list_files", "arguments": "{}"}},
     {"id": "bad", "function": None},

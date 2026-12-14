@@ -124,8 +124,7 @@ void any(const Args&... values) {
 
 template <typename... Args>
 void text(const Args&... values) {
-    static_assert((std::is_convertible_v<Args, std::string_view> && ...),
-                  "输出调试文本的所有参数必须为文本型");
+    // 易语言的输出调试文本接受任意基本类型，非文本参数按文本显示。
     any(values...);
 }
 }

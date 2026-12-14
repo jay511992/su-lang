@@ -385,6 +385,7 @@ def editor_defaults(theme_id: str) -> dict[str, str]:
         "local_variable_color": p.variable_color,
         "global_variable_color": p.global_variable_color,
         "member_variable_color": p.variable_color,
+        "component_color": p.variable_color,
         "assembly_color": p.type_color,
         "string_color": p.string_color,
         "number_color": p.number_color,

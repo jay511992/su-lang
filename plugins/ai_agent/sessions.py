@@ -68,7 +68,23 @@ class AgentSession:
             if not isinstance(records, list) or len(records) > 10_000:
                 raise ValueError("会话诊断格式无效")
             diagnostics = tuple(Diagnostic(**item) for item in records)
-            if any(not all(isinstance(value, str) for value in asdict(item).values()) for item in diagnostics):
+            # level/message/code/node_id 等文本字段必须为字符串；line/column
+            # 是可选的结构化数值字段，允许为 None 或整数，不能一并要求 str。
+            _TEXT_FIELDS = ("level", "message", "code", "node_id", "file", "suggestion", "source")
+            if any(
+                not all(isinstance(getattr(item, name), str) for name in _TEXT_FIELDS)
+                or (
+                    item.line is not None and (
+                        isinstance(item.line, bool) or not isinstance(item.line, int)
+                    )
+                )
+                or (
+                    item.column is not None and (
+                        isinstance(item.column, bool) or not isinstance(item.column, int)
+                    )
+                )
+                for item in diagnostics
+            ):
                 raise ValueError("会话诊断内容无效")
             if not isinstance(proposal.get("project_id"), str) or not isinstance(proposal.get("revision"), str):
                 raise ValueError("会话项目版本无效")

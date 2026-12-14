@@ -1,0 +1,553 @@
+"""易模块解包结果并入当前项目的回归。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import Qt
+
+from model.ast import (
+    Assembly,
+    CodeFile,
+    Constant,
+    DataType,
+    Program,
+    Subroutine,
+    TypeDefinition,
+    Variable,
+)
+from model.project_templates import create_project
+from services.e_module_import import EModuleImportError, merge_e_module
+from services.e_project_import import EProjectConversion
+from state.document import ProjectDocument
+from storage.source_serializer import SourceSerializer
+
+
+def _module_program(*, include_startup: bool = False) -> Program:
+    assembly = Assembly(name="模块程序集", subroutines=[
+        Subroutine(name="取模块文本", is_public=True),
+    ])
+    if include_startup:
+        assembly.subroutines.insert(0, Subroutine(name="_启动子程序"))
+    program = Program(name="文本模块")
+    program.assemblies.append(assembly)
+    program.code_files.append(CodeFile(
+        name="模块程序集",
+        relative_path="模块程序集.su",
+        assembly_ids=[assembly.id],
+    ))
+    return program
+
+
+def test_merge_module_adds_code_reference_and_source(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    conversion = EProjectConversion(program=_module_program())
+
+    result = merge_e_module(project, conversion, "文本模块", tmp_path)
+
+    assert result.reference.kind == "module_library"
+    assert result.reference.path == "modules/文本模块"
+    assert result.reference.module_id == "e-module-文本模块"
+    assert result.reference in result.program.module_references
+    assert [item.name for item in result.program.assemblies] == ["模块程序集"]
+    imported = next(
+        item for item in result.program.code_files if item.id in result.code_file_ids
+    )
+    assert imported.relative_path == "modules/文本模块/模块程序集.su"
+    assert len(result.files) == 1
+    relative, source = result.files[0]
+    assert relative == "modules/文本模块/模块程序集.su"
+    assert ".子程序 取模块文本" in source
+    assert result.code_file_ids == [imported.id]
+
+
+def test_merge_module_skips_startup_entry(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    conversion = EProjectConversion(program=_module_program(include_startup=True))
+
+    result = merge_e_module(project, conversion, "带启动模块", tmp_path)
+
+    names = [item.name for item in result.program.assemblies[0].subroutines]
+    assert names == ["取模块文本"]
+    assert any("模块启动入口" in line for line in result.warnings)
+
+
+def test_merge_module_rebuilds_ids_and_round_trips_source(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    conversion = EProjectConversion(program=_module_program())
+    original_assembly_id = conversion.program.assemblies[0].id
+
+    result = merge_e_module(project, conversion, "文本模块", tmp_path)
+
+    assert result.program.assemblies[0].id != original_assembly_id
+    source = result.files[0][1]
+    parsed = SourceSerializer().deserialize(source)
+    assert [item.name for item in parsed.assemblies] == ["模块程序集"]
+
+
+def test_module_assemblies_are_grouped_under_reference_not_class_modules(tmp_path: Path) -> None:
+    from ui.solution_tree import build_modern_solution_tree
+
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=_module_program()),
+        "文本模块",
+        tmp_path,
+    )
+    module_ids = result.program.metadata["module_assembly_ids"]
+    imported_ids = module_ids[result.reference.module_id]
+    assert imported_ids == [item.id for item in result.program.assemblies if item.name == "模块程序集"]
+
+    tree = build_modern_solution_tree(result.program)
+    classes = next(node for node in tree.children if node.kind == "classes_root")
+    assert all(module_id not in {item.node_id for item in classes.children} for module_id in imported_ids)
+
+    modules = next(node for node in tree.children if node.kind == "modules_root")
+    reference = next(
+        node
+        for group in modules.children
+        for node in group.children
+        if node.node_id == result.reference.id
+    )
+    # 模块引用只展开程序集、类模块和函数名称，不展开变量和参数。
+    groups = {group.kind: group for group in reference.children}
+    assert set(groups) == {"module_assemblies"}
+    assert [item.label for item in groups["module_assemblies"].children] == ["模块程序集"]
+    functions = groups["module_assemblies"].children[0].children
+    assert [item.label for item in functions] == ["取模块文本"]
+    assert all(item.kind == "module_subroutine" and not item.children for item in functions)
+
+
+def test_module_constants_stay_under_module_reference(tmp_path: Path) -> None:
+    """模块常量只挂在模块引用下，不进入工程常量表。"""
+    from ui.solution_tree import build_modern_solution_tree
+
+    program = _module_program()
+    program.constants.append(Constant(name="模块常量", value="42"))
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=program),
+        "文本模块",
+        tmp_path,
+    )
+    constant_ids = result.program.metadata["module_constant_ids"][result.reference.module_id]
+    assert len(constant_ids) == 1
+
+    tree = build_modern_solution_tree(result.program)
+    constants_root = next(node for node in tree.children if node.kind == "constants_root")
+    assert constants_root.children == []
+    modules = next(node for node in tree.children if node.kind == "modules_root")
+    reference = next(
+        node
+        for group in modules.children
+        for node in group.children
+        if node.node_id == result.reference.id
+    )
+    constant_group = next(group for group in reference.children if group.kind == "module_constants")
+    assert constant_group.label == "常量表 (1)"
+    assert constant_group.children == []
+
+
+def test_constant_table_nodes_open_lists_without_tree_children(qtbot, tmp_path: Path) -> None:
+    """工程常量打开可编辑表格，模块常量保持只读列表。"""
+    from ui.code_page import CodePage
+    from ui.constant_table_page import ConstantTablePage
+    from ui.main_window import MainWindow
+
+    project = create_project("blank", "主项目")
+    project.constants.append(Constant(name="工程常量", value="9", is_public=True))
+    module = _module_program()
+    module.constants.append(Constant(name="模块常量", value="42"))
+    result = merge_e_module(
+        project,
+        EProjectConversion(program=module),
+        "常量模块",
+        tmp_path,
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document.replace_program(result.program, "test")
+    page = window.support_library_page
+
+    window._on_node_selected("constants_root", result.program.id)
+    constant_page = window.code_tabs.currentWidget()
+    assert isinstance(constant_page, ConstantTablePage)
+    assert window.editor_stack.currentWidget() is window.code_tabs
+    assert window.code_tabs.tabText(window.code_tabs.currentIndex()) == "常量表"
+    assert window.property_panel.title.text() == "常量表"
+    assert window.property_panel.table.item(0, 0).text() == "范围"
+    assert window.property_panel.table.item(1, 1).text() == "1"
+    assert constant_page.model.rowCount() == 1
+    assert constant_page.model.index(0, 0).data() == "工程常量"
+    assert constant_page.model.index(0, 1).data() == "9"
+    assert "支持库信息" in page.browser.toPlainText()
+
+    window._on_node_selected("module_constants", result.reference.id)
+    text = page.browser.toPlainText()
+    assert "模块常量" in text
+    assert "工程常量" not in text
+    assert "模块常量" in window.code_tabs.tabText(window.code_tabs.currentIndex())
+    assert not any(
+        isinstance(window.code_tabs.widget(index), CodePage)
+        for index in range(window.code_tabs.count())
+    )
+    window.close()
+
+
+def test_project_constant_table_edits_only_project_constants(qtbot, tmp_path: Path) -> None:
+    """工程常量表格支持改名、改值、增删行，模块常量保持只读。"""
+    from ui.constant_table_page import ConstantTablePage
+    from ui.main_window import MainWindow
+
+    project = create_project("blank", "主项目")
+    project.constants.append(Constant(name="工程常量", value="9", is_public=True))
+    module = _module_program()
+    module.constants.append(Constant(name="模块常量", value="42"))
+    result = merge_e_module(
+        project,
+        EProjectConversion(program=module),
+        "常量模块",
+        tmp_path,
+    )
+    module_constant = next(
+        item for item in result.program.constants if item.name == "模块常量"
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document.replace_program(result.program, "test")
+    window._on_node_selected("constants_root", result.program.id)
+    page = window.code_tabs.currentWidget()
+    assert isinstance(page, ConstantTablePage)
+    model = page.model
+    assert model.rowCount() == 1
+
+    assert model.setData(model.index(0, 0), "工程常量2")
+    assert model.setData(model.index(0, 1), "10")
+    assert model.setData(
+        model.index(0, 2), Qt.CheckState.Unchecked,
+        Qt.ItemDataRole.CheckStateRole,
+    )
+    edited = next(item for item in window.document.program.constants if item.name == "工程常量2")
+    assert edited.value == "10"
+    assert not edited.is_public
+    assert module_constant.value == "42"
+    assert module_constant.is_public is False
+    copied = model.serialize_rows([0])
+    assert '.常量 工程常量2, "10"' in copied
+    assert "模块常量" not in copied
+
+    inserted_id = model.insert_row(1)
+    assert inserted_id
+    assert model.rowCount() == 2
+    assert any(item.id == inserted_id for item in window.document.program.constants)
+
+    inserted_row = next(
+        row for row in range(model.rowCount()) if model.node_id(row) == inserted_id
+    )
+    assert model.delete_rows([inserted_row])
+    assert model.rowCount() == 1
+    assert not any(item.id == inserted_id for item in window.document.program.constants)
+    assert any(item.id == module_constant.id for item in window.document.program.constants)
+
+    pasted = model.paste_source_rows(1, '.常量 粘贴常量, "abc", 公开')
+    assert pasted
+    assert model.rowCount() == 2
+    pasted_constant = next(
+        item for item in window.document.program.constants if item.name == "粘贴常量"
+    )
+    assert pasted_constant.value == "abc"
+    assert pasted_constant.is_public
+    assert model.index(1, 0).data() == "粘贴常量"
+    window.close()
+
+
+def test_constants_property_count_excludes_module_constants(qtbot, tmp_path: Path) -> None:
+    """右侧属性栏的工程常量数量只统计工程常量，不把模块常量算进去。"""
+    from ui.panels import PropertyPanel
+
+    project = create_project("blank", "主项目")
+    project.constants.append(Constant(name="工程常量", value="9", is_public=True))
+    module = _module_program()
+    module.constants.append(Constant(name="模块常量", value="42"))
+    result = merge_e_module(
+        project,
+        EProjectConversion(program=module),
+        "常量模块",
+        tmp_path,
+    )
+
+    panel = PropertyPanel()
+    qtbot.addWidget(panel)
+    panel.show_node(result.program, "constants_root", result.program.id)
+
+    assert panel.table.item(0, 0).text() == "数量"
+    assert panel.table.item(0, 1).text() == "1"
+
+
+def test_module_function_selection_shows_declarations_without_code(qtbot, tmp_path: Path) -> None:
+    """点击模块函数只显示签名和参数，不创建模块源码页。"""
+    from ui.code_page import CodePage
+    from ui.main_window import MainWindow
+
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=_module_program()),
+        "文本模块",
+        tmp_path,
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document.replace_program(result.program, "test")
+    routine = next(result.program.all_subroutines())
+    before = [
+        window.code_tabs.widget(index)
+        for index in range(window.code_tabs.count())
+        if isinstance(window.code_tabs.widget(index), CodePage)
+    ]
+
+    window._on_node_selected("module_subroutine", routine.id)
+
+    assert window.code_tabs.currentWidget() is window.support_library_page
+    after = [
+        window.code_tabs.widget(index)
+        for index in range(window.code_tabs.count())
+        if isinstance(window.code_tabs.widget(index), CodePage)
+    ]
+    assert after == before
+    text = window.support_library_page.browser.toPlainText()
+    assert "取模块文本" in text
+    assert "参数" in text
+    assert "function" not in text
+    window.close()
+
+
+def test_module_reference_shows_overview_without_source_files(qtbot, tmp_path: Path) -> None:
+    """模块引用根节点只展示函数与常量概览，不展示源码文件。"""
+    from ui.code_page import CodePage
+    from ui.main_window import MainWindow
+
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=_module_program()),
+        "文本模块",
+        tmp_path,
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document.replace_program(result.program, "test")
+
+    window._on_node_selected("module_reference", result.reference.id)
+
+    assert window.code_tabs.currentWidget() is window.support_library_page
+    assert window.code_tabs.tabText(window.code_tabs.currentIndex()) == "模块声明"
+    assert not any(
+        isinstance(window.code_tabs.widget(index), CodePage)
+        for index in range(window.code_tabs.count())
+    )
+    text = window.support_library_page.browser.toPlainText()
+    assert "函数 (" in text
+    assert "取模块文本" in text
+    assert "头文件" not in text
+    assert ".版本" not in text
+    window.close()
+
+
+def test_module_reference_filters_public_and_internal_functions(qtbot, tmp_path: Path) -> None:
+    """模块声明页可按关键词和公开范围筛选函数。"""
+    from ui.main_window import MainWindow
+
+    program = _module_program()
+    program.assemblies[0].subroutines.append(Subroutine(name="内部函数"))
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=program),
+        "文本模块",
+        tmp_path,
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document.replace_program(result.program, "test")
+
+    window._on_node_selected("module_reference", result.reference.id)
+    page = window.support_library_page
+    assert not page.module_filter_bar.isHidden()
+    assert "公开函数 (1)" in page.browser.toPlainText()
+
+    page.module_filter_edit.setText("内部")
+    page._render_module_overview()
+    assert page.module_filter_count.text() == "显示 0 / 2"
+
+    page.module_scope_combo.setCurrentIndex(2)
+    page._render_module_overview()
+    text = page.browser.toPlainText()
+    assert "内部函数" in text
+    assert "取模块文本" not in text
+    assert page.module_filter_count.text() == "显示 1 / 2"
+
+    page.module_filter_edit.clear()
+    page.module_scope_combo.setCurrentIndex(1)
+    page._render_module_overview()
+    assert page.module_filter_count.text() == "显示 2 / 2"
+
+    window._on_node_selected("module_assembly", result.program.assemblies[0].id)
+    assert page.module_filter_bar.isHidden()
+    window.close()
+
+
+def test_module_candidates_respect_public_flag(tmp_path: Path) -> None:
+    """模块来源的函数、常量和类型只有公开项进入候选。"""
+    from model.editor_symbols import collect_editor_symbols
+    from ui.code_page import CodePage
+
+    module = _module_program()
+    assembly = module.assemblies[0]
+    assembly.subroutines.append(Subroutine(name="内部函数"))
+    assembly.type_definitions.extend([
+        TypeDefinition(name="公开类型", is_public=True),
+        TypeDefinition(name="内部类型"),
+    ])
+    module.constants.extend([
+        Constant(name="公开常量", value="1", is_public=True),
+        Constant(name="内部常量", value="2"),
+    ])
+    project = create_project("blank", "主项目")
+    project.assemblies.append(Assembly(
+        name="主程序集",
+        subroutines=[Subroutine(name="项目私有函数")],
+    ))
+    project.constants.append(Constant(name="项目私有常量", value="3"))
+    result = merge_e_module(
+        project,
+        EProjectConversion(program=module),
+        "候选模块",
+        tmp_path,
+    )
+
+    entries = CodePage._symbol_completion_entries(
+        collect_editor_symbols(result.program),
+        program=result.program,
+    )
+    names = {entry[0] for entry in entries}
+
+    assert {"取模块文本", "公开类型", "公开常量"} <= names
+    assert not {"内部函数", "内部类型", "内部常量"} & names
+    assert {"项目私有函数", "项目私有常量"} <= names
+
+
+def test_merge_module_rejects_name_conflict(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    project.assemblies.append(Assembly(name="模块程序集"))
+    conversion = EProjectConversion(program=_module_program())
+
+    with pytest.raises(EModuleImportError, match="程序集与当前项目重名"):
+        merge_e_module(project, conversion, "文本模块", tmp_path)
+
+
+def test_merge_module_rejects_duplicate_subroutine(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    project.assemblies.append(Assembly(
+        name="主程序集",
+        subroutines=[Subroutine(name="取模块文本")],
+    ))
+    conversion = EProjectConversion(program=_module_program())
+
+    with pytest.raises(EModuleImportError, match="子程序与当前项目重名"):
+        merge_e_module(project, conversion, "文本模块", tmp_path)
+
+
+def test_module_type_moves_into_project_declarations(tmp_path: Path) -> None:
+    module = _module_program()
+    module.assemblies[0].type_definitions.append(TypeDefinition(
+        name="模块类型",
+        members=[Variable(name="值", type=DataType("整数型"))],
+    ))
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=module),
+        "类型模块",
+        tmp_path,
+    )
+
+    assert any(
+        item.name == "模块类型"
+        for assembly in result.program.assemblies
+        for item in assembly.type_definitions
+    )
+    assert not any(
+        assembly.name == "模块程序集" and assembly.type_definitions
+        for assembly in result.program.assemblies
+    )
+
+    project_file = tmp_path / "主项目.suproj"
+    ProjectDocument(result.program).save(project_file)
+    loaded = ProjectDocument.load(project_file).program
+    assert any(
+        item.name == "模块类型"
+        for assembly in loaded.assemblies
+        for item in assembly.type_definitions
+    )
+
+
+def test_module_constants_merge_and_survive_round_trip(tmp_path: Path) -> None:
+    module = _module_program()
+    module.constants.append(Constant(
+        name="JSON_OK", value="0", is_public=True, remark="成功",
+    ))
+    result = merge_e_module(
+        create_project("blank", "主项目"),
+        EProjectConversion(program=module),
+        "常量模块",
+        tmp_path,
+    )
+
+    assert [(item.name, item.value, item.is_public) for item in result.program.constants] == [
+        ("JSON_OK", "0", True)
+    ]
+    assert result.stats["constants"] == 1
+
+    project_file = tmp_path / "主项目.suproj"
+    ProjectDocument(result.program).save(project_file)
+    loaded = ProjectDocument.load(project_file).program
+    assert [(item.name, item.value, item.remark) for item in loaded.constants] == [
+        ("JSON_OK", "0", "成功")
+    ]
+
+
+def test_merge_module_rejects_duplicate_constant(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    project.constants.append(Constant(name="JSON_OK", value="1"))
+    module = _module_program()
+    module.constants.append(Constant(name="JSON_OK", value="0"))
+
+    with pytest.raises(EModuleImportError, match="常量与当前项目重名"):
+        merge_e_module(project, EProjectConversion(program=module), "常量模块", tmp_path)
+
+
+def test_merged_module_survives_project_round_trip(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    conversion = EProjectConversion(program=_module_program())
+
+    result = merge_e_module(project, conversion, "文本模块", tmp_path)
+    project_file = tmp_path / "主项目.suproj"
+    ProjectDocument(result.program).save(project_file)
+
+    loaded = ProjectDocument.load(project_file).program
+    assert [item.name for item in loaded.assemblies] == ["模块程序集"]
+    assert [item.name for item in loaded.assemblies[0].subroutines] == ["取模块文本"]
+    assert loaded.module_references[0].path == "modules/文本模块"
+
+
+def test_merge_module_keeps_existing_program_copy_untouched(tmp_path: Path) -> None:
+    project = create_project("blank", "主项目")
+    before = project.to_dict()
+    conversion = EProjectConversion(program=_module_program())
+
+    merge_e_module(project, conversion, "文本模块", tmp_path)
+
+    assert project.to_dict() == before

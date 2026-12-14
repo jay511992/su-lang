@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from model.editor_settings import EditorSettings
@@ -73,7 +73,7 @@ _IMPORT_FIELDS: dict[int, str] = {
     41: "builtin_type_color",
     45: "user_type_color",
     # 5.41+ 的“所引用……”色是编辑器实际使用时显示的颜色，优先于声明色。
-    59: "member_variable_color",
+    59: "component_color",
     60: "global_variable_color",
     61: "assembly_color",
     62: "local_variable_color",
@@ -99,7 +99,7 @@ _EXPORT_FIELDS: dict[int, str] = {
     48: "table_grid", 49: "table_header_foreground", 50: "table_header_background",
     51: "table_foreground", 52: "table_background",
     53: "table_selection_foreground", 54: "table_selection_background",
-    58: "user_type_color", 59: "member_variable_color",
+    58: "user_type_color", 59: "component_color",
     60: "global_variable_color", 61: "assembly_color", 62: "local_variable_color",
     63: "parameter_color",
 }
@@ -202,11 +202,86 @@ def e_language_palette_from_settings(settings: EditorSettings) -> tuple[int, ...
     palette = list(parse_palette_text(normalized.e_language_palette))
     if len(palette) < 58:
         palette = list(DEFAULT_E_LANGUAGE_PALETTE)
+    # 以导入色表重建基线，只回写用户实际修改的 SuLang 字段。这样原样导入再导出
+    # 不会因 SuLang 合并了部分语义色而破坏易语言独有的定义名、分表或属性表颜色。
+    baseline = settings_from_e_language_palette(tuple(palette), base=normalized).to_dict()
     values = normalized.to_dict()
     for index, field in _EXPORT_FIELDS.items():
-        if index + 1 < len(palette):
+        if index + 1 < len(palette) and str(values[field]).casefold() != str(baseline[field]).casefold():
             palette[index + 1] = _color_int(str(values[field]))
     return tuple(palette)
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyGridColors:
+    """属性栏实际使用的易语言属性表颜色，而非代码声明表颜色。"""
+
+    table_background: str
+    table_foreground: str
+    table_grid: str
+    table_header_background: str
+    table_header_foreground: str
+    table_selection_background: str
+    table_selection_foreground: str
+    disabled_foreground: str
+    selection_disabled_foreground: str
+
+
+def e_language_property_grid_colors(settings: EditorSettings) -> PropertyGridColors:
+    """读取 CLR 48～56 号属性表项；无 CLR 时回退到通用表格色。"""
+    normalized = settings.normalized()
+    palette = parse_palette_text(normalized.e_language_palette)
+    values = {
+        "table_grid": normalized.table_grid,
+        "table_header_foreground": normalized.table_header_foreground,
+        "table_header_background": normalized.table_header_background,
+        "table_foreground": normalized.table_foreground,
+        "table_background": normalized.table_background,
+        "table_selection_foreground": normalized.table_selection_foreground,
+        "table_selection_background": normalized.table_selection_background,
+    }
+    disabled = _mix(normalized.table_foreground, normalized.table_background, 0.42)
+    selection_disabled = _mix(
+        normalized.table_selection_foreground, normalized.table_selection_background, 0.42
+    )
+    if 56 + 1 < len(palette):
+        indices = {
+            "table_grid": 48,
+            "table_header_foreground": 49,
+            "table_header_background": 50,
+            "table_foreground": 51,
+            "table_background": 52,
+            "table_selection_foreground": 53,
+            "table_selection_background": 54,
+        }
+        for field, index in indices.items():
+            values[field] = _rgb(palette[index + 1])
+        disabled = _rgb(palette[55 + 1])
+        selection_disabled = _rgb(palette[56 + 1])
+    return PropertyGridColors(**values, disabled_foreground=disabled,
+                              selection_disabled_foreground=selection_disabled)
+
+
+def settings_for_e_language_table(settings: EditorSettings, section: str) -> EditorSettings:
+    """保留易语言分表底色；用户修改通用表格色后则以 SuLang 设置为准。"""
+    normalized = settings.normalized()
+    palette = parse_palette_text(normalized.e_language_palette)
+    indices = {
+        "assembly": (6, 7),
+        "assembly_variables": (6, 7),
+        "declaration": (8, 9),
+        "parameters": (10, 11),
+        "variables": (10, 11),
+    }.get(section)
+    if indices is None or max(indices) + 1 >= len(palette):
+        return normalized
+    baseline = settings_from_e_language_palette(palette, base=normalized)
+    values = normalized.to_dict()
+    for field, index in zip(("table_header_background", "table_background"), indices, strict=True):
+        if str(values[field]).casefold() == str(getattr(baseline, field)).casefold():
+            values[field] = _rgb(palette[index + 1])
+    return EditorSettings.from_mapping(values)
+
 
 
 def write_e_language_palette(path: str | Path, settings: EditorSettings) -> None:

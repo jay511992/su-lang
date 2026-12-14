@@ -107,7 +107,7 @@ DEFAULT_FLOW_COMMANDS: tuple[FlowCommandSpec, ...] = (
           pair_key="if_true", hidden=True, closes=True, conditional=True),
     _spec("switch", "判断", "switch", role=FlowRole.START, paint=FlowPaintType.START,
           pair_key="judge_end", starts=True, conditional=True),
-    _spec("judge_start", "判断开始", role=FlowRole.START, paint=FlowPaintType.START,
+    _spec("judge_start", "判断开始", "判断开始断", role=FlowRole.START, paint=FlowPaintType.START,
           pair_key="judge_finish", starts=True, conditional=True),
     _spec("judge_default", "默认", role=FlowRole.BRANCH, paint=FlowPaintType.BRANCH,
           hidden=True, branch=True, conditional=True),

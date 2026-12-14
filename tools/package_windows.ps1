@@ -24,6 +24,7 @@ $RequiredTools = @(
     "msvc/debuggers/x64/breakin.exe",
     "msvc/debuggers/x86/cdb.exe",
     "msvc/debuggers/x86/breakin.exe",
+    "vendor/e-packager/e-packager.exe",
     "msvc/manifest.json"
 )
 $ForbiddenTargets = @(

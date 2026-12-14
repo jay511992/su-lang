@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from modules.system_keywords import (
     BINARY_SYSTEM_KEYWORDS,
@@ -31,9 +32,18 @@ _CODE_PUNCTUATION = str.maketrans({
     "＊": "*",
     "／": "/",
     "％": "%",
+    "×": "*",
+    "÷": "/",
     "＜": "<",
     "＞": ">",
     "＝": "=",
+    # 易语言源码常直接使用数学关系符；必须补成 ASCII 运算符，否则
+    # 语法预检会把“参数 ≤ 0”误判成两个表达式缺少运算符。
+    "≤": "<=",
+    "≥": ">=",
+    "≠": "!=",
+    "≡": "==",
+    "≈": "==",
     "！": "!",
     "＆": "&",
     "｜": "|",
@@ -154,11 +164,16 @@ def normalize_code_input(text: str, prefix: str = "") -> str:
     return normalize_code_punctuation(prefix_value + str(text))[len(prefix_value):]
 
 
+@lru_cache(maxsize=4096)
 def normalize_code_spacing(text: str) -> str:
     """统一代码调用、参数分隔符和二元运算符周围的空格。
 
     本函数会先统一代码标点，再保护字符串、字符字面量和注释。空参数槽
     保留一个可见空格，便于补全后直接在括号内填写参数。
+
+    这是无副作用的纯字符串函数，且同一源码行会在序列化、断点行号计算和
+    代码生成中反复出现，因此带上限缓存以避免重复计算。调用方须传入不可
+    变的 ``str``；编辑器输入和生成器均满足该前提。
     """
     value = normalize_code_punctuation(str(text))
     masked, protected = _mask_protected_text(value)
@@ -396,9 +411,14 @@ def _comma_starts_empty_slot(tokens: list[str], index: int) -> bool:
 
 
 def _starts_apostrophe_comment(text: str, index: int, line_start: int) -> bool:
-    """识别易源码单引号注释，同时保留完整的字符字面量。"""
+    """识别易源码单引号注释，同时保留完整的字符字面量。
+
+    易源码里已注释掉的流程行常写成 ``.' 如果真 (...)``：单引号前还有
+    一个点号。这种情况同样属于行注释，不能把整行当成未闭合字符串。
+    """
     prefix = text[line_start:index]
-    if prefix.strip() and not prefix[-1].isspace():
+    trimmed = prefix.rstrip()
+    if trimmed and not prefix[-1].isspace() and not trimmed.endswith((".", "．")):
         return False
     escaped = False
     for character in text[index + 1:]:

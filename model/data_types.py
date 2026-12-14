@@ -51,8 +51,6 @@ def resolve_type(program: Program, value: str, current: DataType, allow_void: bo
         raise ValueError("类型名称必须是有效的类型名或限定名称")
     if name == "无返回值" and not allow_void:
         raise ValueError("参数和变量不能使用无返回值类型")
-    if name == "通用型":
-        raise ValueError("通用型仅供内部使用，请选择具体类型")
     if any(item.is_class and item.name == name for item in program.assemblies):
         return DataType(name, name, True)
     matches = [

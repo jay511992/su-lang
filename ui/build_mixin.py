@@ -20,7 +20,7 @@ from services.build_service import BuildService
 from ui.build_environment_dialog import BuildConfigurationDialog
 
 if TYPE_CHECKING:
-    from ui.main_window_protocol import MainWindowProtocol
+    from ui.main_window_protocol import BuildHostProtocol
 
 
 class _BuildWorker(QThread):
@@ -75,12 +75,12 @@ class BuildMixin:
 
     _build_worker: _BuildWorker | None
 
-    def _effective_build_configuration(self: MainWindowProtocol) -> BuildConfiguration:
+    def _effective_build_configuration(self: BuildHostProtocol) -> BuildConfiguration:
         """返回构建服务解析后的当前项目配置。"""
         configuration = self.document.get_build_configuration()
         return self.build_service.effective_configuration(configuration, self._project_root())
 
-    def _sync_build_controls(self: MainWindowProtocol) -> None:
+    def _sync_build_controls(self: BuildHostProtocol) -> None:
         if not hasattr(self, "configuration_combo"):
             return
         self._updating_build_controls = True
@@ -100,14 +100,14 @@ class BuildMixin:
                                      "使用工具栏独立按钮重新编译、清理和检查项目")
         self._update_debug_actions()
 
-    def _configuration_changed(self: MainWindowProtocol, value: str) -> None:
+    def _configuration_changed(self: BuildHostProtocol, value: str) -> None:
         if self._updating_build_controls or not value:
             return
         configuration = self.document.get_build_configuration()
         configuration.name = value
         self._apply_build_configuration(configuration)
 
-    def _platform_changed(self: MainWindowProtocol, value: str) -> None:
+    def _platform_changed(self: BuildHostProtocol, value: str) -> None:
         if self._updating_build_controls or not value:
             return
         configuration = self.document.get_build_configuration()
@@ -117,7 +117,7 @@ class BuildMixin:
             configuration.platform = "x64"
         self._apply_build_configuration(configuration)
 
-    def _apply_build_configuration(self: MainWindowProtocol, configuration: BuildConfiguration) -> bool:
+    def _apply_build_configuration(self: BuildHostProtocol, configuration: BuildConfiguration) -> bool:
         if not self.has_open_project:
             return False
         try:
@@ -137,7 +137,7 @@ class BuildMixin:
             return False
 
 
-    def configure_build_environment(self: MainWindowProtocol, _checked: bool = False, *, tab: str = "build") -> None:
+    def configure_build_environment(self: BuildHostProtocol, _checked: bool = False, *, tab: str = "build") -> None:
         if not self.has_open_project or self._execution_active():
             self._launch_debug_after_config = False
             return
@@ -152,7 +152,7 @@ class BuildMixin:
             self._launch_debug_after_config = False
             dialog.deleteLater()
 
-    def detect_build_environment(self: MainWindowProtocol) -> None:
+    def detect_build_environment(self: BuildHostProtocol) -> None:
         self.show_output_tab("输出")
         self.output_message(f"[IDE] Python {sys.version.split()[0]} · {sys.executable}")
         for line in self.build_service.environment_report(
@@ -160,18 +160,18 @@ class BuildMixin:
         ):
             self.output_message(f"[环境] {line}")
 
-    def check_project(self: MainWindowProtocol) -> bool:
+    def check_project(self: BuildHostProtocol) -> bool:
         if not self.has_open_project:
             return False
         self.show_output_tab("输出")
         try:
             # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
             self.sync_all_pages(force=True)
-            errors = [issue for issue in self.document.validate() if issue.level == "error"]
+            errors = self._project_validation_errors()
             if errors:
                 self._report_execution_error(
                     "文档检查未通过：",
-                    diagnostics=[self._format_validation_issue(issue) for issue in errors],
+                    diagnostics=errors,
                 )
                 self.statusBar().showMessage("文档检查未通过", 5000)
                 return False
@@ -183,17 +183,17 @@ class BuildMixin:
             self._report_execution_error(f"文档检查失败：{error}")
             return False
 
-    def export_cpp_project(self: MainWindowProtocol) -> None:
+    def export_cpp_project(self: BuildHostProtocol) -> None:
         if not self.has_open_project or self._execution_active():
             return
         try:
             # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
             self.sync_all_pages(force=True)
-            errors = [issue for issue in self.document.validate() if issue.level == "error"]
+            errors = self._project_validation_errors()
             if errors:
                 self._report_execution_error(
                     "导出前检查失败：",
-                    diagnostics=[self._format_validation_issue(issue) for issue in errors],
+                    diagnostics=errors,
                 )
                 return
             directory = QFileDialog.getExistingDirectory(self, "选择 C++ 导出目录", str(self._project_root() / "export"))
@@ -208,7 +208,7 @@ class BuildMixin:
         except (OSError, KeyError, ValueError) as error:
             self._report_execution_error(f"导出 C++ 项目失败：{error}")
 
-    def build_cpp_project(self: MainWindowProtocol, operation: str = "build") -> None:
+    def build_cpp_project(self: BuildHostProtocol, operation: str = "build") -> None:
         if not self.has_open_project or self._execution_active():
             return
         if isinstance(operation, bool):
@@ -220,7 +220,7 @@ class BuildMixin:
             self.sync_all_pages(force=True)
             # 编译前完整校验易代码，包含函数参数数量和类型，
             # 预检失败时不启动后台 C++ 编译。
-            errors = [self._format_validation_issue(issue) for issue in self.document.validate() if issue.level == "error"]
+            errors = self._project_validation_errors()
             if errors:
                 self._report_execution_error("C++ 构建失败：", diagnostics=errors)
                 return
@@ -240,7 +240,7 @@ class BuildMixin:
             self._report_execution_error(f"C++ 构建失败：{error}")
 
     def _save_before_build(
-        self: MainWindowProtocol,
+        self: BuildHostProtocol,
         *,
         sync_pages: bool = True,
         validate: bool = True,
@@ -259,7 +259,7 @@ class BuildMixin:
             return False
         return True
 
-    def _start_build_worker(self: MainWindowProtocol, program, root, configuration, operation, callback) -> None:
+    def _start_build_worker(self: BuildHostProtocol, program, root, configuration, operation, callback) -> None:
         current = getattr(self, "_build_worker", None)
         if current is not None and current.isRunning():
             self.statusBar().showMessage("已有编译任务正在执行", 3000)
@@ -279,7 +279,29 @@ class BuildMixin:
         self.statusBar().showMessage("正在编译…", 0)
         worker.start()
 
-    def _on_build_worker_finished(self: MainWindowProtocol) -> None:
+    def _shutdown_build_worker(self: BuildHostProtocol, timeout_ms: int = 1500) -> bool:
+        """停止并清理构建线程，返回宿主窗口是否可安全销毁。
+
+        作为窗口关闭与测试拆卸共用的生命周期入口：线程仍在运行时先请求中断
+        并等待，超时返回 ``False`` 让调用方保留窗口，避免销毁运行中的
+        ``QThread`` 触发 Qt 致命错误；线程已结束时立即释放宿主引用，不再
+        依赖 ``deleteLater`` 的事件循环投递，消除测试间的线程残留与累积超时。
+        """
+        worker = getattr(self, "_build_worker", None)
+        if worker is None:
+            # 线程已回收但状态标志未复位时也要清理，否则 _execution_active()
+            # 会一直认为仍有构建在执行。
+            self._build_task_active = False
+            return True
+        if worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(timeout_ms):
+                return False
+        self._build_worker = None
+        self._build_task_active = False
+        return True
+
+    def _on_build_worker_finished(self: BuildHostProtocol) -> None:
         self._build_worker = None
         self._build_task_active = False
         self._update_debug_actions()
@@ -290,7 +312,12 @@ class BuildMixin:
             self._start_debug_after_build = False
             QTimer.singleShot(0, self._start_debug_session)
 
-    def _finish_build(self: MainWindowProtocol, result, operation: str) -> None:
+    def _build_diagnostic_lines(self: BuildHostProtocol, result) -> list[str]:
+        """把构建结果里的结构化调用问题补成可定位的诊断行。"""
+        issues = getattr(result, "diagnostics", ()) or ()
+        return [self._format_validation_issue(issue) for issue in issues]
+
+    def _finish_build(self: BuildHostProtocol, result, operation: str) -> None:
         if getattr(result, "cancelled", False):
             self._launch_after_build = False
             self._start_debug_after_build = False
@@ -305,12 +332,23 @@ class BuildMixin:
                     source_positions[statement_id] = (code_file.id, line)
             self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
             self.output_panel.errors.refresh_locations()
-        if result.output:
+        diagnostics = self._build_diagnostic_lines(result)
+        if diagnostics:
+            # 构建器只发出语句消息，界面统一补齐“文件:行:列”，错误列表
+            # 才能显示文件列并支持双击定位。
+            self.output.appendPlainText("函数调用检查失败：")
+            self.output.appendPlainText("\n".join(diagnostics))
+        elif result.output:
             self.output.appendPlainText(result.output)
-            if not result.success:
-                QApplication.beep()
+        if not result.success:
+            QApplication.beep()
+            if diagnostics:
+                self.output_panel.errors.appendPlainText(
+                    "\n".join(f"[错误] {line}" for line in diagnostics)
+                )
+            elif result.output:
                 self.output_panel.errors.appendPlainText(result.output)
-                self.show_output_tab("错误列表")
+            self.show_output_tab("错误列表")
         if result.output_path:
             self.output.appendPlainText(f"[输出] {result.output_path}")
         elapsed = monotonic() - getattr(self, "_build_started_at", monotonic())
@@ -318,13 +356,13 @@ class BuildMixin:
         self.statusBar().showMessage("编译完成" if result.success else "编译失败", 5000)
         self._update_debug_actions()
 
-    def _finish_build_error(self: MainWindowProtocol, message: str, operation: str) -> None:
+    def _finish_build_error(self: BuildHostProtocol, message: str, operation: str) -> None:
         self._report_execution_error(f"C++ 构建失败：{message}")
         self.output.appendPlainText(f"[构建] 任务异常 · {operation}")
         self._launch_after_build = False
         self._update_debug_actions()
 
-    def _ensure_managed_tool_directory(self: MainWindowProtocol, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:
+    def _ensure_managed_tool_directory(self: BuildHostProtocol, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:
         """确保自动托管模式下共享 IDE 工具目录可用。
 
         在启动 CMake/GDB 之前检查便携工具包是否存在，若缺失则直接提示并给出环境对话框入口。
@@ -342,7 +380,7 @@ class BuildMixin:
             )
         return available
 
-    def _project_root(self: MainWindowProtocol) -> Path:
+    def _project_root(self: BuildHostProtocol) -> Path:
         if self.current_file is not None:
             return self.current_file.parent.resolve()
         return Path.cwd().resolve()

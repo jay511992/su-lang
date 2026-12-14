@@ -101,8 +101,11 @@ _ALIASES = {
     "windows_root": "form", "resources_root": "resource", "resource_editor": "resource",
     "assemblies_root": "assembly", "classes_root": "class", "dll_commands_root": "syntax_command",
     "global_variables_root": "global_variable", "types_root": "type_definition",
+    "constants_root": "library_constant", "constant": "library_constant",
     "modules_root": "library", "native_dependencies_root": "library",
+    "support_libraries_root": "library",
     "module_group": "library", "native_dependency_group": "library",
+    "support_library_group": "library",
 }
 
 # 双主题图标类别色：暗色为浅亮分类配色；浅色为深一档同色系，保证浅灰/白底可读。

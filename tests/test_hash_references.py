@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLineEdit
 
 from compiler.cpp_generator import CppGenerator
-from model.ast import Statement, TypeDefinition
+from model.ast import Constant, Statement, TypeDefinition
 from model.editor_symbols import collect_editor_symbols
 from model.project_templates import create_project
 from model.resources import ProjectResource
@@ -17,6 +17,7 @@ from modules.call_validation import (
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.completion import (
+    PROJECT_CONSTANT_CATEGORY,
     PROJECT_RESOURCE_CATEGORY,
     SUPPORT_LIBRARY_CONSTANT_CATEGORY,
     SmartCompleter,
@@ -30,6 +31,10 @@ def make_program():
     program.resources = [
         ProjectResource(name="图片1", resource_id="2000", path="a.bmp"),
         ProjectResource(name="应用图标", resource_id="APP_ICON", path="a.ico"),
+    ]
+    program.constants = [
+        Constant(name="最大数量", value="100", is_public=True, remark="数组上限"),
+        Constant(name="内部标记", value="1"),
     ]
     program.assemblies[0].type_definitions = [TypeDefinition(name="自定义类型")]
     return program
@@ -56,6 +61,7 @@ def test_resource_symbols_are_available_to_editor_and_call_validation():
     program = make_program()
     symbols = collect_editor_symbols(program)
     assert symbols.resources == ("图片1", "2000", "应用图标", "APP_ICON")
+    assert symbols.constants == ("最大数量", "内部标记")
 
     resolver = _FunctionResolver()
     _resolver, constant_types = _library_symbols(program, None)
@@ -68,6 +74,11 @@ def test_resource_symbols_are_available_to_editor_and_call_validation():
     entries = CodePage._symbol_completion_entries(symbols, program=program)
     resource_entries = [item for item in entries if item[2] == PROJECT_RESOURCE_CATEGORY]
     assert {item[0] for item in resource_entries} == {"图片1", "2000", "应用图标", "APP_ICON"}
+    constant_entries = [item for item in entries if item[2] == PROJECT_CONSTANT_CATEGORY]
+    assert {item[0] for item in constant_entries} == {"最大数量", "内部标记"}
+    assert "值：100" in next(
+        item[9] for item in constant_entries if item[0] == "最大数量"
+    )
     type_entries = [item for item in entries if item[2] == "类型"]
     assert {item[0] for item in type_entries} == {"自定义类型"}
 
@@ -99,6 +110,7 @@ def test_code_editor_hash_query_lists_only_constants_and_resources(qtbot):
     }
     names = {model.index(row, 0).data() for row in range(model.rowCount())}
     assert SUPPORT_LIBRARY_CONSTANT_CATEGORY in categories
+    assert PROJECT_CONSTANT_CATEGORY in categories
     assert PROJECT_RESOURCE_CATEGORY in categories
     assert "类型" not in categories
     assert "自定义类型" not in names

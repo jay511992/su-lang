@@ -2,7 +2,7 @@
 
 import pytest
 
-from model.ast import Statement, Subroutine
+from model.ast import DataType, Parameter, Statement, Subroutine
 from model.validator import ModelValidator
 from modules.call_validation import validate_function_calls
 from modules.source_syntax import SourceSyntaxValidator
@@ -91,25 +91,37 @@ def test_valid_syntax_keeps_literals_comments_and_expressions(source):
 
 
 def test_syntax_and_three_bad_parameters_share_one_call_diagnostic():
+    """语法尾随文本与三个坏参数合并为一条诊断。
+
+    调试输出函数已放宽为通用型可变参数，改用严格的“检查参数”子程序承载。
+    """
     program = ProjectDocument.create_default().program
-    source = '输出调试文本 (1, 2, 3)、、'
+    source = '检查参数 ("甲", "乙", "丙")、、'
     next(program.all_subroutines()).statements = [Statement(text=source)]
+    program.assemblies[0].subroutines.append(Subroutine(
+        name='检查参数',
+        parameters=[Parameter(name=f'参数{number}', type=DataType('整数型')) for number in range(3)],
+    ))
     issues = validate_function_calls(program)
     assert len(issues) == 1
-    assert issues[0].column == source.index('1') + 1
+    assert issues[0].column == source.index('"甲"') + 1
     assert all(f'第 {number} 个参数' in issues[0].message for number in (1, 2, 3))
     assert '多余内容：、、' in issues[0].message
 
 
 def test_nested_calls_and_separate_statements_keep_individual_diagnostics():
+    """嵌套调用与独立语句各自产生诊断，列号与语句归属正确。"""
     program = ProjectDocument.create_default().program
-    sources = ['调试输出 (输出调试文本 (1 + )，输出调试文本 (2))', '取主机名 ()、、']
+    sources = ['调试输出 (检查参数 ("甲"), 检查参数 ("乙"))', '取主机名 ()、、']
     statements = [Statement(text=source) for source in sources]
     next(program.all_subroutines()).statements = statements
+    program.assemblies[0].subroutines.append(Subroutine(
+        name='检查参数', parameters=[Parameter(name='参数0', type=DataType('整数型'))],
+    ))
     issues = validate_function_calls(program)
     assert len(issues) == 3
-    assert issues[0].column == sources[0].index('+') + 1
-    assert issues[1].column == sources[0].index('2') + 1
+    assert issues[0].column == sources[0].index('"甲"') + 1
+    assert issues[1].column == sources[0].index('"乙"') + 1
     assert issues[2].statement_id == statements[1].id
 
 
@@ -124,13 +136,12 @@ def test_broken_delimiters_suppress_cascading_argument_errors():
 
 @pytest.mark.parametrize('source', ['调试输出 (1 /* 未闭合备注', '输出调试文本 (1) /* 未闭合备注'])
 def test_unclosed_comment_does_not_duplicate_call_diagnostics(source):
+    """未闭合备注只报一条语法诊断，不重复产生参数错误。"""
     program = ProjectDocument.create_default().program
     next(program.all_subroutines()).statements = [Statement(text=source)]
     issues = validate_function_calls(program)
     assert len(issues) == 1
     assert '块备注缺少结束标记' in issues[0].message
-    if source.startswith('输出调试文本'):
-        assert '第 1 个参数' in issues[0].message
 
 
 def test_block_remarks_preserve_later_code_and_original_column():
@@ -173,6 +184,18 @@ def test_extreme_nesting_produces_diagnostic_instead_of_crashing(source):
 
 def test_long_flat_expression_does_not_consume_parser_recursion():
     source = '结果 = ' + ' + '.join(['1'] * 2000)
+    assert SourceSyntaxValidator().analyze(source).issue is None
+
+
+@pytest.mark.parametrize('source', [
+    ".如果真 (参数_初始缓存大小 ≤ 0)",
+    ".如果真 (参数_值 ≥ 1 且 参数_值 ≠ 2)",
+    ".' 如果真 (匿名局部变量_3 ＝ 98)",
+    ".' 判断循环尾 ()",
+    "参数_值 [匿名局部变量_3].置指针 (匿名局部变量_1 [匿名局部变量_3])",
+])
+def test_imported_e_source_quirks_pass_preflight(source):
+    """易模块里的数学关系符、点单引号备注及数组元素成员调用不应误报。"""
     assert SourceSyntaxValidator().analyze(source).issue is None
 
 

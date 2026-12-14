@@ -7,10 +7,55 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
-from model.ast import TypeDefinition, Variable
+from model.ast import Assembly, TypeDefinition, Variable
 from state.document import ProjectDocument
 from ui.declaration_file_page import DeclarationFilePage
 from ui.main_window import MainWindow
+
+
+def test_empty_assemblies_do_not_render_blank_declaration_tables(qtbot):
+    """只有含声明的程序集才建表，空程序集不再生成只有表头的空白块。"""
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.global_variables = [Variable(name="全局值")]
+    assembly.type_definitions = [TypeDefinition(
+        name="用户类型",
+        members=[Variable(name="字段")],
+    )]
+    for index in range(3):
+        empty = Assembly(name=f"空程序集{index}")
+        document.program.assemblies.append(empty)
+        document.code_file_for_kind("globals").assembly_ids.append(empty.id)
+        document.code_file_for_kind("types").assembly_ids.append(empty.id)
+
+    globals_page = DeclarationFilePage(
+        document, document.code_file_for_kind("globals").id
+    )
+    qtbot.addWidget(globals_page)
+    assert len(globals_page.tables) == 1
+    assert globals_page.tables[0].model().section == "global_variables"
+    assert globals_page.tables[0].model().rowCount() == 1
+
+    types_page = DeclarationFilePage(
+        document, document.code_file_for_kind("types").id
+    )
+    qtbot.addWidget(types_page)
+    assert [table.model().section for table in types_page.tables] == [
+        "type_definitions", "members",
+    ]
+    assert all(table.model().rowCount() for table in types_page.tables)
+
+
+def test_declaration_page_keeps_one_empty_table_when_no_declarations(qtbot):
+    """工程完全没有声明时仍保留一张空白表用于新增。"""
+    document = ProjectDocument.create_default()
+    types_page = DeclarationFilePage(
+        document, document.code_file_for_kind("types").id
+    )
+    qtbot.addWidget(types_page)
+    assert len(types_page.tables) == 1
+    assert types_page.tables[0].model().rowCount() == 0
+    assert types_page.tables[0].model().section == "type_definitions"
 
 
 @pytest.fixture(params=[

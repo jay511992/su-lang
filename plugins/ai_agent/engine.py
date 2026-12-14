@@ -124,21 +124,46 @@ class AgentEngine:
                 if call["id"] in call_ids or not isinstance(function, dict) or not isinstance(function.get("name"), str):
                     raise ValueError("模型工具调用格式错误或包含重复 ID")
                 call_ids.add(call["id"])
+            prepared: list[tuple[dict, dict, str]] = []
             for call in calls:
+                function = call["function"]
+                raw_arguments = function.get("arguments", "{}")
+                try:
+                    if isinstance(raw_arguments, dict):
+                        arguments = raw_arguments
+                    elif isinstance(raw_arguments, str):
+                        arguments = json.loads(raw_arguments)
+                    else:
+                        raise TypeError("工具参数必须是 JSON 对象或 JSON 字符串")
+                    if not isinstance(arguments, dict):
+                        raise TypeError("工具参数 JSON 顶层必须是对象")
+                    error = ""
+                except (ValueError, TypeError) as exception:
+                    arguments = {}
+                    error = str(exception)
+                prepared.append((call, arguments, error))
+            if any(error for _call, _arguments, error in prepared):
+                # 参数错误交给模型修复，但整批不执行，避免前几个写工具先产生部分变更。
+                for call, _arguments, error in prepared:
+                    name = call["function"].get("name", "")
+                    detail = error or "同批次其他工具参数无效，请重新发起完整工具批次"
+                    emit("activity", ActivityEvent(
+                        f"tool-{round_index}-{call['id']}", tool_title(name, None), "error", detail,
+                    ))
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({
+                        "error": f"工具批次未执行：{detail}", "batch_executed": False, "retryable": True,
+                    }, ensure_ascii=False)})
+                continue
+            for call, arguments, _error in prepared:
                 if stop.is_set():
                     raise CancelledError()
-                function = call.get("function", {})
-                name = function.get("name", "")
+                name = call["function"].get("name", "")
                 emit("tool", name)
                 activity_key = f"tool-{round_index}-{call['id']}"
-                title = tool_title(name, None)
+                title = tool_title(name, arguments)
                 if name != "update_plan":
                     emit("activity", ActivityEvent(activity_key, title))
                 try:
-                    arguments = json.loads(function.get("arguments", "{}"))
-                    title = tool_title(name, arguments)
-                    if name != "update_plan":
-                        emit("activity", ActivityEvent(activity_key, title))
                     result = tools.execute(name, arguments)
                 except (ValueError, KeyError, TypeError) as error:
                     result = {"error": str(error)}

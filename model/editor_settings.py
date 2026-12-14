@@ -139,6 +139,8 @@ class EditorSettings:
     local_variable_color: str = "#9cdcfe"
     global_variable_color: str = "#4fc1ff"
     member_variable_color: str = "#9cdcfe"
+    # 窗体设计器中的组件实例名；易语言 CLR 第 59 项“所引用窗口组件名称前景”。
+    component_color: str = "#9cdcfe"
     assembly_color: str = "#4ec9b0"
     string_color: str = "#ce9178"
     number_color: str = "#b5cea8"
@@ -255,6 +257,9 @@ class EditorSettings:
             ),
             member_variable_color=_color(
                 values.get("member_variable_color"), defaults.member_variable_color
+            ),
+            component_color=_color(
+                values.get("component_color"), defaults.component_color
             ),
             assembly_color=_color(values.get("assembly_color"), defaults.assembly_color),
             string_color=_color(values.get("string_color"), defaults.string_color),

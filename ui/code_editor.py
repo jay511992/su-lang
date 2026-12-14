@@ -221,12 +221,17 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.local_variable_format = QTextCharFormat()
         self.global_variable_format = QTextCharFormat()
         self.member_variable_format = QTextCharFormat()
+        self.component_format = QTextCharFormat()
         self.assembly_format = QTextCharFormat()
         self.comment_format = QTextCharFormat()
         self.string_format = QTextCharFormat()
         self.number_format = QTextCharFormat()
         self._patterns: list[tuple[QRegularExpression, dict[str, QTextCharFormat]]] = []
-        self._number_pattern = QRegularExpression(r"\b\d+(?:\.\d+)?\b")
+        # Qt 的 \b 不把汉字当作单词字符，会把“按钮1”的编号单独染色；
+        # 显式排除标识符邻接，保证组件名和含数字的变量保持整体颜色。
+        self._number_pattern = QRegularExpression(
+            r"(?<![\p{L}\p{N}_])\d+(?:\.\d+)?(?![\p{L}\p{N}_])"
+        )
         self._string_pattern = QRegularExpression(r'"(?:\\.|[^"\\])*"|“[^”]*”')
         self.apply_editor_settings(EditorSettings.defaults())
         self._rebuild_patterns()
@@ -267,6 +272,7 @@ class CodeHighlighter(QSyntaxHighlighter):
             (self.local_variable_format, settings.local_variable_color),
             (self.global_variable_format, settings.global_variable_color),
             (self.member_variable_format, settings.member_variable_color),
+            (self.component_format, settings.component_color),
             (self.assembly_format, settings.assembly_color),
             (self.string_format, settings.string_color),
             (self.number_format, settings.number_color),
@@ -293,6 +299,7 @@ class CodeHighlighter(QSyntaxHighlighter):
                 (self.project_symbols.assemblies, self.assembly_format),
                 (self.project_symbols.global_variables, self.global_variable_format),
                 (self.project_symbols.member_variables, self.member_variable_format),
+                (self.project_symbols.components, self.component_format),
                 (self.project_symbols.local_variables, self.local_variable_format),
                 (self.project_symbols.parameters, self.parameter_format),
                 (self.project_symbols.user_types, self.user_type_format),

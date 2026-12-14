@@ -672,16 +672,19 @@ class DesignerItem(QFrame):
         event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        """双击已选组件时请求创建该组件的双击事件处理函数。"""
+        """双击组件时进入该组件的默认事件，与易语言行为一致。"""
+        definition = COMPONENT_DEFINITION_BY_KEY.get(self.kind)
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self.is_selected
             and self.is_active
             and not self.preview_mode
-            and COMPONENT_DEFINITION_BY_KEY.get(self.kind) is not None
-            and "double_click" in COMPONENT_DEFINITION_BY_KEY[self.kind].events
+            and definition is not None
+            and definition.events
         ):
-            self.event_requested.emit(self.component_id, "double_click")
+            # 易语言双击按钮进入“被单击”，而不是“被双击”；默认事件取
+            # 支持库声明的第一个事件，其余事件仍在属性栏选择。
+            self.event_requested.emit(self.component_id, definition.events[0])
             event.accept()
             return
         super().mouseDoubleClickEvent(event)

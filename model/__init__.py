@@ -3,6 +3,7 @@
 from .ast import (
     Assembly,
     CodeFile,
+    Constant,
     CppEmbed,
     DataType,
     ModuleReference,
@@ -62,6 +63,7 @@ from .window_form import (
     component_definition,
     component_definitions,
     component_event_definitions,
+    isolated_component_definitions,
     register_component_definition,
     reset_component_definitions,
 )
@@ -80,6 +82,7 @@ __all__ = [
     "ComponentEventDefinition",
     "ComponentInterfaceDefinition",
     "ComponentPreviewDefinition",
+    "Constant",
     "CppEmbed",
     "DataType",
     "EventParameterDefinition",
@@ -116,6 +119,7 @@ __all__ = [
     "component_definitions",
     "component_event_definitions",
     "create_project",
+    "isolated_component_definitions",
     "load_templates",
     "register_component_definition",
     "register_event_definition",

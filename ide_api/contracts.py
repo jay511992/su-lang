@@ -36,10 +36,21 @@ class BuildCheckResult:
 
 @dataclass(frozen=True)
 class Diagnostic:
+    """跨层统一的诊断契约。
+
+    前四个字段（level / message / code / node_id）为插件 API 既有顺序，保持兼容；
+    其余字段补齐自 AI 会话序列化用到的诊断结构，使两条链路共用同一类型。
+    """
+
     level: str
     message: str
     code: str = ""
     node_id: str = ""
+    file: str = ""
+    line: int | None = None
+    suggestion: str = ""
+    column: int | None = None
+    source: str = ""
 
 
 @dataclass(frozen=True)

@@ -29,7 +29,7 @@ std::string utf8(const std::wstring &value)
     return result;
 }
 } // namespace
-std::any CoreSelect(bool condition, const std::any &true_value, const std::any &false_value)
+CoreSelectedValue CoreSelect(bool condition, const std::any &true_value, const std::any &false_value)
 {
     return condition ? true_value : false_value;
 }

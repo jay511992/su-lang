@@ -13,6 +13,7 @@ from model.reference_kinds import (
     MODULE_CATEGORY,
     NATIVE_DEPENDENCY_CATEGORY,
     REFERENCE_CATEGORY,
+    SUPPORT_LIBRARY_CATEGORY,
     reference_category,
 )
 from modules.manifest import ModuleManifest
@@ -24,24 +25,26 @@ from ui.solution_tree import build_modern_solution_tree
 def test_reference_category_matches_generator_consumption() -> None:
     assert reference_category("project") == REFERENCE_CATEGORY
     assert reference_category("module_library") == MODULE_CATEGORY
-    assert reference_category("static_library", "sulang-core-support") == MODULE_CATEGORY
-    assert reference_category("dynamic_library", "sulang-dui") == MODULE_CATEGORY
+    assert reference_category("module_library", "e-module-zyjsonvalue") == MODULE_CATEGORY
+    assert reference_category("static_library", "sulang-core-support") == SUPPORT_LIBRARY_CATEGORY
+    assert reference_category("dynamic_library", "sulang-dui") == SUPPORT_LIBRARY_CATEGORY
     for kind in ("include_directory", "source_directory", "static_library", "dynamic_library", "package"):
         assert reference_category(kind) == NATIVE_DEPENDENCY_CATEGORY
 
 
-def test_real_static_support_manifest_stays_in_module_table() -> None:
+def test_real_static_support_manifest_stays_in_support_library_table() -> None:
     manifest_path = Path(__file__).resolve().parents[1] / "lib" / "core_support" / "core_support.sulib"
     reference = ModuleManifest.load(manifest_path).to_reference()
     assert reference.kind == "static_library"
     assert reference.module_id == "sulang-core-support"
-    assert reference_category(reference.kind, reference.module_id) == MODULE_CATEGORY
+    assert reference_category(reference.kind, reference.module_id) == SUPPORT_LIBRARY_CATEGORY
 
     root = build_modern_solution_tree(Program(name="支持库分类", module_references=[reference]))
     by_kind = {item.kind: item for item in root.children}
-    assert by_kind["modules_root"].label == "模块引用表 (1)"
+    assert by_kind["modules_root"].label == "模块引用表 (0)"
+    assert by_kind["support_libraries_root"].label == "支持库引用 (1)"
     assert by_kind["native_dependencies_root"].label == "C++依赖 (0)"
-    assert by_kind["modules_root"].children[0].label == "静态支持库 (1)"
+    assert by_kind["support_libraries_root"].children[0].label == "静态支持库 (1)"
 
 
 def test_native_dialog_restricts_types_to_native_dependencies(qtbot) -> None:
@@ -63,6 +66,74 @@ def test_module_dialog_cannot_change_into_native_library(qtbot) -> None:
     assert dialog.kind_edit.count() == 1
     assert dialog.kind_edit.currentData() == "module_library"
     assert dialog.windowTitle() == "配置模块引用"
+
+
+def test_module_category_uses_sulib_import_instead_of_empty_reference() -> None:
+    owner = SimpleNamespace(
+        has_open_project=True,
+        import_sulang_module=Mock(),
+    )
+    owner.add_module_reference = lambda **kwargs: ModuleReferenceMixin.add_module_reference(owner, **kwargs)
+
+    ModuleReferenceMixin.add_module_reference_for_node(owner, "modules_root", "")
+
+    owner.import_sulang_module.assert_called_once_with(MODULE_CATEGORY)
+
+
+def test_support_library_category_uses_sulib_import() -> None:
+    owner = SimpleNamespace(
+        has_open_project=True,
+        import_sulang_module=Mock(),
+    )
+
+    ModuleReferenceMixin.add_module_reference(owner, category=SUPPORT_LIBRARY_CATEGORY)
+
+    owner.import_sulang_module.assert_called_once_with(SUPPORT_LIBRARY_CATEGORY)
+
+
+def test_existing_module_reference_refreshes_to_new_manifest_path(tmp_path: Path) -> None:
+    manifest = ModuleManifest(
+        id="su_test_module",
+        name="测试模块",
+        kind="module",
+        systems=("windows-x64",),
+        root=tmp_path,
+    )
+    reference = ModuleReference(
+        name="测试模块",
+        kind="module_library",
+        path="old/build/lib",
+        module_id=manifest.id,
+    )
+    document = SimpleNamespace(update_module_reference=Mock())
+    owner = SimpleNamespace(document=document)
+
+    changed = ModuleReferenceMixin._synchronize_existing_reference(owner, reference, manifest)
+
+    assert changed is True
+    document.update_module_reference.assert_called_once()
+    reference_id, values = document.update_module_reference.call_args.args
+    assert reference_id == reference.id
+    assert values["path"] == str(tmp_path)
+
+
+def test_imported_module_manifest_replaces_stale_same_id(tmp_path: Path) -> None:
+    from modules.loader import ModuleRegistry
+
+    owner = SimpleNamespace(module_registry=ModuleRegistry())
+    first = ModuleManifest(
+        id="su_same_id", name="旧模块", kind="module",
+        systems=("windows-x64",), root=tmp_path / "old",
+    )
+    second = ModuleManifest(
+        id="su_same_id", name="新模块", kind="module",
+        systems=("windows-x64",), root=tmp_path / "new",
+    )
+
+    ModuleReferenceMixin._register_imported_manifest(owner, first)
+    ModuleReferenceMixin._register_imported_manifest(owner, second)
+
+    assert owner.module_registry.get("su_same_id") == second
 
 
 def test_native_group_add_uses_group_kind(monkeypatch) -> None:

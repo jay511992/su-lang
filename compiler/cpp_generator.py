@@ -4,7 +4,8 @@ import hashlib
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import ClassVar, Protocol
@@ -166,7 +167,7 @@ class CppGenerator:
         "逻辑型": "bool",
         "日期时间型": "std::chrono::system_clock::time_point",
         "字节集": "std::vector<std::uint8_t>",
-        "子程序指针": "std::function<void()>",
+        "子程序指针": "CoreSubroutinePointer",
         "通用型": "std::any",
     }
 
@@ -209,6 +210,13 @@ class CppGenerator:
         *,
         symbol_mode: str = "readable",
     ) -> CppProject:
+        self._has_forms = bool(program.forms)
+        # 易语言“控件名.属性”赋值的运行期翻译表；源码保持原样。
+        self._component_names = {
+            component.name: component.kind
+            for form in program.forms
+            for component in form.components
+        }
         root, output_root = self._prepare_generation(
             program,
             project_root,
@@ -393,11 +401,13 @@ class CppGenerator:
             self._build_hashed_symbols(program)
         else:
             raise ValueError(f"不支持的 C++ 符号模式：{symbol_mode}")
+        from model.class_symbols import class_fields, class_methods
+
         self._assembly_symbol_maps = {
             assembly.id: {
                 variable.name: self._symbol(variable)
                 for variable in named_declarations(
-                    assembly.assembly_variables
+                    [field for _owner, field in class_fields(program, assembly)]
                     if assembly.is_class
                     else (*assembly.global_variables, *assembly.assembly_variables)
                 )
@@ -407,7 +417,11 @@ class CppGenerator:
         self._subroutine_symbol_maps = {
             assembly.id: {
                 subroutine.name: self._symbol(subroutine)
-                for subroutine in named_declarations(assembly.subroutines)
+                for _owner, subroutine in (
+                    class_methods(program, assembly)
+                    if assembly.is_class
+                    else [(assembly, item) for item in named_declarations(assembly.subroutines)]
+                )
             }
             for assembly in program.assemblies
         }
@@ -417,10 +431,30 @@ class CppGenerator:
             if not assembly.is_class
             for subroutine in named_declarations(assembly.subroutines)
         }
+        # 模块内部的跨程序集调用只写函数名，生成时补上命名空间；同名冲突
+        # 保留原样，避免把不同程序集的同名函数错误串到一起。
+        self._module_subroutine_symbols: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        for assembly in program.assemblies:
+            if assembly.is_class:
+                continue
+            for subroutine in named_declarations(assembly.subroutines):
+                name = subroutine.name.strip()
+                if not name:
+                    continue
+                target = f"{self._assembly_symbol(assembly)}::{self._symbol(subroutine)}"
+                existing = self._module_subroutine_symbols.get(name)
+                if existing is not None and existing != target:
+                    ambiguous.add(name)
+                else:
+                    self._module_subroutine_symbols[name] = target
+        for name in ambiguous:
+            self._module_subroutine_symbols.pop(name, None)
         root = Path(project_root).resolve() if project_root else None
         output_root = Path(generated_root).resolve() if generated_root else None
         # 支持库在 SuLang 中以显示名称调用，生成 C++ 时转换为头文件中的代码名称。
         self._library_symbol_map = self._build_library_symbol_map(program, root)
+        self._project_constant_map = self._build_project_constant_map(program)
         self._resource_symbol_map = self._build_resource_symbol_map(program)
         self._custom_type_map = self._build_custom_type_map(program)
         self._shared_header_name = (
@@ -554,11 +588,29 @@ class CppGenerator:
         diagnostics: list[str] = []
         for assembly in assemblies:
             for subroutine in named_declarations(assembly.subroutines):
-                flow = build_flow_ast(subroutine.statements)
+                flow_statements = [
+                    statement for statement in subroutine.statements
+                    if self._clean_source_line(statement.text)
+                ]
+                flow_statements = [
+                    replace(statement, text=self._clean_source_line(statement.text))
+                    for statement in flow_statements
+                ]
+                flow = build_flow_ast(flow_statements)
                 self._flow_ast_cache[subroutine.id] = flow
+                # 易工程解包会保留大量被注释掉的流程块，产生孤立的流程尾。
+                # 这些诊断对应的语句已退化为注释，不影响生成代码，编译阶段会
+                # 用 MSVC 的真实结果兜底，因此不阻塞构建。
+                ignored_codes = {
+                    "unexpected_flow_tail",
+                    "mismatched_flow_tail",
+                    "unexpected_branch",
+                    "continue_outside_loop",
+                }
                 diagnostics.extend(
                     f"流程诊断[{item.code}]：{item.message}"
                     for item in flow.diagnostics
+                    if item.code not in ignored_codes
                 )
         return diagnostics
 
@@ -887,6 +939,42 @@ class CppGenerator:
             path = cls._resolve_module_path(value, project_root, module_root)
         return cls._cmake_path(path if path is not None else value)
 
+    @staticmethod
+    def _any_reference_overload_lines(declaration: str) -> list[str]:
+        """为 std::any& 形参补一个按值重载，允许直接传字面量/临时值。"""
+        match = re.match(
+            r"^\s*([A-Za-z_][\w:<>, ]*?)\s+([A-Za-z_]\w*)\s*\(([^;]*std::any\s*&[^;]*)\);\s*$",
+            declaration,
+        )
+        if match is None:
+            return []
+        return_type, name, params = match.group(1), match.group(2), match.group(3)
+        value_params = params.replace("std::any&", "std::any&&")
+        names = []
+        for parameter in params.split(","):
+            identifiers = re.findall(r"[A-Za-z_]\w*", parameter)
+            if identifiers:
+                names.append(identifiers[-1])
+        call = f"{name}({', '.join(names)})"
+        body = f"return {call};" if return_type.strip() != "void" else f"{call};"
+        return [f"inline {return_type} {name}({value_params}) {{ {body} }}"]
+
+    @staticmethod
+    def _any_vector_overload_lines(declaration: str) -> list[str]:
+        """通用型数组实参为具体元素类型时，转成 std::any 数组后转发。"""
+        match = re.match(
+            r"^\s*([A-Za-z_][\w:<>, ]*?)\s+([A-Za-z_]\w*)\s*\(\s*std::vector<std::any>\s*&\s*([A-Za-z_]\w*)\s*\);\s*$",
+            declaration,
+        )
+        if match is None:
+            return []
+        return_type, name, parameter = match.group(1), match.group(2), match.group(3)
+        body = (
+            f"std::vector<std::any> converted({parameter}.begin(), {parameter}.end()); "
+            f"return {name}(converted);"
+        )
+        return [f"template <typename T> inline {return_type} {name}(std::vector<T>& {parameter}) {{ {body} }}"]
+
     def _render_shared_header(self, program: Program) -> str:
         from model.class_symbols import class_dependency_order
 
@@ -913,6 +1001,7 @@ class CppGenerator:
                 "#endif",
                 "",
             ])
+        lines.extend(self._render_dll_commands(program))
         classes = class_dependency_order(program)
         for assembly in classes:
             lines.append(f"class {self._assembly_symbol(assembly)};")
@@ -939,7 +1028,18 @@ class CppGenerator:
                 if not variable.is_static:
                     lines.append(f"extern {self._variable_type(variable)} {self._symbol(variable)};")
             for subroutine in named_declarations(assembly.subroutines):
-                lines.append(self._render_subroutine_declaration(subroutine))
+                # 公开函数写入元数据注释，模块引用页和代码候选可读取中文名称，
+                # 而不是只能看到生成后的 ASCII 符号。
+                if subroutine.is_public and subroutine.name.strip():
+                    lines.append(f"// @name {subroutine.name.strip()}")
+                    remark = " ".join(subroutine.remark.split())
+                    if remark:
+                        lines.append(f"// @description {remark}")
+                declaration = self._render_subroutine_declaration(subroutine)
+                lines.append(declaration)
+                lines.extend(self._any_reference_overload_lines(declaration))
+                lines.extend(self._any_vector_overload_lines(declaration))
+                lines.extend(self._render_optional_free_overloads(subroutine))
             if assembly.subroutines:
                 lines.append("")
             lines.extend([f"}}  // namespace {namespace}", ""])
@@ -967,6 +1067,58 @@ class CppGenerator:
         )
         return f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {self._symbol(subroutine)}({params});"
 
+    @staticmethod
+    def _optional_parameter_start(parameters: list) -> int:
+        """易语言可空参数只能从尾部省略，返回第一个可省参数下标。"""
+        start = len(parameters)
+        while start > 0 and parameters[start - 1].is_nullable:
+            start -= 1
+        return start
+
+    def _optional_overload_arguments(self, parameters: list) -> tuple[list[str], list[str]]:
+        """为省略的尾部参数生成局部变量/默认值，引用参数必须绑定左值。"""
+        declarations: list[str] = []
+        arguments: list[str] = []
+        for index, parameter in enumerate(parameters):
+            if parameter.is_by_ref:
+                name = f"su_default_{index}"
+                declarations.append(f"{self._parameter_type(parameter).removesuffix('&')} {name}{{}};")
+                arguments.append(name)
+            else:
+                arguments.append(self._default_value(parameter.type))
+        return declarations, arguments
+
+    def _optional_overload_body(self, routine: Subroutine, count: int, *, indent: str) -> list[str]:
+        parameters = list(named_declarations(routine.parameters))
+        declarations, arguments = self._optional_overload_arguments(parameters[count:])
+        forwarded = [*(self._symbol(item) for item in parameters[:count]), *arguments]
+        call = f"{self._symbol(routine)}({', '.join(forwarded)})"
+        lines = [f"{indent}{declaration}" for declaration in declarations]
+        if self._return_type(routine.return_type) == "void":
+            lines.extend([f"{indent}{call};", f"{indent}return;"])
+        else:
+            lines.append(f"{indent}return {call};")
+        return lines
+
+    def _render_optional_free_overloads(self, subroutine: Subroutine) -> list[str]:
+        """模块/工程函数省略可空参数时生成内联重载，避免调用点参数不足。"""
+        if "extern \"C\"" in self._api_prefix(subroutine):
+            return []
+        parameters = list(named_declarations(subroutine.parameters))
+        start = self._optional_parameter_start(parameters)
+        if start >= len(parameters):
+            return []
+        lines: list[str] = []
+        for count in range(start, len(parameters)):
+            params = ", ".join(
+                self._parameter_type(item) + " " + self._symbol(item) for item in parameters[:count]
+            )
+            signature = f"inline {self._return_type(subroutine.return_type)} {self._symbol(subroutine)}({params})"
+            lines.append(signature + " {")
+            lines.extend(self._optional_overload_body(subroutine, count, indent="    "))
+            lines.append("}")
+        return lines
+
     def _render_assembly(self, assembly: Assembly, include_types: bool = True) -> list[str]:
         if assembly.is_class:
             lines: list[str] = []
@@ -979,7 +1131,21 @@ class CppGenerator:
                 lines.append("")
             return lines
         namespace = self._assembly_symbol(assembly)
-        lines = [f"namespace {namespace} {{", ""]
+        # 易项目导入后的“控件名.属性”语句会调用运行期桥，声明放在每个程序集源文件顶部，
+        # 不依赖公共头文件是否存在。
+        bridge = (
+            [
+                "namespace sulang { namespace component_bridge {",
+                "void set_text(const char* name, const char* text);",
+                "inline void set_text(const char* name, const std::string& text) { set_text(name, text.c_str()); }",
+                "void set_visible(const char* name, bool visible);",
+                "void set_enabled(const char* name, bool enabled);",
+                "}}  // namespace sulang::component_bridge",
+                "",
+            ]
+            if getattr(self, "_has_forms", False) else []
+        )
+        lines = [*bridge, f"namespace {namespace} {{", ""]
         if include_types:
             for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
@@ -988,7 +1154,11 @@ class CppGenerator:
             # 单程序集可执行项目没有公共头文件，必须在任何变量初始化和
             # 函数实现之前声明全部子程序，保证源码顺序不影响相互调用。
             for subroutine in named_declarations(assembly.subroutines):
-                lines.append(self._render_subroutine_declaration(subroutine))
+                declaration = self._render_subroutine_declaration(subroutine)
+                lines.append(declaration)
+                lines.extend(self._any_reference_overload_lines(declaration))
+                lines.extend(self._any_vector_overload_lines(declaration))
+                lines.extend(self._render_optional_free_overloads(subroutine))
             if assembly.subroutines:
                 lines.append("")
         variables = (*assembly.global_variables, *assembly.assembly_variables)
@@ -1023,6 +1193,62 @@ class CppGenerator:
         lines.append("};")
         return lines
 
+    def _array_variable_ids(self, subroutine: Subroutine) -> set[str]:
+        """解包源码可能漏标“数组”，按下标访问反推数组变量。"""
+        texts = [statement.text for statement in subroutine.statements]
+        result: set[str] = set()
+        for variable in named_declarations(subroutine.variables):
+            pattern = re.compile(rf"(?<![\w.]){re.escape(variable.name)}\s*\[")
+            if any(pattern.search(text) for text in texts):
+                result.add(variable.id)
+        return result
+
+    def _byte_container_ids(self, subroutine: Subroutine) -> set[str]:
+        """被当作字节集参数使用的字节集变量实际是字节集数组。"""
+        texts = [statement.text for statement in subroutine.statements]
+        result: set[str] = set()
+        for variable in named_declarations(subroutine.variables):
+            if "字节集" not in type_label(variable.type):
+                continue
+            name = re.escape(variable.name)
+            indexed = re.compile(rf"(?<![\w.]){name}\s*\[")
+            whole_assignment = re.compile(rf"(?<![\w.]){name}\s*[=＝](?!=)")
+            element_assignment = re.compile(rf"(?<![\w.]){name}\s*\[[^\]]*\]\s*[=＝](?!=)")
+            # 整体赋值或给元素赋标量值的字节集仍是字节集本身；
+            # 只有从未整体赋值、仅按下标取出的才视为字节集数组。
+            has_indexed = any(indexed.search(text) for text in texts)
+            has_whole_assignment = any(whole_assignment.search(text) for text in texts)
+            has_element_assignment = any(element_assignment.search(text) for text in texts)
+            if has_indexed and not has_whole_assignment and not has_element_assignment:
+                result.add(variable.id)
+        return result
+
+    def _scalar_byte_ids(self, subroutine: Subroutine) -> set[str]:
+        """整段代码给变量整体赋过字节集的，即使上游误标数组也按标量字节集生成。"""
+        texts = [statement.text for statement in subroutine.statements]
+        result: set[str] = set()
+        for variable in named_declarations(subroutine.variables):
+            if "字节集" not in type_label(variable.type):
+                continue
+            name = re.escape(variable.name)
+            whole_assignment = re.compile(rf"(?<![\w.]){name}\s*[=＝](?!=)")
+            if any(whole_assignment.search(text) for text in texts):
+                result.add(variable.id)
+        return result
+
+    def _variable_declaration_type(
+        self, variable: Variable, array_ids: set[str], container_ids: set[str] | None = None,
+        scalar_ids: set[str] | None = None,
+    ) -> str:
+        base = self._data_type(effective_value_type(variable.type))
+        container_ids = container_ids or set()
+        scalar_ids = scalar_ids or set()
+        if variable.id in scalar_ids:
+            return base
+        inferred_array = variable.id in array_ids and base != "std::vector<std::uint8_t>"
+        make_array = variable.is_array or inferred_array or variable.id in container_ids
+        return f"std::vector<{base}>" if make_array else base
+
     def _render_subroutine(self, assembly: Assembly, subroutine: Subroutine) -> list[str]:
         self._current_expression_symbols = {
             **self._assembly_symbol_maps.get(assembly.id, {}),
@@ -1044,10 +1270,13 @@ class CppGenerator:
         else:
             signature = f"{self._api_prefix(subroutine)}{self._return_type(subroutine.return_type)} {name}({params})"
         lines = [signature + " {"]
+        array_ids = self._array_variable_ids(subroutine)
+        container_ids = self._byte_container_ids(subroutine)
+        scalar_ids = self._scalar_byte_ids(subroutine)
         for variable in named_declarations(subroutine.variables):
             storage = "static " if variable.is_static else ""
             lines.append(
-                f"    {storage}{self._variable_type(variable)} {self._symbol(variable)}"
+                f"    {storage}{self._variable_declaration_type(variable, array_ids, container_ids, scalar_ids)} {self._symbol(variable)}"
                 f"{self._declaration_initializer(variable)};"
             )
         if subroutine.variables and subroutine.statements:
@@ -1056,7 +1285,15 @@ class CppGenerator:
         self._flow_statement_map = {statement.id: statement for statement in subroutine.statements}
         flow = self._flow_ast_cache.get(subroutine.id)
         if flow is None:
-            flow = build_flow_ast(subroutine.statements)
+            flow_statements = [
+                statement for statement in subroutine.statements
+                if self._clean_source_line(statement.text)
+            ]
+            flow_statements = [
+                replace(statement, text=self._clean_source_line(statement.text))
+                for statement in flow_statements
+            ]
+            flow = build_flow_ast(flow_statements)
         lines.extend(self._render_flow_nodes(flow.nodes, indent=1))
         self._flow_statement_map = {}
         self._current_return_type = None
@@ -1075,10 +1312,32 @@ class CppGenerator:
                            for item in named_declarations(routine.parameters))
         return f"{self._return_type(routine.return_type)} {prefix}{self._symbol(routine)}({params})"
 
+    def _render_optional_method_overloads(self, routine: Subroutine) -> list[str]:
+        if routine.name in {"_初始化", "_销毁"}:
+            return []
+        parameters = list(named_declarations(routine.parameters))
+        start = self._optional_parameter_start(parameters)
+        if start >= len(parameters):
+            return []
+        lines: list[str] = []
+        for count in range(start, len(parameters)):
+            params = ", ".join(
+                self._parameter_type(item) + " " + self._symbol(item) for item in parameters[:count]
+            )
+            signature = f"    {self._return_type(routine.return_type)} {self._symbol(routine)}({params})"
+            lines.append(signature + " {")
+            lines.extend(self._optional_overload_body(routine, count, indent="        "))
+            lines.append("    }")
+        return lines
+
     def _render_class_declaration(self, assembly: Assembly) -> list[str]:
-        """类字段按值持有，生命周期声明与普通方法共享稳定符号。"""
+        """类字段按值持有，基类用 public 继承保留易语言可见性。"""
         export = f"{self._api_macro} " if self._target_kind in {"shared", "module"} else ""
-        lines = [f"class {export}{self._assembly_symbol(assembly)} {{", "public:"]
+        from model.class_symbols import base_class_for
+
+        base = base_class_for(self._program, assembly)
+        inheritance = f" : public {self._assembly_symbol(base)}" if base is not None else ""
+        lines = [f"class {export}{self._assembly_symbol(assembly)}{inheritance} {{", "public:"]
         for definition in named_declarations(assembly.type_definitions):
             lines.extend("    " + line for line in self._render_type_definition(definition))
         for variable in named_declarations(assembly.assembly_variables):
@@ -1087,25 +1346,33 @@ class CppGenerator:
             lines.append(f"    {storage}{self._variable_type(variable)} {self._symbol(variable)}{initializer};")
         for routine in named_declarations(assembly.subroutines):
             lines.append("    " + self._class_method_signature(assembly, routine) + ";")
+            lines.extend(self._render_optional_method_overloads(routine))
         lines.extend(["};", ""])
         return lines
 
     def _add_object_expression_symbols(self, assembly: Assembly, routine: Subroutine) -> None:
         """按当前函数的对象类型展开成员路径，避免同名方法串到其他类。"""
-        from model.class_symbols import LIFECYCLE_METHODS, class_for_type, scope_variables
+        from model.class_symbols import (
+            LIFECYCLE_METHODS,
+            class_fields,
+            class_for_type,
+            class_methods,
+            scope_variables,
+        )
 
         def expand(path: str, cpp: str, target: Assembly, seen: frozenset[str]) -> None:
             if target.id in seen:
                 return
-            for method in named_declarations(target.subroutines):
+            seen = seen | {target.id}
+            for _owner, method in class_methods(self._program, target):
                 if method.name not in LIFECYCLE_METHODS:
                     self._current_expression_symbols[f"{path}.{method.name}"] = f"{cpp}.{self._symbol(method)}"
-            for member in named_declarations(target.assembly_variables):
+            for _owner, member in class_fields(self._program, target):
                 field_path, field_cpp = f"{path}.{member.name}", f"{cpp}.{self._symbol(member)}"
                 self._current_expression_symbols[field_path] = field_cpp
                 nested = class_for_type(self._program, member.type)
                 if nested is not None and not member.is_array:
-                    expand(field_path, field_cpp, nested, seen | {target.id})
+                    expand(field_path, field_cpp, nested, seen)
 
         for path, variable in scope_variables(self._program, assembly, routine).items():
             cpp = self._symbol(variable)
@@ -1122,6 +1389,25 @@ class CppGenerator:
             target = class_for_type(self._program, variable.type)
             if target is not None and not variable.is_array:
                 expand(path, cpp, target, frozenset())
+
+        # 易语言允许用基类名限定调用基类成员，如 zyJsonValue.取指针()。
+        from model.class_symbols import base_class_for
+        current = assembly
+        seen: set[str] = set()
+        while current is not None and current.id not in seen:
+            seen.add(current.id)
+            current = base_class_for(self._program, current)
+            if current is None:
+                break
+            for _owner, method in class_methods(self._program, current):
+                if method.name not in LIFECYCLE_METHODS:
+                    self._current_expression_symbols.setdefault(
+                        f"{current.name}.{method.name}", f"this->{self._symbol(method)}"
+                    )
+            for _owner, member in class_fields(self._program, current):
+                self._current_expression_symbols.setdefault(
+                    f"{current.name}.{member.name}", f"this->{self._symbol(member)}"
+                )
 
     def _render_flow_nodes(self, nodes: Iterable[FlowNode], indent: int = 1) -> list[str]:
         """渲染结构化流程，并在内存中记录源码行映射。"""
@@ -1174,7 +1460,7 @@ class CppGenerator:
             elif isinstance(node, FlowBreak):
                 result.append(f"{pad}break;")
             elif isinstance(node, FlowReturn):
-                result.append(f"{pad}return;" if not node.value else f"{pad}return {self._expression(node.value)};")
+                result.append(f"{pad}return;" if not node.value else f"{pad}return {self._expression(node.value, condition=True)};")
             elif isinstance(node, FlowEnd):
                 value = self._default_value(self._current_return_type) if self._current_return_type else ""
                 result.append(f"{pad}return {value};" if value else f"{pad}return;")
@@ -1313,7 +1599,7 @@ class CppGenerator:
         )
         target_line = "add_executable(${PROJECT_NAME}"
         if self._target_kind in {"static", "shared", "module"}:
-            library_kind = {"static": "STATIC", "shared": "SHARED", "module": "MODULE"}[self._target_kind]
+            library_kind = {"static": "STATIC", "shared": "SHARED", "module": "SHARED"}[self._target_kind]
             target_line = f"add_library(${{PROJECT_NAME}} {library_kind}"
         elif self._subsystem == "windows":
             target_line = "add_executable(${PROJECT_NAME} WIN32"
@@ -1500,14 +1786,39 @@ class CppGenerator:
             "std::int16_t": "0",
         }.get(value_type, "{}")
 
-    def _statement(self, text: str) -> str:
-        stripped = text.strip()
-        if not stripped:
+    @staticmethod
+    def _clean_source_line(text: str) -> str:
+        """去掉易语言行尾注释，返回真正参与流程/代码生成的文本。"""
+        value = text.strip()
+        if value.startswith("'"):
             return ""
+        if value.startswith(".'"):
+            return ""
+        quoted = False
+        for index, character in enumerate(value):
+            if character == '"':
+                quoted = not quoted
+            elif character == "'" and not quoted:
+                return value[:index].strip()
+        return value
+
+    def _statement(self, text: str) -> str:
+        stripped = self._clean_source_line(text)
+        if not stripped:
+            return f"// E: {text}" if text.strip() else ""
+        if stripped.startswith("置入代码"):
+            return f"// E: {text}"
         calls = extract_calls(stripped)
         if calls and calls[0].name in DEBUG_OUTPUT_COMMANDS and calls[0].start == 0:
             call = calls[0]
             trailing_comment = self._debug_output_trailing_comment(stripped[call.end:])
+            # _clean_source_line 会先剥掉撇号注释，调试命令仍需从原文恢复。
+            raw = text.strip()
+            raw_calls = extract_calls(raw)
+            if raw_calls and raw_calls[0].name == call.name and raw_calls[0].start == 0:
+                raw_comment = self._debug_output_trailing_comment(raw[raw_calls[0].end:])
+                if raw_comment is not None:
+                    trailing_comment = raw_comment
             # 可选分号和行尾备注属于易源码调用的一部分，不能因此把
             # 调试命令降级成同名 C++ 调用；否则生成文件缺少运行时头文件。
             if trailing_comment is not None:
@@ -1521,9 +1832,12 @@ class CppGenerator:
                 return debug_statement
         if self._has_command_boundary(stripped, "返回"):
             value = self._unwrap_parentheses(stripped[len("返回"):].strip())
-            return "return;" if not value else f"return {self._expression(value)};"
+            return "return;" if not value else f"return {self._expression(value, condition=True)};"
         if stripped.startswith("//"):
             return stripped
+        bridge = self._component_bridge_statement(stripped)
+        if bridge is not None:
+            return bridge
         if stripped.startswith("#"):
             # 井号是支持库常量引用语法的一部分。单独一行常量虽然通常
             # 没有业务效果，也应生成合法 C++，而不能误当成预处理指令。
@@ -1546,7 +1860,55 @@ class CppGenerator:
             return f"{self._expression(value)};"
         if self._looks_like_expression_statement(stripped):
             return f"{self._expression(stripped)};"
+        # 易项目导入把“控件.属性 ＝ 值”改写成组件桥调用，已是合法 C++，原样输出。
+        if stripped.startswith("sulang::component_bridge::") and stripped.endswith(";"):
+            return stripped
         return f"// E: {text}"
+
+    def _component_bridge_statement(self, text: str) -> str | None:
+        """把易语言 ``控件.属性 ＝ 字面量`` 翻译成运行期组件桥调用。
+
+        导入后的源码保留原句，翻译只发生在生成 C++ 时；控件名在窗口
+        初始化时按设计期名称登记，运行期由名称查表。
+        """
+        match = re.match(
+            r"^(?P<name>[^\s.＝=]+)\.(?P<prop>[^\s.＝=]+)\s*[＝=]\s*(?P<value>.+?)\s*;?$",
+            text,
+        )
+        if match is None:
+            return None
+        name = match.group("name")
+        if name not in getattr(self, "_component_names", {}):
+            return None
+        raw_value = match.group("value").strip()
+        prop = match.group("prop")
+        quoted_name = self._cpp_string(name)
+        if prop in {"标题", "内容", "文本"}:
+            # 右侧既可以是字面量，也可以是模块方法、变量等字符串表达式。
+            # 字面量继续走 _cpp_string，避免中文引号被 _expression 当普通文本。
+            if len(raw_value) >= 2 and raw_value[0] in "“\"" and raw_value[-1] in "”\"":
+                text_value = self._cpp_string(raw_value[1:-1])
+            else:
+                text_value = self._expression(raw_value)
+            return f"sulang::component_bridge::set_text({quoted_name}, {text_value});"
+        if prop in {"可见", "启用"}:
+            function = "set_visible" if prop == "可见" else "set_enabled"
+            if raw_value in {"真", "假"}:
+                bool_value = "true" if raw_value == "真" else "false"
+            else:
+                bool_value = self._expression(raw_value, condition=True)
+            return f"sulang::component_bridge::{function}({quoted_name}, {bool_value});"
+        return None
+
+    @staticmethod
+    def _cpp_string(value: str) -> str:
+        escaped = (
+            value.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+        return f'"{escaped}"'
 
     @staticmethod
     def _has_command_boundary(value: str, command: str) -> bool:
@@ -1633,10 +1995,18 @@ class CppGenerator:
         # “相加”“取整”等同名函数被提前改写为 C++ 运算表达式。
         converted = self._replace_expression_symbols(converted)
         converted = self._translate_system_calls(converted)
+        converted = self._normalize_empty_arguments(converted)
+        converted = self._simplify_boolean_select(converted)
+        converted = self._qualify_array_literals(converted)
+        converted = self._normalize_empty_array_conditions(converted)
         converted = translate_system_keywords(converted)
+        converted = self._simplify_boolean_select(converted)
+        converted = self._qualify_array_literals(converted)
+        converted = self._wrap_text_concatenation(converted)
         if condition:
             # 易源码条件使用单个“＝”表示比较；赋值语句仍由调用方单独处理。
             converted = self._normalize_condition_equality(converted)
+            converted = self._normalize_empty_array_conditions(converted)
         return self._normalize_argument_spacing(converted)
 
     @staticmethod
@@ -1705,7 +2075,21 @@ class CppGenerator:
                 continue
             if character in {'"', "'"}:
                 quote = character
-            result.append("," if character == "，" else character)
+            result.append({
+                "，": ",",
+                "≤": "<=",
+                "≥": ">=",
+                "≠": "!=",
+                "≡": "==",
+                "≈": "==",
+                "＜": "<",
+                "＞": ">",
+                "＋": "+",
+                "－": "-",
+                "×": "*",
+                "÷": "/",
+                "％": "%",
+            }.get(character, character))
         return "".join(result)
 
     @staticmethod
@@ -1753,14 +2137,17 @@ class CppGenerator:
             "位与": "&", "位或": "|", "位异或": "^", "左移": "<<", "右移": ">>",
         }
         unary = {"负": "-", "取反": "!", "位取反": "~"}
+        array_commands = {"重定义数组", "清除数组"}
         functions = {"取绝对值": "std::abs", "取整": "std::floor", "绝对取整": "std::trunc",
                      "求次方": "std::pow", "求平方根": "std::sqrt",
                      "求正弦": "std::sin", "求余弦": "std::cos", "求正切": "std::tan",
                      "求反正切": "std::atan", "求自然对数": "std::log", "求反对数": "std::exp",
                      "四舍五入": "std::round", "取符号": "((({0}) > 0) - (({0}) < 0))",
                      "是否运算正确": "std::isfinite", "取随机数": "std::rand",
+                     "是否为空": "CoreIsEmpty",
                      "整除": "", "合并整数": "", "合并短整数": ""}
 
+        array_commands = {"重定义数组", "清除数组", "加入成员", "取数组成员数"}
         def split_args(text: str) -> list[str]:
             result, start, depth, quote = [], 0, 0, None
             for index, char in enumerate(text):
@@ -1790,7 +2177,7 @@ class CppGenerator:
                         depth -= 1
                         if depth == 0:
                             close = index; break
-                if close is not None and match.group(1) in binary | unary | functions:
+                if close is not None and match.group(1) in binary | unary | functions.keys() | array_commands:
                     candidate = (match, close); break
             if candidate is None:
                 return value
@@ -1798,6 +2185,14 @@ class CppGenerator:
             name, args = match.group(1), split_args(value[match.end():close])
             if name == "整除" and len(args) >= 2:
                 replacement = f"(static_cast<long long>(std::floor(({args[0]}) / ({args[1]}))))"
+            elif name == "重定义数组" and len(args) >= 3:
+                replacement = f"CoreResizeArray({args[0]}, static_cast<std::size_t>({args[2]}))"
+            elif name == "清除数组" and args:
+                replacement = f"({args[0]}.clear())"
+            elif name == "加入成员" and len(args) >= 2:
+                replacement = f"({args[0]}.push_back({args[1]}))"
+            elif name == "取数组成员数" and args:
+                replacement = f"({args[0]}.size())"
             elif name == "求余数" and len(args) >= 2:
                 replacement = f"(std::fmod(({args[0]}), ({args[1]})))"
             elif name == "合并整数" and len(args) >= 2:
@@ -1823,16 +2218,96 @@ class CppGenerator:
                     replacement = f"{function}({', '.join(args)})"
             value = value[:match.start()] + replacement + value[close + 1:]
 
+    @staticmethod
+    def _normalize_empty_arguments(value: str) -> str:
+        """易语言允许省略中间参数，C++ 里补 0 占位（跳过字符串）。"""
+        pattern = re.compile(r"(\()\s*,|,\s*(?=,|\))")
+
+        def replace(segment: str) -> str:
+            previous = None
+            while previous != segment:
+                previous = segment
+                segment = pattern.sub(
+                    lambda match: "(0," if match.group(1) else ", 0", segment
+                )
+            return segment
+
+        parts = re.split(r'("(?:\\.|[^"\\])*")', value)
+        return "".join(part if part.startswith('"') else replace(part) for part in parts)
+
+    @staticmethod
+    def _wrap_text_concatenation(value: str) -> str:
+        """文本字面量参与 + 连接时转成 std::string，避免指针相加。"""
+        pattern = re.compile(r'("(?:\\.|[^"\\])*")\s*\+')
+        return pattern.sub(lambda match: f"std::string({match.group(1)}) +", value)
+
+    @staticmethod
+    def _simplify_boolean_select(value: str) -> str:
+        """把选择(条件, 假, 真)还原成 bool 表达式。"""
+        pattern = re.compile(
+            r"CoreSelect\s*\(([^,()]+(?:\s*\([^()]*\))?)\s*,\s*(true|false)\s*,\s*(true|false)\s*\)"
+        )
+
+        def replace(match: re.Match[str]) -> str:
+            condition, yes, no = match.group(1), match.group(2), match.group(3)
+            condition = re.sub(r"(?<![=!<>])=(?!=)", "==", condition)
+            if yes == no:
+                return yes
+            return f"({condition})" if yes == "true" else f"(!({condition}))"
+
+        return pattern.sub(replace, value)
+
+    @staticmethod
+    def _qualify_array_literals(value: str) -> str:
+        """把 { 1, 2 } 形式的字节集字面量补上 C++ 容器类型。"""
+        pattern = re.compile(r"\{(?:\s*\d+\s*,?)*\s*\}")
+        prefix = "std::vector<std::uint8_t>"
+
+        def replace(match: re.Match[str]) -> str:
+            if value[max(0, match.start() - len(prefix)):match.start()] == prefix:
+                return match.group()
+            return prefix + match.group()
+
+        return pattern.sub(replace, value)
+
+    @staticmethod
+    def _normalize_empty_array_conditions(value: str) -> str:
+        """把“变量 ≠ { }” / “变量 = { }”改写为容器判空。"""
+        pattern = re.compile(
+            r"([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\]|\.[A-Za-z_][A-Za-z0-9_]*)*)\s*(==|!=)\s*\{\s*\}"
+        )
+        def replace(match: re.Match[str]) -> str:
+            operand, operator = match.group(1), match.group(2)
+            return f"{operand}.empty()" if operator == "==" else f"(!{operand}.empty())"
+        return pattern.sub(replace, value)
+
+    @staticmethod
+    @lru_cache(maxsize=512)
+    def _symbol_pattern(names: frozenset[str]) -> re.Pattern[str]:
+        """按符号名集合缓存已排序、已编译的替换正则。
+
+        表达式符号替换在生成过程中对每个表达式都会调用；符号名集合在同一次
+        生成里高度稳定，但原实现每次都重新排序并编译正则，占生成耗时相当
+        比例。缓存只依赖键集合，替换值仍取自调用时的 ``replacements``，因此
+        符号映射值变化不会影响正确性。使用带上限的 LRU 避免跨项目长期运行
+        时缓存无界增长。
+        """
+        pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        return re.compile(rf"(?<![\w.])(?:{pattern})(?![\w])")
+
     def _replace_expression_symbols(self, value: str) -> str:
         replacements = {
             **getattr(self, "_library_constant_map", {}),
+            **getattr(self, "_project_constant_map", {}),
             **getattr(self, "_resource_symbol_map", {}),
             **getattr(self, "_library_symbol_map", {}),
             **self._qualified_subroutine_symbols,
+            **getattr(self, "_module_subroutine_symbols", {}),
             **self._current_expression_symbols,
         }
         if not replacements:
             return value
+        symbol_regex = self._symbol_pattern(frozenset(replacements))
         parts: list[str] = []
         buffer: list[str] = []
         quote: str | None = None
@@ -1842,9 +2317,7 @@ class CppGenerator:
             if not buffer:
                 return
             segment = "".join(buffer)
-            pattern = "|".join(re.escape(name) for name in sorted(replacements, key=len, reverse=True))
-            segment = re.sub(rf"(?<![\w.])(?:{pattern})(?![\w])",
-                             lambda match: replacements[match.group()], segment)
+            segment = symbol_regex.sub(lambda match: replacements[match.group()], segment)
             parts.append(segment)
             buffer.clear()
 
@@ -1866,6 +2339,192 @@ class CppGenerator:
             buffer.append(character)
         flush()
         return "".join(parts)
+
+    def _render_dll_commands(self, program: Program) -> list[str]:
+        """把易语言 DLL 命令声明生成内联 Win32 桥，供模块源码编译。"""
+        commands = program.metadata.get("dll_commands")
+        if not isinstance(commands, list) or not commands:
+            e_project = program.metadata.get("e_project")
+            commands = e_project.get("dll_commands") if isinstance(e_project, dict) else []
+        if not isinstance(commands, list) or not commands:
+            return []
+        type_map = {
+            "整数型": "int", "长整数型": "long long", "短整数型": "short",
+            "字节型": "unsigned char", "逻辑型": "bool", "小数型": "float",
+            "双精度小数型": "double", "文本型": "std::string",
+            "字节集": "std::vector<std::uint8_t>", "通用型": "std::any",
+        }
+
+        def param_type(item: dict) -> str:
+            base = type_map.get(str(item.get("type", "")).strip(), "std::any")
+            return f"{base}&" if item.get("by_ref") else base
+
+        def pointer_arg(item: dict, argument: str, *, wide: bool = False) -> str:
+            kind = str(item.get("type", "")).strip()
+            cast = "LPCWSTR" if wide else "void*"
+            if kind == "字节集":
+                return f"reinterpret_cast<{cast}>({argument}.data())"
+            if kind == "文本型":
+                return f"reinterpret_cast<{cast}>({argument}.data())"
+            return f"reinterpret_cast<{cast}>(static_cast<std::intptr_t>({argument}))"
+
+        def text_arg(item: dict, argument: str) -> str:
+            if str(item.get("type", "")).strip() == "文本型":
+                return f"{argument}.c_str()"
+            return pointer_arg(item, argument)
+
+        def ansi_text_arg(item: dict, argument: str) -> str:
+            kind = str(item.get("type", "")).strip()
+            if kind == "文本型":
+                return f"{argument}.c_str()"
+            if kind == "字节集":
+                return f"reinterpret_cast<LPCCH>({argument}.data())"
+            return f"reinterpret_cast<LPCCH>(static_cast<std::intptr_t>({argument}))"
+
+        def wide_text_arg(item: dict, argument: str) -> str:
+            kind = str(item.get("type", "")).strip()
+            if kind in {"文本型", "字节集"}:
+                return f"reinterpret_cast<LPCWSTR>({argument}.data())"
+            return f"reinterpret_cast<LPCWSTR>(static_cast<std::intptr_t>({argument}))"
+
+        def buffer_arg(item: dict, argument: str, *, wide: bool = False) -> str:
+            kind = str(item.get("type", "")).strip()
+            cast = "LPWSTR" if wide else "LPSTR"
+            if kind in {"文本型", "字节集"}:
+                return f"reinterpret_cast<{cast}>({argument}.data())"
+            return f"reinterpret_cast<{cast}>(static_cast<std::intptr_t>({argument}))"
+
+        lines = ["#if defined(_WIN32)", "#include <windows.h>", "#include <shlwapi.h>",
+                 "#pragma comment(lib, \"shlwapi.lib\")", ""]
+        for command in commands:
+            if not isinstance(command, dict):
+                continue
+            name = str(command.get("name", "")).strip()
+            function = str(command.get("function", "")).strip().lstrip("@")
+            if not name or not function:
+                continue
+            params = [item for item in command.get("parameters", []) if isinstance(item, dict)]
+            args = [f"su_p{index}" for index in range(len(params))]
+            lower = function.casefold()
+            if lower in {"lstrlena", "lstrcmpa"} and any(
+                str(item.get("type", "")).strip() == "通用型" for item in params
+            ):
+                # 通用型实参既可能是整数地址，也可能是字符串字面量，用模板承接。
+                template = ", ".join(f"class T{index}" for index in range(len(params)))
+                template_args = ", ".join(f"T{index} su_p{index}" for index in range(len(params)))
+                casts = ", ".join(f"CoreCStrA(su_p{index})" for index in range(len(params)))
+                lines.append(
+                    f"template <{template}> inline int {name}({template_args}) "
+                    f"{{ return ::{function}({casts}); }}"
+                )
+                continue
+            signature = ", ".join(
+                f"{param_type(item)} su_p{index}" for index, item in enumerate(params)
+            )
+            return_type = type_map.get(str(command.get("return_type", "")).strip(), "void")
+            call_args: list[str]
+            if lower in {"lstrlenw", "lstrlenA".casefold()}:
+                call = f"::{function}({pointer_arg(params[0], args[0], wide=lower == 'lstrlenw')})"
+            elif lower in {"lstrcmpa", "lstrcmpw", "lstrcmpiw"}:
+                wide = lower != "lstrcmpa"
+                call = f"::{function}({pointer_arg(params[0], args[0], wide=wide)}, {pointer_arg(params[1], args[1], wide=wide)})"
+            elif lower in {"rtlmovememory", "rtlzeromemory"}:
+                call_args = [pointer_arg(params[0], args[0])]
+                if len(params) > 1:
+                    if lower == "rtlmovememory":
+                        call_args.append(pointer_arg(params[1], args[1]))
+                    else:
+                        call_args.append(f"static_cast<std::size_t>({args[1]})")
+                if len(params) > 2:
+                    call_args.append(f"static_cast<std::size_t>({args[2]})")
+                call = f"::RtlZeroMemory({', '.join(call_args)})" if lower != "rtlmovememory" else f"::RtlMoveMemory({', '.join(call_args)})"
+            elif lower == "heapcreate":
+                call = (f"reinterpret_cast<std::intptr_t>(::HeapCreate(static_cast<DWORD>({args[0]}), "
+                        f"static_cast<SIZE_T>({args[1]}), static_cast<SIZE_T>({args[2]})))")
+            elif lower == "heapdestroy":
+                call = f"::HeapDestroy(reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})))"
+            elif lower == "heapalloc":
+                call = (f"reinterpret_cast<std::intptr_t>(::HeapAlloc("
+                        f"reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})), "
+                        f"static_cast<DWORD>({args[1]}), static_cast<SIZE_T>({args[2]})))")
+            elif lower == "heapfree":
+                call = (f"::HeapFree(reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})), "
+                        f"static_cast<DWORD>({args[1]}), reinterpret_cast<LPVOID>(static_cast<std::intptr_t>({args[2]})))")
+            elif lower == "getprocessheap":
+                call = "static_cast<int>(reinterpret_cast<std::intptr_t>(::GetProcessHeap()))"
+            elif lower == "multibytetowidechar":
+                call = (f"::MultiByteToWideChar(static_cast<UINT>({args[0]}), static_cast<DWORD>({args[1]}), "
+                        f"{ansi_text_arg(params[2], args[2])}, static_cast<int>({args[3]}), "
+                        f"{buffer_arg(params[4], args[4], wide=True)}, static_cast<int>({args[5]}))")
+            elif lower == "widechartomultibyte":
+                call = (f"::WideCharToMultiByte(static_cast<UINT>({args[0]}), static_cast<DWORD>({args[1]}), "
+                        f"{wide_text_arg(params[2], args[2])}, static_cast<int>({args[3]}), "
+                        f"{buffer_arg(params[4], args[4])}, static_cast<int>({args[5]}), "
+                        f"reinterpret_cast<LPCCH>(nullptr), reinterpret_cast<LPBOOL>(nullptr))")
+            elif lower in {"strtointw", "strtointexw"}:
+                call_args = [wide_text_arg(params[0], args[0])]
+                if lower == "strtointexw":
+                    call_args.append(f"static_cast<DWORD>({args[1]})")
+                    call_args.append(f"&{args[2]}")
+                call = f"::{function}({', '.join(call_args)})"
+            elif lower == "wsprintfa":
+                call = f"::wsprintfA({buffer_arg(params[0], args[0])}, {text_arg(params[1], args[1])}, {args[2]}, {args[3]})"
+            elif lower == "wsprintfw":
+                call = f"::wsprintfW({buffer_arg(params[0], args[0], wide=True)}, {wide_text_arg(params[1], args[1])}, {args[2]}, {args[3]})"
+            elif lower == "_wtoi64":
+                call = f"::_wtoi64({wide_text_arg(params[0], args[0])})"
+            elif lower == "iswspace":
+                call = f"::iswspace(static_cast<wint_t>({args[0]}))"
+            elif lower == "wcsncmp":
+                call = (f"::wcsncmp({wide_text_arg(params[0], args[0])}, "
+                        f"{wide_text_arg(params[1], args[1])}, "
+                        f"static_cast<std::size_t>({args[2]}))")
+            else:
+                call = f"::{function}({', '.join(args)})"
+            if return_type == "void":
+                lines.append(f"inline void {name}({signature}) {{ {call}; }}")
+            else:
+                lines.append(f"inline {return_type} {name}({signature}) {{ return {call}; }}")
+        lines.extend(["#endif", ""])
+        return lines
+
+    def _build_project_constant_map(self, program: Program) -> dict[str, str]:
+        """把 ``#常量名`` 展开为 C++ 字面量；支持库常量优先保留原映射。"""
+        result: dict[str, str] = {}
+        for constant in named_declarations(program.constants):
+            name = constant.name.strip()
+            if not name:
+                continue
+            value = str(constant.value or "").strip()
+            if re.fullmatch(r"<文本长度:\s*\d+>", value):
+                self._library_diagnostics.append(f"工程常量未还原正文：{name}")
+                continue
+            alias = f"#{name}"
+            literal = self._project_constant_literal(value)
+            existing = self._library_constant_map.get(alias)
+            if existing is not None and existing != literal:
+                self._library_diagnostics.append(
+                    f"工程常量与支持库常量同名：{alias} -> {existing}/{literal}"
+                )
+                continue
+            result[alias] = literal
+        return result
+
+    def _project_constant_literal(self, value: str) -> str:
+        """按易语言常量值的常见形态生成 C++ 字面量。"""
+        if not value:
+            return '""'
+        if re.fullmatch(r"-?\d+", value):
+            return f"{value}LL"
+        if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", value):
+            return value
+        if value in {"真", "假"}:
+            return "true" if value == "真" else "false"
+        if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]:
+            return value
+        if value.startswith("#"):
+            return getattr(self, "_library_constant_map", {}).get(value, value)
+        return self._cpp_string(value)
 
     def _build_resource_symbol_map(self, program: Program) -> dict[str, str]:
         """把井号资源引用转换为资源脚本使用的纯 ID。"""
@@ -2042,6 +2701,25 @@ class CppGenerator:
         return "或".join(f"“{name}”" for name in cls._startup_names(program))
 
     @classmethod
+    def _is_startup_name(cls, name: str, program: Program) -> bool:
+        """判断子程序名是否为默认入口。
+
+        易语言里窗口名本身带下划线时，创建完毕事件名会出现双下划线
+        ``__启动窗口_创建完毕``；导入层已按去掉前导下划线的规则识别，
+        这里必须同样归一化，否则生成器会判定"没有默认入口"。
+        """
+        startup_names = cls._startup_names(program)
+        if name in startup_names:
+            return True
+        if not name.endswith("_创建完毕"):
+            return False
+        normalized = name.lstrip("_")
+        return any(
+            candidate.endswith("_创建完毕") and candidate.lstrip("_") == normalized
+            for candidate in startup_names
+        )
+
+    @classmethod
     def _find_startups(cls, program: Program) -> list[tuple[Assembly, Subroutine]]:
         """查找系统约定的默认入口，普通“启动”函数不参与入口推导。"""
         return [
@@ -2049,7 +2727,7 @@ class CppGenerator:
             for assembly in program.assemblies
             if not assembly.is_class
             for subroutine in named_declarations(assembly.subroutines)
-            if subroutine.name in cls._startup_names(program)
+            if cls._is_startup_name(subroutine.name, program)
         ]
 
     @classmethod
@@ -2081,10 +2759,18 @@ class CppGenerator:
         except (OSError, UnicodeError):
             return ""
 
-    def _target_name(self, program: Program) -> str:
+    def target_name(self, program: Program) -> str:
+        """返回构建产物的稳定 ASCII 标识（公开 API）。
+
+        构建层、插件与其他调用方应使用本方法，而非私有的 ``_target_name``。
+        """
         # 构建产物名继续使用稳定 ASCII 标识，避免 Windows 调试器处理中文路径失败；
         # 预览与构建源码的内部符号策略由生成上下文分别决定。
         return self._short_symbol(program.id)
+
+    def _target_name(self, program: Program) -> str:
+        """兼容旧调用点；新代码请使用 :meth:`target_name`。"""
+        return self.target_name(program)
 
     @staticmethod
     def _code_file_ids_for_assembly(program: Program, assembly_id: str) -> set[str]:

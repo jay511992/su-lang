@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import inspect
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
@@ -41,6 +43,7 @@ from model.editor_settings import EditorSettings
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
+from modules.manifest import ModuleManifest
 from modules.syntax_registry import build_syntax_registry
 from project_formats import SOURCE_SUFFIX
 from services.build_service import BuildService
@@ -55,11 +58,13 @@ from storage.project_assets import (
     relative_resource_path,
 )
 from storage.recent_projects import RecentProjects
+from storage.source_identity import visible_value
 from ui import themes
 from ui.build_mixin import BuildMixin, _BuildWorker
 from ui.call_property_editor import CallPropertyTarget
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
+from ui.constant_table_page import ConstantTablePage
 from ui.debug_mixin import DebugMixin
 from ui.declaration_file_page import DeclarationFilePage
 from ui.form_designer import FormDesignerPage
@@ -211,6 +216,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.editor_stack.addWidget(self.code_tabs)
         self.support_library_page = SupportLibraryPage(self.module_registry, self)
         self.support_library_page.add_to_project_requested.connect(self.add_support_library)
+        self.support_library_page.edit_module_requested.connect(self.edit_sulang_module)
+        self.support_library_page.open_module_requested.connect(self.open_sulang_module_directory)
         self.support_library_page.set_project_state(False, {})
         self._support_library_tab_index = -1
         self._ensure_support_library_tab()
@@ -248,6 +255,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
         self.property_panel = PropertyPanel()
         self.property_panel.form_property_changed.connect(self._on_form_property_changed)
+        self.property_panel.form_target_selected.connect(self._on_property_form_target_selected)
         self.property_panel.form_image_pick_requested.connect(
             self._on_form_image_pick_requested
         )
@@ -279,10 +287,60 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         code_file = self.document.program.find_code_file(entry.source_file_id)
         return (code_file.relative_path if code_file is not None else entry.source_file_id, entry.source_line)
 
+    def _validation_source_cache(self) -> tuple[dict[str, dict[str, tuple[int, int]]], dict[str, list[str]]]:
+        """按当前程序快照缓存源码行号与行文本。
+
+        一次预检可能产生数百条问题，逐条序列化整个源码文件会让调试按钮
+        阻塞数分钟；程序对象在每次提交后都会替换，用对象身份即可安全失效。
+        """
+        program = self.document.program
+        if getattr(self, "_validation_source_cache_program", None) is not program:
+            self._validation_source_cache_program = program
+            self._validation_line_ranges = {}
+            self._validation_source_lines = {}
+        return self._validation_line_ranges, self._validation_source_lines
+
+    def _project_validation_errors(self) -> list[str]:
+        """返回当前项目可直接展示的预检错误。
+
+        模块引用引入的程序集属于外部依赖，模块内部调用诊断不进入当前
+        项目错误列表；同时限制单次展示数量，避免数百条问题把界面拖住。
+        """
+        mapping = self.document.program.metadata.get("module_assembly_ids")
+        excluded: set[str] = set()
+        if isinstance(mapping, dict):
+            for values in mapping.values():
+                if isinstance(values, list):
+                    excluded.update(item for item in values if isinstance(item, str))
+        issues = [
+            issue for issue in self._run_project_validation(excluded) if issue.level == "error"
+        ]
+        limit = 80
+        messages = [self._format_validation_issue(issue) for issue in issues[:limit]]
+        if len(issues) > limit:
+            messages.append(f"另有 {len(issues) - limit} 个问题未列出。")
+        return messages
+
+    def _run_project_validation(self, excluded: set[str]):
+        """调用文档预检；测试替换的无参校验函数保持兼容。"""
+        validate = self.document.validate
+        try:
+            parameters = inspect.signature(validate).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "excluded_call_assembly_ids" in parameters:
+            return validate(excluded_call_assembly_ids=excluded)
+        return validate()
+
     def _format_validation_issue(self, issue) -> str:
         """把模型校验问题补齐为错误列表可识别的源码位置。"""
         message = str(getattr(issue, "message", issue))
-        node_id = str(getattr(issue, "node_id", ""))
+        # 模型校验用 node_id，调用预检用 statement_id；两种问题都要能
+        # 映射回源码，否则构建错误列表会出现“文件”列为空、无法双击。
+        node_id = str(
+            getattr(issue, "node_id", "")
+            or getattr(issue, "statement_id", "")
+        )
         column = getattr(issue, "column", None)
         source_text = ""
         if node_id:
@@ -322,14 +380,31 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                                 display_column = mapped_character_column(source_text, text_block.text(), column)
                                 column_text = f":{display_column}"
                             return f"{code_file.relative_path}:{block.body.display_line_number(local_line - 1)}{column_text}: {message}"
-            for code_file in self.document.program.code_files:
-                ranges = self.document.get_statement_line_ranges(code_file.id)
+            line_ranges_cache, source_lines_cache = self._validation_source_cache()
+            target_files = []
+            owner_file = self.document.code_file_for_node(node_id)
+            if owner_file is not None:
+                target_files.append(owner_file)
+            target_files.extend(
+                item for item in self.document.program.code_files if item is not owner_file
+            )
+            for code_file in target_files:
+                ranges = line_ranges_cache.get(code_file.id)
+                if ranges is None:
+                    ranges = self.document.get_statement_line_ranges(code_file.id)
+                    line_ranges_cache[code_file.id] = ranges
                 source_range = ranges.get(node_id)
                 if source_range is not None:
                     column_text = ""
                     if column is not None:
-                        source_lines = self.document.read_code_file_source(code_file.id).splitlines()
-                        display_column = mapped_character_column(source_text, source_lines[source_range[0] - 1], column)
+                        line_text = source_text
+                        if not line_text:
+                            source_lines = source_lines_cache.get(code_file.id)
+                            if source_lines is None:
+                                source_lines = self.document.read_code_file_source(code_file.id).splitlines()
+                                source_lines_cache[code_file.id] = source_lines
+                            line_text = source_lines[source_range[0] - 1]
+                        display_column = mapped_character_column(source_text, line_text, column)
                         column_text = f":{display_column}"
                     return f"{code_file.relative_path}:{source_range[0]}{column_text}: {message}"
         return message
@@ -514,7 +589,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.new_page_action = self._action("新建子程序", self.new_subroutine, "Ctrl+Shift+N")
         self.new_file_action = self._action("新建代码文件", self.new_code_file, "Ctrl+Alt+N")
         self.new_class_action = self._action("新建类", lambda: self.new_code_file(is_class=True))
-        self.add_reference_action = self._action("添加模块引用", self.add_module_reference, "Ctrl+Alt+R")
+        self.add_reference_action = self._action(
+            "添加模块引用", lambda: self.add_module_reference(), "Ctrl+Alt+R"
+        )
+        self.import_e_module_action = self._action(
+            "从易模块解包并引用…", self.import_e_module
+        )
         self.close_page_action = self._action("关闭代码页", self.close_current_page, "Ctrl+W")
         self.startup_action = self._action("启动页", self.show_startup_page, "Ctrl+Alt+Home")
         self.next_page_action = self._action("下一个代码页", lambda: self.cycle_page(1), "Ctrl+Tab")
@@ -655,6 +735,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         project_menu = self.menuBar().addMenu("项目(&P)")
         for action in (self.new_file_action, self.new_class_action, self.new_page_action, self.add_reference_action):
             project_menu.addAction(action)
+        project_menu.addAction(self.import_e_module_action)
         project_menu.addSeparator()
         project_menu.addAction(self.save_source_action)
         project_menu.addAction(self.environment_action)
@@ -821,6 +902,295 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.property_panel.display("支持库", [("名称", manifest.name), ("ID", manifest.id),
                                              ("版本", manifest.version), ("类型", manifest.kind)])
 
+    def _show_module_reference(self, reference_id: str) -> None:
+        """选中模块引用时展示模块清单、公开符号和可编辑入口。"""
+        reference = self._module_reference(reference_id)
+        manifest = self._manifest_for_reference(reference)
+        if manifest is None and reference.kind == "module_library":
+            # 模块目录未生成 .sulib 时仍可查看当前工程内已导入的声明接口。
+            manifest = SimpleNamespace(
+                name=reference.name,
+                id=reference.module_id,
+                version=reference.module_version,
+                kind="module",
+                root=Path(reference.path or ""),
+            )
+        if manifest is None:
+            self.property_panel.display("模块引用", [
+                ("名称", reference.name),
+                ("模块 ID", reference.module_id or "未绑定"),
+                ("类型", reference.kind),
+                ("路径", reference.path),
+                ("状态", "已启用" if reference.enabled else "已禁用"),
+                ("提示", "此引用未绑定 .sulib 清单，构建不会包含该模块；请删除后重新导入。"),
+            ])
+            return
+        if manifest.kind == "module":
+            assembly_map = self.document.program.metadata.get("module_assembly_ids")
+            constant_map = self.document.program.metadata.get("module_constant_ids")
+            assembly_ids = (
+                assembly_map.get(manifest.id, [])
+                if isinstance(assembly_map, dict) else []
+            )
+            constant_ids = (
+                constant_map.get(manifest.id, [])
+                if isinstance(constant_map, dict) else []
+            )
+            module_assemblies = [
+                item for item in self.document.program.assemblies
+                if item.id in assembly_ids
+            ]
+            module_constants = [
+                item for item in self.document.program.constants
+                if item.id in constant_ids
+            ]
+            self.support_library_page.show_module_overview(
+                manifest,
+                module_assemblies,
+                module_constants,
+            )
+            self._ensure_support_library_tab("模块声明")
+        else:
+            self.support_library_page.show_manifest(manifest)
+            self._ensure_support_library_tab()
+        self.code_tabs.setCurrentWidget(self.support_library_page)
+        self.property_panel.display("模块引用", [
+            ("名称", reference.name),
+            ("模块 ID", manifest.id),
+            ("版本", manifest.version),
+            ("类型", manifest.kind),
+            ("状态", "已启用" if reference.enabled else "已禁用"),
+            ("路径", str(manifest.root)),
+        ])
+
+    def _is_module_assembly_node(self, node_id: str) -> bool:
+        """判断程序集或子程序是否来自模块引用。"""
+        mapping = self.document.program.metadata.get("module_assembly_ids")
+        if not isinstance(mapping, dict):
+            return False
+        module_ids = {
+            item for values in mapping.values() if isinstance(values, list)
+            for item in values if isinstance(item, str)
+        }
+        for assembly in self.document.program.assemblies:
+            if assembly.id == node_id:
+                return node_id in module_ids
+            if any(routine.id == node_id for routine in assembly.subroutines):
+                return assembly.id in module_ids
+        return False
+
+    def _module_name_for_assembly(self, assembly_id: str) -> str:
+        """返回模块程序集所属的模块引用名称。"""
+        mapping = self.document.program.metadata.get("module_assembly_ids")
+        if isinstance(mapping, dict):
+            for module_id, values in mapping.items():
+                if isinstance(values, list) and assembly_id in values:
+                    reference = next(
+                        (
+                            item for item in self.document.program.module_references
+                            if item.module_id == module_id
+                        ),
+                        None,
+                    )
+                    if reference is not None:
+                        return visible_value(reference.name)
+        return "模块引用"
+
+    def _module_name_for_constant(self, constant_id: str) -> str:
+        mapping = self.document.program.metadata.get("module_constant_ids")
+        if isinstance(mapping, dict):
+            for module_id, values in mapping.items():
+                if isinstance(values, list) and constant_id in values:
+                    reference = next(
+                        (
+                            item for item in self.document.program.module_references
+                            if item.module_id == module_id
+                        ),
+                        None,
+                    )
+                    if reference is not None:
+                        return visible_value(reference.name)
+        return "模块引用"
+
+    def _show_module_assembly(self, node_id: str, *, function: bool) -> None:
+        """在模块树中只展示程序集或函数声明，不打开模块源码页。"""
+        found = self.document.program.find_subroutine(node_id)
+        if found is not None:
+            assembly, routine = found
+        else:
+            assembly = next(
+                (item for item in self.document.program.assemblies if item.id == node_id),
+                None,
+            )
+            routine = None
+        if assembly is None:
+            return
+        module_name = self._module_name_for_assembly(assembly.id)
+        self.support_library_page.show_module_assembly(
+            module_name,
+            assembly,
+            routine if function else None,
+            program=self.document.program,
+        )
+        self._ensure_support_library_tab("模块声明")
+        self.code_tabs.setCurrentWidget(self.support_library_page)
+        if routine is not None and function:
+            self.property_panel.display("模块函数", [
+                ("所属模块", module_name),
+                ("所属程序集", visible_value(assembly.name)),
+                ("函数名称", visible_value(routine.name)),
+                ("返回值", visible_value(routine.return_type.name)),
+                ("参数数量", len(routine.parameters)),
+            ])
+        else:
+            from model.class_symbols import class_methods
+
+            method_count = (
+                len(class_methods(self.document.program, assembly))
+                if assembly.is_class else len(assembly.subroutines)
+            )
+            rows = [
+                ("所属模块", module_name),
+                ("名称", visible_value(assembly.name)),
+                ("函数数量", method_count),
+            ]
+            if assembly.is_class and assembly.base_class:
+                rows.insert(1, ("基类", visible_value(assembly.base_class)))
+            self.property_panel.display(
+                "类模块" if assembly.is_class else "模块程序集",
+                rows,
+            )
+
+    def _show_module_constant(self, node_id: str) -> None:
+        """在模块树中展示模块常量，不打开工程常量表或源码。"""
+        constant = next(
+            (item for item in self.document.program.constants if item.id == node_id),
+            None,
+        )
+        if constant is None:
+            return
+        module_name = self._module_name_for_constant(constant.id)
+        self.support_library_page.show_module_constant(module_name, constant)
+        self._ensure_support_library_tab("模块声明")
+        self.code_tabs.setCurrentWidget(self.support_library_page)
+        self.property_panel.display("模块常量", [
+            ("所属模块", module_name),
+            ("常量名称", visible_value(constant.name)),
+            ("引用格式", "#" + visible_value(constant.name)),
+            ("值", constant.value),
+        ])
+
+    def _show_project_constants(self) -> None:
+        """打开工程常量表格；模块常量只读，不进入这张表。"""
+        self._open_constant_table()
+        self._display_project_constants_properties()
+
+    def _project_constants(self) -> list:
+        """返回工程级常量，排除模块常量与空名称占位。"""
+        mapping = self.document.program.metadata.get("module_constant_ids")
+        module_ids: set[str] = set()
+        if isinstance(mapping, dict):
+            for values in mapping.values():
+                if isinstance(values, list):
+                    module_ids.update(values)
+        return [
+            item for item in self.document.program.constants
+            if item.id not in module_ids and visible_value(item.name).strip()
+        ]
+
+    def _display_project_constants_properties(self) -> None:
+        """右侧属性栏统一显示工程常量范围与公开/私有数量。"""
+        constants = self._project_constants()
+        self.property_panel.display("常量表", [
+            ("范围", "工程常量"),
+            ("常量数量", len(constants)),
+            ("公开", sum(1 for item in constants if item.is_public)),
+            ("私有", sum(1 for item in constants if not item.is_public)),
+        ])
+
+    def _open_constant_table(self) -> ConstantTablePage:
+        """复用同一个常量表格标签，重复点击只刷新不叠加页面。"""
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            if isinstance(page, ConstantTablePage):
+                page.refresh_from_document()
+                self.code_tabs.setCurrentIndex(index)
+                self.editor_stack.setCurrentWidget(self.code_tabs)
+                return page
+        page = ConstantTablePage(
+            self.document,
+            self,
+            syntax_registry=self.syntax_registry,
+            editor_settings=self.editor_settings,
+        )
+        page.document_changed.connect(lambda: self._on_document_changed(origin=page))
+        page.validation_failed.connect(
+            lambda message: self._on_page_validation_failed(page, message)
+        )
+        page.selection_changed.connect(self._on_editor_selection)
+        page.cursor_changed.connect(self._update_cursor_status)
+        index = self.code_tabs.addTab(page, page.page_name)
+        self.code_tabs.setTabToolTip(index, "工程常量表 · 双击单元格编辑")
+        self.code_tabs.setCurrentIndex(index)
+        self.editor_stack.setCurrentWidget(self.code_tabs)
+        return page
+
+    def _show_module_constants(self, reference_id: str) -> None:
+        """打开某个模块引用的常量列表，不展开树形常量节点。"""
+        reference = self._module_reference(reference_id)
+        if reference is None:
+            return
+        mapping = self.document.program.metadata.get("module_constant_ids")
+        ids = (
+            mapping.get(reference.module_id, [])
+            if isinstance(mapping, dict) else []
+        )
+        constants = [
+            item for item in self.document.program.constants
+            if item.id in ids and visible_value(item.name).strip()
+        ]
+        self.support_library_page.show_constant_list(
+            constants,
+            title="模块常量",
+            subtitle=f"{visible_value(reference.name)} · 模块常量",
+        )
+        self._ensure_support_library_tab("模块常量")
+        self.code_tabs.setCurrentWidget(self.support_library_page)
+        self.property_panel.display("模块常量", [
+            ("所属模块", visible_value(reference.name)),
+            ("模块 ID", reference.module_id),
+            ("常量数量", len(constants)),
+            ("公开", sum(1 for item in constants if item.is_public)),
+            ("私有", sum(1 for item in constants if not item.is_public)),
+        ])
+
+    def _manifest_for_reference(self, reference: Any) -> ModuleManifest | None:
+        """优先从引用路径读取清单，避免注册表与项目内引用不同步。"""
+        raw_path = str(reference.path or "").strip()
+        if not raw_path:
+            return self.module_registry.get(reference.module_id) if reference.module_id else None
+        path = Path(raw_path)
+        if not path.is_absolute():
+            base = self.current_file.parent if self.current_file else Path.cwd()
+            path = base / path
+        candidates: list[Path] = []
+        if path.is_file() and path.suffix.casefold() in {".sulib", ".sumod"}:
+            candidates.append(path)
+        elif path.is_dir():
+            if reference.module_id:
+                candidates.append(path / f"{reference.module_id}.sulib")
+            candidates.extend(sorted(path.glob("*.sulib")))
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                return ModuleManifest.load(candidate)
+            except (OSError, TypeError, ValueError):
+                continue
+        if reference.module_id:
+            return self.module_registry.get(reference.module_id)
+        return None
+
     def _show_core_syntax(self, name: str) -> None:
         syntax = syntax_by_name(name)
         if syntax is None:
@@ -836,13 +1206,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             ("语法类别", syntax.category),
         ])
 
-    def _ensure_support_library_tab(self) -> None:
+    def _ensure_support_library_tab(self, title: str = "支持库信息") -> None:
         """确保信息页作为中央标签存在，不覆盖其他代码标签。"""
         # 项目切换会移除信息标签，但页面对象需要复用，不能 deleteLater。
         index = self.code_tabs.indexOf(self.support_library_page)
         if index < 0:
-            index = self.code_tabs.addTab(self.support_library_page, "支持库信息")
+            index = self.code_tabs.addTab(self.support_library_page, title)
             self.code_tabs.setTabToolTip(index, "支持库和系统语法详细信息")
+        self.code_tabs.setTabText(index, title)
         self._support_library_tab_index = index
 
     def _add_toolbar_menu(
@@ -880,7 +1251,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                        self.clean_action, self.check_action, self.environment_action,
                        self.export_cpp_action, self.save_action, self.save_all_action,
                        self.save_as_action, self.save_source_action, self.new_file_action, self.new_class_action, self.new_page_action,
-                       self.add_reference_action, self.undo_action, self.redo_action):
+                       self.add_reference_action, self.import_e_module_action, self.undo_action, self.redo_action):
             action.setEnabled(project_open and not active)
         for action in (self.new_action, self.open_action):
             action.setEnabled(not active)
@@ -1007,6 +1378,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.open_code_page(node_id)
             elif command == "open_symbol":
                 self.open_symbol_from_tree(kind, node_id)
+            elif command == "open_module_structure":
+                self._show_module_assembly(node_id, function=kind == "module_subroutine")
+            elif command == "open_module_constant":
+                self._show_module_constant(node_id)
             elif command == "open_form_designer":
                 self.open_form_designer(node_id)
             elif command == "open_resource_editor":
@@ -1014,9 +1389,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             elif command == "open_declaration_file":
                 self.open_declaration_file_for_node(kind)
             elif command == "show_properties":
-                self.property_dock.show()
-                self.property_dock.raise_()
-                self.property_panel.show_node(self.document.program, kind, node_id)
+                if kind in {"module_assembly", "module_subroutine"}:
+                    self._show_module_assembly(node_id, function=kind == "module_subroutine")
+                elif kind == "module_constant":
+                    self._show_module_constant(node_id)
+                else:
+                    self.property_dock.show()
+                    self.property_dock.raise_()
+                    self.property_panel.show_node(self.document.program, kind, node_id)
             elif command == "new_code_file":
                 self.new_code_file_for_node(kind, node_id)
             elif command == "new_class":
@@ -1029,6 +1409,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.remove_source_folder(node_id)
             elif command == "add_module_reference":
                 self.add_module_reference_for_node(kind, node_id)
+            elif command == "import_e_module":
+                self.import_e_module()
+            elif command == "import_sulang_module":
+                self.import_sulang_module()
+            elif command == "import_support_library":
+                self.import_support_library()
             elif command == "new_form":
                 self.new_form()
             elif command == "new_subroutine":
@@ -1064,6 +1450,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.delete_subroutine_from_tree(node_id)
             elif command == "configure_module_reference":
                 self.configure_module_reference(node_id)
+            elif command == "edit_sulang_module":
+                reference = self._module_reference(node_id)
+                if reference.module_id:
+                    self.edit_sulang_module(reference.module_id)
+            elif command == "open_sulang_module_directory":
+                reference = self._module_reference(node_id)
+                if reference.module_id:
+                    self.open_sulang_module_directory(reference.module_id)
             elif command == "toggle_module_reference":
                 self.toggle_module_reference(node_id)
             elif command == "remove_module_reference":
@@ -1618,10 +2012,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             resource_page = self.current_resource_editor()
             if resource_page is not None:
                 resource_page.clear_selection()
+        elif kind in {"module_assembly", "module_subroutine"}:
+            self._show_module_assembly(node_id, function=kind == "module_subroutine")
+        elif kind == "module_constant":
+            self._show_module_constant(node_id)
+        elif kind == "constants_root":
+            self._show_project_constants()
+            self.project_panel.select_node(kind, node_id)
+            return
+        elif kind == "module_constants":
+            self._show_module_constants(node_id)
         elif kind in {"assembly", "subroutine"}:
-            self.open_code_page(node_id, select_table_item=False)
+            if self._is_module_assembly_node(node_id):
+                self._show_module_assembly(node_id, function=kind == "subroutine")
+            else:
+                self.open_code_page(node_id, select_table_item=False)
         elif kind == "module_reference":
-            self.property_panel.show_node(self.document.program, kind, node_id)
+            self._show_module_reference(node_id)
         elif kind in {"form", "form_component"}:
             self.open_form_designer(node_id)
         elif kind in {"global_variables_root", "types_root"}:
@@ -1819,17 +2226,24 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.statusBar().showMessage("代码编辑器已关闭，请重新打开函数调用", 5000)
 
     def _on_document_changed(
-        self, *, origin: TableCodePage | None = None, refresh_navigation: bool = True
+        self, *, origin: TableCodePage | ConstantTablePage | None = None, refresh_navigation: bool = True
     ) -> None:
         if self._syncing_page:
             return
         # 代码页已在本地更新结构；重复载入会重建整页布局，还会打断活动单元格。
         # 属性面板等外部修改仍走完整刷新，其他已打开页面也继续同步。
-        skip_page = origin if isinstance(origin, TableCodePage) and origin.mode == "table" else None
+        skip_page = origin if getattr(origin, "mode", "") == "table" else None
         if refresh_navigation:
             self.refresh_project_tree(skip_page=skip_page)
         self.refresh_open_pages(skip_page=skip_page)
 
+
+    def _on_property_form_target_selected(self, kind: str, node_id: str) -> None:
+        """从属性栏顶部对象下拉同步窗体设计器、项目树和属性页。"""
+        if kind not in {"form", "form_component"}:
+            return
+        self.open_form_designer(node_id)
+        self._on_editor_selection(kind, node_id)
 
     def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
         """通过文档事务提交右侧属性面板中的窗体修改。"""
@@ -2174,7 +2588,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._apply_style()
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, TableCodePage):
+            if isinstance(page, (TableCodePage, ConstantTablePage)):
                 page.apply_editor_settings(self.editor_settings)
         self._update_cursor_status()
         self.statusBar().showMessage("编辑器设置已应用", 3000)
@@ -2256,7 +2670,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.save_project()
                 if self.document.dirty or page.has_pending:
                     return
-        if isinstance(page, TableCodePage):
+        if isinstance(page, (TableCodePage, ConstantTablePage)):
             page.shutdown()
         self.code_tabs.removeTab(index)
         page.deleteLater()
@@ -2277,10 +2691,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         designer = self.current_form_designer()
         resource_editor = self.current_resource_editor()
         declaration_page = self.current_declaration_page()
+        constant_page = self.current_constant_page()
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)
         if self.has_open_project:
             self._restore_workspace_panels()
-        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or resource_editor or declaration_page or is_support_info else
+        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or resource_editor or declaration_page or constant_page or is_support_info else
                                           self.empty_editor if self.has_open_project else self.startup_page)
         # 支持库信息标签在工作区初始化阶段创建，项目面板可能尚未建立。
         if not hasattr(self, "project_panel"):
@@ -2317,6 +2732,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.project_panel.select_node(declaration_kind, self.document.program.id)
             self.property_panel.show_node(self.document.program, "code_file", declaration_page.code_file_id)
             self.property_panel.set_pending(declaration_page.has_pending)
+        elif constant_page is not None:
+            self.project_panel.select_node("constants_root", self.document.program.id)
+            self._display_project_constants_properties()
+            self.property_panel.set_pending(False)
         elif not is_support_info:
             self._refresh_properties()
         self._update_cursor_status()
@@ -2365,6 +2784,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def current_declaration_page(self) -> DeclarationFilePage | None:
         page = self.code_tabs.currentWidget()
         return page if isinstance(page, DeclarationFilePage) else None
+
+    def current_constant_page(self) -> ConstantTablePage | None:
+        """当前标签为工程常量表时返回该页，供工作区切换判断。"""
+        page = self.code_tabs.currentWidget()
+        return page if isinstance(page, ConstantTablePage) else None
 
     def current_table_code_page(self) -> TableCodePage | None:
         page = self.code_tabs.currentWidget()
@@ -2457,6 +2881,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {page.editor.form.title}")
+            elif isinstance(page, ConstantTablePage):
+                self.code_tabs.setTabText(index, page.page_name)
+                self.code_tabs.setTabToolTip(index, "工程常量表 · 双击单元格编辑")
             elif isinstance(page, ResourceEditorPage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, "项目资源编辑器")
@@ -2529,7 +2956,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     page.deleteLater()
                 else:
                     page.refresh_from_document()
-            elif isinstance(page, ResourceEditorPage):
+            elif isinstance(page, (ConstantTablePage, ResourceEditorPage)):
                 page.refresh_from_document()
         self._refresh_breakpoint_markers()
         self._update_tab_titles(skip_page=skip_page)
@@ -2734,15 +3161,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            worker = getattr(self, "_build_worker", None)
-            if worker is not None and worker.isRunning():
-                worker.requestInterruption()
-                # 工作线程通过取消令牌终止进程树；清理超时仍保留窗口，
-                # 避免销毁正在运行的 QThread。
-                if not worker.wait(1500):
-                    self.statusBar().showMessage("构建仍在执行，已取消关闭；任务结束后可再次退出", 5000)
-                    event.ignore()
-                    return
+            # 统一走构建线程的生命周期入口：中断、等待并在安全时释放引用。
+            # 清理超时仍保留窗口，避免销毁正在运行的 QThread。
+            if not self._shutdown_build_worker():
+                self.statusBar().showMessage("构建仍在执行，已取消关闭；任务结束后可再次退出", 5000)
+                event.ignore()
+                return
         if not self._save_on_close():
             event.ignore()
             return
@@ -2766,6 +3190,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             themes.with_editor_overrides(self.theme_id, "", self.editor_settings),
         )
         self.theme_palette = palette
+        self.property_panel.apply_editor_settings(self.editor_settings)
 
     def apply_interface_theme(self, theme_id: str) -> None:
         """切换浅色/深色主题：持久化、刷新界面，编辑器配色未自定义时跟随主题。"""

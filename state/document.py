@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 from uuid import uuid4
@@ -35,6 +34,7 @@ from project_formats import (
 )
 from state.breakpoint_binding import BreakpointBinding
 from state.history import History
+from state.node_matching import match_indices
 from storage.atomic_file import atomic_write_text
 from storage.project_store import ProjectStore
 from storage.source_file_cache import SourceFileCache
@@ -123,8 +123,24 @@ class ProjectDocument:
         self.dirty = False
 
     def _refresh_dirty_state(self) -> None:
-        """根据保存检查点刷新修改标记。"""
-        self.dirty = self.program != self._clean_program
+        """根据保存检查点刷新修改标记。
+
+        工作区标签会话（``workspace_session``）虽随项目持久化以便恢复界面，
+        但属于纯 UI 状态，不应让“仅切换标签页”把项目标记为未保存。比较时
+        忽略该键，其余字段保持不变。
+        """
+        from model.project_metadata import KEY_WORKSPACE_SESSION
+
+        if self.program.metadata.get(KEY_WORKSPACE_SESSION) == \
+                self._clean_program.metadata.get(KEY_WORKSPACE_SESSION):
+            self.dirty = self.program != self._clean_program
+            return
+        # 会话发生变化：在副本上剔除该键后比较，避免污染活动项目与检查点。
+        current = self.snapshot()
+        baseline = Program.from_dict(self._clean_program.to_dict())
+        current.metadata.pop(KEY_WORKSPACE_SESSION, None)
+        baseline.metadata.pop(KEY_WORKSPACE_SESSION, None)
+        self.dirty = current != baseline
 
     def autosave_path(self) -> Path | None:
         """Return a sidecar used for crash recovery, when the project has a path."""
@@ -1494,7 +1510,9 @@ class ProjectDocument:
         "name", "kind", "path", "include_dirs", "library_dirs", "libraries",
         "compile_definitions", "headers", "sources", "runtime_files", "module_id",
         "module_version", "module_api_version", "module_ide_version", "module_manifest_version",
-        "module_abi", "module_systems", "module_toolchains", "module_configurations", "remark",
+        "module_abi", "module_capabilities", "module_systems", "module_toolchains",
+        "module_configurations", "module_component_mode", "module_component_runtime",
+        "module_component_entry", "remark",
     }
 
     def add_module_reference(
@@ -1730,6 +1748,7 @@ class ProjectDocument:
         *,
         validate_calls: bool = True,
         validate_return_values: bool = True,
+        excluded_call_assembly_ids: set[str] | frozenset[str] | None = None,
     ) -> list[ValidationIssue]:
         root = project_root
         if root is None and self.path is not None:
@@ -1739,6 +1758,7 @@ class ProjectDocument:
             root,
             validate_calls=validate_calls,
             validate_return_values=validate_return_values,
+            excluded_call_assembly_ids=excluded_call_assembly_ids,
         )
 
     def get_subroutine(self, subroutine_id: str) -> Subroutine:
@@ -1851,40 +1871,9 @@ class ProjectDocument:
 
     @staticmethod
     def _match_indices(old_items: list, new_items: list, key: Callable) -> list[tuple[int, int]]:
-        old_keys = [key(item) for item in old_items]
-        new_keys = [key(item) for item in new_items]
-        matcher = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
-        pairs: list[tuple[int, int]] = []
-        matched_old: set[int] = set()
-        matched_new: set[int] = set()
-
-        def add_pair(old_index: int, new_index: int) -> None:
-            if old_index in matched_old or new_index in matched_new:
-                return
-            matched_old.add(old_index)
-            matched_new.add(new_index)
-            pairs.append((old_index, new_index))
-
-        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
-            if tag == "equal":
-                for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
-                    add_pair(old_index, new_index)
-        old_positions: dict[object, list[int]] = {}
-        new_positions: dict[object, list[int]] = {}
-        for index, item_key in enumerate(old_keys):
-            old_positions.setdefault(item_key, []).append(index)
-        for index, item_key in enumerate(new_keys):
-            new_positions.setdefault(item_key, []).append(index)
-        for item_key, old_indexes in old_positions.items():
-            new_indexes = new_positions.get(item_key, [])
-            if len(old_indexes) == 1 and len(new_indexes) == 1:
-                add_pair(old_indexes[0], new_indexes[0])
-        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
-            if tag != "replace":
-                continue
-            for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
-                add_pair(old_index, new_index)
-        return sorted(pairs)
+        # 配对算法已抽到 state.node_matching，便于独立测试与复用；此处保留
+        # 静态方法签名，兼容既有调用方与子类覆盖习惯。
+        return match_indices(old_items, new_items, key)
 
     @staticmethod
     def _preserve_statement_ids(old_items: list[Statement], new_items: list[Statement]) -> None:

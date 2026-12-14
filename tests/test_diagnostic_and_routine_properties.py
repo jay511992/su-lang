@@ -616,3 +616,34 @@ def test_clicked_call_edits_arguments_and_preserves_function_declaration(qapp, q
         window.hide()
         window.deleteLater()
         qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+def test_build_call_issue_shows_file_column_and_double_click_opens(qtbot):
+    """构建器只给消息时，界面要补齐文件列并支持双击定位。"""
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    document = window.document = ProjectDocument.create_default()
+    code_file = document.program.code_files[0]
+    subroutine = document.program.assemblies[0].subroutines[0]
+    if not subroutine.statements:
+        subroutine.statements.append(Statement(text="输出调试文本 (1)"))
+    statement = subroutine.statements[0]
+    issue = type("Issue", (), {
+        "message": "左括号未闭合：(",
+        "statement_id": statement.id,
+        "column": 1,
+    })()
+    class Result:
+        success = False
+        cancelled = False
+        output = "函数调用检查失败：\n左括号未闭合：("
+        generated_project = None
+        output_path = None
+        diagnostics = (issue,)
+    window._finish_build(Result(), "build")
+    errors = window.output_panel.errors
+    assert errors.rowCount() == 1
+    assert errors.item(0, 3).text() == code_file.relative_path
+    errors.itemDoubleClicked.emit(errors.item(0, 0))
+    page = window.current_page()
+    assert page is not None and page.code_file_id == code_file.id

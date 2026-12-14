@@ -10,6 +10,8 @@ from PySide6.QtGui import QColor
 from model.ast import Assembly, DataType, TypeDefinition
 from model.data_types import type_choices, type_label
 from model.declarations import is_blank_name
+from model.e_language_colors import settings_for_e_language_table
+from model.editor_settings import EditorSettings
 from model.identifiers import is_identifier
 from model.resources import RESOURCE_KINDS
 from modules.flow_commands import is_flow_tail
@@ -29,6 +31,7 @@ _NAME_LABELS = {
     "variables": "局部变量",
     "type_definitions": "数据类型",
     "members": "成员",
+    "constants": "常量",
     "resources": "资源",
 }
 
@@ -73,6 +76,12 @@ TABLE_COLUMNS = {
         TableColumn("数组", "is_array", "bool", 44),
         TableColumn("备注", "remark", width=180),
     ),
+    "constants": (
+        TableColumn("常量名", "name", width=180),
+        TableColumn("值", "value", width=260),
+        TableColumn("公开", "is_public", "bool", 44),
+        TableColumn("备注", "remark", width=180),
+    ),
     "statements": (TableColumn("流程", "", "flow", 36), TableColumn("代码语句", "text", width=600)),
 }
 
@@ -106,12 +115,68 @@ class StructureTableModel(QAbstractTableModel):
         self.syntax_registry = syntax_registry
         self._rows = self._read_rows()
         scope = commands.snapshot()
-        if isinstance(scope, Assembly) and scope.is_class and section in {"assembly", "assembly_variables"}:
-            self.columns = (TableColumn("类名" if section == "assembly" else "类成员", "name",
-                                        width=self.columns[0].width), *self.columns[1:])
+        if isinstance(scope, Assembly) and section == "assembly" and scope.is_class:
+            self.columns = (
+                TableColumn("类名", "name", width=self.columns[0].width),
+                TableColumn("基类", "base_class", width=180),
+                *self.columns[2:],
+            )
+        elif isinstance(scope, Assembly) and scope.is_class and section == "assembly_variables":
+            self.columns = (TableColumn("类成员", "name", width=self.columns[0].width),
+                            *self.columns[1:])
         self.before_edit = lambda: True
         self.last_error = ""
         self.navigation_changed = True
+        self._editor_settings: EditorSettings | None = None
+
+    def apply_editor_settings(self, settings: EditorSettings) -> EditorSettings:
+        """同步表头与单元格语义色，不再回退到应用主题的固定语法色。"""
+        self._editor_settings = settings_for_e_language_table(settings, self.section)
+        if self._rows and self.columns:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._rows) - 1, len(self.columns) - 1),
+                [Qt.ItemDataRole.ForegroundRole],
+            )
+        if self.columns:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(self.columns) - 1)
+        return self._editor_settings
+
+    def _name_color(self) -> str:
+        settings = self._editor_settings
+        if settings is None:
+            return themes.current_palette().keyword_color
+        if self.section == "assembly_variables":
+            scope = self.commands.snapshot()
+            if isinstance(scope, Assembly) and not scope.is_class:
+                return settings.assembly_color
+        field = {
+            "assembly": "assembly_color",
+            "declaration": "function_color",
+            "parameters": "parameter_color",
+            "variables": "local_variable_color",
+            "global_variables": "global_variable_color",
+            "assembly_variables": "member_variable_color",
+            "type_definitions": "user_type_color",
+            "members": "member_variable_color",
+            "constants": "constant_color",
+            "resources": "constant_color",
+        }.get(self.section, "table_foreground")
+        return str(getattr(settings, field))
+
+    def _type_color(self, value: object = None) -> str:
+        settings = self._editor_settings
+        if settings is None:
+            return themes.current_palette().type_color
+        if isinstance(value, DataType) and value.is_custom:
+            return settings.user_type_color
+        return settings.builtin_type_color
+
+    def _comment_color(self) -> str:
+        return (
+            self._editor_settings.comment_color
+            if self._editor_settings is not None else themes.current_palette().comment_color
+        )
 
     def _read_rows(self) -> list:
         # 表格模型只读文档当前对象；这里不需要为每个表格深拷贝整棵
@@ -131,6 +196,10 @@ class StructureTableModel(QAbstractTableModel):
                 routine = self.commands.snapshot()
         else:
             routine = self.commands._scope(program)
+        # 工程常量表需要排除模块常量，过滤逻辑放在编辑命令里，
+        # 模型统一走同一条读取路径，避免只读页面和编辑表格看到不同行。
+        if hasattr(self.commands, "_rows"):
+            return self.commands._rows(routine, self.section)
         return self._rows_from_scope(routine)
 
     def _rows_from_scope(self, routine):
@@ -195,7 +264,7 @@ class StructureTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.TextAlignmentRole:
                 return Qt.AlignmentFlag.AlignCenter
             if role == Qt.ItemDataRole.ForegroundRole:
-                return QColor(themes.current_palette().comment_color)
+                return QColor(self._comment_color())
             return None
         if column.kind == "reserved":
             return None
@@ -206,7 +275,7 @@ class StructureTableModel(QAbstractTableModel):
             if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
                 return RESOURCE_KINDS.get(str(value), str(value))
             if role == Qt.ItemDataRole.ForegroundRole:
-                return QColor(themes.current_palette().type_color)
+                return QColor(self._type_color(value))
             return None
         if column.kind == "readonly":
             if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole):
@@ -226,14 +295,19 @@ class StructureTableModel(QAbstractTableModel):
             return visible_value(value)
         if role == Qt.ItemDataRole.ForegroundRole:
             if column.kind == "type":
-                return QColor(themes.current_palette().type_color)
+                return QColor(self._type_color(value))
             if column.field == "remark":
-                return QColor(themes.current_palette().comment_color)
+                return QColor(self._comment_color())
             if column.field == "name":
-                return QColor(themes.current_palette().keyword_color)
+                return QColor(self._name_color())
         return None
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and self._editor_settings is not None:
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QColor(self._editor_settings.table_header_foreground)
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return QColor(self._editor_settings.table_header_background)
         if role == Qt.ItemDataRole.DisplayRole:
             return self.columns[section].title if orientation == Qt.Orientation.Horizontal else str(section + 1)
         if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Horizontal and self.columns[section].kind == "bool":

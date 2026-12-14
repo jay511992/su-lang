@@ -84,6 +84,21 @@ def _sdk_method_keys() -> set[str]:
     return set(re.findall(r'std::strcmp\(name, "([a-z_]+)"\)', section))
 
 
+def test_build_manager_restores_bundled_component_metadata() -> None:
+    from compiler.build_manager import BuildManager
+    from model.window_form import component_definition, reset_component_definitions
+
+    reset_component_definitions()
+    try:
+        button = component_definition("button")
+        assert button is not None and button.dui is None
+        BuildManager._ensure_dui_component_metadata()
+        button = component_definition("button")
+        assert button is not None and button.dui is not None
+    finally:
+        ModuleLoader().discover([ROOT / "lib"])
+
+
 def test_component_properties_are_implemented_by_sdk() -> None:
     implemented = _sdk_property_keys()
     problems = []
@@ -591,3 +606,31 @@ def test_sdk_resolves_picture_image_against_executable_directory() -> None:
     section = _sdk_section('strcmp(name, "image")', 'strcmp(name, "items")')
     assert "resolve_image_path(value)" in section, "image 属性未使用路径解析"
 
+
+
+def test_isolated_component_definitions_restores_state_on_error() -> None:
+    """组件注册表隔离上下文在异常时也能精确还原。"""
+    from model.window_form import (
+        ComponentDefinition,
+        component_definitions,
+        isolated_component_definitions,
+        register_component_definition,
+    )
+
+    before = tuple(component_definitions())
+    try:
+        with isolated_component_definitions():
+            register_component_definition(ComponentDefinition(
+                key="__隔离测试临时组件__",
+                display_name="临时",
+                description="",
+                name_prefix="临时",
+                default_text="",
+                default_width=1,
+                default_height=1,
+            ))
+            assert any(item.key == "__隔离测试临时组件__" for item in component_definitions())
+            raise RuntimeError("模拟异常")
+    except RuntimeError:
+        pass
+    assert tuple(component_definitions()) == before

@@ -764,6 +764,7 @@ class StructureTableView(QTableView):
             "parameters": "参数表",
             "variables": "局部变量表",
             "statements": "代码行表",
+            "constants": "常量表",
             "resources": "资源表",
         }[model.section])
         # 单元格显示状态由样式提供统一内边距；编辑器几何继续使用
@@ -1006,6 +1007,9 @@ class StructureTableView(QTableView):
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """把系统字体同步到表格、表头和正在编辑的单元格。"""
         settings = settings.normalized()
+        model = self.model()
+        if isinstance(model, StructureTableModel):
+            settings = model.apply_editor_settings(settings)
         self._editor_settings = settings
         font = QFont(settings.font_family, settings.font_size)
         palette = self.palette()

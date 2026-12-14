@@ -91,7 +91,16 @@ class SourceSyntaxValidator:
                 index += 1
                 continue
             if value.startswith("//", index) or _is_remark(value, index):
-                visible[index:] = " " * (len(value) - index)
+                # 注释掉的流程行以 ".'" 开头，点号本身也属于备注，不能
+                # 留给语句解析器产生“无法识别的语句：.”。
+                remark_start = index
+                if (
+                    character in {"'", "‘"}
+                    and value[:index].rstrip().endswith((".", "．"))
+                ):
+                    remark_start = index - 1
+                visible[remark_start:] = " " * (len(value) - remark_start)
+                tokens[:] = [token for token in tokens if token.start < remark_start]
                 break
             if character in {"\"", "'"}:
                 end = _quote_end(value, index)
@@ -171,10 +180,17 @@ def _quote_end(value: str, start: int) -> int:
 
 
 def _is_remark(value: str, index: int) -> bool:
-    """单引号整行备注及行尾备注不参与语法分析，闭合字符文本仍是字面量。"""
+    """单引号整行备注及行尾备注不参与语法分析，闭合字符文本仍是字面量。
+
+    易语言把注释掉的流程行写成 ``.' 如果真 (...)``，单引号前有一个点号。
+    这里也要识别为备注，否则会被当成缺少结束引号的字符串。
+    """
     if value[index] not in {"'", "‘"}:
         return False
-    if not value[:index].strip():
+    prefix = value[:index]
+    if not prefix.strip():
+        return True
+    if prefix.rstrip().endswith((".", "．")):
         return True
     return value[index - 1].isspace() and _quote_end(value, index) < 0
 
@@ -270,11 +286,34 @@ class _StatementParser:
         if self.tokens[index].kind != "identifier":
             return False
         index += 1
-        while index + 1 < len(self.tokens) and self.tokens[index].value in {".", "->", "::"}:
-            if self.tokens[index + 1].kind != "identifier":
-                return False
-            index += 2
-        return index < len(self.tokens) and self.tokens[index].value == "("
+        while index < len(self.tokens):
+            value = self.tokens[index].value
+            if value == "(":
+                return True
+            if value in {".", "->", "::"}:
+                if index + 1 >= len(self.tokens) or self.tokens[index + 1].kind != "identifier":
+                    return False
+                index += 2
+                continue
+            if value == "[":
+                # 支持“数组 [下标].方法 (...)”这类数组元素成员调用；
+                # 直接跳到匹配的右方括号后再判断后续调用或成员。
+                depth = 0
+                while index < len(self.tokens):
+                    current = self.tokens[index].value
+                    if current == "[":
+                        depth += 1
+                    elif current == "]":
+                        depth -= 1
+                        if depth == 0:
+                            index += 1
+                            break
+                    index += 1
+                else:
+                    return False
+                continue
+            return False
+        return False
 
     def _finish(self) -> None:
         # 单个分号兼容已有源码；重复分号、多个语句和其他尾随内容必须显式报错。

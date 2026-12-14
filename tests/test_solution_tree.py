@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from model.ast import Assembly, CodeFile, ModuleReference, Program, Subroutine
+from model.ast import Assembly, CodeFile, Constant, ModuleReference, Program, Subroutine
 from ui.panels import NODE_ROLE, ProjectPanel
 from ui.solution_tree import build_modern_solution_tree
 
@@ -30,9 +30,11 @@ def test_project_categories_follow_e_language_layout() -> None:
         ("自定义数据类型 (0)", "types_root"),
         ("全局变量 (0)", "global_variables_root"),
         ("DLL命令 (0)", "dll_commands_root"),
+        ("常量表 (0)", "constants_root"),
         ("参考 (0)", "references_root"),
         ("资源表 (0)", "resources_root"),
         ("模块引用表 (0)", "modules_root"),
+        ("支持库引用 (0)", "support_libraries_root"),
         ("C++依赖 (0)", "native_dependencies_root"),
     ]
 
@@ -46,8 +48,23 @@ def test_project_categories_follow_e_language_layout() -> None:
     assert "程序/主程序.su" in assemblies.children[0].tooltip
 
 
-def test_assembly_node_lists_variables_before_subroutines() -> None:
-    """易语言程序集先列变量表，类模块先列类成员。"""
+def test_constants_table_does_not_expand_constant_nodes() -> None:
+    program = _program()
+    program.constants = [
+        Constant(name="最大数量", value="100", is_public=True, remark="数组上限"),
+        Constant(name="内部标记", value="1"),
+    ]
+
+    root = build_modern_solution_tree(program)
+    constants = next(item for item in root.children if item.kind == "constants_root")
+
+    assert constants.label == "常量表 (2)"
+    assert constants.children == []
+    assert "点击查看常量列表" in constants.tooltip
+
+
+def test_assembly_tree_only_lists_subroutine_names() -> None:
+    """项目树只做名称导航，不再展开程序集变量、类成员和参数。"""
     from model.ast import Variable
 
     program = _program()
@@ -57,18 +74,12 @@ def test_assembly_node_lists_variables_before_subroutines() -> None:
 
     assembly_node = root.children[1].children[0]
     assert [(item.label, item.kind) for item in assembly_node.children] == [
-        ("程序集变量 (1)", "assembly_variables"),
         ("启动", "subroutine"),
     ]
-    assert [item.label for item in assembly_node.children[0].children] == ["计数"]
-    assert assembly_node.children[0].children[0].kind == "assembly_variable"
-
     class_node = root.children[2].children[0]
     assert [(item.label, item.kind) for item in class_node.children] == [
-        ("类成员 (1)", "class_members"),
         ("执行", "subroutine"),
     ]
-    assert class_node.children[0].children[0].kind == "class_member"
 
 
 def test_reference_module_and_native_dependencies_are_separate() -> None:
@@ -87,13 +98,16 @@ def test_reference_module_and_native_dependencies_are_separate() -> None:
 
     references = by_kind["references_root"]
     modules = by_kind["modules_root"]
+    support = by_kind["support_libraries_root"]
     native = by_kind["native_dependencies_root"]
     assert references.label == "参考 (1)"
-    assert modules.label == "模块引用表 (2)"
+    assert modules.label == "模块引用表 (1)"
+    assert support.label == "支持库引用 (1)"
     assert native.label == "C++依赖 (5)"
     assert [group.node_id for group in references.children] == ["project"]
-    assert [group.node_id for group in modules.children] == ["static_library", "module_library"]
-    assert modules.children[0].label == "静态支持库 (1)"
+    assert [group.node_id for group in modules.children] == ["module_library"]
+    assert [group.node_id for group in support.children] == ["static_library"]
+    assert support.children[0].label == "静态支持库 (1)"
     assert [group.node_id for group in native.children] == [
         "static_library", "dynamic_library", "include_directory", "source_directory", "package",
     ]

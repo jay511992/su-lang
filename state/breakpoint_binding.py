@@ -5,8 +5,8 @@
 """
 from __future__ import annotations
 
-from debug.breakpoints import BreakpointManager
 from model.ast import Program
+from model.breakpoints import BreakpointManager
 from storage.source_serializer import SourceSerializer
 
 

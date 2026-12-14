@@ -5,13 +5,15 @@ import json
 import struct
 
 import pytest
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 
+from model.ast import Assembly, DataType, Parameter, Program, Subroutine, Variable
 from model.e_language_colors import (
     DEFAULT_E_LANGUAGE_PALETTE,
     E_LANGUAGE_CLR_MAGIC,
     E_LANGUAGE_COLOR_NAMES,
     read_e_language_palette,
+    settings_for_e_language_table,
     settings_from_e_language_palette,
     write_e_language_palette,
 )
@@ -22,8 +24,12 @@ from model.editor_styles import (
     load_editor_style,
     save_editor_style,
 )
+from state.document import ProjectDocument
+from state.structure_editor import AssemblyEditor, SubroutineEditor
 from storage.editor_settings import EditorSettingsStore
 from ui.options_dialog import EditorOptionsDialog
+from ui.table_models import StructureTableModel
+from ui.table_view import StructureTableView
 
 
 def _unique_palette(length: int = 65) -> tuple[int, ...]:
@@ -89,11 +95,64 @@ def test_e_language_59_matches_official_xianming_palette_and_item_order():
     assert style.string_color == "#008080"
     assert style.builtin_type_color == "#0000ff"
     assert style.user_type_color == "#000000"
-    assert style.member_variable_color == "#8ca323"
+    assert style.member_variable_color == "#000000"
+    assert style.component_color == "#8ca323"
     assert style.global_variable_color == "#807d26"
     assert style.assembly_color == "#004800"
     assert style.local_variable_color == "#4e9b00"
     assert style.parameter_color == "#b9ab2f"
+
+
+def test_table_headers_and_semantic_cells_follow_editor_scheme(qtbot):
+    routine = Subroutine(
+        name="计算结果",
+        return_type=DataType("整数型"),
+        remark="函数备注",
+        parameters=[Parameter(name="数量", type=DataType("自定义类型", is_custom=True))],
+        variables=[Variable(name="结果")],
+    )
+    assembly = Assembly(
+        name="主程序集",
+        global_variables=[Variable(name="全局值")],
+        assembly_variables=[Variable(name="程序集值")],
+        subroutines=[routine],
+    )
+    document = ProjectDocument(Program(assemblies=[assembly]))
+    settings = EditorSettings(
+        table_header_background="#101010", table_header_foreground="#f0f0f0",
+        function_color="#110000", parameter_color="#220000", local_variable_color="#330000",
+        global_variable_color="#440000", assembly_color="#550000", member_variable_color="#660000",
+        builtin_type_color="#007700", user_type_color="#000088", comment_color="#009900",
+    )
+    routine_commands = SubroutineEditor(document, routine.id)
+    assembly_commands = AssemblyEditor(document, assembly.id)
+    cases = (
+        (routine_commands, "declaration", settings.function_color),
+        (routine_commands, "parameters", settings.parameter_color),
+        (routine_commands, "variables", settings.local_variable_color),
+        (assembly_commands, "assembly", settings.assembly_color),
+        (assembly_commands, "assembly_variables", settings.assembly_color),
+        (assembly_commands, "global_variables", settings.global_variable_color),
+    )
+    for commands, section, expected in cases:
+        model = StructureTableModel(commands, section)
+        table = StructureTableView(model)
+        qtbot.addWidget(table)
+        table.apply_editor_settings(settings)
+        assert model.index(0, 0).data(Qt.ItemDataRole.ForegroundRole).name() == expected
+        assert model.headerData(0, Qt.Orientation.Horizontal, Qt.ItemDataRole.ForegroundRole).name() == (
+            settings.table_header_foreground
+        )
+        assert model.headerData(0, Qt.Orientation.Horizontal, Qt.ItemDataRole.BackgroundRole).name() == (
+            settings.table_header_background
+        )
+        assert settings.table_header_background in table.horizontalHeader().styleSheet()
+        assert settings.table_header_foreground in table.horizontalHeader().styleSheet()
+        if section == "declaration":
+            assert model.index(0, 1).data(Qt.ItemDataRole.ForegroundRole).name() == settings.builtin_type_color
+            assert model.index(0, 3).data(Qt.ItemDataRole.ForegroundRole).name() == settings.comment_color
+        if section == "parameters":
+            assert model.index(0, 1).data(Qt.ItemDataRole.ForegroundRole).name() == settings.user_type_color
 
 
 def test_old_partial_json_style_still_loads_and_exports_complete_scheme(tmp_path):
@@ -179,6 +238,40 @@ def test_clr_export_preserves_header_and_extended_values(tmp_path):
     assert exported[58] == palette[58]  # 窗体设计器背景不属于代码配色，原样保留。
     # CLR 第 20 色（备注）对应 values[21]。
     assert exported[21] == 0x00c0b0a0
+
+
+def test_unmodified_extended_clr_roundtrip_is_byte_identical(tmp_path):
+    palette = _unique_palette(67)
+    settings = settings_from_e_language_palette(palette)
+    target = tmp_path / "unmodified.clr"
+
+    write_e_language_palette(target, settings)
+
+    assert target.read_bytes() == struct.pack("<67I", *palette)
+
+
+def test_imported_clr_specific_table_surfaces_survive_until_generic_override():
+    palette = list(DEFAULT_E_LANGUAGE_PALETTE)
+    for offset in range(6):
+        palette[7 + offset] = (0x11 + 0x11 * offset) * 0x00010101
+    settings = settings_from_e_language_palette(tuple(palette))
+
+    assembly = settings_for_e_language_table(settings, "assembly")
+    declaration = settings_for_e_language_table(settings, "declaration")
+    parameters = settings_for_e_language_table(settings, "parameters")
+    variables = settings_for_e_language_table(settings, "variables")
+    assert (assembly.table_header_background, assembly.table_background) == ("#111111", "#222222")
+    assert (declaration.table_header_background, declaration.table_background) == ("#333333", "#444444")
+    assert (parameters.table_header_background, parameters.table_background) == ("#555555", "#666666")
+    assert (variables.table_header_background, variables.table_background) == ("#555555", "#666666")
+
+    modified = EditorSettings.from_mapping({
+        **settings.to_dict(), "table_header_background": "#abcdef", "table_background": "#123456",
+    })
+    for section in ("assembly", "assembly_variables", "declaration", "parameters", "variables"):
+        effective = settings_for_e_language_table(modified, section)
+        assert effective.table_header_background == "#abcdef"
+        assert effective.table_background == "#123456"
 
 
 def test_default_clr_export_is_260_byte_e_language_541_layout(tmp_path):

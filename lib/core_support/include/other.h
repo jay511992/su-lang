@@ -1,5 +1,57 @@
 #pragma once
 #include "types.h"
+#include <utility>
+
+// 子程序指针：兼容任意签名的函数指针，按地址保存，避免 std::function 签名不匹配。
+struct CoreSubroutinePointer {
+    std::uintptr_t address = 0;
+
+    CoreSubroutinePointer() = default;
+
+    template <typename Function>
+    CoreSubroutinePointer(Function function)
+        : address(reinterpret_cast<std::uintptr_t>(function)) {}
+};
+
+// 选择结果：保留 std::any 值语义，同时可按调用方期望的类型取值。
+class CoreSelectedValue {
+public:
+    CoreSelectedValue(std::any value) : value_(std::move(value)) {}
+
+    const std::any &value() const { return value_; }
+
+    template <typename T>
+    operator T() const { return std::any_cast<T>(value_); }
+
+private:
+    std::any value_;
+};
+
+// 按指定数量重定义数组并保留原容器类型。
+template <typename Container>
+Container &CoreResizeArray(Container &value, std::size_t count) {
+    value.assign(count, typename Container::value_type{});
+    return value;
+}
+
+// 是否为空：文本/字节集/数组按容器判断，其余按零值判断。
+inline bool CoreIsEmpty(const std::string &value) { return value.empty(); }
+inline bool CoreIsEmpty(const char *value) { return value == nullptr || value[0] == '\0'; }
+
+template <typename T>
+bool CoreIsEmpty(const std::vector<T> &value) { return value.empty(); }
+
+template <typename T>
+bool CoreIsEmpty(T value) { return value == T{}; }
+
+// 通用型实参转 ANSI 字符串：同时接受字面量、std::string、字节集和整数地址。
+inline const char *CoreCStrA(const char *value) { return value; }
+inline const char *CoreCStrA(char *value) { return value; }
+inline const char *CoreCStrA(const std::string &value) { return value.c_str(); }
+inline const char *CoreCStrA(const std::vector<std::uint8_t> &value) {
+    return reinterpret_cast<const char *>(value.data());
+}
+inline const char *CoreCStrA(std::intptr_t value) { return reinterpret_cast<const char *>(value); }
 
 // @name 选择
 // @description 根据条件返回两个通用值中的一个；返回值按 std::any 值语义复制。
@@ -13,7 +65,7 @@
 // @param_name false_value 待选择项二
 // @param_type false_value 通用型
 // @param false_value 如果给定逻辑值为假，命令将返回本选择项。
-std::any CoreSelect(bool condition, const std::any &true_value, const std::any &false_value);
+CoreSelectedValue CoreSelect(bool condition, const std::any &true_value, const std::any &false_value);
 // @name 取数据类型尺寸
 // @description 返回核心数据类型标识对应的 C++ 存储尺寸；动态容器类型返回对象本身尺寸。
 // @return_type 整数型

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from project_formats import SOURCE_SUFFIX
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 CODE_FILE_KINDS = {"code", "globals", "types", "resources"}
 
 if TYPE_CHECKING:
@@ -135,6 +135,37 @@ class Variable:
             type=DataType.from_dict(data.get("type", "通用型")),
             is_static=bool(data.get("is_static", False)),
             is_array=bool(data.get("is_array", False)),
+            remark=str(data.get("remark", "")),
+        )
+
+
+@dataclass(slots=True)
+class Constant:
+    """易语言常量表中的一项，代码中通过 ``#名称`` 引用。"""
+
+    id: str = field(default_factory=lambda: new_id("const"))
+    name: str = ""
+    value: str = ""
+    is_public: bool = False
+    remark: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "value": self.value,
+            "is_public": self.is_public,
+            "remark": self.remark,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Constant:
+        data = _mapping(data, "常量")
+        return cls(
+            id=str(data.get("id") or new_id("const")),
+            name=str(data.get("name", "")),
+            value=str(data.get("value", "")),
+            is_public=bool(data.get("is_public", False)),
             remark=str(data.get("remark", "")),
         )
 
@@ -384,12 +415,14 @@ class Assembly:
     type_definitions: list[TypeDefinition] = field(default_factory=list)
     subroutines: list[Subroutine] = field(default_factory=list)
     is_class: bool = False
+    base_class: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "remark": self.remark,
+            "base_class": self.base_class,
             "assembly_variables": [item.to_dict() for item in self.assembly_variables],
             "global_variables": [item.to_dict() for item in self.global_variables],
             "type_definitions": [item.to_dict() for item in self.type_definitions],
@@ -421,6 +454,7 @@ class Assembly:
             type_definitions=[TypeDefinition.from_dict(item) for item in _mapping_list(data, "type_definitions", "数据类型")],
             subroutines=[Subroutine.from_dict(item) for item in _mapping_list(data, "subroutines", "子程序")],
             is_class=is_class,
+            base_class=str(data.get("base_class", "")),
         )
 
 
@@ -473,6 +507,7 @@ class Program:
     module_references: list[ModuleReference] = field(default_factory=list)
     forms: list[WindowForm] = field(default_factory=list)
     resources: list[ProjectResource] = field(default_factory=list)
+    constants: list[Constant] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -486,6 +521,7 @@ class Program:
             "module_references": [item.to_dict() for item in self.module_references],
             "forms": [item.to_dict() for item in self.forms],
             "resources": [item.to_dict() for item in self.resources],
+            "constants": [item.to_dict() for item in self.constants],
         }
 
     @classmethod
@@ -515,6 +551,7 @@ class Program:
             module_references=[ModuleReference.from_dict(item) for item in _mapping_list(data, "module_references", "模块引用")],
             forms=[WindowForm.from_dict(item) for item in _mapping_list(data, "forms", "窗体")],
             resources=[ProjectResource.from_dict(item) for item in _mapping_list(data, "resources", "资源")],
+            constants=[Constant.from_dict(item) for item in _mapping_list(data, "constants", "常量")],
         )
 
     def find_subroutine(self, subroutine_id: str) -> tuple[Assembly, Subroutine] | None:
@@ -533,6 +570,9 @@ class Program:
 
     def find_resource(self, resource_id: str) -> ProjectResource | None:
         return next((item for item in self.resources if item.id == resource_id), None)
+
+    def find_constant(self, constant_id: str) -> Constant | None:
+        return next((item for item in self.constants if item.id == constant_id), None)
 
     def find_code_file(self, code_file_id: str) -> CodeFile | None:
         return next((item for item in self.code_files if item.id == code_file_id), None)
