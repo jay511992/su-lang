@@ -1,10 +1,10 @@
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <cstdio>
 #include <cwctype>
 #include <limits>
 
-namespace jingyi {
+namespace ext_support_1 {
 namespace {
 
 std::wstring MultiByteToWide(std::string_view value, UINT code_page, DWORD flags) {
@@ -247,4 +247,4 @@ std::string FormatFileTime(const FILETIME &value) {
     return buffer;
 }
 
-}  // namespace jingyi
+}  // namespace ext_support_1

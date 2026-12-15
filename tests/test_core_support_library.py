@@ -20,9 +20,15 @@ LIBRARY = ROOT / "lib" / "core_support"
 COMPILER = ROOT / "tools" / "mingw64" / "bin" / "g++.exe"
 
 
+def _document_root() -> Path:
+    """核心支持库文档已从仓库根目录归入 支持库/；兼容两种布局。"""
+    nested = ROOT / "支持库" / "核心支持库"
+    return nested if nested.is_dir() else ROOT / "核心支持库"
+
+
 def _reference_functions():
     """以 GBK 文档的调用格式和方括号为准读取参数契约。"""
-    for document in sorted((ROOT / "核心支持库").glob("*.txt")):
+    for document in sorted(_document_root().glob("*.txt")):
         text = document.read_text(encoding="gbk")
         for match in re.finditer(r"调用格式：[^\n]+", text):
             signature = match.group(0)

@@ -1,6 +1,6 @@
-#include "jingyi_system.h"
+#include "ext_support_1_system.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <iphlpapi.h>
 #include <psapi.h>
@@ -29,7 +29,7 @@ std::string ReadRegistryString(HKEY root, const wchar_t *path, const wchar_t *na
             while (!value.empty() && value.back() == L'\0') {
                 value.pop_back();
             }
-            result = jingyi::WideToUtf8(value);
+            result = ext_support_1::WideToUtf8(value);
         }
     }
     ::RegCloseKey(key);
@@ -53,16 +53,16 @@ std::int32_t ReadRegistryDword(HKEY root, const wchar_t *path, const wchar_t *na
 
 }  // namespace
 
-std::string JingYiSystemComputerName() {
+std::string ExtSupport1SystemComputerName() {
     wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1]{};
     DWORD size = static_cast<DWORD>(std::size(buffer));
     if (!::GetComputerNameW(buffer, &size)) {
         return {};
     }
-    return jingyi::WideToUtf8(std::wstring(buffer, size));
+    return ext_support_1::WideToUtf8(std::wstring(buffer, size));
 }
 
-std::string JingYiSystemUserName() {
+std::string ExtSupport1SystemUserName() {
     wchar_t buffer[256]{};
     DWORD size = static_cast<DWORD>(std::size(buffer));
     if (!::GetUserNameW(buffer, &size)) {
@@ -71,10 +71,10 @@ std::string JingYiSystemUserName() {
     if (size > 0 && buffer[size - 1] == L'\0') {
         --size;
     }
-    return jingyi::WideToUtf8(std::wstring(buffer, size));
+    return ext_support_1::WideToUtf8(std::wstring(buffer, size));
 }
 
-bool JingYiSystemLocalIPs(std::vector<std::string> &addresses) {
+bool ExtSupport1SystemLocalIPs(std::vector<std::string> &addresses) {
     ULONG size = 0;
     if (::GetAdaptersInfo(nullptr, &size) != ERROR_BUFFER_OVERFLOW) {
         return false;
@@ -99,7 +99,7 @@ bool JingYiSystemLocalIPs(std::vector<std::string> &addresses) {
     return !addresses.empty();
 }
 
-std::string JingYiSystemMacAddress(const std::string & /*target_ip*/) {
+std::string ExtSupport1SystemMacAddress(const std::string & /*target_ip*/) {
     ULONG size = 0;
     if (::GetAdaptersInfo(nullptr, &size) != ERROR_BUFFER_OVERFLOW) {
         return {};
@@ -127,7 +127,7 @@ std::string JingYiSystemMacAddress(const std::string & /*target_ip*/) {
     return {};
 }
 
-std::int32_t JingYiSystemOsKind() {
+std::int32_t ExtSupport1SystemOsKind() {
     using RtlGetVersionFn = LONG(WINAPI *)(OSVERSIONINFOW *);
     OSVERSIONINFOW info{};
     info.dwOSVersionInfoSize = sizeof(info);
@@ -168,8 +168,8 @@ std::int32_t JingYiSystemOsKind() {
     return 0;
 }
 
-std::string JingYiSystemRunDos(const std::string &command) {
-    const std::string ansi = jingyi::Utf8ToAnsi(command);
+std::string ExtSupport1SystemRunDos(const std::string &command) {
+    const std::string ansi = ext_support_1::Utf8ToAnsi(command);
     FILE *pipe = _popen(ansi.c_str(), "r");
     if (pipe == nullptr) {
         return {};
@@ -180,11 +180,11 @@ std::string JingYiSystemRunDos(const std::string &command) {
         output += buffer;
     }
     _pclose(pipe);
-    return jingyi::AnsiToUtf8(output);
+    return ext_support_1::AnsiToUtf8(output);
 }
 
-std::string JingYiSystemExpandEnvironment(const std::string &name) {
-    const std::wstring source = jingyi::Utf8ToWide(name);
+std::string ExtSupport1SystemExpandEnvironment(const std::string &name) {
+    const std::wstring source = ext_support_1::Utf8ToWide(name);
     const DWORD required = ::ExpandEnvironmentStringsW(source.c_str(), nullptr, 0);
     if (required == 0) {
         return name;
@@ -196,17 +196,17 @@ std::string JingYiSystemExpandEnvironment(const std::string &name) {
     while (!buffer.empty() && buffer.back() == L'\0') {
         buffer.pop_back();
     }
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-bool JingYiSystemDiskSpace(const std::string &drive, std::int64_t &used_mb,
+bool ExtSupport1SystemDiskSpace(const std::string &drive, std::int64_t &used_mb,
                            std::int64_t &free_mb, std::int64_t &total_mb) {
     std::string root = drive.empty() ? "C:\\" : drive;
     if (root.size() == 2 && root[1] == ':') {
         root.push_back('\\');
     }
     ULARGE_INTEGER available{}, total{}, free{};
-    if (!::GetDiskFreeSpaceExW(jingyi::Utf8ToWide(root).c_str(), &available, &total, &free)) {
+    if (!::GetDiskFreeSpaceExW(ext_support_1::Utf8ToWide(root).c_str(), &available, &total, &free)) {
         return false;
     }
     constexpr std::uint64_t megabyte = 1024ULL * 1024ULL;
@@ -216,27 +216,27 @@ bool JingYiSystemDiskSpace(const std::string &drive, std::int64_t &used_mb,
     return true;
 }
 
-std::string JingYiSystemCpuName() {
+std::string ExtSupport1SystemCpuName() {
     return ReadRegistryString(HKEY_LOCAL_MACHINE,
                               L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
                               L"ProcessorNameString");
 }
 
-std::int32_t JingYiSystemCpuClock() {
+std::int32_t ExtSupport1SystemCpuClock() {
     return ReadRegistryDword(HKEY_LOCAL_MACHINE,
                              L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz");
 }
 
-std::int64_t JingYiSystemUptime() {
+std::int64_t ExtSupport1SystemUptime() {
     return static_cast<std::int64_t>(::GetTickCount64());
 }
 
-std::int32_t JingYiSystemDiskType(const std::string &drive) {
+std::int32_t ExtSupport1SystemDiskType(const std::string &drive) {
     std::string root = drive.empty() ? "C:\\" : drive;
     if (root.size() == 2 && root[1] == ':') {
         root.push_back('\\');
     }
-    switch (::GetDriveTypeW(jingyi::Utf8ToWide(root).c_str())) {
+    switch (::GetDriveTypeW(ext_support_1::Utf8ToWide(root).c_str())) {
     case DRIVE_REMOVABLE: return 1;
     case DRIVE_FIXED: return 2;
     case DRIVE_REMOTE: return 3;
@@ -246,21 +246,21 @@ std::int32_t JingYiSystemDiskType(const std::string &drive) {
     }
 }
 
-std::string JingYiSystemVolumeLabel(const std::string &drive) {
+std::string ExtSupport1SystemVolumeLabel(const std::string &drive) {
     std::string root = drive.empty() ? "C:\\" : drive;
     if (root.size() == 2 && root[1] == ':') {
         root.push_back('\\');
     }
     wchar_t label[MAX_PATH + 1]{};
-    if (!::GetVolumeInformationW(jingyi::Utf8ToWide(root).c_str(), label,
+    if (!::GetVolumeInformationW(ext_support_1::Utf8ToWide(root).c_str(), label,
                                  static_cast<DWORD>(std::size(label)), nullptr, nullptr, nullptr,
                                  nullptr, 0)) {
         return {};
     }
-    return jingyi::WideToUtf8(label);
+    return ext_support_1::WideToUtf8(label);
 }
 
-bool JingYiSystemIs64Bit() {
+bool ExtSupport1SystemIs64Bit() {
     BOOL wow64 = FALSE;
     if (::IsWow64Process(::GetCurrentProcess(), &wow64) && wow64) {
         return true;
@@ -268,7 +268,7 @@ bool JingYiSystemIs64Bit() {
     return sizeof(void *) == 8;
 }
 
-std::int32_t JingYiSystemCpuDataWidth() {
+std::int32_t ExtSupport1SystemCpuDataWidth() {
     SYSTEM_INFO info{};
     ::GetNativeSystemInfo(&info);
     switch (info.wProcessorArchitecture) {
@@ -298,14 +298,14 @@ BOOL CALLBACK CollectMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
 
 }  // namespace
 
-std::int32_t JingYiSystemScreenCount() {
+std::int32_t ExtSupport1SystemScreenCount() {
     std::int32_t count = 0;
     ::EnumDisplayMonitors(nullptr, nullptr, CountMonitorProc,
                           reinterpret_cast<LPARAM>(&count));
     return count;
 }
 
-std::int32_t JingYiSystemDpi() {
+std::int32_t ExtSupport1SystemDpi() {
     HDC dc = ::GetDC(nullptr);
     if (dc == nullptr) {
         return 0;
@@ -315,7 +315,7 @@ std::int32_t JingYiSystemDpi() {
     return dpi;
 }
 
-void JingYiSystemScreenResolution(std::int32_t display_index, std::int32_t &color_depth,
+void ExtSupport1SystemScreenResolution(std::int32_t display_index, std::int32_t &color_depth,
                                   std::int32_t &width, std::int32_t &height,
                                   std::int32_t &refresh_rate) {
     std::vector<HMONITOR> monitors;
@@ -346,7 +346,7 @@ void JingYiSystemScreenResolution(std::int32_t display_index, std::int32_t &colo
                        : 0;
 }
 
-std::string JingYiSystemVersion(std::int32_t &major, std::int32_t &minor, bool with_name,
+std::string ExtSupport1SystemVersion(std::int32_t &major, std::int32_t &minor, bool with_name,
                                 bool with_bits, bool with_sp, bool with_build) {
     using RtlGetVersionPtr = LONG(WINAPI *)(OSVERSIONINFOW *);
     HMODULE module = ::GetModuleHandleW(L"ntdll.dll");
@@ -369,13 +369,13 @@ std::string JingYiSystemVersion(std::int32_t &major, std::int32_t &minor, bool w
                        std::to_string(info.dwMinorVersion);
     if (with_sp && info.szCSDVersion[0] != L'\0') {
         text += " ";
-        text += jingyi::WideToUtf8(info.szCSDVersion);
+        text += ext_support_1::WideToUtf8(info.szCSDVersion);
     }
     if (with_build) {
         text += " (Build " + std::to_string(info.dwBuildNumber) + ")";
     }
     if (with_bits) {
-        text += JingYiSystemIs64Bit() ? " 64位" : " 32位";
+        text += ExtSupport1SystemIs64Bit() ? " 64位" : " 32位";
     }
     if (with_name) {
         const std::string name = ReadRegistryString(
@@ -388,15 +388,15 @@ std::string JingYiSystemVersion(std::int32_t &major, std::int32_t &minor, bool w
     return text;
 }
 
-std::string JingYiSystemLanguageName() {
+std::string ExtSupport1SystemLanguageName() {
     wchar_t buffer[LOCALE_NAME_MAX_LENGTH]{};
     if (::GetUserDefaultLocaleName(buffer, LOCALE_NAME_MAX_LENGTH) == 0) {
         return {};
     }
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::int32_t JingYiSystemIdleTime() {
+std::int32_t ExtSupport1SystemIdleTime() {
     LASTINPUTINFO info{};
     info.cbSize = sizeof(info);
     if (!::GetLastInputInfo(&info)) {
@@ -405,10 +405,10 @@ std::int32_t JingYiSystemIdleTime() {
     return static_cast<std::int32_t>(::GetTickCount64() - info.dwTime);
 }
 
-std::string JingYiSystemInfo() {
+std::string ExtSupport1SystemInfo() {
     std::int32_t major = 0;
     std::int32_t minor = 0;
-    const std::string version = JingYiSystemVersion(major, minor, true, true, false, true);
+    const std::string version = ExtSupport1SystemVersion(major, minor, true, true, false, true);
     std::int64_t used = 0;
     std::int64_t free = 0;
     std::int64_t total = 0;
@@ -424,5 +424,5 @@ std::string JingYiSystemInfo() {
     if (total > 0) {
         memory = "内存 " + std::to_string(used) + "/" + std::to_string(total) + " MB";
     }
-    return version + "\r\nCPU " + JingYiSystemCpuName() + "\r\n" + memory;
+    return version + "\r\nCPU " + ExtSupport1SystemCpuName() + "\r\n" + memory;
 }

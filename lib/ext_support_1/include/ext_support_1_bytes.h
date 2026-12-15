@@ -1,5 +1,5 @@
 #pragma once
-#include "jingyi_types.h"
+#include "ext_support_1_types.h"
 
 // @name 字节集_取长度
 // @description 返回字节集长度。
@@ -7,7 +7,7 @@
 // @param_name data
 // @param_type data 字节集
 // @param data 字节集
-std::int32_t JingYiBytesLength(const std::vector<std::uint8_t> &data);
+std::int32_t ExtSupport1BytesLength(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_取左边
 // @description 返回从左侧开始的指定字节数；长度超出时返回全部。
@@ -18,7 +18,7 @@ std::int32_t JingYiBytesLength(const std::vector<std::uint8_t> &data);
 // @param_name count
 // @param_type count 整数型
 // @param count 欲取出字节的数目
-std::vector<std::uint8_t> JingYiBytesLeft(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesLeft(const std::vector<std::uint8_t> &data,
                                           std::int32_t count);
 
 // @name 字节集_取右边
@@ -30,7 +30,7 @@ std::vector<std::uint8_t> JingYiBytesLeft(const std::vector<std::uint8_t> &data,
 // @param_name count
 // @param_type count 整数型
 // @param count 欲取出字节的数目
-std::vector<std::uint8_t> JingYiBytesRight(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesRight(const std::vector<std::uint8_t> &data,
                                            std::int32_t count);
 
 // @name 字节集_取中间
@@ -48,7 +48,7 @@ std::vector<std::uint8_t> JingYiBytesRight(const std::vector<std::uint8_t> &data
 // @param_name start
 // @param_type start 整数型
 // @param start 起始搜寻位置，默认为 1
-std::vector<std::uint8_t> JingYiBytesBetween(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesBetween(const std::vector<std::uint8_t> &data,
                                              const std::vector<std::uint8_t> &prefix,
                                              const std::vector<std::uint8_t> &suffix,
                                              std::int32_t start = 1);
@@ -65,7 +65,7 @@ std::vector<std::uint8_t> JingYiBytesBetween(const std::vector<std::uint8_t> &da
 // @param_name count
 // @param_type count 整数型
 // @param count 欲取出字节的数目
-std::vector<std::uint8_t> JingYiBytesAt(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesAt(const std::vector<std::uint8_t> &data,
                                         std::int32_t start, std::int32_t count);
 
 // @name 字节集_替换
@@ -83,7 +83,7 @@ std::vector<std::uint8_t> JingYiBytesAt(const std::vector<std::uint8_t> &data,
 // @param_name replacement
 // @param_type replacement 字节集
 // @param replacement 用作替换的字节集
-std::vector<std::uint8_t> JingYiBytesReplaceAt(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesReplaceAt(const std::vector<std::uint8_t> &data,
                                                std::int32_t start, std::int32_t count,
                                                const std::vector<std::uint8_t> &replacement);
 
@@ -105,7 +105,7 @@ std::vector<std::uint8_t> JingYiBytesReplaceAt(const std::vector<std::uint8_t> &
 // @param_name count
 // @param_type count 整数型
 // @param count 替换次数，0 表示全部
-std::vector<std::uint8_t> JingYiBytesReplace(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesReplace(const std::vector<std::uint8_t> &data,
                                              const std::vector<std::uint8_t> &needle,
                                              const std::vector<std::uint8_t> &replacement,
                                              std::int32_t start = 1, std::int32_t count = 0);
@@ -122,7 +122,7 @@ std::vector<std::uint8_t> JingYiBytesReplace(const std::vector<std::uint8_t> &da
 // @param_name start
 // @param_type start 整数型
 // @param start 起始搜寻位置，默认为 1
-std::int32_t JingYiBytesFind(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesFind(const std::vector<std::uint8_t> &data,
                              const std::vector<std::uint8_t> &needle,
                              std::int32_t start = 1);
 
@@ -132,7 +132,7 @@ std::int32_t JingYiBytesFind(const std::vector<std::uint8_t> &data,
 // @param_name data
 // @param_type data 字节集
 // @param data 字节集
-std::string JingYiBytesToText(const std::vector<std::uint8_t> &data);
+std::string ExtSupport1BytesToText(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_文本转字节集
 // @description 将文本按 UTF-8 编码为字节集。
@@ -140,7 +140,7 @@ std::string JingYiBytesToText(const std::vector<std::uint8_t> &data);
 // @param_name text
 // @param_type text 文本型
 // @param text 文本
-std::vector<std::uint8_t> JingYiTextToBytes(const std::string &text);
+std::vector<std::uint8_t> ExtSupport1TextToBytes(const std::string &text);
 
 // @name 字节集_字节集到十六进制
 // @description 将字节集转换为大写十六进制文本，每字节两位。
@@ -148,7 +148,7 @@ std::vector<std::uint8_t> JingYiTextToBytes(const std::string &text);
 // @param_name data
 // @param_type data 字节集
 // @param data 原始字节集
-std::string JingYiBytesToHex(const std::vector<std::uint8_t> &data);
+std::string ExtSupport1BytesToHex(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_十六进制到字节集
 // @description 将十六进制文本还原为字节集，忽略空白和常见分隔符。
@@ -156,7 +156,7 @@ std::string JingYiBytesToHex(const std::vector<std::uint8_t> &data);
 // @param_name text
 // @param_type text 文本型
 // @param text 原始十六进制文本
-std::vector<std::uint8_t> JingYiHexToBytes(const std::string &text);
+std::vector<std::uint8_t> ExtSupport1HexToBytes(const std::string &text);
 
 // @name 字节集_取空白
 // @description 返回指定长度的全零字节集。
@@ -164,7 +164,7 @@ std::vector<std::uint8_t> JingYiHexToBytes(const std::string &text);
 // @param_name count
 // @param_type count 整数型
 // @param count 零字节数目
-std::vector<std::uint8_t> JingYiBytesBlank(std::int32_t count);
+std::vector<std::uint8_t> ExtSupport1BytesBlank(std::int32_t count);
 
 // @name 字节集_反转
 // @description 反转字节序。
@@ -172,7 +172,7 @@ std::vector<std::uint8_t> JingYiBytesBlank(std::int32_t count);
 // @param_name data
 // @param_type data 字节集
 // @param data 字节集
-std::vector<std::uint8_t> JingYiBytesReverse(const std::vector<std::uint8_t> &data);
+std::vector<std::uint8_t> ExtSupport1BytesReverse(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_到整数
 // @description 从 1 起始位置读取 4 字节小端整数；越界返回 0。
@@ -183,7 +183,7 @@ std::vector<std::uint8_t> JingYiBytesReverse(const std::vector<std::uint8_t> &da
 // @param_name position
 // @param_type position 整数型
 // @param position 位置，默认为 1
-std::int32_t JingYiBytesToInt(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesToInt(const std::vector<std::uint8_t> &data,
                               std::int32_t position = 1);
 
 // @name 字节集_反转Asm
@@ -192,7 +192,7 @@ std::int32_t JingYiBytesToInt(const std::vector<std::uint8_t> &data,
 // @param_name data
 // @param_type data 字节集
 // @param data 数据的字节集
-std::vector<std::uint8_t> JingYiBytesReverseAsm(const std::vector<std::uint8_t> &data);
+std::vector<std::uint8_t> ExtSupport1BytesReverseAsm(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_取空白字节集
 // @description 返回指定长度的全零字节集。
@@ -200,7 +200,7 @@ std::vector<std::uint8_t> JingYiBytesReverseAsm(const std::vector<std::uint8_t> 
 // @param_name count
 // @param_type count 整数型
 // @param count 字节集长度
-std::vector<std::uint8_t> JingYiBytesBlankEx(std::int32_t count);
+std::vector<std::uint8_t> ExtSupport1BytesBlankEx(std::int32_t count);
 
 // @name 字节集_取指针
 // @description 返回字节集数据缓冲区的内存地址；空字节集返回 0。
@@ -208,7 +208,7 @@ std::vector<std::uint8_t> JingYiBytesBlankEx(std::int32_t count);
 // @param_name data
 // @param_type data 字节集
 // @param data 字节集
-std::intptr_t JingYiBytesPointer(const std::vector<std::uint8_t> &data);
+std::intptr_t ExtSupport1BytesPointer(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_取中间_批量
 // @description 批量取出左右标识之间的字节集，返回取出数量。
@@ -228,7 +228,7 @@ std::intptr_t JingYiBytesPointer(const std::vector<std::uint8_t> &data);
 // @param_name start
 // @param_type start 整数型
 // @param start 起始取出位置，默认为 1
-std::int32_t JingYiBytesBetweenBatch(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesBetweenBatch(const std::vector<std::uint8_t> &data,
                                      const std::vector<std::uint8_t> &left,
                                      const std::vector<std::uint8_t> &right,
                                      std::vector<std::vector<std::uint8_t>> &results,
@@ -240,7 +240,7 @@ std::int32_t JingYiBytesBetweenBatch(const std::vector<std::uint8_t> &data,
 // @param_name text
 // @param_type text 文本型
 // @param text 原始十六进制文本
-std::vector<std::uint8_t> JingYiHexToBytes2(const std::string &text);
+std::vector<std::uint8_t> ExtSupport1HexToBytes2(const std::string &text);
 
 // @name 字节集_文本转字节集ex
 // @description 将文本按 UTF-8 编码为字节集。
@@ -248,7 +248,7 @@ std::vector<std::uint8_t> JingYiHexToBytes2(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 文本
-std::vector<std::uint8_t> JingYiTextToBytesEx(const std::string &text);
+std::vector<std::uint8_t> ExtSupport1TextToBytesEx(const std::string &text);
 
 // @name 字节集_寻找取右
 // @description 查找字节集并返回关键字右侧的内容。
@@ -262,7 +262,7 @@ std::vector<std::uint8_t> JingYiTextToBytesEx(const std::string &text);
 // @param_name start
 // @param_type start 整数型
 // @param start 起始寻找位置，默认为 1
-std::vector<std::uint8_t> JingYiBytesFindRight(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindRight(const std::vector<std::uint8_t> &data,
                                                const std::vector<std::uint8_t> &needle,
                                                std::int32_t start = 1);
 
@@ -281,7 +281,7 @@ std::vector<std::uint8_t> JingYiBytesFindRight(const std::vector<std::uint8_t> &
 // @param_name start
 // @param_type start 整数型
 // @param start 起始搜寻位置，默认为 1
-std::vector<std::uint8_t> JingYiBytesFindMiddle(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindMiddle(const std::vector<std::uint8_t> &data,
                                                 const std::vector<std::uint8_t> &left,
                                                 const std::vector<std::uint8_t> &right,
                                                 std::int32_t start = 1);
@@ -298,7 +298,7 @@ std::vector<std::uint8_t> JingYiBytesFindMiddle(const std::vector<std::uint8_t> 
 // @param_name start
 // @param_type start 整数型
 // @param start 起始寻找位置，默认为 1
-std::vector<std::uint8_t> JingYiBytesFindLeft(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindLeft(const std::vector<std::uint8_t> &data,
                                               const std::vector<std::uint8_t> &needle,
                                               std::int32_t start = 1);
 
@@ -317,7 +317,7 @@ std::vector<std::uint8_t> JingYiBytesFindLeft(const std::vector<std::uint8_t> &d
 // @param_name start
 // @param_type start 整数型
 // @param start 开始偏移，默认为 1
-std::int32_t JingYiBytesFindAll(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesFindAll(const std::vector<std::uint8_t> &data,
                                 const std::vector<std::uint8_t> &needle,
                                 std::vector<std::int32_t> &results,
                                 std::int32_t start = 1);
@@ -328,7 +328,7 @@ std::int32_t JingYiBytesFindAll(const std::vector<std::uint8_t> &data,
 // @param_name data
 // @param_type data 字节集
 // @param data 原始字节集
-std::string JingYiBytesToHex2(const std::vector<std::uint8_t> &data);
+std::string ExtSupport1BytesToHex2(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_字节集转文本
 // @description 将字节集按 UTF-8 解码为文本。
@@ -336,7 +336,7 @@ std::string JingYiBytesToHex2(const std::vector<std::uint8_t> &data);
 // @param_name data
 // @param_type data 字节集
 // @param data 原始字节集
-std::string JingYiBytesToText2(const std::vector<std::uint8_t> &data);
+std::string ExtSupport1BytesToText2(const std::vector<std::uint8_t> &data);
 
 // @name 字节集_字节集转文本ex
 // @description 将字节集按 UTF-8 解码为文本。
@@ -344,4 +344,4 @@ std::string JingYiBytesToText2(const std::vector<std::uint8_t> &data);
 // @param_name data
 // @param_type data 字节集
 // @param data 字节集
-std::string JingYiBytesToTextEx(const std::vector<std::uint8_t> &data);
+std::string ExtSupport1BytesToTextEx(const std::vector<std::uint8_t> &data);

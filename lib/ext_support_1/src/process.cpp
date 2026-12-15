@@ -1,6 +1,6 @@
-#include "jingyi_process.h"
+#include "ext_support_1_process.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -38,7 +38,7 @@ std::int32_t ResolvePid(const std::string &id_or_name) {
             return 0;
         }
     }
-    return JingYiProcessIdByName(id_or_name, false);
+    return ExtSupport1ProcessIdByName(id_or_name, false);
 }
 
 std::wstring ProcessPathWide(std::int32_t pid) {
@@ -59,7 +59,7 @@ std::wstring ProcessPathWide(std::int32_t pid) {
 
 }  // namespace
 
-bool JingYiProcessTerminate(std::int32_t pid) {
+bool ExtSupport1ProcessTerminate(std::int32_t pid) {
     const DWORD target = pid == 0 ? ::GetCurrentProcessId() : static_cast<DWORD>(pid);
     HANDLE handle = ::OpenProcess(PROCESS_TERMINATE, FALSE, target);
     if (handle == nullptr) {
@@ -70,11 +70,11 @@ bool JingYiProcessTerminate(std::int32_t pid) {
     return ok;
 }
 
-bool JingYiProcessExists(const std::string &name, bool case_sensitive) {
-    return JingYiProcessIdByName(name, case_sensitive) != 0;
+bool ExtSupport1ProcessExists(const std::string &name, bool case_sensitive) {
+    return ExtSupport1ProcessIdByName(name, case_sensitive) != 0;
 }
 
-std::int32_t JingYiProcessIdByName(const std::string &name, bool case_sensitive) {
+std::int32_t ExtSupport1ProcessIdByName(const std::string &name, bool case_sensitive) {
     HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
         return 0;
@@ -84,8 +84,8 @@ std::int32_t JingYiProcessIdByName(const std::string &name, bool case_sensitive)
     std::int32_t result = 0;
     if (::Process32FirstW(snapshot, &entry)) {
         do {
-            const std::string current = jingyi::WideToUtf8(entry.szExeFile);
-            const bool match = case_sensitive ? current == name : jingyi::IEquals(current, name);
+            const std::string current = ext_support_1::WideToUtf8(entry.szExeFile);
+            const bool match = case_sensitive ? current == name : ext_support_1::IEquals(current, name);
             if (match) {
                 result = static_cast<std::int32_t>(entry.th32ProcessID);
                 break;
@@ -96,27 +96,27 @@ std::int32_t JingYiProcessIdByName(const std::string &name, bool case_sensitive)
     return result;
 }
 
-std::string JingYiProcessNameById(std::int32_t pid) {
+std::string ExtSupport1ProcessNameById(std::int32_t pid) {
     const std::wstring path = ProcessPathWide(pid);
     if (path.empty()) {
         return {};
     }
     const std::size_t slash = path.find_last_of(L"\\/");
-    return jingyi::WideToUtf8(slash == std::wstring::npos ? path : path.substr(slash + 1));
+    return ext_support_1::WideToUtf8(slash == std::wstring::npos ? path : path.substr(slash + 1));
 }
 
-std::string JingYiProcessPath(std::int32_t pid) {
+std::string ExtSupport1ProcessPath(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
-    return jingyi::WideToUtf8(ProcessPathWide(pid));
+    return ext_support_1::WideToUtf8(ProcessPathWide(pid));
 }
 
-std::int32_t JingYiProcessCurrentId() {
+std::int32_t ExtSupport1ProcessCurrentId() {
     return static_cast<std::int32_t>(::GetCurrentProcessId());
 }
 
-std::int32_t JingYiProcessParentId(const std::string &id_or_name) {
+std::int32_t ExtSupport1ProcessParentId(const std::string &id_or_name) {
     const std::int32_t pid = ResolvePid(id_or_name);
     if (pid == 0) {
         return -1;
@@ -140,7 +140,7 @@ std::int32_t JingYiProcessParentId(const std::string &id_or_name) {
     return parent;
 }
 
-std::int32_t JingYiProcessEnum(std::vector<std::string> &names,
+std::int32_t ExtSupport1ProcessEnum(std::vector<std::string> &names,
                                std::vector<std::int32_t> &ids) {
     names.clear();
     ids.clear();
@@ -152,7 +152,7 @@ std::int32_t JingYiProcessEnum(std::vector<std::string> &names,
     entry.dwSize = sizeof(entry);
     if (::Process32FirstW(snapshot, &entry)) {
         do {
-            names.push_back(jingyi::WideToUtf8(entry.szExeFile));
+            names.push_back(ext_support_1::WideToUtf8(entry.szExeFile));
             ids.push_back(static_cast<std::int32_t>(entry.th32ProcessID));
         } while (::Process32NextW(snapshot, &entry));
     }
@@ -160,7 +160,7 @@ std::int32_t JingYiProcessEnum(std::vector<std::string> &names,
     return static_cast<std::int32_t>(ids.size());
 }
 
-std::int32_t JingYiProcessPriority(std::int32_t pid) {
+std::int32_t ExtSupport1ProcessPriority(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
@@ -181,7 +181,7 @@ std::int32_t JingYiProcessPriority(std::int32_t pid) {
     }
 }
 
-std::int32_t JingYiProcessThreadCount(const std::string &id_or_name) {
+std::int32_t ExtSupport1ProcessThreadCount(const std::string &id_or_name) {
     const std::int32_t pid = ResolvePid(id_or_name);
     if (pid == 0) {
         return -1;
@@ -204,7 +204,7 @@ std::int32_t JingYiProcessThreadCount(const std::string &id_or_name) {
     return count;
 }
 
-std::int64_t JingYiProcessMemoryUsage(std::int32_t pid) {
+std::int64_t ExtSupport1ProcessMemoryUsage(std::int32_t pid) {
     HANDLE handle = OpenQuery(pid);
     if (handle == nullptr) {
         return 0;
@@ -215,7 +215,7 @@ std::int64_t JingYiProcessMemoryUsage(std::int32_t pid) {
     return ok ? static_cast<std::int64_t>(counters.WorkingSetSize) : 0;
 }
 
-std::intptr_t JingYiProcessOpen(std::intptr_t handle_or_pid) {
+std::intptr_t ExtSupport1ProcessOpen(std::intptr_t handle_or_pid) {
     DWORD pid = static_cast<DWORD>(handle_or_pid);
     if (reinterpret_cast<HWND>(handle_or_pid) != nullptr &&
         ::IsWindow(reinterpret_cast<HWND>(handle_or_pid))) {
@@ -230,11 +230,11 @@ std::intptr_t JingYiProcessOpen(std::intptr_t handle_or_pid) {
     return reinterpret_cast<std::intptr_t>(handle);
 }
 
-bool JingYiProcessClose(std::intptr_t handle) {
+bool ExtSupport1ProcessClose(std::intptr_t handle) {
     return handle != 0 && ::CloseHandle(reinterpret_cast<HANDLE>(handle)) != FALSE;
 }
 
-std::string JingYiProcessStartTime(std::int32_t pid) {
+std::string ExtSupport1ProcessStartTime(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
@@ -261,7 +261,7 @@ std::string JingYiProcessStartTime(std::int32_t pid) {
     return buffer;
 }
 
-bool JingYiProcessElevateDebug(std::int32_t pid) {
+bool ExtSupport1ProcessElevateDebug(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
@@ -288,7 +288,7 @@ bool JingYiProcessElevateDebug(std::int32_t pid) {
     return ok;
 }
 
-bool JingYiProcessIs64Bit(std::int32_t pid) {
+bool ExtSupport1ProcessIs64Bit(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
@@ -307,7 +307,7 @@ bool JingYiProcessIs64Bit(std::int32_t pid) {
     return sizeof(void *) == 8 || self_wow64 != FALSE;
 }
 
-std::int32_t JingYiProcessHandleCount(std::int32_t pid) {
+std::int32_t ExtSupport1ProcessHandleCount(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
@@ -321,7 +321,7 @@ std::int32_t JingYiProcessHandleCount(std::int32_t pid) {
     return ok ? static_cast<std::int32_t>(count) : -1;
 }
 
-std::int32_t JingYiProcessSessionId(std::int32_t pid) {
+std::int32_t ExtSupport1ProcessSessionId(std::int32_t pid) {
     DWORD session = 0;
     if (!::ProcessIdToSessionId(static_cast<DWORD>(pid), &session)) {
         return -1;
@@ -329,7 +329,7 @@ std::int32_t JingYiProcessSessionId(std::int32_t pid) {
     return static_cast<std::int32_t>(session);
 }
 
-std::string JingYiProcessUserName(std::int32_t pid) {
+std::string ExtSupport1ProcessUserName(std::int32_t pid) {
     HANDLE process = OpenQuery(pid);
     if (process == nullptr) {
         return {};
@@ -353,8 +353,8 @@ std::string JingYiProcessUserName(std::int32_t pid) {
             SID_NAME_USE use{};
             if (::LookupAccountSidW(nullptr, user->User.Sid, name, &name_length, domain,
                                     &domain_length, &use)) {
-                result = jingyi::WideToUtf8(std::wstring(domain, domain_length)) + "\\" +
-                         jingyi::WideToUtf8(std::wstring(name, name_length));
+                result = ext_support_1::WideToUtf8(std::wstring(domain, domain_length)) + "\\" +
+                         ext_support_1::WideToUtf8(std::wstring(name, name_length));
             }
         }
     }
@@ -387,21 +387,21 @@ bool AdjustProcessState(std::int32_t pid, const char *function_name) {
 
 }  // namespace
 
-void JingYiProcessPause(std::int32_t pid, bool state) {
+void ExtSupport1ProcessPause(std::int32_t pid, bool state) {
     AdjustProcessState(pid, state ? "NtSuspendProcess" : "NtResumeProcess");
 }
 
-std::vector<std::uint8_t> JingYiProcessPathWide(std::int32_t pid) {
+std::vector<std::uint8_t> ExtSupport1ProcessPathWide(std::int32_t pid) {
     if (pid == 0) {
         pid = static_cast<std::int32_t>(::GetCurrentProcessId());
     }
-    const std::string path = JingYiProcessPath(pid);
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+    const std::string path = ExtSupport1ProcessPath(pid);
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(wide.c_str());
     return std::vector<std::uint8_t>(bytes, bytes + (wide.size() + 1) * sizeof(wchar_t));
 }
 
-std::string JingYiProcessCommandLine(std::int32_t pid) {
+std::string ExtSupport1ProcessCommandLine(std::int32_t pid) {
     using NtQueryInformationProcessPtr = LONG(WINAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     HMODULE module = ::GetModuleHandleW(L"ntdll.dll");
     if (module == nullptr) {
@@ -427,7 +427,7 @@ std::string JingYiProcessCommandLine(std::int32_t pid) {
             };
             const auto *info = reinterpret_cast<const CommandLineInfo *>(buffer.data());
             if (info->text.Buffer != nullptr && info->text.Length > 0) {
-                result = jingyi::WideToUtf8(
+                result = ext_support_1::WideToUtf8(
                     std::wstring(info->text.Buffer, info->text.Length / sizeof(wchar_t)));
             }
         }
@@ -436,7 +436,7 @@ std::string JingYiProcessCommandLine(std::int32_t pid) {
     return result;
 }
 
-std::int32_t JingYiProcessChildId(std::int32_t pid, const std::string &name) {
+std::int32_t ExtSupport1ProcessChildId(std::int32_t pid, const std::string &name) {
     HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
         return 0;
@@ -447,7 +447,7 @@ std::int32_t JingYiProcessChildId(std::int32_t pid, const std::string &name) {
     if (::Process32FirstW(snapshot, &entry)) {
         do {
             if (static_cast<std::int32_t>(entry.th32ParentProcessID) == pid &&
-                jingyi::IEquals(jingyi::WideToUtf8(entry.szExeFile), name)) {
+                ext_support_1::IEquals(ext_support_1::WideToUtf8(entry.szExeFile), name)) {
                 result = static_cast<std::int32_t>(entry.th32ProcessID);
                 break;
             }
@@ -457,7 +457,7 @@ std::int32_t JingYiProcessChildId(std::int32_t pid, const std::string &name) {
     return result;
 }
 
-bool JingYiProcessIdValid(std::int32_t pid) {
+bool ExtSupport1ProcessIdValid(std::int32_t pid) {
     if (pid <= 0) {
         return false;
     }

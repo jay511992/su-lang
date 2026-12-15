@@ -1,6 +1,6 @@
-#include "jingyi_window.h"
+#include "ext_support_1_window.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <cwchar>
 
@@ -16,7 +16,7 @@ BOOL CALLBACK EnumChildProc(HWND window, LPARAM parameter) {
     if (!context->class_name.empty()) {
         wchar_t buffer[256]{};
         ::GetClassNameW(window, buffer, static_cast<int>(std::size(buffer)));
-        if (!jingyi::IEquals(jingyi::WideToUtf8(buffer), context->class_name)) {
+        if (!ext_support_1::IEquals(ext_support_1::WideToUtf8(buffer), context->class_name)) {
             return TRUE;
         }
     }
@@ -27,10 +27,10 @@ BOOL CALLBACK EnumChildProc(HWND window, LPARAM parameter) {
 
 }  // namespace
 
-std::intptr_t JingYiWindowFind(std::intptr_t parent, std::intptr_t child,
+std::intptr_t ExtSupport1WindowFind(std::intptr_t parent, std::intptr_t child,
                                const std::string &class_name, const std::string &title) {
-    const std::wstring wide_class = class_name.empty() ? std::wstring() : jingyi::Utf8ToWide(class_name);
-    const std::wstring wide_title = title.empty() ? std::wstring() : jingyi::Utf8ToWide(title);
+    const std::wstring wide_class = class_name.empty() ? std::wstring() : ext_support_1::Utf8ToWide(class_name);
+    const std::wstring wide_title = title.empty() ? std::wstring() : ext_support_1::Utf8ToWide(title);
     const wchar_t *class_pointer = wide_class.empty() ? nullptr : wide_class.c_str();
     const wchar_t *title_pointer = wide_title.empty() ? nullptr : wide_title.c_str();
     HWND result = nullptr;
@@ -43,7 +43,7 @@ std::intptr_t JingYiWindowFind(std::intptr_t parent, std::intptr_t child,
     return reinterpret_cast<std::intptr_t>(result);
 }
 
-std::string JingYiWindowTitle(std::intptr_t handle) {
+std::string ExtSupport1WindowTitle(std::intptr_t handle) {
     const HWND window = reinterpret_cast<HWND>(handle);
     if (!::IsWindow(window)) {
         return {};
@@ -58,57 +58,57 @@ std::string JingYiWindowTitle(std::intptr_t handle) {
         return {};
     }
     buffer.resize(static_cast<std::size_t>(copied));
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::string JingYiWindowClassName(std::intptr_t handle) {
+std::string ExtSupport1WindowClassName(std::intptr_t handle) {
     wchar_t buffer[256]{};
     const int length = ::GetClassNameW(reinterpret_cast<HWND>(handle), buffer,
                                        static_cast<int>(std::size(buffer)));
-    return length <= 0 ? std::string() : jingyi::WideToUtf8(std::wstring(buffer, length));
+    return length <= 0 ? std::string() : ext_support_1::WideToUtf8(std::wstring(buffer, length));
 }
 
-std::intptr_t JingYiWindowParent(std::intptr_t handle) {
+std::intptr_t ExtSupport1WindowParent(std::intptr_t handle) {
     return reinterpret_cast<std::intptr_t>(::GetParent(reinterpret_cast<HWND>(handle)));
 }
 
-bool JingYiWindowValid(std::intptr_t handle) {
+bool ExtSupport1WindowValid(std::intptr_t handle) {
     return ::IsWindow(reinterpret_cast<HWND>(handle)) != FALSE;
 }
 
-std::intptr_t JingYiWindowForeground() {
+std::intptr_t ExtSupport1WindowForeground() {
     return reinterpret_cast<std::intptr_t>(::GetForegroundWindow());
 }
 
-bool JingYiWindowClose(std::intptr_t handle) {
+bool ExtSupport1WindowClose(std::intptr_t handle) {
     return ::PostMessageW(reinterpret_cast<HWND>(handle), WM_CLOSE, 0, 0) != FALSE;
 }
 
-std::intptr_t JingYiWindowActivate(std::intptr_t handle) {
+std::intptr_t ExtSupport1WindowActivate(std::intptr_t handle) {
     const HWND previous = ::GetForegroundWindow();
     const BOOL ok = ::SetForegroundWindow(reinterpret_cast<HWND>(handle));
     return ok ? reinterpret_cast<std::intptr_t>(previous) : 0;
 }
 
-std::int32_t JingYiWindowProcessId(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowProcessId(std::intptr_t handle) {
     DWORD pid = 0;
     ::GetWindowThreadProcessId(reinterpret_cast<HWND>(handle), &pid);
     return static_cast<std::int32_t>(pid);
 }
 
-std::int32_t JingYiWindowThreadId(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowThreadId(std::intptr_t handle) {
     return static_cast<std::int32_t>(::GetWindowThreadProcessId(reinterpret_cast<HWND>(handle), nullptr));
 }
 
-std::string JingYiWindowControlText(std::intptr_t handle) {
-    return JingYiWindowTitle(handle);
+std::string ExtSupport1WindowControlText(std::intptr_t handle) {
+    return ExtSupport1WindowTitle(handle);
 }
 
-std::int32_t JingYiWindowControlId(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowControlId(std::intptr_t handle) {
     return ::GetDlgCtrlID(reinterpret_cast<HWND>(handle));
 }
 
-bool JingYiWindowControlSize(std::intptr_t handle, std::int32_t &width,
+bool ExtSupport1WindowControlSize(std::intptr_t handle, std::int32_t &width,
                              std::int32_t &height) {
     RECT rectangle{};
     if (!::GetClientRect(reinterpret_cast<HWND>(handle), &rectangle)) {
@@ -119,7 +119,7 @@ bool JingYiWindowControlSize(std::intptr_t handle, std::int32_t &width,
     return true;
 }
 
-std::int32_t JingYiWindowLong(std::intptr_t handle, std::int32_t type) {
+std::int32_t ExtSupport1WindowLong(std::intptr_t handle, std::int32_t type) {
     LONG_PTR value = 0;
     if (type == GWL_STYLE || type == GWL_EXSTYLE || type == GWL_ID) {
         value = ::GetWindowLongPtrW(reinterpret_cast<HWND>(handle), type);
@@ -129,7 +129,7 @@ std::int32_t JingYiWindowLong(std::intptr_t handle, std::int32_t type) {
     return static_cast<std::int32_t>(value);
 }
 
-std::int32_t JingYiWindowTransparency(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowTransparency(std::intptr_t handle) {
     const HWND window = reinterpret_cast<HWND>(handle);
     const LONG_PTR style = ::GetWindowLongPtrW(window, GWL_EXSTYLE);
     if ((style & WS_EX_LAYERED) == 0) {
@@ -144,11 +144,11 @@ std::int32_t JingYiWindowTransparency(std::intptr_t handle) {
     return alpha;
 }
 
-std::intptr_t JingYiWindowTop() {
+std::intptr_t ExtSupport1WindowTop() {
     return reinterpret_cast<std::intptr_t>(::GetTopWindow(nullptr));
 }
 
-std::int32_t JingYiWindowEnumChildren(std::intptr_t parent,
+std::int32_t ExtSupport1WindowEnumChildren(std::intptr_t parent,
                                       std::vector<std::int64_t> &children,
                                       const std::string &class_name) {
     children.clear();
@@ -158,7 +158,7 @@ std::int32_t JingYiWindowEnumChildren(std::intptr_t parent,
     return static_cast<std::int32_t>(children.size());
 }
 
-bool JingYiWindowSetPlacement(std::intptr_t handle, std::int32_t left, std::int32_t top,
+bool ExtSupport1WindowSetPlacement(std::intptr_t handle, std::int32_t left, std::int32_t top,
                               std::int32_t width, std::int32_t height) {
     HWND window = reinterpret_cast<HWND>(handle);
     RECT rect{};
@@ -181,37 +181,37 @@ bool JingYiWindowSetPlacement(std::intptr_t handle, std::int32_t left, std::int3
     return ::MoveWindow(window, left, top, width, height, TRUE) != FALSE;
 }
 
-bool JingYiWindowShowHide(std::intptr_t handle, bool show) {
+bool ExtSupport1WindowShowHide(std::intptr_t handle, bool show) {
     return ::ShowWindow(reinterpret_cast<HWND>(handle), show ? SW_SHOW : SW_HIDE) != FALSE;
 }
 
-bool JingYiWindowMinimize(std::intptr_t handle) {
+bool ExtSupport1WindowMinimize(std::intptr_t handle) {
     return ::ShowWindow(reinterpret_cast<HWND>(handle), SW_MINIMIZE) != FALSE;
 }
 
-void JingYiWindowMaximize(std::intptr_t handle, bool /*borderless*/) {
+void ExtSupport1WindowMaximize(std::intptr_t handle, bool /*borderless*/) {
     ::ShowWindow(reinterpret_cast<HWND>(handle), SW_MAXIMIZE);
 }
 
-bool JingYiWindowRestore(std::intptr_t handle) {
+bool ExtSupport1WindowRestore(std::intptr_t handle) {
     return ::ShowWindow(reinterpret_cast<HWND>(handle), SW_RESTORE) != FALSE;
 }
 
-bool JingYiWindowSetTitle(std::intptr_t handle, const std::string &title) {
+bool ExtSupport1WindowSetTitle(std::intptr_t handle, const std::string &title) {
     return ::SetWindowTextW(reinterpret_cast<HWND>(handle),
-                            jingyi::Utf8ToWide(title).c_str()) != FALSE;
+                            ext_support_1::Utf8ToWide(title).c_str()) != FALSE;
 }
 
-bool JingYiWindowSetFocus(std::intptr_t handle) {
+bool ExtSupport1WindowSetFocus(std::intptr_t handle) {
     return ::SetFocus(reinterpret_cast<HWND>(handle)) != nullptr;
 }
 
-std::intptr_t JingYiWindowSetParent(std::intptr_t handle, std::intptr_t parent) {
+std::intptr_t ExtSupport1WindowSetParent(std::intptr_t handle, std::intptr_t parent) {
     return reinterpret_cast<std::intptr_t>(
         ::SetParent(reinterpret_cast<HWND>(handle), reinterpret_cast<HWND>(parent)));
 }
 
-bool JingYiWindowSetTransparency(std::intptr_t handle, std::uint8_t alpha,
+bool ExtSupport1WindowSetTransparency(std::intptr_t handle, std::uint8_t alpha,
                                  std::int32_t color, bool mouse_through) {
     HWND window = reinterpret_cast<HWND>(handle);
     LONG_PTR style = ::GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -229,15 +229,15 @@ bool JingYiWindowSetTransparency(std::intptr_t handle, std::uint8_t alpha,
     return ::SetLayeredWindowAttributes(window, 0, alpha, LWA_ALPHA) != FALSE;
 }
 
-bool JingYiWindowVisible(std::intptr_t handle) {
+bool ExtSupport1WindowVisible(std::intptr_t handle) {
     return ::IsWindowVisible(reinterpret_cast<HWND>(handle)) != FALSE;
 }
 
-bool JingYiWindowMinimized(std::intptr_t handle) {
+bool ExtSupport1WindowMinimized(std::intptr_t handle) {
     return ::IsIconic(reinterpret_cast<HWND>(handle)) != FALSE;
 }
 
-bool JingYiWindowSetTopmost(std::intptr_t handle, bool activate) {
+bool ExtSupport1WindowSetTopmost(std::intptr_t handle, bool activate) {
     UINT flags = SWP_NOMOVE | SWP_NOSIZE;
     if (!activate) {
         flags |= SWP_NOACTIVATE;
@@ -245,22 +245,22 @@ bool JingYiWindowSetTopmost(std::intptr_t handle, bool activate) {
     return ::SetWindowPos(reinterpret_cast<HWND>(handle), HWND_TOPMOST, 0, 0, 0, 0, flags) != FALSE;
 }
 
-bool JingYiWindowIsTopmost(std::intptr_t handle) {
+bool ExtSupport1WindowIsTopmost(std::intptr_t handle) {
     return (::GetWindowLongPtrW(reinterpret_cast<HWND>(handle), GWL_EXSTYLE) &
             WS_EX_TOPMOST) != 0;
 }
 
-std::int32_t JingYiWindowStyle(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowStyle(std::intptr_t handle) {
     return static_cast<std::int32_t>(
         ::GetWindowLongPtrW(reinterpret_cast<HWND>(handle), GWL_STYLE));
 }
 
-std::int32_t JingYiWindowExStyle(std::intptr_t handle) {
+std::int32_t ExtSupport1WindowExStyle(std::intptr_t handle) {
     return static_cast<std::int32_t>(
         ::GetWindowLongPtrW(reinterpret_cast<HWND>(handle), GWL_EXSTYLE));
 }
 
-std::int32_t JingYiWindowSetLong(std::intptr_t handle, std::int32_t type, std::int32_t value) {
+std::int32_t ExtSupport1WindowSetLong(std::intptr_t handle, std::int32_t type, std::int32_t value) {
     ::SetLastError(0);
     const LONG_PTR previous =
         ::SetWindowLongPtrW(reinterpret_cast<HWND>(handle), type, static_cast<LONG_PTR>(value));
@@ -270,7 +270,7 @@ std::int32_t JingYiWindowSetLong(std::intptr_t handle, std::int32_t type, std::i
     return static_cast<std::int32_t>(previous);
 }
 
-std::intptr_t JingYiWindowExists(const std::string &handle_or_title) {
+std::intptr_t ExtSupport1WindowExists(const std::string &handle_or_title) {
     if (!handle_or_title.empty() &&
         std::all_of(handle_or_title.begin(), handle_or_title.end(),
                     [](unsigned char character) {
@@ -284,5 +284,5 @@ std::intptr_t JingYiWindowExists(const std::string &handle_or_title) {
         }
     }
     return reinterpret_cast<std::intptr_t>(
-        ::FindWindowW(nullptr, jingyi::Utf8ToWide(handle_or_title).c_str()));
+        ::FindWindowW(nullptr, ext_support_1::Utf8ToWide(handle_or_title).c_str()));
 }

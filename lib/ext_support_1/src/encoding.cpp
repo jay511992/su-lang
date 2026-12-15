@@ -1,6 +1,6 @@
-#include "jingyi_encoding.h"
+#include "ext_support_1_encoding.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <array>
 #include <cctype>
@@ -105,7 +105,7 @@ std::vector<std::uint8_t> Rc4(std::vector<std::uint8_t> data, const std::string 
 
 }  // namespace
 
-std::string JingYiBase64Encode(const std::vector<std::uint8_t> &data) {
+std::string ExtSupport1Base64Encode(const std::vector<std::uint8_t> &data) {
     std::string result;
     result.reserve(((data.size() + 2) / 3) * 4);
     for (std::size_t index = 0; index < data.size(); index += 3) {
@@ -121,8 +121,8 @@ std::string JingYiBase64Encode(const std::vector<std::uint8_t> &data) {
     return result;
 }
 
-std::vector<std::uint8_t> JingYiBase64Decode(const std::string &text, bool trim_right) {
-    std::string input = trim_right ? jingyi::TrimRight(text) : text;
+std::vector<std::uint8_t> ExtSupport1Base64Decode(const std::string &text, bool trim_right) {
+    std::string input = trim_right ? ext_support_1::TrimRight(text) : text;
     std::vector<std::uint8_t> result;
     std::uint32_t buffer = 0;
     int bits = 0;
@@ -144,8 +144,8 @@ std::vector<std::uint8_t> JingYiBase64Decode(const std::string &text, bool trim_
     return result;
 }
 
-std::string JingYiUrlEncode(const std::string &text, bool keep_alnum, bool utf8) {
-    const std::string source = utf8 ? text : jingyi::Utf8ToAnsi(text);
+std::string ExtSupport1UrlEncode(const std::string &text, bool keep_alnum, bool utf8) {
+    const std::string source = utf8 ? text : ext_support_1::Utf8ToAnsi(text);
     const std::string digits = "0123456789ABCDEF";
     std::string result;
     for (const unsigned char character : source) {
@@ -165,26 +165,26 @@ std::string JingYiUrlEncode(const std::string &text, bool keep_alnum, bool utf8)
     return result;
 }
 
-std::string JingYiUrlDecode(const std::string &text, bool utf8) {
+std::string ExtSupport1UrlDecode(const std::string &text, bool utf8) {
     std::vector<std::uint8_t> bytes;
     for (std::size_t index = 0; index < text.size(); ++index) {
         const char character = text[index];
         if (character == '+') {
             bytes.push_back(' ');
         } else if (character == '%' && index + 2 < text.size() &&
-                   jingyi::IsHex(text[index + 1]) && jingyi::IsHex(text[index + 2])) {
+                   ext_support_1::IsHex(text[index + 1]) && ext_support_1::IsHex(text[index + 2])) {
             bytes.push_back(static_cast<std::uint8_t>(
-                (jingyi::HexValue(text[index + 1]) << 4U) | jingyi::HexValue(text[index + 2])));
+                (ext_support_1::HexValue(text[index + 1]) << 4U) | ext_support_1::HexValue(text[index + 2])));
             index += 2;
         } else {
             bytes.push_back(static_cast<std::uint8_t>(character));
         }
     }
     const std::string raw(bytes.begin(), bytes.end());
-    return utf8 ? raw : jingyi::AnsiToUtf8(raw);
+    return utf8 ? raw : ext_support_1::AnsiToUtf8(raw);
 }
 
-std::vector<std::uint8_t> JingYiUtf8Encode(const std::string &text,
+std::vector<std::uint8_t> ExtSupport1Utf8Encode(const std::string &text,
                                           const std::vector<std::uint8_t> &wide) {
     if (!wide.empty()) {
         return wide;
@@ -192,14 +192,14 @@ std::vector<std::uint8_t> JingYiUtf8Encode(const std::string &text,
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::vector<std::uint8_t> JingYiUtf8Decode(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1Utf8Decode(const std::vector<std::uint8_t> &data,
                                            std::string text_data) {
-    text_data = jingyi::WideToUtf8(jingyi::Utf8ToWide(std::string(data.begin(), data.end())));
+    text_data = ext_support_1::WideToUtf8(ext_support_1::Utf8ToWide(std::string(data.begin(), data.end())));
     return std::vector<std::uint8_t>(text_data.begin(), text_data.end());
 }
 
-std::vector<std::uint8_t> JingYiUtf8ToUnicode(const std::vector<std::uint8_t> &data) {
-    const std::wstring wide = jingyi::Utf8ToWide(std::string(data.begin(), data.end()));
+std::vector<std::uint8_t> ExtSupport1Utf8ToUnicode(const std::vector<std::uint8_t> &data) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(std::string(data.begin(), data.end()));
     std::vector<std::uint8_t> result;
     result.reserve(wide.size() * 2);
     for (const wchar_t character : wide) {
@@ -209,18 +209,18 @@ std::vector<std::uint8_t> JingYiUtf8ToUnicode(const std::vector<std::uint8_t> &d
     return result;
 }
 
-std::vector<std::uint8_t> JingYiUnicodeToUtf8(const std::vector<std::uint8_t> &data) {
+std::vector<std::uint8_t> ExtSupport1UnicodeToUtf8(const std::vector<std::uint8_t> &data) {
     std::wstring wide;
     wide.reserve(data.size() / 2);
     for (std::size_t index = 0; index + 1 < data.size(); index += 2) {
         wide.push_back(static_cast<wchar_t>(data[index] | (data[index + 1] << 8)));
     }
-    const std::string text = jingyi::WideToUtf8(wide);
+    const std::string text = ext_support_1::WideToUtf8(wide);
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::vector<std::uint8_t> JingYiAnsiToUnicode(const std::string &text, bool /*non_standard*/) {
-    const std::wstring wide = jingyi::Utf8ToWide(text);
+std::vector<std::uint8_t> ExtSupport1AnsiToUnicode(const std::string &text, bool /*non_standard*/) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(text);
     std::vector<std::uint8_t> result;
     result.reserve(wide.size() * 2);
     for (const wchar_t character : wide) {
@@ -230,26 +230,26 @@ std::vector<std::uint8_t> JingYiAnsiToUnicode(const std::string &text, bool /*no
     return result;
 }
 
-std::string JingYiUnicodeToAnsi(const std::vector<std::uint8_t> &data) {
+std::string ExtSupport1UnicodeToAnsi(const std::vector<std::uint8_t> &data) {
     std::wstring wide;
     wide.reserve(data.size() / 2);
     for (std::size_t index = 0; index + 1 < data.size(); index += 2) {
         wide.push_back(static_cast<wchar_t>(data[index] | (data[index + 1] << 8)));
     }
-    return jingyi::WideToUtf8(wide);
+    return ext_support_1::WideToUtf8(wide);
 }
 
-std::vector<std::uint8_t> JingYiRc4Encrypt(const std::vector<std::uint8_t> &plain,
+std::vector<std::uint8_t> ExtSupport1Rc4Encrypt(const std::vector<std::uint8_t> &plain,
                                            const std::string &key) {
     return Rc4(plain, key);
 }
 
-std::vector<std::uint8_t> JingYiRc4Decrypt(const std::vector<std::uint8_t> &cipher,
+std::vector<std::uint8_t> ExtSupport1Rc4Decrypt(const std::vector<std::uint8_t> &cipher,
                                            const std::string &key) {
     return Rc4(cipher, key);
 }
 
-std::vector<std::uint8_t> JingYiOctalDecode(const std::string &text) {
+std::vector<std::uint8_t> ExtSupport1OctalDecode(const std::string &text) {
     std::vector<std::uint8_t> result;
     for (std::size_t index = 0; index < text.size(); ++index) {
         if (text[index] != '\\' || index + 1 >= text.size()) {
@@ -281,10 +281,10 @@ std::vector<std::uint8_t> JingYiOctalDecode(const std::string &text) {
         } else if (next == '\\' || next == '"' || next == '\'') {
             result.push_back(static_cast<std::uint8_t>(next));
             ++index;
-        } else if (next == 'x' && index + 3 < text.size() && jingyi::IsHex(text[index + 2]) &&
-                   jingyi::IsHex(text[index + 3])) {
+        } else if (next == 'x' && index + 3 < text.size() && ext_support_1::IsHex(text[index + 2]) &&
+                   ext_support_1::IsHex(text[index + 3])) {
             result.push_back(static_cast<std::uint8_t>(
-                (jingyi::HexValue(text[index + 2]) << 4U) | jingyi::HexValue(text[index + 3])));
+                (ext_support_1::HexValue(text[index + 2]) << 4U) | ext_support_1::HexValue(text[index + 3])));
             index += 3;
         } else {
             result.push_back('\\');
@@ -293,7 +293,7 @@ std::vector<std::uint8_t> JingYiOctalDecode(const std::string &text) {
     return result;
 }
 
-std::string JingYiUnicodeEntityEncode(const std::vector<std::uint8_t> &data, bool semicolon) {
+std::string ExtSupport1UnicodeEntityEncode(const std::vector<std::uint8_t> &data, bool semicolon) {
     const std::string text(data.begin(), data.end());
     const std::vector<std::uint32_t> codepoints = Utf8Codepoints(text);
     std::string result;
@@ -307,7 +307,7 @@ std::string JingYiUnicodeEntityEncode(const std::vector<std::uint8_t> &data, boo
     return result;
 }
 
-std::string JingYiUsc2ToAnsi(const std::string &text) {
+std::string ExtSupport1Usc2ToAnsi(const std::string &text) {
     std::string result;
     for (std::size_t index = 0; index < text.size();) {
         std::size_t digits = 0;
@@ -323,11 +323,11 @@ std::string JingYiUsc2ToAnsi(const std::string &text) {
             bool valid = true;
             std::uint32_t value = 0;
             for (std::size_t offset = 0; offset < 4; ++offset) {
-                if (!jingyi::IsHex(text[digits + offset])) {
+                if (!ext_support_1::IsHex(text[digits + offset])) {
                     valid = false;
                     break;
                 }
-                value = (value << 4U) | jingyi::HexValue(text[digits + offset]);
+                value = (value << 4U) | ext_support_1::HexValue(text[digits + offset]);
             }
             if (valid) {
                 result += Utf8FromCodepoint(value);
@@ -341,7 +341,7 @@ std::string JingYiUsc2ToAnsi(const std::string &text) {
     return result;
 }
 
-std::string JingYiAnsiToUsc2(const std::string &text, bool keep_brackets, bool keep_symbols,
+std::string ExtSupport1AnsiToUsc2(const std::string &text, bool keep_brackets, bool keep_symbols,
                              const std::string &prefix) {
     const std::vector<std::uint32_t> codepoints = Utf8Codepoints(text);
     std::string result;
@@ -365,7 +365,7 @@ std::string JingYiAnsiToUsc2(const std::string &text, bool keep_brackets, bool k
 namespace {
 
 int CodePageFromName(std::string name) {
-    name = jingyi::AsciiLower(name);
+    name = ext_support_1::AsciiLower(name);
     if (name.find("utf") != std::string::npos) {
         return CP_UTF8;
     }
@@ -412,7 +412,7 @@ std::string MapChinese(const std::string &text, DWORD map_flag) {
     if (text.empty()) {
         return {};
     }
-    const std::wstring wide = jingyi::Utf8ToWide(text);
+    const std::wstring wide = ext_support_1::Utf8ToWide(text);
     const int length = ::LCMapStringW(LOCALE_SYSTEM_DEFAULT, map_flag, wide.data(),
                                       static_cast<int>(wide.size()), nullptr, 0);
     if (length <= 0) {
@@ -423,26 +423,26 @@ std::string MapChinese(const std::string &text, DWORD map_flag) {
                        static_cast<int>(wide.size()), mapped.data(), length) <= 0) {
         return text;
     }
-    return jingyi::WideToUtf8(mapped);
+    return ext_support_1::WideToUtf8(mapped);
 }
 
 }  // namespace
 
-std::vector<std::uint8_t> JingYiAnsiToUtf8(const std::string &text) {
-    const std::string converted = jingyi::AnsiToUtf8(text);
+std::vector<std::uint8_t> ExtSupport1AnsiToUtf8(const std::string &text) {
+    const std::string converted = ext_support_1::AnsiToUtf8(text);
     return std::vector<std::uint8_t>(converted.begin(), converted.end());
 }
 
-std::vector<std::uint8_t> JingYiAnsiToUtf8Object(const std::string &text) {
-    return JingYiAnsiToUtf8(text);
+std::vector<std::uint8_t> ExtSupport1AnsiToUtf8Object(const std::string &text) {
+    return ExtSupport1AnsiToUtf8(text);
 }
 
-bool JingYiAnsiToUtf8File(const std::string &text, const std::string &path) {
+bool ExtSupport1AnsiToUtf8File(const std::string &text, const std::string &path) {
     if (path.empty()) {
         return false;
     }
-    const std::vector<std::uint8_t> data = JingYiAnsiToUtf8(text);
-    std::ofstream stream(jingyi::Utf8ToWide(path), std::ios::binary | std::ios::trunc);
+    const std::vector<std::uint8_t> data = ExtSupport1AnsiToUtf8(text);
+    std::ofstream stream(ext_support_1::Utf8ToWide(path), std::ios::binary | std::ios::trunc);
     if (!stream) {
         return false;
     }
@@ -451,23 +451,23 @@ bool JingYiAnsiToUtf8File(const std::string &text, const std::string &path) {
     return stream.good();
 }
 
-std::string JingYiUtf8ToGbk(const std::string &text) {
-    return jingyi::Utf8ToAnsi(text);
+std::string ExtSupport1Utf8ToGbk(const std::string &text) {
+    return ext_support_1::Utf8ToAnsi(text);
 }
 
-std::string JingYiGbkToUtf8(const std::string &text) {
-    return jingyi::AnsiToUtf8(text);
+std::string ExtSupport1GbkToUtf8(const std::string &text) {
+    return ext_support_1::AnsiToUtf8(text);
 }
 
-std::string JingYiUtf8ToAnsiEx(const std::vector<std::uint8_t> &data) {
-    return jingyi::Utf8ToAnsi(std::string(data.begin(), data.end()));
+std::string ExtSupport1Utf8ToAnsiEx(const std::vector<std::uint8_t> &data) {
+    return ext_support_1::Utf8ToAnsi(std::string(data.begin(), data.end()));
 }
 
-std::string JingYiUtf8ToAnsiObject(const std::vector<std::uint8_t> &data) {
-    return JingYiUtf8ToAnsiEx(data);
+std::string ExtSupport1Utf8ToAnsiObject(const std::vector<std::uint8_t> &data) {
+    return ExtSupport1Utf8ToAnsiEx(data);
 }
 
-std::string JingYiAnsiToAscii(const std::string &text) {
+std::string ExtSupport1AnsiToAscii(const std::string &text) {
     std::string result;
     for (const char character : text) {
         if (static_cast<unsigned char>(character) < 0x80U) {
@@ -477,26 +477,26 @@ std::string JingYiAnsiToAscii(const std::string &text) {
     return result;
 }
 
-std::vector<std::uint8_t> JingYiAsciiToUnicode(const std::string &text) {
-    return JingYiAnsiToUnicode(text);
+std::vector<std::uint8_t> ExtSupport1AsciiToUnicode(const std::string &text) {
+    return ExtSupport1AnsiToUnicode(text);
 }
 
-std::vector<std::uint8_t> JingYiBase64ToImage(const std::string &text) {
-    return JingYiBase64Decode(text);
+std::vector<std::uint8_t> ExtSupport1Base64ToImage(const std::string &text) {
+    return ExtSupport1Base64Decode(text);
 }
 
-std::vector<std::uint8_t> JingYiBase64EncodeA(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1Base64EncodeA(const std::vector<std::uint8_t> &data,
                                              std::int32_t /*flags*/) {
-    const std::string encoded = JingYiBase64Encode(data);
+    const std::string encoded = ExtSupport1Base64Encode(data);
     return std::vector<std::uint8_t>(encoded.begin(), encoded.end());
 }
 
-std::vector<std::uint8_t> JingYiBase64DecodeA(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1Base64DecodeA(const std::vector<std::uint8_t> &data,
                                              std::int32_t /*flags*/) {
-    return JingYiBase64Decode(std::string(data.begin(), data.end()));
+    return ExtSupport1Base64Decode(std::string(data.begin(), data.end()));
 }
 
-std::string JingYiUrlEncodeFast(const std::vector<std::uint8_t> &data, bool upper) {
+std::string ExtSupport1UrlEncodeFast(const std::vector<std::uint8_t> &data, bool upper) {
     static constexpr char kUpper[] = "0123456789ABCDEF";
     static constexpr char kLower[] = "0123456789abcdef";
     const char *digits = upper ? kUpper : kLower;
@@ -518,17 +518,17 @@ std::string JingYiUrlEncodeFast(const std::vector<std::uint8_t> &data, bool uppe
     return result;
 }
 
-std::string JingYiUrlDecodeFast(const std::string &text, bool utf8, bool /*asm_mode*/) {
-    return JingYiUrlDecode(text, utf8);
+std::string ExtSupport1UrlDecodeFast(const std::string &text, bool utf8, bool /*asm_mode*/) {
+    return ExtSupport1UrlDecode(text, utf8);
 }
 
-std::string JingYiUnicodeToUsc2(const std::vector<std::uint8_t> &data, bool keep_alnum,
+std::string ExtSupport1UnicodeToUsc2(const std::vector<std::uint8_t> &data, bool keep_alnum,
                                 bool keep_symbols) {
     if (data.size() < 2) {
         return {};
     }
     const std::wstring wide(reinterpret_cast<const wchar_t *>(data.data()), data.size() / 2);
-    const std::string text = jingyi::WideToUtf8(wide);
+    const std::string text = ext_support_1::WideToUtf8(wide);
     const std::vector<std::uint32_t> codepoints = Utf8Codepoints(text);
     std::string result;
     for (const std::uint32_t codepoint : codepoints) {
@@ -548,19 +548,19 @@ std::string JingYiUnicodeToUsc2(const std::vector<std::uint8_t> &data, bool keep
     return result;
 }
 
-std::vector<std::uint8_t> JingYiUsc2ToUnicode(const std::string &text) {
-    return JingYiAnsiToUnicode(JingYiUsc2ToAnsi(text));
+std::vector<std::uint8_t> ExtSupport1Usc2ToUnicode(const std::string &text) {
+    return ExtSupport1AnsiToUnicode(ExtSupport1Usc2ToAnsi(text));
 }
 
-std::string JingYiTraditionalToSimplified(const std::string &text) {
+std::string ExtSupport1TraditionalToSimplified(const std::string &text) {
     return MapChinese(text, LCMAP_SIMPLIFIED_CHINESE);
 }
 
-std::string JingYiSimplifiedToTraditional(const std::string &text) {
+std::string ExtSupport1SimplifiedToTraditional(const std::string &text) {
     return MapChinese(text, LCMAP_TRADITIONAL_CHINESE);
 }
 
-std::vector<std::uint8_t> JingYiConvertEncoding(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1ConvertEncoding(const std::vector<std::uint8_t> &data,
                                                 const std::string &from,
                                                 const std::string &to,
                                                 std::int32_t start) {

@@ -1,27 +1,31 @@
 # 扩展支持库1（兼容精易模块）
 
-本支持库把精易模块中的基础工具命令用 C++ 实现，并编译为 **MSVC 预编译静态库**。项目只通过 `include/` 头文件解析命令，链接 `lib/jingyi_support_x64.lib` 或 `lib/jingyi_support_x86.lib`；不再把 `src/*.cpp` 加入项目编译，也不需要 DLL 或额外运行时。
+库标识为 `ext_support_1`：目录 `lib/ext_support_1/`、清单 `ext_support_1.sulib`、清单 id `ext-support-1`、静态库 `ext_support_1_x64.lib` / `ext_support_1_x86.lib`，头文件前缀 `ext_support_1_`、C++ 导出符号前缀 `ExtSupport1`、编译宏 `SULANG_EXT_SUPPORT_1`。中文显示名与命令名（含 `类_json.*`）保持不变，「兼容精易模块」仅说明命令来源。
 
-`include/jingyi_types.h` 会根据 `_M_X64` / `_M_IX86` 自动写入对应的 `#pragma comment(lib, ...)`，清单只负责把 `lib` 目录加入链接搜索路径。
+本支持库把精易模块中的基础工具命令用 C++ 实现，并编译为 **MSVC 预编译静态库**。项目只通过 `include/` 头文件解析命令，链接 `lib/ext_support_1_x64.lib` 或 `lib/ext_support_1_x86.lib`；不再把 `src/*.cpp` 加入项目编译，也不需要 DLL 或额外运行时。
+
+`include/ext_support_1_types.h` 会根据 `_M_X64` / `_M_IX86` 自动写入对应的 `#pragma comment(lib, ...)`，清单只负责把 `lib` 目录加入链接搜索路径。
 
 ## 静态库构建
 
 ```powershell
 # x64
 cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /Foobj64\ src\*.cpp
-lib.exe /nologo /OUT:lib\jingyi_support_x64.lib obj64\*.obj
+lib.exe /nologo /OUT:lib\ext_support_1_x64.lib obj64\*.obj
 
-# x86：换成 x86 的 cl.exe 和 obj86 目录
-lib.exe /nologo /OUT:lib\jingyi_support_x86.lib obj86\*.obj
+# x86：换成 x86 的 cl.exe 和 obj32 目录
+lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
 ```
 
 - 静态库按 `/MT`（静态 CRT）编译，与 SuLang 直接 MSVC 构建保持一致；用 `/MD` 或 CMake 默认运行库链接时需改为 `MultiThreaded`，否则会报 `LNK2038`。
 - `src/` 随库提交到版本库，避免实现丢失；`*.obj`、`*.pdb` 由 `.gitignore` 排除。
-- 发布和校验只分发 `include/`、`lib/*.lib`、`jingyi_support.sulib` 和本说明。
+- 发布和校验只分发 `include/`、`lib/*.lib`、`ext_support_1.sulib` 和本说明。
 
 ## 当前范围
 
-当前导出 8 个分类、283 个命令，全部名称都能在 `程序集.txt` 中找到：
+当前导出 26 个分类、614 个命令：前 8 个程序集分类 + `JSON操作` 共 307 个，
+另有 17 个「类模块·X」分类共 307 个（273 个成员方法 + 34 个生命周期命令）。
+前 8 个分类的名称全部能在 `程序集.txt` 中找到；`JSON操作` 分类按 `类_json.txt` 的类方法声明实现：
 
 | 分类 | 已实现 / 文档声明 |
 | --- | --- |
@@ -33,6 +37,7 @@ lib.exe /nologo /OUT:lib\jingyi_support_x86.lib obj86\*.obj
 | 系统信息 | 22 / 213 |
 | 进程操作 | 24 / 80 |
 | 窗口操作 | 34 / 145 |
+| JSON操作 | 24 / 22（含 2 个生命周期补充命令） |
 
 本批次新增覆盖：
 
@@ -44,8 +49,52 @@ lib.exe /nologo /OUT:lib\jingyi_support_x86.lib obj86\*.obj
 - 系统：64 位判断、CPU 数据宽度、屏幕数量/分辨率/DPI、系统版本、语言、空闲时间、系统信息汇总。
 - 进程：启动时间、调试特权、64 位判断、句柄数、远程会话、用户名、暂停/恢复、UTF-16 路径、命令行、子进程 ID、ID 有效性。
 - 窗口：位置大小、显示隐藏、最小化/最大化/还原、标题、焦点、父窗口、透明度/穿透、可见/最小化/置顶判断、样式读写、按句柄或标题查找。
+- JSON（本批次）：解析与错误原因、序列化、类型判断、属性/成员读写与删除、路径运算符、属性名/属性值枚举、数值与对象属性专用命令。
+
+### JSON 分类（`类_json.txt`）
+
+`include/ext_support_1_json.h` 把 `类_json.txt` 声明的 22 个成员方法实现为 C 风格导出函数，中文名称统一采用
+`类_json.方法名` 限定形式，既与声明文件一致，也避免与其他分类的短名冲突。易语言的类实例在 C 接口中
+以 `ExtSupport1JsonHandle`（`std::intptr_t` 的别名）不透明句柄承载，因此每个命令的第一个参数都是「对象」句柄；
+另外补充 `类_json.创建` 与 `类_json.释放` 两个生命周期命令，句柄不再使用时必须释放。
+`取属性`、`取成员`、`取回对象` 返回的新句柄与原对象共享同一节点，修改会反映到原对象。
+
+属性名支持 `.`、`/` 分隔符、`[索引]` 与纯数字数组下标；留空表示当前节点。这与声明中
+「属性名是INT或运算符」的提示一致。`为对象` 为真时把值按 JSON 对象或数组解析，否则按文本处理。
+`取类型` 返回 -1 未知、0 未定义、1 布尔值、2 数值、4 对象、5 数组、6 字符串。
+
+实现位于 `src/json.cpp`，使用自包含的递归下降 JSON 解析器与保序 DOM，不引入第三方 JSON 依赖；
+实例表由互斥量保护，单个实例本身不保证跨线程并发读写。
 
 原始 `程序集.txt` 中的 1576 个声明没有实现体，且包含大量回调、自定义类型、COM、OCR、RAR、网页自动化等命令，无法从签名可靠还原语义。本库只导出已经实现并验证的命令，不导出伪实现；其余分类后续按批次补充。剩余部分主要以系统/窗口/网络/注册表类命令为主。
+
+### 类模块（17 个 `.类` 头声明，273 个成员方法）
+
+`支持库/扩展支持库1/` 下凡文件头为 `.类 <名称>` 的都是易语言类模块，不是普通函数声明；
+`程序集.txt` 无 `.类` 头，属于程序集函数。本批次实现 `类_json.txt` 之外的 17 个类模块，
+每个类一个 `include/ext_support_1_class_<slug>.h` 与 `src/class_<slug>.cpp`。
+
+沿用 `类_json` 的契约：中文命令名为 `类_X.方法名` 点号限定形式，头文件以 `@class` /
+`@class_source` / `@class_handle` 标注类模块归属、来源与句柄别名，每个方法带 `@method` 标注；
+隐式 `this` 显式化为首个 `self` 句柄参数（`ExtSupport1<Class>Handle` = `std::intptr_t` 别名，
+IDE 侧按「长整数型」校验）。补充 `类_X.创建` / `类_X.释放` 生命周期命令；
+类中已有「创建」方法时（`类_时钟`、`类_托盘`）改用 `创建实例` 避免中文命令重名。
+公共基础设施在 `include/ext_support_1_class_internal.h`：`ClassInstanceTable<State>` 句柄表、
+FILETIME 与 `ExtSupport1DateTime` 互转、带 SEH 隔离的指针读写、URL 编解码与 JSON 转义。
+
+实现覆盖：环境变量、POST 数据、日志输出、系统音量、时钟、线程池、钩子、托盘图标、任务栏、
+系统服务、CPU 信息、系统信息、进程内存读写、FTP（WinINet）、ADSL（RAS/WinINet）、
+脚本表达式、API 钩子状态管理。除既有依赖外引入 `user32`、`shell32`、`advapi32`、
+`wininet`、`rasapi32`、`iphlpapi`、`winmm` 等系统库，均以 `#pragma comment(lib, ...)` 写入目标文件，
+只链接本静态库即可解析。
+
+**受限实现**（语义安全降级，调用方应据此判断）：
+- `类_脚本组件`：不附带 JScript/VBScript COM 宿主，`运行` / `执行` 返回空文本 / 假并写入 `取错误`；`计算表达式` 由内置四则运算与括号解析器实现。
+- `类_APIHOOK`：不改写进程代码做 inline hook，仅登记库/函数地址与安装、暂停、继续状态；`取地址` 返回真实 `GetProcAddress` 地址。
+- `类_任务栏.监视全屏`：登记窗口与回调地址，未启动全屏监控循环；`注册热键` 登记回调但未派发消息循环。
+- `类_系统信息` 的部分 WMI 字段以注册表 / Win32 API 近似替代（当前电压、最大进程数、用户会话数等返回中性值）；`类_CPU信息.取序列号`、`取当前电压` 无对应标准 API。
+- `ADSL拨号类.取宽带用户名密码`：声明参数未标「参考」，无法回填文本，仅返回凭据是否存在。
+- `类_FTP` 的目录上传 / 目录下载为单层遍历；`目录取大小` 递归深度上限 8。
 
 ## 类型约定
 
@@ -54,6 +103,7 @@ lib.exe /nologo /OUT:lib\jingyi_support_x86.lib obj86\*.obj
 - 句柄、地址使用 `std::intptr_t`，避免 64 位句柄被 32 位整数截断。
 - 数组输出参数使用 `std::vector<...>&`，调用方传入已有变量。
 - 普通输出参数使用引用（`Type&`），调用方必须传入可写变量，不使用可空指针。
+- JSON 实例使用 `ExtSupport1JsonHandle`（`std::intptr_t` 别名），IDE 侧按「长整数型」校验，避免 64 位句柄被截断。
 
 ## 与易语言语义的差异
 
@@ -61,13 +111,36 @@ lib.exe /nologo /OUT:lib\jingyi_support_x86.lib obj86\*.obj
 - `编码_Ansi到Unicode`、`编码_Unicode到Ansi` 在 UTF-8 文本与 UTF-16LE 字节集之间转换；不再直接暴露系统 ANSI 字节串。
 - 文件、目录、窗口、进程命令使用 Win32 宽字符 API，内部完成 UTF-8 与 UTF-16 转换。
 - 需要回调函数、自定义结构体或进程内存读写的命令未列入首批。
+- `类_json` 的「对象」与「类_json」返回值改为整数句柄；`错误原因` 从 `JsonError` 改为文本输出变量，写入解析失败的位置与原因。
+- `类_json.解析` 的「为对象」表示根节点必须是 JSON 对象；`为对象` 在读写类命令中表示把值解析为 JSON 对象或数组。
 
 ## 验证
 
 在项目根目录执行：
 
 ```powershell
-.\.venv\Scripts\python.exe tools\validate_support_library.py lib\jingyi_support --compiler cl
+.\.venv\Scripts\python.exe tools\validate_support_library.py lib\ext_support_1 --compiler cl
 ```
 
-当前批次已生成 x64/x86 两套 `.lib`，通过 x64 与 x86 MSVC 编译、符号清单校验，并在最小 SuLang 项目中只编译生成代码、链接静态库完成运行验证。283 个导出名称全部存在于文档；按“参数数量 + 类型 + 返回类型”严格一致 222 个，剩余差异主要是句柄和文件大小从文档的 32 位整数加宽为 64 位安全的长整数，以及少数输出参数用值传递以保留默认参数。
+当前静态库已重新生成 x64/x86 两套 `.lib`（12,675,062 B / 8,839,854 B，各含 27 个目标文件、
+615 个 `ExtSupport1*` 外部符号），其中 308 个为前序分类与 JSON 分类、307 个为 17 个类模块的
+273 个方法 + 34 个生命周期命令。两套库均以 `/W4 /permissive-` 无警告编译，并用只链接静态库
+（不附加 obj）的最小 C++ 程序对 307 个类模块符号完成 x64/Win32 链接与运行验证；此外对 17 个
+类模块 obj 逐个做独立链接探针（只引用该 obj 的一个符号），确认任一 obj 被拉入时都自带完整的
+系统默认库指令，不会因调用范围不同而出现 `LNK2019`。`HeaderParser` 解析 29 个头文件共 635 个函数 / 0 诊断；
+`tools/validate_support_library.py` 对清单返回 `[通过] ext-support-1`。
+
+清单（`ext_support_1.sulib`）版本 0.5.0 已接入这 17 个类模块头文件：`files` 32 项、
+`headers` 26 项、`header_categories` 26 项（分类名统一用「类模块·<类名>」前缀，与 9 个普通
+函数分类区分），`libraries` 补齐 `wininet`/`winmm`/`rasapi32`/`pdh`。
+`parse_symbols()` 得到 614 函数 / 26 分类 / 0 诊断；`CppGenerator._build_library_symbol_map`
+共 3106 项映射 / 0 诊断，例如 `类_时钟.创建实例` → `ExtSupport1TimerCreate`、
+`类_环境存取.取运行目录` → `ExtSupport1EnvM06`。IDE 生成的 C++ 调用类模块命令后，
+x64/Win32 均只用 `include/` 与 `.lib` 即编译链接成功并运行通过。
+
+283 个原有导出名称全部存在于文档；按“参数数量 + 类型 + 返回类型”严格一致 222 个，剩余差异主要是句柄和
+文件大小从文档的 32 位整数加宽为 64 位安全的长整数，以及少数输出参数用值传递以保留默认参数。
+
+IDE 侧契约由 `tests/test_ext_support_1_json.py` 与 `tests/test_ext_support_1_classes.py` 覆盖：
+清单解析无诊断、26 个分类与 614 个命令、类模块分类与点号命令映射、参数与返回类型契约、
+`类_json.*` 到 C++ 导出符号的映射，以及项目调用校验。

@@ -1,6 +1,6 @@
-#include "jingyi_file.h"
+#include "ext_support_1_file.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <shlobj.h>
 #include <shellapi.h>
@@ -73,7 +73,7 @@ void EnumFiles(const std::wstring &directory, const std::string &pattern, bool w
     ExpandPatterns(pattern, patterns);
     std::vector<std::wstring> subdirectories;
     for (const std::string &item : patterns) {
-        const std::wstring query = directory + jingyi::Utf8ToWide(item);
+        const std::wstring query = directory + ext_support_1::Utf8ToWide(item);
         WIN32_FIND_DATAW data{};
         HANDLE handle = ::FindFirstFileW(query.c_str(), &data);
         if (handle == INVALID_HANDLE_VALUE) {
@@ -90,7 +90,7 @@ void EnumFiles(const std::wstring &directory, const std::string &pattern, bool w
                 }
                 continue;
             }
-            const std::string utf8 = jingyi::WideToUtf8(with_path ? directory + name : name);
+            const std::string utf8 = ext_support_1::WideToUtf8(with_path ? directory + name : name);
             if (seen.insert(utf8).second) {
                 files.push_back(utf8);
             }
@@ -106,34 +106,34 @@ void EnumFiles(const std::wstring &directory, const std::string &pattern, bool w
 
 }  // namespace
 
-bool JingYiFileExists(const std::string &path) {
-    const DWORD attributes = ::GetFileAttributesW(jingyi::Utf8ToWide(path).c_str());
+bool ExtSupport1FileExists(const std::string &path) {
+    const DWORD attributes = ::GetFileAttributesW(ext_support_1::Utf8ToWide(path).c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-bool JingYiFileIsDirectory(const std::string &path) {
-    const DWORD attributes = ::GetFileAttributesW(jingyi::Utf8ToWide(path).c_str());
+bool ExtSupport1FileIsDirectory(const std::string &path) {
+    const DWORD attributes = ::GetFileAttributesW(ext_support_1::Utf8ToWide(path).c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-bool JingYiFileDelete(const std::string &path) {
-    return ::DeleteFileW(jingyi::Utf8ToWide(path).c_str()) != FALSE;
+bool ExtSupport1FileDelete(const std::string &path) {
+    return ::DeleteFileW(ext_support_1::Utf8ToWide(path).c_str()) != FALSE;
 }
 
-bool JingYiFileCopy(const std::string &source, const std::string &target,
+bool ExtSupport1FileCopy(const std::string &source, const std::string &target,
                     std::int32_t overwrite) {
-    return ::CopyFileW(jingyi::Utf8ToWide(source).c_str(), jingyi::Utf8ToWide(target).c_str(),
+    return ::CopyFileW(ext_support_1::Utf8ToWide(source).c_str(), ext_support_1::Utf8ToWide(target).c_str(),
                        overwrite != 0) != FALSE;
 }
 
-bool JingYiFileRename(const std::string &source, const std::string &target) {
-    return ::MoveFileW(jingyi::Utf8ToWide(source).c_str(), jingyi::Utf8ToWide(target).c_str()) != FALSE;
+bool ExtSupport1FileRename(const std::string &source, const std::string &target) {
+    return ::MoveFileW(ext_support_1::Utf8ToWide(source).c_str(), ext_support_1::Utf8ToWide(target).c_str()) != FALSE;
 }
 
-std::int64_t JingYiFileSize(const std::string &path) {
-    HANDLE handle = ::CreateFileW(jingyi::Utf8ToWide(path).c_str(), FILE_READ_ATTRIBUTES,
+std::int64_t ExtSupport1FileSize(const std::string &path) {
+    HANDLE handle = ::CreateFileW(ext_support_1::Utf8ToWide(path).c_str(), FILE_READ_ATTRIBUTES,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -145,7 +145,7 @@ std::int64_t JingYiFileSize(const std::string &path) {
     return ok ? size.QuadPart : -1;
 }
 
-std::string JingYiFileExtension(const std::string &path) {
+std::string ExtSupport1FileExtension(const std::string &path) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     const std::size_t slash = normalized.find_last_of('\\');
@@ -156,7 +156,7 @@ std::string JingYiFileExtension(const std::string &path) {
     return normalized.substr(dot);
 }
 
-std::string JingYiFileName(const std::string &path, bool with_extension) {
+std::string ExtSupport1FileName(const std::string &path, bool with_extension) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     while (!normalized.empty() && normalized.back() == '\\') {
@@ -173,19 +173,19 @@ std::string JingYiFileName(const std::string &path, bool with_extension) {
     return name;
 }
 
-std::string JingYiFileDirectory(const std::string &path) {
+std::string ExtSupport1FileDirectory(const std::string &path) {
     return ParentDirectoryText(path);
 }
 
-std::string JingYiFileDrive(const std::string &path) {
+std::string ExtSupport1FileDrive(const std::string &path) {
     if (path.size() >= 2 && path[1] == ':') {
         return path.substr(0, 2);
     }
     return {};
 }
 
-std::int32_t JingYiFileCreate(const std::string &path, std::int64_t size) {
-    HANDLE handle = ::CreateFileW(jingyi::Utf8ToWide(path).c_str(), GENERIC_WRITE,
+std::int32_t ExtSupport1FileCreate(const std::string &path, std::int64_t size) {
+    HANDLE handle = ::CreateFileW(ext_support_1::Utf8ToWide(path).c_str(), GENERIC_WRITE,
                                   FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
                                   nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -200,15 +200,15 @@ std::int32_t JingYiFileCreate(const std::string &path, std::int64_t size) {
     return ok ? 1 : static_cast<std::int32_t>(error);
 }
 
-bool JingYiFileCreateParentDirectory(const std::string &path) {
+bool ExtSupport1FileCreateParentDirectory(const std::string &path) {
     const std::string directory = ParentDirectoryText(path);
     if (directory.empty()) {
         return false;
     }
-    return EnsureDirectoryTree(jingyi::Utf8ToWide(directory));
+    return EnsureDirectoryTree(ext_support_1::Utf8ToWide(directory));
 }
 
-std::vector<std::uint8_t> JingYiFileReadBytes(std::intptr_t handle, std::int32_t length) {
+std::vector<std::uint8_t> ExtSupport1FileReadBytes(std::intptr_t handle, std::int32_t length) {
     if (handle == 0 || length <= 0) {
         return {};
     }
@@ -222,7 +222,7 @@ std::vector<std::uint8_t> JingYiFileReadBytes(std::intptr_t handle, std::int32_t
     return result;
 }
 
-bool JingYiFileWriteBytes(std::intptr_t handle, const std::vector<std::uint8_t> &data) {
+bool ExtSupport1FileWriteBytes(std::intptr_t handle, const std::vector<std::uint8_t> &data) {
     if (handle == 0) {
         return false;
     }
@@ -232,26 +232,26 @@ bool JingYiFileWriteBytes(std::intptr_t handle, const std::vector<std::uint8_t> 
            written == data.size();
 }
 
-std::int32_t JingYiFileEnum(const std::string &directory, const std::string &pattern,
+std::int32_t ExtSupport1FileEnum(const std::string &directory, const std::string &pattern,
                             std::vector<std::string> &files, bool with_path, bool sort,
                             bool recursive) {
-    const std::wstring root = jingyi::Utf8ToWide(jingyi::NormalizeDirectory(directory));
+    const std::wstring root = ext_support_1::Utf8ToWide(ext_support_1::NormalizeDirectory(directory));
     std::vector<std::string> collected;
     std::unordered_set<std::string> seen;
     EnumFiles(root, pattern, with_path, recursive, collected, seen);
     if (sort) {
         std::sort(collected.begin(), collected.end(), [](const std::string &left,
                                                          const std::string &right) {
-            return jingyi::AsciiLower(left) < jingyi::AsciiLower(right);
+            return ext_support_1::AsciiLower(left) < ext_support_1::AsciiLower(right);
         });
     }
     files = std::move(collected);
     return static_cast<std::int32_t>(files.size());
 }
 
-bool JingYiFileTimes(const std::string &path, std::string &created, std::string &modified,
+bool ExtSupport1FileTimes(const std::string &path, std::string &created, std::string &modified,
                      std::string &accessed) {
-    HANDLE handle = ::CreateFileW(jingyi::Utf8ToWide(path).c_str(), FILE_READ_ATTRIBUTES,
+    HANDLE handle = ::CreateFileW(ext_support_1::Utf8ToWide(path).c_str(), FILE_READ_ATTRIBUTES,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -263,18 +263,18 @@ bool JingYiFileTimes(const std::string &path, std::string &created, std::string 
     if (!ok) {
         return false;
     }
-    created = jingyi::FormatFileTime(creation);
-    modified = jingyi::FormatFileTime(modification);
-    accessed = jingyi::FormatFileTime(access);
+    created = ext_support_1::FormatFileTime(creation);
+    modified = ext_support_1::FormatFileTime(modification);
+    accessed = ext_support_1::FormatFileTime(access);
     return true;
 }
 
-std::int32_t JingYiFileAttributes(const std::string &path) {
-    const DWORD attributes = ::GetFileAttributesW(jingyi::Utf8ToWide(path).c_str());
+std::int32_t ExtSupport1FileAttributes(const std::string &path) {
+    const DWORD attributes = ::GetFileAttributesW(ext_support_1::Utf8ToWide(path).c_str());
     return attributes == INVALID_FILE_ATTRIBUTES ? -1 : static_cast<std::int32_t>(attributes);
 }
 
-bool JingYiFilePathValid(const std::string &path, bool ignore_extension) {
+bool ExtSupport1FilePathValid(const std::string &path, bool ignore_extension) {
     if (path.size() < 3 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) {
         return false;
     }
@@ -302,8 +302,8 @@ bool JingYiFilePathValid(const std::string &path, bool ignore_extension) {
     return true;
 }
 
-std::string JingYiFileLongName(const std::string &path) {
-    const std::wstring source = jingyi::Utf8ToWide(path);
+std::string ExtSupport1FileLongName(const std::string &path) {
+    const std::wstring source = ext_support_1::Utf8ToWide(path);
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetLongPathNameW(source.c_str(), buffer.data(),
                                             static_cast<DWORD>(buffer.size()));
@@ -311,11 +311,11 @@ std::string JingYiFileLongName(const std::string &path) {
         return path;
     }
     buffer.resize(length);
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::string JingYiFileShortName(const std::string &path) {
-    const std::wstring source = jingyi::Utf8ToWide(path);
+std::string ExtSupport1FileShortName(const std::string &path) {
+    const std::wstring source = ext_support_1::Utf8ToWide(path);
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetShortPathNameW(source.c_str(), buffer.data(),
                                              static_cast<DWORD>(buffer.size()));
@@ -323,11 +323,11 @@ std::string JingYiFileShortName(const std::string &path) {
         return path;
     }
     buffer.resize(length);
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-bool JingYiFileRecycle(const std::string &path, std::int32_t /*options*/) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1FileRecycle(const std::string &path, std::int32_t /*options*/) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     std::vector<wchar_t> source(wide.begin(), wide.end());
     source.push_back(L'\0');
     source.push_back(L'\0');
@@ -338,16 +338,16 @@ bool JingYiFileRecycle(const std::string &path, std::int32_t /*options*/) {
     return ::SHFileOperationW(&operation) == 0 && operation.fAnyOperationsAborted == FALSE;
 }
 
-bool JingYiFileLocate(const std::string &path, bool /*edit_mode*/) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1FileLocate(const std::string &path, bool /*edit_mode*/) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     const std::wstring arguments = L"/select,\"" + wide + L"\"";
     const HINSTANCE result = ::ShellExecuteW(nullptr, L"open", L"explorer.exe",
                                              arguments.c_str(), nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<std::intptr_t>(result) > 32;
 }
 
-std::int64_t JingYiFileActualSize(const std::string &path) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+std::int64_t ExtSupport1FileActualSize(const std::string &path) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     const DWORD low = ::GetCompressedFileSizeW(wide.c_str(), nullptr);
     if (low == INVALID_FILE_SIZE && ::GetLastError() != NO_ERROR) {
         return -1;
@@ -357,8 +357,8 @@ std::int64_t JingYiFileActualSize(const std::string &path) {
     return size.QuadPart;
 }
 
-std::string JingYiFileSizeText(const std::string &path, bool formatted) {
-    const std::int64_t size = JingYiFileSize(path);
+std::string ExtSupport1FileSizeText(const std::string &path, bool formatted) {
+    const std::int64_t size = ExtSupport1FileSize(path);
     if (size < 0) {
         return {};
     }
@@ -377,8 +377,8 @@ std::string JingYiFileSizeText(const std::string &path, bool formatted) {
     return buffer;
 }
 
-std::string JingYiFileMimeType(const std::string &path) {
-    std::string extension = jingyi::AsciiLower(JingYiFileExtension(path));
+std::string ExtSupport1FileMimeType(const std::string &path) {
+    std::string extension = ext_support_1::AsciiLower(ExtSupport1FileExtension(path));
     if (!extension.empty() && extension.front() == '.') {
         extension.erase(extension.begin());
     }
@@ -414,8 +414,8 @@ std::string JingYiFileMimeType(const std::string &path) {
     return found == types.end() ? "application/octet-stream" : found->second;
 }
 
-bool JingYiFileInUse(const std::string &path) {
-    HANDLE handle = ::CreateFileW(jingyi::Utf8ToWide(path).c_str(), GENERIC_READ, 0, nullptr,
+bool ExtSupport1FileInUse(const std::string &path) {
+    HANDLE handle = ::CreateFileW(ext_support_1::Utf8ToWide(path).c_str(), GENERIC_READ, 0, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         return ::GetLastError() == ERROR_SHARING_VIOLATION ||
@@ -425,8 +425,8 @@ bool JingYiFileInUse(const std::string &path) {
     return false;
 }
 
-bool JingYiFileIs64Bit(const std::string &path) {
-    std::ifstream stream(jingyi::Utf8ToWide(path).c_str(), std::ios::binary);
+bool ExtSupport1FileIs64Bit(const std::string &path) {
+    std::ifstream stream(ext_support_1::Utf8ToWide(path).c_str(), std::ios::binary);
     if (!stream) {
         return false;
     }
@@ -449,13 +449,13 @@ bool JingYiFileIs64Bit(const std::string &path) {
     return machine == 0x8664 || machine == 0xAA64;
 }
 
-bool JingYiFileAtEnd(std::intptr_t handle) {
-    const std::int64_t position = JingYiFilePosition(handle);
-    const std::int64_t length = JingYiFileLength(handle);
+bool ExtSupport1FileAtEnd(std::intptr_t handle) {
+    const std::int64_t position = ExtSupport1FilePosition(handle);
+    const std::int64_t length = ExtSupport1FileLength(handle);
     return position >= 0 && length >= 0 && position >= length;
 }
 
-std::int64_t JingYiFilePosition(std::intptr_t handle) {
+std::int64_t ExtSupport1FilePosition(std::intptr_t handle) {
     LARGE_INTEGER distance{};
     LARGE_INTEGER current{};
     if (!::SetFilePointerEx(reinterpret_cast<HANDLE>(handle), distance, &current,
@@ -465,7 +465,7 @@ std::int64_t JingYiFilePosition(std::intptr_t handle) {
     return current.QuadPart;
 }
 
-std::int64_t JingYiFileLength(std::intptr_t handle) {
+std::int64_t ExtSupport1FileLength(std::intptr_t handle) {
     LARGE_INTEGER size{};
     if (!::GetFileSizeEx(reinterpret_cast<HANDLE>(handle), &size)) {
         return -1;
@@ -473,7 +473,7 @@ std::int64_t JingYiFileLength(std::intptr_t handle) {
     return size.QuadPart;
 }
 
-bool JingYiFileSeek(std::intptr_t handle, std::int32_t start, std::int64_t distance) {
+bool ExtSupport1FileSeek(std::intptr_t handle, std::int32_t start, std::int64_t distance) {
     DWORD method = FILE_BEGIN;
     if (start == 1) {
         method = FILE_CURRENT;
@@ -485,7 +485,7 @@ bool JingYiFileSeek(std::intptr_t handle, std::int32_t start, std::int64_t dista
     return ::SetFilePointerEx(reinterpret_cast<HANDLE>(handle), move, nullptr, method) != FALSE;
 }
 
-bool JingYiFileWrite(std::intptr_t handle, const std::vector<std::uint8_t> &data,
+bool ExtSupport1FileWrite(std::intptr_t handle, const std::vector<std::uint8_t> &data,
                      std::int32_t /*mode*/) {
     if (handle == 0) {
         return false;
@@ -507,51 +507,51 @@ bool JingYiFileWrite(std::intptr_t handle, const std::vector<std::uint8_t> &data
     return written == data.size();
 }
 
-bool JingYiFileMove(const std::string &source, const std::string &target) {
-    return ::MoveFileExW(jingyi::Utf8ToWide(source).c_str(), jingyi::Utf8ToWide(target).c_str(),
+bool ExtSupport1FileMove(const std::string &source, const std::string &target) {
+    return ::MoveFileExW(ext_support_1::Utf8ToWide(source).c_str(), ext_support_1::Utf8ToWide(target).c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != FALSE;
 }
 
-bool JingYiFileMoveWide(const std::vector<std::uint8_t> &source,
+bool ExtSupport1FileMoveWide(const std::vector<std::uint8_t> &source,
                         const std::vector<std::uint8_t> &target) {
-    return JingYiFileMove(std::string(source.begin(), source.end()),
+    return ExtSupport1FileMove(std::string(source.begin(), source.end()),
                           std::string(target.begin(), target.end()));
 }
 
-bool JingYiFileCopyWide(const std::vector<std::uint8_t> &source,
+bool ExtSupport1FileCopyWide(const std::vector<std::uint8_t> &source,
                         const std::vector<std::uint8_t> &target, bool overwrite) {
-    return ::CopyFileW(jingyi::Utf8ToWide(std::string(source.begin(), source.end())).c_str(),
-                       jingyi::Utf8ToWide(std::string(target.begin(), target.end())).c_str(),
+    return ::CopyFileW(ext_support_1::Utf8ToWide(std::string(source.begin(), source.end())).c_str(),
+                       ext_support_1::Utf8ToWide(std::string(target.begin(), target.end())).c_str(),
                        overwrite ? FALSE : TRUE) != FALSE;
 }
 
-bool JingYiFileDeleteWide(const std::vector<std::uint8_t> &path) {
-    return JingYiFileDelete(std::string(path.begin(), path.end()));
+bool ExtSupport1FileDeleteWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1FileDelete(std::string(path.begin(), path.end()));
 }
 
-bool JingYiFileExistsWide(const std::vector<std::uint8_t> &path) {
-    return JingYiFileExists(std::string(path.begin(), path.end()));
+bool ExtSupport1FileExistsWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1FileExists(std::string(path.begin(), path.end()));
 }
 
-bool JingYiFileIsDirectoryWide(const std::vector<std::uint8_t> &path) {
-    return JingYiFileIsDirectory(std::string(path.begin(), path.end()));
+bool ExtSupport1FileIsDirectoryWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1FileIsDirectory(std::string(path.begin(), path.end()));
 }
 
-std::vector<std::uint8_t> JingYiFileDirectoryWide(const std::vector<std::uint8_t> &path) {
-    const std::string text = JingYiFileDirectory(std::string(path.begin(), path.end()));
+std::vector<std::uint8_t> ExtSupport1FileDirectoryWide(const std::vector<std::uint8_t> &path) {
+    const std::string text = ExtSupport1FileDirectory(std::string(path.begin(), path.end()));
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::int64_t JingYiFileSizeWide(const std::vector<std::uint8_t> &path) {
-    return JingYiFileSize(std::string(path.begin(), path.end()));
+std::int64_t ExtSupport1FileSizeWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1FileSize(std::string(path.begin(), path.end()));
 }
 
-bool JingYiFileTimesWide(const std::vector<std::uint8_t> &path, std::string &created,
+bool ExtSupport1FileTimesWide(const std::vector<std::uint8_t> &path, std::string &created,
                          std::string &modified, std::string &accessed) {
-    return JingYiFileTimes(std::string(path.begin(), path.end()), created, modified, accessed);
+    return ExtSupport1FileTimes(std::string(path.begin(), path.end()), created, modified, accessed);
 }
 
-bool JingYiFileChangeExtension(const std::string &path, const std::string &extension) {
+bool ExtSupport1FileChangeExtension(const std::string &path, const std::string &extension) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     const std::size_t slash = normalized.find_last_of('\\');
@@ -564,10 +564,10 @@ bool JingYiFileChangeExtension(const std::string &path, const std::string &exten
     if (!suffix.empty() && suffix.front() != '.') {
         suffix.insert(suffix.begin(), '.');
     }
-    return JingYiFileMove(path, base + suffix);
+    return ExtSupport1FileMove(path, base + suffix);
 }
 
-bool JingYiFileRemoveExtension(const std::string &path) {
+bool ExtSupport1FileRemoveExtension(const std::string &path) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     const std::size_t slash = normalized.find_last_of('\\');
@@ -575,10 +575,10 @@ bool JingYiFileRemoveExtension(const std::string &path) {
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
         return false;
     }
-    return JingYiFileMove(path, normalized.substr(0, dot));
+    return ExtSupport1FileMove(path, normalized.substr(0, dot));
 }
 
-std::int32_t JingYiFileDeleteByType(const std::string &directory,
+std::int32_t ExtSupport1FileDeleteByType(const std::string &directory,
                                     const std::string &extension, bool recursive,
                                     std::int32_t /*deleted_count*/) {
     std::string pattern = extension;
@@ -587,19 +587,19 @@ std::int32_t JingYiFileDeleteByType(const std::string &directory,
         pattern = "*." + pattern;
     }
     std::vector<std::string> files;
-    if (JingYiFileEnum(directory, pattern, files, true, false, recursive) <= 0) {
+    if (ExtSupport1FileEnum(directory, pattern, files, true, false, recursive) <= 0) {
         return 0;
     }
     std::int32_t deleted = 0;
     for (const std::string &file : files) {
-        if (JingYiFileDelete(file)) {
+        if (ExtSupport1FileDelete(file)) {
             ++deleted;
         }
     }
     return deleted;
 }
 
-bool JingYiFileIsValidName(const std::string &name) {
+bool ExtSupport1FileIsValidName(const std::string &name) {
     if (name.empty() || name == "." || name == "..") {
         return false;
     }
@@ -614,7 +614,7 @@ bool JingYiFileIsValidName(const std::string &name) {
         return false;
     }
     const std::size_t dot = name.find('.');
-    std::string stem = jingyi::AsciiUpper(name.substr(0, dot));
+    std::string stem = ext_support_1::AsciiUpper(name.substr(0, dot));
     while (!stem.empty() && stem.back() == ' ') {
         stem.pop_back();
     }
@@ -630,18 +630,18 @@ bool JingYiFileIsValidName(const std::string &name) {
     return true;
 }
 
-bool JingYiFileExecute(const std::string &path, const std::string &parameters,
+bool ExtSupport1FileExecute(const std::string &path, const std::string &parameters,
                        std::int32_t show) {
-    const std::wstring file = jingyi::Utf8ToWide(path);
-    const std::wstring arguments = jingyi::Utf8ToWide(parameters);
+    const std::wstring file = ext_support_1::Utf8ToWide(path);
+    const std::wstring arguments = ext_support_1::Utf8ToWide(parameters);
     const HINSTANCE result = ::ShellExecuteW(nullptr, L"open", file.c_str(),
                                              arguments.empty() ? nullptr : arguments.c_str(),
                                              nullptr, show);
     return reinterpret_cast<std::intptr_t>(result) > 32;
 }
 
-std::int32_t JingYiFileTextEncoding(const std::string &path) {
-    std::ifstream stream(jingyi::Utf8ToWide(path).c_str(), std::ios::binary);
+std::int32_t ExtSupport1FileTextEncoding(const std::string &path) {
+    std::ifstream stream(ext_support_1::Utf8ToWide(path).c_str(), std::ios::binary);
     if (!stream) {
         return 0;
     }

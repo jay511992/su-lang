@@ -48,9 +48,9 @@ ui = ["theme.qss", "assets/*.svg"]
 "share/sulang-ide/lib/core_support" = ["lib/core_support/*.sulib", "lib/core_support/README.md"]
 "share/sulang-ide/lib/core_support/include" = ["lib/core_support/include/*.h"]
 "share/sulang-ide/lib/core_support/lib" = ["lib/core_support/lib/*.lib"]
-"share/sulang-ide/lib/jingyi_support" = ["lib/jingyi_support/*.sulib", "lib/jingyi_support/README.md"]
-"share/sulang-ide/lib/jingyi_support/include" = ["lib/jingyi_support/include/*.h"]
-"share/sulang-ide/lib/jingyi_support/lib" = ["lib/jingyi_support/lib/*.lib"]
+"share/sulang-ide/lib/ext_support_1" = ["lib/ext_support_1/*.sulib", "lib/ext_support_1/README.md"]
+"share/sulang-ide/lib/ext_support_1/include" = ["lib/ext_support_1/include/*.h"]
+"share/sulang-ide/lib/ext_support_1/lib" = ["lib/ext_support_1/lib/*.lib"]
 
 [tool.pytest.ini_options]
 # 日常只传本次改动相关测试路径；全量与覆盖率由 CI、发布或复杂改动承担。

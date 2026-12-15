@@ -1,6 +1,6 @@
-#include "jingyi_text.h"
+#include "ext_support_1_text.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <algorithm>
 #include <fstream>
@@ -13,7 +13,7 @@ std::size_t CharacterOffset(const std::string &text, std::int32_t position) {
     if (position <= 1) {
         return 0;
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t index = std::min(static_cast<std::size_t>(position - 1),
                                        characters.size());
     std::size_t offset = 0;
@@ -28,8 +28,8 @@ std::size_t FindFrom(const std::string &text, const std::string &needle, std::in
     if (needle.empty()) {
         return std::string::npos;
     }
-    const std::string haystack = ignore_case ? jingyi::AsciiLower(text) : text;
-    const std::string key = ignore_case ? jingyi::AsciiLower(needle) : needle;
+    const std::string haystack = ignore_case ? ext_support_1::AsciiLower(text) : text;
+    const std::string key = ignore_case ? ext_support_1::AsciiLower(needle) : needle;
     if (start < 0) {
         return haystack.rfind(key);
     }
@@ -41,7 +41,7 @@ bool EndsWithNewline(const std::string &text) {
 }
 
 std::string JoinLinesKeepEnd(const std::vector<std::string> &lines, bool trailing_newline) {
-    std::string result = jingyi::JoinLines(lines);
+    std::string result = ext_support_1::JoinLines(lines);
     if (trailing_newline) {
         result.push_back('\n');
     }
@@ -136,15 +136,15 @@ std::int32_t RandomInt(std::int32_t minimum, std::int32_t maximum) {
 
 }  // namespace
 
-std::int32_t JingYiTextLength(const std::string &text) {
-    return jingyi::GbkLength(text);
+std::int32_t ExtSupport1TextLength(const std::string &text) {
+    return ext_support_1::GbkLength(text);
 }
 
-std::int32_t JingYiTextLengthEx(const std::string &text) {
-    return jingyi::Utf8CharacterCount(text);
+std::int32_t ExtSupport1TextLengthEx(const std::string &text) {
+    return ext_support_1::Utf8CharacterCount(text);
 }
 
-std::string JingYiTextLeft(const std::string &text, const std::string &needle,
+std::string ExtSupport1TextLeft(const std::string &text, const std::string &needle,
                            std::int32_t start, bool ignore_case) {
     const std::size_t position = FindFrom(text, needle, start, ignore_case);
     if (position == std::string::npos) {
@@ -153,13 +153,13 @@ std::string JingYiTextLeft(const std::string &text, const std::string &needle,
     return text.substr(0, position);
 }
 
-std::string JingYiTextRight(const std::string &text, const std::string &needle,
+std::string ExtSupport1TextRight(const std::string &text, const std::string &needle,
                             std::int32_t start, bool ignore_case) {
     if (needle.empty()) {
         return {};
     }
-    const std::string haystack = ignore_case ? jingyi::AsciiLower(text) : text;
-    const std::string key = ignore_case ? jingyi::AsciiLower(needle) : needle;
+    const std::string haystack = ignore_case ? ext_support_1::AsciiLower(text) : text;
+    const std::string key = ignore_case ? ext_support_1::AsciiLower(needle) : needle;
     std::size_t position = std::string::npos;
     if (start < 0) {
         position = haystack.find(key, CharacterOffset(text, -start));
@@ -172,14 +172,14 @@ std::string JingYiTextRight(const std::string &text, const std::string &needle,
     return text.substr(position + needle.size());
 }
 
-std::string JingYiTextBetween(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextBetween(const std::string &text, const std::string &prefix,
                               const std::string &suffix, std::int32_t start, bool ignore_case) {
     if (prefix.empty() || suffix.empty()) {
         return {};
     }
-    const std::string haystack = ignore_case ? jingyi::AsciiLower(text) : text;
-    const std::string left = ignore_case ? jingyi::AsciiLower(prefix) : prefix;
-    const std::string right = ignore_case ? jingyi::AsciiLower(suffix) : suffix;
+    const std::string haystack = ignore_case ? ext_support_1::AsciiLower(text) : text;
+    const std::string left = ignore_case ? ext_support_1::AsciiLower(prefix) : prefix;
+    const std::string right = ignore_case ? ext_support_1::AsciiLower(suffix) : suffix;
     std::size_t begin = std::string::npos;
     if (start < 0) {
         begin = haystack.rfind(left);
@@ -197,13 +197,13 @@ std::string JingYiTextBetween(const std::string &text, const std::string &prefix
     return text.substr(begin, end - begin);
 }
 
-std::int32_t JingYiTextOccurrences(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextOccurrences(const std::string &text, const std::string &needle,
                                    bool case_sensitive) {
     if (needle.empty()) {
         return 0;
     }
-    const std::string haystack = case_sensitive ? text : jingyi::AsciiLower(text);
-    const std::string key = case_sensitive ? needle : jingyi::AsciiLower(needle);
+    const std::string haystack = case_sensitive ? text : ext_support_1::AsciiLower(text);
+    const std::string key = case_sensitive ? needle : ext_support_1::AsciiLower(needle);
     std::int32_t count = 0;
     std::size_t position = 0;
     while ((position = haystack.find(key, position)) != std::string::npos) {
@@ -213,30 +213,30 @@ std::int32_t JingYiTextOccurrences(const std::string &text, const std::string &n
     return count;
 }
 
-std::string JingYiTextRemoveEmptyLines(const std::string &text) {
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+std::string ExtSupport1TextRemoveEmptyLines(const std::string &text) {
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     std::vector<std::string> kept;
     for (const std::string &line : lines) {
         if (line.find_first_not_of(" \t") != std::string::npos) {
             kept.push_back(line);
         }
     }
-    return jingyi::JoinLines(kept);
+    return ext_support_1::JoinLines(kept);
 }
 
-std::string JingYiTextUpper(const std::string &text) {
-    return jingyi::AsciiUpper(text);
+std::string ExtSupport1TextUpper(const std::string &text) {
+    return ext_support_1::AsciiUpper(text);
 }
 
-std::string JingYiTextLower(const std::string &text) {
-    return jingyi::AsciiLower(text);
+std::string ExtSupport1TextLower(const std::string &text) {
+    return ext_support_1::AsciiLower(text);
 }
 
-std::string JingYiTextReverse(const std::string &text, bool with_chinese) {
+std::string ExtSupport1TextReverse(const std::string &text, bool with_chinese) {
     if (!with_chinese) {
         return std::string(text.rbegin(), text.rend());
     }
-    std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     std::reverse(characters.begin(), characters.end());
     std::string result;
     for (const std::string &character : characters) {
@@ -245,17 +245,17 @@ std::string JingYiTextReverse(const std::string &text, bool with_chinese) {
     return result;
 }
 
-std::int32_t JingYiTextLineCount(const std::string &text) {
-    return static_cast<std::int32_t>(jingyi::SplitLines(text).size());
+std::int32_t ExtSupport1TextLineCount(const std::string &text) {
+    return static_cast<std::int32_t>(ext_support_1::SplitLines(text).size());
 }
 
-std::int32_t JingYiTextLineOf(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextLineOf(const std::string &text, const std::string &needle,
                               bool case_sensitive) {
     if (needle.empty()) {
         return 0;
     }
-    const std::string haystack = case_sensitive ? text : jingyi::AsciiLower(text);
-    const std::string key = case_sensitive ? needle : jingyi::AsciiLower(needle);
+    const std::string haystack = case_sensitive ? text : ext_support_1::AsciiLower(text);
+    const std::string key = case_sensitive ? needle : ext_support_1::AsciiLower(needle);
     const std::size_t position = haystack.find(key);
     if (position == std::string::npos) {
         return 0;
@@ -264,11 +264,11 @@ std::int32_t JingYiTextLineOf(const std::string &text, const std::string &needle
                    std::count(haystack.begin(), haystack.begin() + position, '\n'));
 }
 
-std::string JingYiTextAt(const std::string &text, std::int32_t position, bool /*full_width*/) {
+std::string ExtSupport1TextAt(const std::string &text, std::int32_t position, bool /*full_width*/) {
     if (position <= 0) {
         return {};
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t index = static_cast<std::size_t>(position - 1);
     if (index >= characters.size()) {
         return {};
@@ -276,9 +276,9 @@ std::string JingYiTextAt(const std::string &text, std::int32_t position, bool /*
     return characters[index];
 }
 
-std::string JingYiTextInsertAt(const std::string &text, const std::string &inserted,
+std::string ExtSupport1TextInsertAt(const std::string &text, const std::string &inserted,
                                std::int32_t position) {
-    std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     if (position <= 1) {
         return inserted + text;
     }
@@ -294,21 +294,21 @@ std::string JingYiTextInsertAt(const std::string &text, const std::string &inser
     return result;
 }
 
-std::string JingYiTextDeleteLine(const std::string &text, std::int32_t line) {
-    std::vector<std::string> lines = jingyi::SplitLines(text);
+std::string ExtSupport1TextDeleteLine(const std::string &text, std::int32_t line) {
+    std::vector<std::string> lines = ext_support_1::SplitLines(text);
     if (line <= 0 || static_cast<std::size_t>(line) > lines.size()) {
         return text;
     }
     lines.erase(lines.begin() + (line - 1));
-    std::string result = jingyi::JoinLines(lines);
+    std::string result = ext_support_1::JoinLines(lines);
     if (!text.empty() && text.back() == '\n' && !result.empty()) {
         result.push_back('\n');
     }
     return result;
 }
 
-std::int32_t JingYiTextLineOccurrences(const std::string &text, std::int32_t line) {
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+std::int32_t ExtSupport1TextLineOccurrences(const std::string &text, std::int32_t line) {
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     if (line <= 0 || static_cast<std::size_t>(line) > lines.size()) {
         return -1;
     }
@@ -317,7 +317,7 @@ std::int32_t JingYiTextLineOccurrences(const std::string &text, std::int32_t lin
         std::count(lines.begin(), lines.end(), target));
 }
 
-std::string JingYiTextDeduplicate(const std::string &text, const std::string &delimiter) {
+std::string ExtSupport1TextDeduplicate(const std::string &text, const std::string &delimiter) {
     if (!delimiter.empty()) {
         std::vector<std::string> parts;
         std::size_t start = 0;
@@ -346,7 +346,7 @@ std::string JingYiTextDeduplicate(const std::string &text, const std::string &de
         }
         return result;
     }
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     std::unordered_set<std::string> seen;
     std::vector<std::string> kept;
     for (const std::string &line : lines) {
@@ -354,10 +354,10 @@ std::string JingYiTextDeduplicate(const std::string &text, const std::string &de
             kept.push_back(line);
         }
     }
-    return jingyi::JoinLines(kept);
+    return ext_support_1::JoinLines(kept);
 }
 
-std::string JingYiTextTrim(const std::string &text) {
+std::string ExtSupport1TextTrim(const std::string &text) {
     const std::size_t begin = text.find_first_not_of(" \t\r\n");
     if (begin == std::string::npos) {
         return {};
@@ -366,11 +366,11 @@ std::string JingYiTextTrim(const std::string &text) {
     return text.substr(begin, end - begin + 1);
 }
 
-std::string JingYiTextRemoveLeft(const std::string &text, std::int32_t count) {
+std::string ExtSupport1TextRemoveLeft(const std::string &text, std::int32_t count) {
     if (count <= 0) {
         return text;
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t remove = std::min<std::size_t>(static_cast<std::size_t>(count),
                                                      characters.size());
     std::string result;
@@ -380,11 +380,11 @@ std::string JingYiTextRemoveLeft(const std::string &text, std::int32_t count) {
     return result;
 }
 
-std::string JingYiTextRemoveRight(const std::string &text, std::int32_t count) {
+std::string ExtSupport1TextRemoveRight(const std::string &text, std::int32_t count) {
     if (count <= 0) {
         return text;
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t remove = std::min<std::size_t>(static_cast<std::size_t>(count),
                                                      characters.size());
     const std::size_t keep = characters.size() - remove;
@@ -395,12 +395,12 @@ std::string JingYiTextRemoveRight(const std::string &text, std::int32_t count) {
     return result;
 }
 
-std::string JingYiTextRemoveMiddle(const std::string &text, std::int32_t start,
+std::string ExtSupport1TextRemoveMiddle(const std::string &text, std::int32_t start,
                                    std::int32_t count) {
     if (start <= 0 || count <= 0) {
         return text;
     }
-    std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t begin = std::min<std::size_t>(static_cast<std::size_t>(start - 1),
                                                     characters.size());
     const std::size_t remove = std::min<std::size_t>(static_cast<std::size_t>(count),
@@ -414,51 +414,51 @@ std::string JingYiTextRemoveMiddle(const std::string &text, std::int32_t start,
     return result;
 }
 
-std::string JingYiTextSpaces(std::int32_t count) {
+std::string ExtSupport1TextSpaces(std::int32_t count) {
     if (count <= 0) {
         return {};
     }
     return std::string(static_cast<std::size_t>(count), ' ');
 }
 
-std::string JingYiTextLine(const std::string &text, std::int32_t line) {
+std::string ExtSupport1TextLine(const std::string &text, std::int32_t line) {
     if (line <= 0) {
         return {};
     }
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     if (static_cast<std::size_t>(line) > lines.size()) {
         return {};
     }
     return lines[static_cast<std::size_t>(line - 1)];
 }
 
-std::string JingYiTextFileLine(const std::string &path, std::int32_t line) {
+std::string ExtSupport1TextFileLine(const std::string &path, std::int32_t line) {
     if (line <= 0) {
         return {};
     }
-    std::ifstream stream(jingyi::Utf8ToWide(path), std::ios::binary);
+    std::ifstream stream(ext_support_1::Utf8ToWide(path), std::ios::binary);
     if (!stream) {
         return {};
     }
     const std::string content((std::istreambuf_iterator<char>(stream)),
                               std::istreambuf_iterator<char>());
-    const std::vector<std::string> lines = jingyi::SplitLines(content);
+    const std::vector<std::string> lines = ext_support_1::SplitLines(content);
     if (static_cast<std::size_t>(line) > lines.size()) {
         return {};
     }
     return lines[static_cast<std::size_t>(line - 1)];
 }
 
-std::string JingYiTextDeleteVariableLine(const std::string &text, std::int32_t line) {
-    return JingYiTextDeleteLine(text, line);
+std::string ExtSupport1TextDeleteVariableLine(const std::string &text, std::int32_t line) {
+    return ExtSupport1TextDeleteLine(text, line);
 }
 
-std::string JingYiTextReplaceLine(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextReplaceLine(const std::string &text, std::int32_t line,
                                   const std::string &content) {
     if (line <= 0) {
         return text;
     }
-    std::vector<std::string> lines = jingyi::SplitLines(text);
+    std::vector<std::string> lines = ext_support_1::SplitLines(text);
     if (static_cast<std::size_t>(line) > lines.size()) {
         return text;
     }
@@ -466,41 +466,41 @@ std::string JingYiTextReplaceLine(const std::string &text, std::int32_t line,
     return JoinLinesKeepEnd(lines, EndsWithNewline(text));
 }
 
-std::string JingYiTextInsertLineBefore(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextInsertLineBefore(const std::string &text, std::int32_t line,
                                        const std::string &content) {
     if (text.empty()) {
         return content;
     }
-    std::vector<std::string> lines = jingyi::SplitLines(text);
+    std::vector<std::string> lines = ext_support_1::SplitLines(text);
     std::size_t index = line <= 1 ? 0 : static_cast<std::size_t>(line - 1);
     index = std::min(index, lines.size());
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(index), content);
     return JoinLinesKeepEnd(lines, EndsWithNewline(text));
 }
 
-std::string JingYiTextInsertLineAfter(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextInsertLineAfter(const std::string &text, std::int32_t line,
                                       const std::string &content) {
     if (text.empty()) {
         return content;
     }
-    std::vector<std::string> lines = jingyi::SplitLines(text);
+    std::vector<std::string> lines = ext_support_1::SplitLines(text);
     std::size_t index = line <= 0 ? 0 : static_cast<std::size_t>(line);
     index = std::min(index, lines.size());
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(index), content);
     return JoinLinesKeepEnd(lines, EndsWithNewline(text));
 }
 
-std::int32_t JingYiTextLineOfOptimized(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextLineOfOptimized(const std::string &text, const std::string &needle,
                                        std::int32_t start_line, bool case_sensitive) {
     if (needle.empty()) {
         return 0;
     }
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     std::size_t begin = start_line <= 1 ? 0 : static_cast<std::size_t>(start_line - 1);
     begin = std::min(begin, lines.size());
-    const std::string key = case_sensitive ? needle : jingyi::AsciiLower(needle);
+    const std::string key = case_sensitive ? needle : ext_support_1::AsciiLower(needle);
     for (std::size_t index = begin; index < lines.size(); ++index) {
-        const std::string line = case_sensitive ? lines[index] : jingyi::AsciiLower(lines[index]);
+        const std::string line = case_sensitive ? lines[index] : ext_support_1::AsciiLower(lines[index]);
         if (line.find(key) != std::string::npos) {
             return static_cast<std::int32_t>(index + 1);
         }
@@ -508,44 +508,44 @@ std::int32_t JingYiTextLineOfOptimized(const std::string &text, const std::strin
     return 0;
 }
 
-std::int32_t JingYiTextFind(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextFind(const std::string &text, const std::string &needle,
                             std::int32_t start, bool ignore_case) {
     const std::size_t position = FindFrom(text, needle, start, ignore_case);
     if (position == std::string::npos) {
         return -1;
     }
-    return jingyi::Utf8CharacterCount(std::string_view(text).substr(0, position)) + 1;
+    return ext_support_1::Utf8CharacterCount(std::string_view(text).substr(0, position)) + 1;
 }
 
-bool JingYiTextIsNumeric(const std::string &text) {
+bool ExtSupport1TextIsNumeric(const std::string &text) {
     return !text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char value) {
         return value >= '0' && value <= '9';
     });
 }
 
-bool JingYiTextIsAlpha(const std::string &text) {
+bool ExtSupport1TextIsAlpha(const std::string &text) {
     return !text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char value) {
         return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
     });
 }
 
-bool JingYiTextIsUpper(const std::string &text) {
+bool ExtSupport1TextIsUpper(const std::string &text) {
     return !text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char value) {
         return value >= 'A' && value <= 'Z';
     });
 }
 
-bool JingYiTextIsLower(const std::string &text) {
+bool ExtSupport1TextIsLower(const std::string &text) {
     return !text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char value) {
         return value >= 'a' && value <= 'z';
     });
 }
 
-bool JingYiTextIsChinese(const std::string &text, bool /*regex_mode*/) {
+bool ExtSupport1TextIsChinese(const std::string &text, bool /*regex_mode*/) {
     if (text.empty()) {
         return false;
     }
-    for (const std::string &character : jingyi::Utf8Characters(text)) {
+    for (const std::string &character : ext_support_1::Utf8Characters(text)) {
         if (!IsChineseCodePoint(DecodeCodePoint(character))) {
             return false;
         }
@@ -553,7 +553,7 @@ bool JingYiTextIsChinese(const std::string &text, bool /*regex_mode*/) {
     return true;
 }
 
-std::string JingYiTextCapitalize(const std::string &text) {
+std::string ExtSupport1TextCapitalize(const std::string &text) {
     std::string result = text;
     for (char &character : result) {
         auto value = static_cast<unsigned char>(character);
@@ -568,21 +568,21 @@ std::string JingYiTextCapitalize(const std::string &text) {
     return result;
 }
 
-std::string JingYiTextPadZero(const std::string &text, std::int32_t length) {
+std::string ExtSupport1TextPadZero(const std::string &text, std::int32_t length) {
     if (length <= 0 || text.size() >= static_cast<std::size_t>(length)) {
         return text;
     }
     return std::string(static_cast<std::size_t>(length) - text.size(), '0') + text;
 }
 
-std::string JingYiTextGroupDigits(const std::string &text, std::int32_t group) {
+std::string ExtSupport1TextGroupDigits(const std::string &text, std::int32_t group) {
     std::size_t begin = 0;
     std::string sign;
     if (!text.empty() && (text.front() == '-' || text.front() == '+')) {
         sign = text.substr(0, 1);
         begin = 1;
     }
-    if (begin >= text.size() || !JingYiTextIsNumeric(text.substr(begin))) {
+    if (begin >= text.size() || !ExtSupport1TextIsNumeric(text.substr(begin))) {
         return text;
     }
     const std::size_t width = group > 0 ? static_cast<std::size_t>(group) : 3;
@@ -598,15 +598,15 @@ std::string JingYiTextGroupDigits(const std::string &text, std::int32_t group) {
     return sign + result;
 }
 
-std::string JingYiTextBetweenReverse(const std::string &text, const std::string &right,
+std::string ExtSupport1TextBetweenReverse(const std::string &text, const std::string &right,
                                      const std::string &left, std::int32_t start,
                                      bool ignore_case) {
     if (left.empty() || right.empty()) {
         return {};
     }
-    const std::string haystack = ignore_case ? jingyi::AsciiLower(text) : text;
-    const std::string left_key = ignore_case ? jingyi::AsciiLower(left) : left;
-    const std::string right_key = ignore_case ? jingyi::AsciiLower(right) : right;
+    const std::string haystack = ignore_case ? ext_support_1::AsciiLower(text) : text;
+    const std::string left_key = ignore_case ? ext_support_1::AsciiLower(left) : left;
+    const std::string right_key = ignore_case ? ext_support_1::AsciiLower(right) : right;
     const std::size_t right_position = start > 0
                                            ? haystack.find(right_key, CharacterOffset(text, start))
                                            : haystack.rfind(right_key);
@@ -624,15 +624,15 @@ std::string JingYiTextBetweenReverse(const std::string &text, const std::string 
     return text.substr(content, right_position - content);
 }
 
-std::string JingYiTextRemoveBetween(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextRemoveBetween(const std::string &text, const std::string &prefix,
                                     const std::string &suffix, bool ignore_case,
                                     bool keep_prefix, bool keep_suffix) {
     if (prefix.empty() || suffix.empty()) {
         return text;
     }
-    const std::string haystack = ignore_case ? jingyi::AsciiLower(text) : text;
-    const std::string prefix_key = ignore_case ? jingyi::AsciiLower(prefix) : prefix;
-    const std::string suffix_key = ignore_case ? jingyi::AsciiLower(suffix) : suffix;
+    const std::string haystack = ignore_case ? ext_support_1::AsciiLower(text) : text;
+    const std::string prefix_key = ignore_case ? ext_support_1::AsciiLower(prefix) : prefix;
+    const std::string suffix_key = ignore_case ? ext_support_1::AsciiLower(suffix) : suffix;
     const std::size_t begin = haystack.find(prefix_key);
     if (begin == std::string::npos) {
         return text;
@@ -653,18 +653,18 @@ std::string JingYiTextRemoveBetween(const std::string &text, const std::string &
     return result;
 }
 
-std::string JingYiTextRemoveFound(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextRemoveFound(const std::string &text, const std::string &prefix,
                                   const std::string &suffix, bool keep_both) {
-    return JingYiTextRemoveBetween(text, prefix, suffix, false, keep_both, keep_both);
+    return ExtSupport1TextRemoveBetween(text, prefix, suffix, false, keep_both, keep_both);
 }
 
-std::int32_t JingYiTextSplitCharacters(const std::string &text,
+std::int32_t ExtSupport1TextSplitCharacters(const std::string &text,
                                        std::vector<std::string> &characters) {
-    characters = jingyi::Utf8Characters(text);
+    characters = ext_support_1::Utf8Characters(text);
     return static_cast<std::int32_t>(characters.size());
 }
 
-void JingYiTextPositions(const std::string &text, const std::string &needle,
+void ExtSupport1TextPositions(const std::string &text, const std::string &needle,
                          std::vector<std::int32_t> &positions) {
     positions.clear();
     if (needle.empty()) {
@@ -677,18 +677,18 @@ void JingYiTextPositions(const std::string &text, const std::string &needle,
             break;
         }
         positions.push_back(
-            jingyi::Utf8CharacterCount(std::string_view(text).substr(0, found)) + 1);
+            ext_support_1::Utf8CharacterCount(std::string_view(text).substr(0, found)) + 1);
         offset = found + needle.size();
     }
 }
 
-void JingYiTextLinePositions(const std::string &text, std::int32_t line,
+void ExtSupport1TextLinePositions(const std::string &text, std::int32_t line,
                              std::vector<std::int32_t> &positions) {
     positions.clear();
     if (line <= 0) {
         return;
     }
-    const std::vector<std::string> lines = jingyi::SplitLines(text);
+    const std::vector<std::string> lines = ext_support_1::SplitLines(text);
     if (static_cast<std::size_t>(line) > lines.size()) {
         return;
     }
@@ -696,14 +696,14 @@ void JingYiTextLinePositions(const std::string &text, std::int32_t line,
     if (target.empty()) {
         return;
     }
-    JingYiTextPositions(text, target, positions);
+    ExtSupport1TextPositions(text, target, positions);
 }
 
-std::int32_t JingYiTextCode(const std::string &text, std::int32_t position) {
+std::int32_t ExtSupport1TextCode(const std::string &text, std::int32_t position) {
     if (position <= 0) {
         return 0;
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     const std::size_t index = static_cast<std::size_t>(position - 1);
     if (index >= characters.size()) {
         return 0;
@@ -711,11 +711,11 @@ std::int32_t JingYiTextCode(const std::string &text, std::int32_t position) {
     return static_cast<std::int32_t>(DecodeCodePoint(characters[index]));
 }
 
-std::uint8_t JingYiTextCodeByte(const std::string &text, std::int32_t position) {
-    return static_cast<std::uint8_t>(JingYiTextCode(text, position) & 0xFF);
+std::uint8_t ExtSupport1TextCodeByte(const std::string &text, std::int32_t position) {
+    return static_cast<std::uint8_t>(ExtSupport1TextCode(text, position) & 0xFF);
 }
 
-std::int32_t JingYiTextCodeWide(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1TextCodeWide(const std::vector<std::uint8_t> &data,
                                 std::int32_t position) {
     if (position <= 0) {
         return 0;
@@ -727,17 +727,17 @@ std::int32_t JingYiTextCodeWide(const std::vector<std::uint8_t> &data,
     return static_cast<std::int32_t>(data[offset] | (data[offset + 1] << 8U));
 }
 
-std::int32_t JingYiTextLengthWide(const std::vector<std::uint8_t> &data) {
+std::int32_t ExtSupport1TextLengthWide(const std::vector<std::uint8_t> &data) {
     return static_cast<std::int32_t>(data.size() / 2);
 }
 
-bool JingYiTextIsUtf8(const std::vector<std::uint8_t> &data) {
+bool ExtSupport1TextIsUtf8(const std::vector<std::uint8_t> &data) {
     return IsValidUtf8(data);
 }
 
-std::string JingYiTextExtractChinese(const std::string &text) {
+std::string ExtSupport1TextExtractChinese(const std::string &text) {
     std::string result;
-    for (const std::string &character : jingyi::Utf8Characters(text)) {
+    for (const std::string &character : ext_support_1::Utf8Characters(text)) {
         if (IsChineseCodePoint(DecodeCodePoint(character))) {
             result += character;
         }
@@ -745,11 +745,11 @@ std::string JingYiTextExtractChinese(const std::string &text) {
     return result;
 }
 
-std::string JingYiTextWrapFixed(const std::string &text, std::int32_t width) {
+std::string ExtSupport1TextWrapFixed(const std::string &text, std::int32_t width) {
     if (width <= 0) {
         return text;
     }
-    const std::vector<std::string> characters = jingyi::Utf8Characters(text);
+    const std::vector<std::string> characters = ext_support_1::Utf8Characters(text);
     std::string result;
     std::int32_t column = 0;
     for (const std::string &character : characters) {
@@ -771,7 +771,7 @@ std::string JingYiTextWrapFixed(const std::string &text, std::int32_t width) {
     return result;
 }
 
-std::string JingYiTextRandomDigits(std::int32_t count, std::int32_t parity) {
+std::string ExtSupport1TextRandomDigits(std::int32_t count, std::int32_t parity) {
     if (count <= 0) {
         return {};
     }
@@ -789,7 +789,7 @@ std::string JingYiTextRandomDigits(std::int32_t count, std::int32_t parity) {
     return result;
 }
 
-std::string JingYiTextRandomLetters(std::int32_t count, std::int32_t letter_type) {
+std::string ExtSupport1TextRandomLetters(std::int32_t count, std::int32_t letter_type) {
     if (count <= 0) {
         return {};
     }
@@ -803,7 +803,7 @@ std::string JingYiTextRandomLetters(std::int32_t count, std::int32_t letter_type
     return result;
 }
 
-std::string JingYiTextRandomChars(std::int32_t count, std::int32_t /*mode*/) {
+std::string ExtSupport1TextRandomChars(std::int32_t count, std::int32_t /*mode*/) {
     if (count <= 0) {
         return {};
     }
@@ -815,7 +815,7 @@ std::string JingYiTextRandomChars(std::int32_t count, std::int32_t /*mode*/) {
     return result;
 }
 
-std::string JingYiTextRandomRange(std::int32_t start, std::int32_t end,
+std::string ExtSupport1TextRandomRange(std::int32_t start, std::int32_t end,
                                   std::int32_t parity) {
     if (start > end) {
         std::swap(start, end);

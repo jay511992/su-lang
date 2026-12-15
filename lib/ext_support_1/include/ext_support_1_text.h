@@ -1,5 +1,5 @@
 #pragma once
-#include "jingyi_types.h"
+#include "ext_support_1_types.h"
 
 // @name 文本_取长度
 // @description 按易语言文本长度规则计数：ASCII 字符算 1，其他字符按 GBK 双字节算 2；目标代码页无法表示的字符按 UTF-8 字节数计算。
@@ -7,7 +7,7 @@
 // @param_name text
 // @param_type text 文本型
 // @param text 源文本
-std::int32_t JingYiTextLength(const std::string &text);
+std::int32_t ExtSupport1TextLength(const std::string &text);
 
 // @name 文本_取长度ex
 // @description 按 Unicode 字符计数，全角汉字和半角字符都算 1。
@@ -15,7 +15,7 @@ std::int32_t JingYiTextLength(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 被计算文本
-std::int32_t JingYiTextLengthEx(const std::string &text);
+std::int32_t ExtSupport1TextLengthEx(const std::string &text);
 
 // @name 文本_取左边
 // @description 查找关键字并返回其左侧文本；起始位置从 1 开始，负数表示从右向左查找。未找到返回空文本。
@@ -32,7 +32,7 @@ std::int32_t JingYiTextLengthEx(const std::string &text);
 // @param_name ignore_case
 // @param_type ignore_case 逻辑型
 // @param ignore_case 是否不区分大小写，默认为假
-std::string JingYiTextLeft(const std::string &text, const std::string &needle,
+std::string ExtSupport1TextLeft(const std::string &text, const std::string &needle,
                            std::int32_t start = 1, bool ignore_case = false);
 
 // @name 文本_取右边
@@ -50,7 +50,7 @@ std::string JingYiTextLeft(const std::string &text, const std::string &needle,
 // @param_name ignore_case
 // @param_type ignore_case 逻辑型
 // @param ignore_case 是否不区分大小写，默认为假
-std::string JingYiTextRight(const std::string &text, const std::string &needle,
+std::string ExtSupport1TextRight(const std::string &text, const std::string &needle,
                             std::int32_t start = 1, bool ignore_case = false);
 
 // @name 文本_取出中间文本
@@ -71,7 +71,7 @@ std::string JingYiTextRight(const std::string &text, const std::string &needle,
 // @param_name ignore_case
 // @param_type ignore_case 逻辑型
 // @param ignore_case 是否不区分大小写，默认为假
-std::string JingYiTextBetween(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextBetween(const std::string &text, const std::string &prefix,
                               const std::string &suffix, std::int32_t start = 1,
                               bool ignore_case = false);
 
@@ -87,7 +87,7 @@ std::string JingYiTextBetween(const std::string &text, const std::string &prefix
 // @param_name case_sensitive
 // @param_type case_sensitive 逻辑型
 // @param case_sensitive 是否区分大小写，默认为假
-std::int32_t JingYiTextOccurrences(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextOccurrences(const std::string &text, const std::string &needle,
                                    bool case_sensitive = false);
 
 // @name 文本_删除空行
@@ -96,7 +96,7 @@ std::int32_t JingYiTextOccurrences(const std::string &text, const std::string &n
 // @param_name text
 // @param_type text 文本型
 // @param text 要操作的文本
-std::string JingYiTextRemoveEmptyLines(const std::string &text);
+std::string ExtSupport1TextRemoveEmptyLines(const std::string &text);
 
 // @name 文本_到大写
 // @description 将 ASCII 字母转换为大写，其他字符保持不变。
@@ -104,7 +104,7 @@ std::string JingYiTextRemoveEmptyLines(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 要转换的文本
-std::string JingYiTextUpper(const std::string &text);
+std::string ExtSupport1TextUpper(const std::string &text);
 
 // @name 文本_到小写
 // @description 将 ASCII 字母转换为小写，其他字符保持不变。
@@ -112,7 +112,7 @@ std::string JingYiTextUpper(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 要转换的文本
-std::string JingYiTextLower(const std::string &text);
+std::string ExtSupport1TextLower(const std::string &text);
 
 // @name 文本_颠倒
 // @description 反转文本；带中文为真时按 Unicode 字符反转，否则按字节反转。
@@ -123,7 +123,7 @@ std::string JingYiTextLower(const std::string &text);
 // @param_name with_chinese
 // @param_type with_chinese 逻辑型
 // @param with_chinese 是否按 Unicode 字符反转，默认为假
-std::string JingYiTextReverse(const std::string &text, bool with_chinese = false);
+std::string ExtSupport1TextReverse(const std::string &text, bool with_chinese = false);
 
 // @name 文本_取行数
 // @description 返回文本行数；空文本返回 0。
@@ -131,7 +131,7 @@ std::string JingYiTextReverse(const std::string &text, bool with_chinese = false
 // @param_name text
 // @param_type text 文本型
 // @param text 文本
-std::int32_t JingYiTextLineCount(const std::string &text);
+std::int32_t ExtSupport1TextLineCount(const std::string &text);
 
 // @name 文本_取文本所在行
 // @description 查找关键字首次出现的行号，从 1 开始；未找到返回 0。
@@ -145,7 +145,7 @@ std::int32_t JingYiTextLineCount(const std::string &text);
 // @param_name case_sensitive
 // @param_type case_sensitive 逻辑型
 // @param case_sensitive 是否区分大小写，默认为假
-std::int32_t JingYiTextLineOf(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextLineOf(const std::string &text, const std::string &needle,
                               bool case_sensitive = false);
 
 // @name 文本_取某位置文本
@@ -160,7 +160,7 @@ std::int32_t JingYiTextLineOf(const std::string &text, const std::string &needle
 // @param_name full_width
 // @param_type full_width 逻辑型
 // @param full_width 是否全角，默认为假
-std::string JingYiTextAt(const std::string &text, std::int32_t position,
+std::string ExtSupport1TextAt(const std::string &text, std::int32_t position,
                          bool full_width = false);
 
 // @name 文本_插入文本到某位置
@@ -175,7 +175,7 @@ std::string JingYiTextAt(const std::string &text, std::int32_t position,
 // @param_name position
 // @param_type position 整数型
 // @param position 插入位置
-std::string JingYiTextInsertAt(const std::string &text, const std::string &inserted,
+std::string ExtSupport1TextInsertAt(const std::string &text, const std::string &inserted,
                                std::int32_t position);
 
 // @name 文本_删除指定文本行
@@ -187,7 +187,7 @@ std::string JingYiTextInsertAt(const std::string &text, const std::string &inser
 // @param_name line
 // @param_type line 整数型
 // @param line 行数
-std::string JingYiTextDeleteLine(const std::string &text, std::int32_t line);
+std::string ExtSupport1TextDeleteLine(const std::string &text, std::int32_t line);
 
 // @name 文本_取文本行出现次数
 // @description 统计与指定行内容相同的行数；指定行越界返回 -1。
@@ -198,7 +198,7 @@ std::string JingYiTextDeleteLine(const std::string &text, std::int32_t line);
 // @param_name line
 // @param_type line 整数型
 // @param line 行数
-std::int32_t JingYiTextLineOccurrences(const std::string &text, std::int32_t line);
+std::int32_t ExtSupport1TextLineOccurrences(const std::string &text, std::int32_t line);
 
 // @name 文本_去重复文本
 // @description 删除完全相同的重复行，保留首次出现的行。
@@ -209,7 +209,7 @@ std::int32_t JingYiTextLineOccurrences(const std::string &text, std::int32_t lin
 // @param_name delimiter
 // @param_type delimiter 文本型
 // @param delimiter 分隔符，默认为空表示逐行
-std::string JingYiTextDeduplicate(const std::string &text, const std::string &delimiter = "");
+std::string ExtSupport1TextDeduplicate(const std::string &text, const std::string &delimiter = "");
 
 // @name 文本_删首尾空
 // @description 删除文本首尾的空格、制表符和换行符。
@@ -217,7 +217,7 @@ std::string JingYiTextDeduplicate(const std::string &text, const std::string &de
 // @param_name text
 // @param_type text 文本型
 // @param text 源文本
-std::string JingYiTextTrim(const std::string &text);
+std::string ExtSupport1TextTrim(const std::string &text);
 
 // @name 文本_删左边
 // @description 从左侧删除指定数量的 Unicode 字符。
@@ -228,7 +228,7 @@ std::string JingYiTextTrim(const std::string &text);
 // @param_name count
 // @param_type count 整数型
 // @param count 删除长度
-std::string JingYiTextRemoveLeft(const std::string &text, std::int32_t count);
+std::string ExtSupport1TextRemoveLeft(const std::string &text, std::int32_t count);
 
 // @name 文本_删右边
 // @description 从右侧删除指定数量的 Unicode 字符。
@@ -239,7 +239,7 @@ std::string JingYiTextRemoveLeft(const std::string &text, std::int32_t count);
 // @param_name count
 // @param_type count 整数型
 // @param count 删除长度
-std::string JingYiTextRemoveRight(const std::string &text, std::int32_t count);
+std::string ExtSupport1TextRemoveRight(const std::string &text, std::int32_t count);
 
 // @name 文本_删中间
 // @description 从 1 起始位置删除指定数量的 Unicode 字符。
@@ -253,7 +253,7 @@ std::string JingYiTextRemoveRight(const std::string &text, std::int32_t count);
 // @param_name count
 // @param_type count 整数型
 // @param count 删除长度
-std::string JingYiTextRemoveMiddle(const std::string &text, std::int32_t start,
+std::string ExtSupport1TextRemoveMiddle(const std::string &text, std::int32_t start,
                                    std::int32_t count);
 
 // @name 文本_取空白文本
@@ -262,7 +262,7 @@ std::string JingYiTextRemoveMiddle(const std::string &text, std::int32_t start,
 // @param_name count
 // @param_type count 整数型
 // @param count 文本长度
-std::string JingYiTextSpaces(std::int32_t count);
+std::string ExtSupport1TextSpaces(std::int32_t count);
 
 // @name 文本_取指定变量文本行
 // @description 返回指定行内容，行号从 1 开始；越界返回空文本。
@@ -273,7 +273,7 @@ std::string JingYiTextSpaces(std::int32_t count);
 // @param_name line
 // @param_type line 整数型
 // @param line 行号
-std::string JingYiTextLine(const std::string &text, std::int32_t line);
+std::string ExtSupport1TextLine(const std::string &text, std::int32_t line);
 
 // @name 文本_取指定文件文本行
 // @description 读取文本文件并返回指定行内容；文件不存在或行号越界返回空文本。
@@ -284,7 +284,7 @@ std::string JingYiTextLine(const std::string &text, std::int32_t line);
 // @param_name line
 // @param_type line 整数型
 // @param line 行号
-std::string JingYiTextFileLine(const std::string &path, std::int32_t line);
+std::string ExtSupport1TextFileLine(const std::string &path, std::int32_t line);
 
 // @name 文本_删除指定变量文本行1
 // @description 删除指定行及其换行符，行号从 1 开始；越界返回原文。
@@ -295,7 +295,7 @@ std::string JingYiTextFileLine(const std::string &path, std::int32_t line);
 // @param_name line
 // @param_type line 整数型
 // @param line 行号
-std::string JingYiTextDeleteVariableLine(const std::string &text, std::int32_t line);
+std::string ExtSupport1TextDeleteVariableLine(const std::string &text, std::int32_t line);
 
 // @name 文本_替换行内容
 // @description 用新内容替换指定行，保留原有换行风格；行号越界返回原文。
@@ -309,7 +309,7 @@ std::string JingYiTextDeleteVariableLine(const std::string &text, std::int32_t l
 // @param_name content
 // @param_type content 文本型
 // @param content 替换内容
-std::string JingYiTextReplaceLine(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextReplaceLine(const std::string &text, std::int32_t line,
                                   const std::string &content);
 
 // @name 文本_插入文本到某行前
@@ -324,7 +324,7 @@ std::string JingYiTextReplaceLine(const std::string &text, std::int32_t line,
 // @param_name content
 // @param_type content 文本型
 // @param content 插入内容
-std::string JingYiTextInsertLineBefore(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextInsertLineBefore(const std::string &text, std::int32_t line,
                                        const std::string &content);
 
 // @name 文本_插入文本到某行后
@@ -339,7 +339,7 @@ std::string JingYiTextInsertLineBefore(const std::string &text, std::int32_t lin
 // @param_name content
 // @param_type content 文本型
 // @param content 插入内容
-std::string JingYiTextInsertLineAfter(const std::string &text, std::int32_t line,
+std::string ExtSupport1TextInsertLineAfter(const std::string &text, std::int32_t line,
                                       const std::string &content);
 
 // @name 文本_取文本所在行_优化版
@@ -357,7 +357,7 @@ std::string JingYiTextInsertLineAfter(const std::string &text, std::int32_t line
 // @param_name case_sensitive
 // @param_type case_sensitive 逻辑型
 // @param case_sensitive 是否区分大小写，默认为真
-std::int32_t JingYiTextLineOfOptimized(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextLineOfOptimized(const std::string &text, const std::string &needle,
                                        std::int32_t start_line = 1,
                                        bool case_sensitive = true);
 
@@ -376,7 +376,7 @@ std::int32_t JingYiTextLineOfOptimized(const std::string &text, const std::strin
 // @param_name ignore_case
 // @param_type ignore_case 逻辑型
 // @param ignore_case 是否不区分大小写，默认为假
-std::int32_t JingYiTextFind(const std::string &text, const std::string &needle,
+std::int32_t ExtSupport1TextFind(const std::string &text, const std::string &needle,
                             std::int32_t start = 1, bool ignore_case = false);
 
 // @name 文本_是否为数字
@@ -385,7 +385,7 @@ std::int32_t JingYiTextFind(const std::string &text, const std::string &needle,
 // @param_name text
 // @param_type text 文本型
 // @param text 待判断文本
-bool JingYiTextIsNumeric(const std::string &text);
+bool ExtSupport1TextIsNumeric(const std::string &text);
 
 // @name 文本_是否为字母
 // @description 文本非空且全部由 ASCII 字母组成时返回真。
@@ -393,7 +393,7 @@ bool JingYiTextIsNumeric(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 文本字符
-bool JingYiTextIsAlpha(const std::string &text);
+bool ExtSupport1TextIsAlpha(const std::string &text);
 
 // @name 文本_是否大写字母
 // @description 文本非空且全部由 ASCII 大写字母组成时返回真。
@@ -401,7 +401,7 @@ bool JingYiTextIsAlpha(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 字符串
-bool JingYiTextIsUpper(const std::string &text);
+bool ExtSupport1TextIsUpper(const std::string &text);
 
 // @name 文本_是否小写字母
 // @description 文本非空且全部由 ASCII 小写字母组成时返回真。
@@ -409,7 +409,7 @@ bool JingYiTextIsUpper(const std::string &text);
 // @param_name text
 // @param_type text 文本型
 // @param text 字符串
-bool JingYiTextIsLower(const std::string &text);
+bool ExtSupport1TextIsLower(const std::string &text);
 
 // @name 文本_是否为汉字
 // @description 文本非空且全部为 CJK 汉字时返回真。
@@ -420,7 +420,7 @@ bool JingYiTextIsLower(const std::string &text);
 // @param_name regex_mode
 // @param_type regex_mode 逻辑型
 // @param regex_mode 是否使用正则方式，默认为假
-bool JingYiTextIsChinese(const std::string &text, bool regex_mode = false);
+bool ExtSupport1TextIsChinese(const std::string &text, bool regex_mode = false);
 
 // @name 文本_首字母改大写
 // @description 将第一个 ASCII 字母改为大写，其余字符保持不变。
@@ -428,7 +428,7 @@ bool JingYiTextIsChinese(const std::string &text, bool regex_mode = false);
 // @param_name text
 // @param_type text 文本型
 // @param text 英文文本
-std::string JingYiTextCapitalize(const std::string &text);
+std::string ExtSupport1TextCapitalize(const std::string &text);
 
 // @name 文本_自动补零
 // @description 文本长度不足时在左侧补零。
@@ -439,7 +439,7 @@ std::string JingYiTextCapitalize(const std::string &text);
 // @param_name length
 // @param_type length 整数型
 // @param length 补齐长度
-std::string JingYiTextPadZero(const std::string &text, std::int32_t length);
+std::string ExtSupport1TextPadZero(const std::string &text, std::int32_t length);
 
 // @name 文本_数字字符串格式化
 // @description 将连续数字按指定每组位数插入逗号。
@@ -450,7 +450,7 @@ std::string JingYiTextPadZero(const std::string &text, std::int32_t length);
 // @param_name group
 // @param_type group 整数型
 // @param group 每组位数，默认为 3
-std::string JingYiTextGroupDigits(const std::string &text, std::int32_t group = 3);
+std::string ExtSupport1TextGroupDigits(const std::string &text, std::int32_t group = 3);
 
 // @name 文本_倒取出中间文本
 // @description 从右向左查找右边文本，再查找其左侧的左边文本，返回两者之间的内容。
@@ -470,7 +470,7 @@ std::string JingYiTextGroupDigits(const std::string &text, std::int32_t group = 
 // @param_name ignore_case
 // @param_type ignore_case 逻辑型
 // @param ignore_case 是否不区分大小写，默认为假
-std::string JingYiTextBetweenReverse(const std::string &text, const std::string &right,
+std::string ExtSupport1TextBetweenReverse(const std::string &text, const std::string &right,
                                      const std::string &left, std::int32_t start = -1,
                                      bool ignore_case = false);
 
@@ -495,7 +495,7 @@ std::string JingYiTextBetweenReverse(const std::string &text, const std::string 
 // @param_name keep_suffix
 // @param_type keep_suffix 逻辑型
 // @param keep_suffix 是否保留后面文本，默认为真
-std::string JingYiTextRemoveBetween(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextRemoveBetween(const std::string &text, const std::string &prefix,
                                     const std::string &suffix, bool ignore_case = false,
                                     bool keep_prefix = true, bool keep_suffix = true);
 
@@ -514,7 +514,7 @@ std::string JingYiTextRemoveBetween(const std::string &text, const std::string &
 // @param_name keep_both
 // @param_type keep_both 逻辑型
 // @param keep_both 是否保留前后文本，默认为假
-std::string JingYiTextRemoveFound(const std::string &text, const std::string &prefix,
+std::string ExtSupport1TextRemoveFound(const std::string &text, const std::string &prefix,
                                   const std::string &suffix, bool keep_both = false);
 
 // @name 文本_逐字分割
@@ -526,7 +526,7 @@ std::string JingYiTextRemoveFound(const std::string &text, const std::string &pr
 // @param_name characters
 // @param_type characters 文本型数组
 // @param characters 保存分割结果的数组
-std::int32_t JingYiTextSplitCharacters(const std::string &text,
+std::int32_t ExtSupport1TextSplitCharacters(const std::string &text,
                                        std::vector<std::string> &characters);
 
 // @name 文本_取文本起始位置
@@ -541,7 +541,7 @@ std::int32_t JingYiTextSplitCharacters(const std::string &text,
 // @param_name positions
 // @param_type positions 整数型数组
 // @param positions 起始位置数组
-void JingYiTextPositions(const std::string &text, const std::string &needle,
+void ExtSupport1TextPositions(const std::string &text, const std::string &needle,
                          std::vector<std::int32_t> &positions);
 
 // @name 文本_取文本行起始位置
@@ -556,7 +556,7 @@ void JingYiTextPositions(const std::string &text, const std::string &needle,
 // @param_name positions
 // @param_type positions 整数型数组
 // @param positions 起始位置数组
-void JingYiTextLinePositions(const std::string &text, std::int32_t line,
+void ExtSupport1TextLinePositions(const std::string &text, std::int32_t line,
                              std::vector<std::int32_t> &positions);
 
 // @name 文本_取代码1
@@ -568,7 +568,7 @@ void JingYiTextLinePositions(const std::string &text, std::int32_t line,
 // @param_name position
 // @param_type position 整数型
 // @param position 字符位置，从 1 开始
-std::int32_t JingYiTextCode(const std::string &text, std::int32_t position);
+std::int32_t ExtSupport1TextCode(const std::string &text, std::int32_t position);
 
 // @name 文本_取代码
 // @description 返回指定位置的 Unicode 码点低 8 位；越界返回 0。
@@ -579,7 +579,7 @@ std::int32_t JingYiTextCode(const std::string &text, std::int32_t position);
 // @param_name position
 // @param_type position 整数型
 // @param position 字符位置，从 1 开始
-std::uint8_t JingYiTextCodeByte(const std::string &text, std::int32_t position);
+std::uint8_t ExtSupport1TextCodeByte(const std::string &text, std::int32_t position);
 
 // @name 文本_取代码W
 // @description 从 UTF-16LE 字节集中返回指定位置的代码单元；越界返回 0。
@@ -590,7 +590,7 @@ std::uint8_t JingYiTextCodeByte(const std::string &text, std::int32_t position);
 // @param_name position
 // @param_type position 整数型
 // @param position 字符位置，从 1 开始
-std::int32_t JingYiTextCodeWide(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1TextCodeWide(const std::vector<std::uint8_t> &data,
                                 std::int32_t position);
 
 // @name 文本_取长度W
@@ -599,7 +599,7 @@ std::int32_t JingYiTextCodeWide(const std::vector<std::uint8_t> &data,
 // @param_name data
 // @param_type data 字节集
 // @param data Unicode 字节集
-std::int32_t JingYiTextLengthWide(const std::vector<std::uint8_t> &data);
+std::int32_t ExtSupport1TextLengthWide(const std::vector<std::uint8_t> &data);
 
 // @name 文本_是否UTF8_汇编
 // @description 判断字节集是否为合法 UTF-8 序列。
@@ -607,7 +607,7 @@ std::int32_t JingYiTextLengthWide(const std::vector<std::uint8_t> &data);
 // @param_name data
 // @param_type data 字节集
 // @param data 待判断字节集
-bool JingYiTextIsUtf8(const std::vector<std::uint8_t> &data);
+bool ExtSupport1TextIsUtf8(const std::vector<std::uint8_t> &data);
 
 // @name 文本_取出文本中汉字
 // @description 仅保留 CJK 汉字，删除其他字符。
@@ -615,7 +615,7 @@ bool JingYiTextIsUtf8(const std::vector<std::uint8_t> &data);
 // @param_name text
 // @param_type text 文本型
 // @param text 字符串
-std::string JingYiTextExtractChinese(const std::string &text);
+std::string ExtSupport1TextExtractChinese(const std::string &text);
 
 // @name 文本_均分文本1
 // @description 按指定的 Unicode 字符数插入换行符。
@@ -626,7 +626,7 @@ std::string JingYiTextExtractChinese(const std::string &text);
 // @param_name width
 // @param_type width 整数型
 // @param width 每行文本长度
-std::string JingYiTextWrapFixed(const std::string &text, std::int32_t width);
+std::string ExtSupport1TextWrapFixed(const std::string &text, std::int32_t width);
 
 // @name 文本_取随机数字
 // @description 生成指定长度的随机数字；parity 为 1 取奇数，为 2 取偶数。
@@ -637,7 +637,7 @@ std::string JingYiTextWrapFixed(const std::string &text, std::int32_t width);
 // @param_name parity
 // @param_type parity 整数型
 // @param parity 单双选择，默认为 0 不限
-std::string JingYiTextRandomDigits(std::int32_t count, std::int32_t parity = 0);
+std::string ExtSupport1TextRandomDigits(std::int32_t count, std::int32_t parity = 0);
 
 // @name 文本_取随机字母
 // @description 生成指定长度的随机 ASCII 字母；letter_type 为 1 大写、2 小写。
@@ -648,7 +648,7 @@ std::string JingYiTextRandomDigits(std::int32_t count, std::int32_t parity = 0);
 // @param_name letter_type
 // @param_type letter_type 整数型
 // @param letter_type 字母类型，默认为 0 混合
-std::string JingYiTextRandomLetters(std::int32_t count, std::int32_t letter_type = 0);
+std::string ExtSupport1TextRandomLetters(std::int32_t count, std::int32_t letter_type = 0);
 
 // @name 文本_取随机字符
 // @description 生成指定长度的可打印 ASCII 随机字符。
@@ -659,7 +659,7 @@ std::string JingYiTextRandomLetters(std::int32_t count, std::int32_t letter_type
 // @param_name mode
 // @param_type mode 整数型
 // @param mode 获取模式，默认为 0
-std::string JingYiTextRandomChars(std::int32_t count, std::int32_t mode = 0);
+std::string ExtSupport1TextRandomChars(std::int32_t count, std::int32_t mode = 0);
 
 // @name 文本_取随机范围数字
 // @description 返回指定闭区间内的随机整数文本。
@@ -673,5 +673,5 @@ std::string JingYiTextRandomChars(std::int32_t count, std::int32_t mode = 0);
 // @param_name parity
 // @param_type parity 整数型
 // @param parity 单双选择，默认为 0 不限
-std::string JingYiTextRandomRange(std::int32_t start, std::int32_t end,
+std::string ExtSupport1TextRandomRange(std::int32_t start, std::int32_t end,
                                   std::int32_t parity = 0);

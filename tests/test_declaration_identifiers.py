@@ -36,13 +36,24 @@ def name_editor(qtbot, monkeypatch):
     return editor, beep
 
 
+def _set_clipboard_text(qtbot, text: str) -> None:
+    """Windows 剪贴板由 COM 独占，其他测试并发占用时 setText 可能静默失败。"""
+    clipboard = QApplication.clipboard()
+
+    def ready() -> bool:
+        clipboard.setText(text)
+        return clipboard.text() == text
+
+    qtbot.waitUntil(ready, timeout=3000)
+
+
 @pytest.mark.parametrize("text", ["9name", "１２name", "a b", "a，b", "a。b", "a＿b", "a-b", "a\u200bb", "a\n", "中文，名", "name中文，", "éname"])
-def test_invalid_name_paste_and_input_method(name_editor, text):
+def test_invalid_name_paste_and_input_method(name_editor, qtbot, text):
     editor, beep = name_editor
     assert not is_identifier(text)
     editor.setText("valid_name")
     editor.selectAll()
-    QApplication.clipboard().setText(text)
+    _set_clipboard_text(qtbot, text)
     editor.paste()
     assert editor.text() == "valid_name"
     editor.selectAll()
@@ -63,7 +74,7 @@ def test_name_editing_allows_delete_undo_and_valid_paste(name_editor, qtbot):
     editor.selectAll()
     qtbot.keyClick(editor, Qt.Key.Key_Delete)
     assert editor.text() == ""
-    QApplication.clipboard().setText("_replacement1")
+    _set_clipboard_text(qtbot, "_replacement1")
     editor.paste()
     assert editor.text() == "_replacement1"
     assert not beep.called

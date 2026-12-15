@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace jingyi {
+namespace ext_support_1 {
 
 std::wstring Utf8ToWide(std::string_view value);
 std::string WideToUtf8(std::wstring_view value);
@@ -38,4 +38,4 @@ bool IsHex(char value);
 std::uint8_t HexValue(char value);
 std::string FormatFileTime(const FILETIME &value);
 
-}  // namespace jingyi
+}  // namespace ext_support_1

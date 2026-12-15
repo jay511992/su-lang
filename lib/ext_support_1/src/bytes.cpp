@@ -1,6 +1,6 @@
-#include "jingyi_bytes.h"
+#include "ext_support_1_bytes.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <algorithm>
 
@@ -19,11 +19,11 @@ std::size_t FindBytes(const std::vector<std::uint8_t> &data,
 
 }  // namespace
 
-std::int32_t JingYiBytesLength(const std::vector<std::uint8_t> &data) {
+std::int32_t ExtSupport1BytesLength(const std::vector<std::uint8_t> &data) {
     return static_cast<std::int32_t>(data.size());
 }
 
-std::vector<std::uint8_t> JingYiBytesLeft(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesLeft(const std::vector<std::uint8_t> &data,
                                           std::int32_t count) {
     if (count <= 0) {
         return {};
@@ -32,7 +32,7 @@ std::vector<std::uint8_t> JingYiBytesLeft(const std::vector<std::uint8_t> &data,
     return std::vector<std::uint8_t>(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(length));
 }
 
-std::vector<std::uint8_t> JingYiBytesRight(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesRight(const std::vector<std::uint8_t> &data,
                                            std::int32_t count) {
     if (count <= 0) {
         return {};
@@ -41,7 +41,7 @@ std::vector<std::uint8_t> JingYiBytesRight(const std::vector<std::uint8_t> &data
     return std::vector<std::uint8_t>(data.end() - static_cast<std::ptrdiff_t>(length), data.end());
 }
 
-std::vector<std::uint8_t> JingYiBytesBetween(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesBetween(const std::vector<std::uint8_t> &data,
                                              const std::vector<std::uint8_t> &prefix,
                                              const std::vector<std::uint8_t> &suffix,
                                              std::int32_t start) {
@@ -62,7 +62,7 @@ std::vector<std::uint8_t> JingYiBytesBetween(const std::vector<std::uint8_t> &da
                                      data.begin() + static_cast<std::ptrdiff_t>(end));
 }
 
-std::vector<std::uint8_t> JingYiBytesAt(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesAt(const std::vector<std::uint8_t> &data,
                                         std::int32_t start, std::int32_t count) {
     if (start <= 0 || count <= 0 || static_cast<std::size_t>(start) > data.size()) {
         return {};
@@ -74,7 +74,7 @@ std::vector<std::uint8_t> JingYiBytesAt(const std::vector<std::uint8_t> &data,
                                      data.begin() + static_cast<std::ptrdiff_t>(offset + length));
 }
 
-std::vector<std::uint8_t> JingYiBytesReplaceAt(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesReplaceAt(const std::vector<std::uint8_t> &data,
                                                std::int32_t start, std::int32_t count,
                                                const std::vector<std::uint8_t> &replacement) {
     if (start <= 0) {
@@ -91,7 +91,7 @@ std::vector<std::uint8_t> JingYiBytesReplaceAt(const std::vector<std::uint8_t> &
     return result;
 }
 
-std::vector<std::uint8_t> JingYiBytesReplace(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesReplace(const std::vector<std::uint8_t> &data,
                                              const std::vector<std::uint8_t> &needle,
                                              const std::vector<std::uint8_t> &replacement,
                                              std::int32_t start, std::int32_t count) {
@@ -121,7 +121,7 @@ std::vector<std::uint8_t> JingYiBytesReplace(const std::vector<std::uint8_t> &da
     return result;
 }
 
-std::int32_t JingYiBytesFind(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesFind(const std::vector<std::uint8_t> &data,
                              const std::vector<std::uint8_t> &needle,
                              std::int32_t start) {
     if (needle.empty()) {
@@ -132,52 +132,52 @@ std::int32_t JingYiBytesFind(const std::vector<std::uint8_t> &data,
     return found == std::string::npos ? -1 : static_cast<std::int32_t>(found + 1);
 }
 
-std::string JingYiBytesToText(const std::vector<std::uint8_t> &data) {
-    return jingyi::WideToUtf8(jingyi::Utf8ToWide(std::string(data.begin(), data.end())));
+std::string ExtSupport1BytesToText(const std::vector<std::uint8_t> &data) {
+    return ext_support_1::WideToUtf8(ext_support_1::Utf8ToWide(std::string(data.begin(), data.end())));
 }
 
-std::vector<std::uint8_t> JingYiTextToBytes(const std::string &text) {
+std::vector<std::uint8_t> ExtSupport1TextToBytes(const std::string &text) {
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::string JingYiBytesToHex(const std::vector<std::uint8_t> &data) {
+std::string ExtSupport1BytesToHex(const std::vector<std::uint8_t> &data) {
     std::string result;
     result.reserve(data.size() * 2);
     for (const std::uint8_t value : data) {
-        result += jingyi::HexByte(value);
+        result += ext_support_1::HexByte(value);
     }
     return result;
 }
 
-std::vector<std::uint8_t> JingYiHexToBytes(const std::string &text) {
+std::vector<std::uint8_t> ExtSupport1HexToBytes(const std::string &text) {
     std::vector<std::uint8_t> result;
     int high = -1;
     for (const char character : text) {
-        if (!jingyi::IsHex(character)) {
+        if (!ext_support_1::IsHex(character)) {
             continue;
         }
         if (high < 0) {
-            high = jingyi::HexValue(character);
+            high = ext_support_1::HexValue(character);
         } else {
-            result.push_back(static_cast<std::uint8_t>((high << 4) | jingyi::HexValue(character)));
+            result.push_back(static_cast<std::uint8_t>((high << 4) | ext_support_1::HexValue(character)));
             high = -1;
         }
     }
     return result;
 }
 
-std::vector<std::uint8_t> JingYiBytesBlank(std::int32_t count) {
+std::vector<std::uint8_t> ExtSupport1BytesBlank(std::int32_t count) {
     if (count <= 0) {
         return {};
     }
     return std::vector<std::uint8_t>(static_cast<std::size_t>(count), 0);
 }
 
-std::vector<std::uint8_t> JingYiBytesReverse(const std::vector<std::uint8_t> &data) {
+std::vector<std::uint8_t> ExtSupport1BytesReverse(const std::vector<std::uint8_t> &data) {
     return std::vector<std::uint8_t>(data.rbegin(), data.rend());
 }
 
-std::int32_t JingYiBytesToInt(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesToInt(const std::vector<std::uint8_t> &data,
                               std::int32_t position) {
     if (position <= 0) {
         return 0;
@@ -193,19 +193,19 @@ std::int32_t JingYiBytesToInt(const std::vector<std::uint8_t> &data,
         (static_cast<std::uint32_t>(data[offset + 3]) << 24U));
 }
 
-std::vector<std::uint8_t> JingYiBytesReverseAsm(const std::vector<std::uint8_t> &data) {
-    return JingYiBytesReverse(data);
+std::vector<std::uint8_t> ExtSupport1BytesReverseAsm(const std::vector<std::uint8_t> &data) {
+    return ExtSupport1BytesReverse(data);
 }
 
-std::vector<std::uint8_t> JingYiBytesBlankEx(std::int32_t count) {
-    return JingYiBytesBlank(count);
+std::vector<std::uint8_t> ExtSupport1BytesBlankEx(std::int32_t count) {
+    return ExtSupport1BytesBlank(count);
 }
 
-std::intptr_t JingYiBytesPointer(const std::vector<std::uint8_t> &data) {
+std::intptr_t ExtSupport1BytesPointer(const std::vector<std::uint8_t> &data) {
     return data.empty() ? 0 : reinterpret_cast<std::intptr_t>(data.data());
 }
 
-std::int32_t JingYiBytesBetweenBatch(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesBetweenBatch(const std::vector<std::uint8_t> &data,
                                      const std::vector<std::uint8_t> &left,
                                      const std::vector<std::uint8_t> &right,
                                      std::vector<std::vector<std::uint8_t>> &results,
@@ -233,15 +233,15 @@ std::int32_t JingYiBytesBetweenBatch(const std::vector<std::uint8_t> &data,
     return static_cast<std::int32_t>(results.size());
 }
 
-std::vector<std::uint8_t> JingYiHexToBytes2(const std::string &text) {
-    return JingYiHexToBytes(text);
+std::vector<std::uint8_t> ExtSupport1HexToBytes2(const std::string &text) {
+    return ExtSupport1HexToBytes(text);
 }
 
-std::vector<std::uint8_t> JingYiTextToBytesEx(const std::string &text) {
-    return JingYiTextToBytes(text);
+std::vector<std::uint8_t> ExtSupport1TextToBytesEx(const std::string &text) {
+    return ExtSupport1TextToBytes(text);
 }
 
-std::vector<std::uint8_t> JingYiBytesFindRight(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindRight(const std::vector<std::uint8_t> &data,
                                                const std::vector<std::uint8_t> &needle,
                                                std::int32_t start) {
     if (needle.empty()) {
@@ -256,14 +256,14 @@ std::vector<std::uint8_t> JingYiBytesFindRight(const std::vector<std::uint8_t> &
         data.begin() + static_cast<std::ptrdiff_t>(found + needle.size()), data.end());
 }
 
-std::vector<std::uint8_t> JingYiBytesFindMiddle(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindMiddle(const std::vector<std::uint8_t> &data,
                                                 const std::vector<std::uint8_t> &left,
                                                 const std::vector<std::uint8_t> &right,
                                                 std::int32_t start) {
-    return JingYiBytesBetween(data, left, right, start);
+    return ExtSupport1BytesBetween(data, left, right, start);
 }
 
-std::vector<std::uint8_t> JingYiBytesFindLeft(const std::vector<std::uint8_t> &data,
+std::vector<std::uint8_t> ExtSupport1BytesFindLeft(const std::vector<std::uint8_t> &data,
                                               const std::vector<std::uint8_t> &needle,
                                               std::int32_t start) {
     if (needle.empty()) {
@@ -278,7 +278,7 @@ std::vector<std::uint8_t> JingYiBytesFindLeft(const std::vector<std::uint8_t> &d
                                      data.begin() + static_cast<std::ptrdiff_t>(found));
 }
 
-std::int32_t JingYiBytesFindAll(const std::vector<std::uint8_t> &data,
+std::int32_t ExtSupport1BytesFindAll(const std::vector<std::uint8_t> &data,
                                 const std::vector<std::uint8_t> &needle,
                                 std::vector<std::int32_t> &results,
                                 std::int32_t start) {
@@ -299,14 +299,14 @@ std::int32_t JingYiBytesFindAll(const std::vector<std::uint8_t> &data,
     return static_cast<std::int32_t>(results.size());
 }
 
-std::string JingYiBytesToHex2(const std::vector<std::uint8_t> &data) {
-    return JingYiBytesToHex(data);
+std::string ExtSupport1BytesToHex2(const std::vector<std::uint8_t> &data) {
+    return ExtSupport1BytesToHex(data);
 }
 
-std::string JingYiBytesToText2(const std::vector<std::uint8_t> &data) {
-    return JingYiBytesToText(data);
+std::string ExtSupport1BytesToText2(const std::vector<std::uint8_t> &data) {
+    return ExtSupport1BytesToText(data);
 }
 
-std::string JingYiBytesToTextEx(const std::vector<std::uint8_t> &data) {
-    return JingYiBytesToText(data);
+std::string ExtSupport1BytesToTextEx(const std::vector<std::uint8_t> &data) {
+    return ExtSupport1BytesToText(data);
 }

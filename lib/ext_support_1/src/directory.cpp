@@ -1,6 +1,6 @@
-#include "jingyi_directory.h"
+#include "ext_support_1_directory.h"
 
-#include "jingyi_internal.h"
+#include "ext_support_1_internal.h"
 
 #include <shlobj.h>
 
@@ -66,8 +66,8 @@ std::wstring SystemPath(UINT kind) {
 
 }  // namespace
 
-bool JingYiDirectoryCreate(const std::string &path) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1DirectoryCreate(const std::string &path) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     if (wide.empty()) {
         return false;
     }
@@ -77,27 +77,27 @@ bool JingYiDirectoryCreate(const std::string &path) {
     }
     const std::size_t slash = wide.find_last_of(L"\\/");
     if (slash != std::wstring::npos && slash > 2) {
-        JingYiDirectoryCreate(jingyi::WideToUtf8(wide.substr(0, slash)));
+        ExtSupport1DirectoryCreate(ext_support_1::WideToUtf8(wide.substr(0, slash)));
     }
     return ::CreateDirectoryW(wide.c_str(), nullptr) != FALSE ||
            ::GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-bool JingYiDirectoryDelete(const std::string &path) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1DirectoryDelete(const std::string &path) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     if (::GetFileAttributesW(wide.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
     return RemoveTree(wide);
 }
 
-bool JingYiDirectoryExists(const std::string &path) {
-    const DWORD attributes = ::GetFileAttributesW(jingyi::Utf8ToWide(path).c_str());
+bool ExtSupport1DirectoryExists(const std::string &path) {
+    const DWORD attributes = ::GetFileAttributesW(ext_support_1::Utf8ToWide(path).c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-std::string JingYiDirectoryParent(const std::string &path) {
+std::string ExtSupport1DirectoryParent(const std::string &path) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     if (normalized.size() <= 3) {
@@ -113,7 +113,7 @@ std::string JingYiDirectoryParent(const std::string &path) {
     return normalized.substr(0, slash + 1);
 }
 
-std::string JingYiDirectoryRuntime() {
+std::string ExtSupport1DirectoryRuntime() {
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetModuleFileNameW(nullptr, buffer.data(),
                                               static_cast<DWORD>(buffer.size()));
@@ -125,63 +125,63 @@ std::string JingYiDirectoryRuntime() {
     if (slash != std::wstring::npos) {
         buffer.resize(slash + 1);
     }
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::string JingYiDirectoryTemp() {
+std::string ExtSupport1DirectoryTemp() {
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetTempPathW(static_cast<DWORD>(buffer.size()), buffer.data());
     if (length == 0) {
         return {};
     }
     buffer.resize(length);
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::string JingYiDirectoryCurrent() {
+std::string ExtSupport1DirectoryCurrent() {
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetCurrentDirectoryW(static_cast<DWORD>(buffer.size()), buffer.data());
     if (length == 0 || length >= buffer.size()) {
         return {};
     }
     buffer.resize(length);
-    std::string result = jingyi::WideToUtf8(buffer);
+    std::string result = ext_support_1::WideToUtf8(buffer);
     if (!result.empty() && result.back() != '\\') {
         result.push_back('\\');
     }
     return result;
 }
 
-std::string JingYiDirectoryDesktop() {
-    return jingyi::WideToUtf8(FolderPath(CSIDL_DESKTOPDIRECTORY));
+std::string ExtSupport1DirectoryDesktop() {
+    return ext_support_1::WideToUtf8(FolderPath(CSIDL_DESKTOPDIRECTORY));
 }
 
-std::string JingYiDirectorySpecial(std::int32_t type, std::int32_t csidl) {
+std::string ExtSupport1DirectorySpecial(std::int32_t type, std::int32_t csidl) {
     if (csidl != 0) {
-        return jingyi::WideToUtf8(FolderPath(csidl));
+        return ext_support_1::WideToUtf8(FolderPath(csidl));
     }
     switch (type) {
-    case 1: return jingyi::WideToUtf8(FolderPath(CSIDL_PERSONAL));
-    case 2: return jingyi::WideToUtf8(FolderPath(CSIDL_FAVORITES));
-    case 3: return jingyi::WideToUtf8(FolderPath(CSIDL_DESKTOPDIRECTORY));
-    case 4: return jingyi::WideToUtf8(FolderPath(CSIDL_FONTS));
-    case 5: return jingyi::WideToUtf8(FolderPath(CSIDL_STARTMENU));
-    case 6: return jingyi::WideToUtf8(FolderPath(CSIDL_PROGRAMS));
-    case 7: return jingyi::WideToUtf8(FolderPath(CSIDL_STARTUP));
-    case 8: return jingyi::WideToUtf8(FolderPath(CSIDL_APPDATA));
-    case 9: return jingyi::WideToUtf8(SystemPath(0));
-    case 10: return jingyi::WideToUtf8(SystemPath(1));
-    case 11: return JingYiDirectoryTemp();
-    case 12: return jingyi::WideToUtf8(FolderPath(CSIDL_INTERNET_CACHE));
-    case 13: return jingyi::WideToUtf8(FolderPath(CSIDL_DRIVES));
+    case 1: return ext_support_1::WideToUtf8(FolderPath(CSIDL_PERSONAL));
+    case 2: return ext_support_1::WideToUtf8(FolderPath(CSIDL_FAVORITES));
+    case 3: return ext_support_1::WideToUtf8(FolderPath(CSIDL_DESKTOPDIRECTORY));
+    case 4: return ext_support_1::WideToUtf8(FolderPath(CSIDL_FONTS));
+    case 5: return ext_support_1::WideToUtf8(FolderPath(CSIDL_STARTMENU));
+    case 6: return ext_support_1::WideToUtf8(FolderPath(CSIDL_PROGRAMS));
+    case 7: return ext_support_1::WideToUtf8(FolderPath(CSIDL_STARTUP));
+    case 8: return ext_support_1::WideToUtf8(FolderPath(CSIDL_APPDATA));
+    case 9: return ext_support_1::WideToUtf8(SystemPath(0));
+    case 10: return ext_support_1::WideToUtf8(SystemPath(1));
+    case 11: return ExtSupport1DirectoryTemp();
+    case 12: return ext_support_1::WideToUtf8(FolderPath(CSIDL_INTERNET_CACHE));
+    case 13: return ext_support_1::WideToUtf8(FolderPath(CSIDL_DRIVES));
     default: return {};
     }
 }
 
-std::int32_t JingYiDirectoryEnum(const std::string &path,
+std::int32_t ExtSupport1DirectoryEnum(const std::string &path,
                                  std::vector<std::string> &directories,
                                  bool with_path, bool sort) {
-    const std::wstring root = jingyi::Utf8ToWide(path);
+    const std::wstring root = ext_support_1::Utf8ToWide(path);
     WIN32_FIND_DATAW data{};
     HANDLE handle = ::FindFirstFileW((root + L"\\*").c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -194,22 +194,22 @@ std::int32_t JingYiDirectoryEnum(const std::string &path,
             std::wcscmp(data.cFileName, L".") == 0 || std::wcscmp(data.cFileName, L"..") == 0) {
             continue;
         }
-        collected.push_back(jingyi::WideToUtf8(with_path ? root + L"\\" + data.cFileName
+        collected.push_back(ext_support_1::WideToUtf8(with_path ? root + L"\\" + data.cFileName
                                                          : data.cFileName));
     } while (::FindNextFileW(handle, &data));
     ::FindClose(handle);
     if (sort) {
         std::sort(collected.begin(), collected.end(), [](const std::string &left,
                                                          const std::string &right) {
-            return jingyi::AsciiLower(left) < jingyi::AsciiLower(right);
+            return ext_support_1::AsciiLower(left) < ext_support_1::AsciiLower(right);
         });
     }
     directories = std::move(collected);
     return static_cast<std::int32_t>(directories.size());
 }
 
-bool JingYiDirectoryIsEmpty(const std::string &path) {
-    const std::wstring root = jingyi::Utf8ToWide(path);
+bool ExtSupport1DirectoryIsEmpty(const std::string &path) {
+    const std::wstring root = ext_support_1::Utf8ToWide(path);
     WIN32_FIND_DATAW data{};
     HANDLE handle = ::FindFirstFileW((root + L"\\*").c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -226,8 +226,8 @@ bool JingYiDirectoryIsEmpty(const std::string &path) {
     return empty;
 }
 
-std::string JingYiDirectoryFullPath(const std::string &path) {
-    const std::wstring source = jingyi::Utf8ToWide(path);
+std::string ExtSupport1DirectoryFullPath(const std::string &path) {
+    const std::wstring source = ext_support_1::Utf8ToWide(path);
     std::wstring buffer(32768, L'\0');
     const DWORD length = ::GetFullPathNameW(source.c_str(), static_cast<DWORD>(buffer.size()),
                                             buffer.data(), nullptr);
@@ -235,10 +235,10 @@ std::string JingYiDirectoryFullPath(const std::string &path) {
         return path;
     }
     buffer.resize(length);
-    return jingyi::WideToUtf8(buffer);
+    return ext_support_1::WideToUtf8(buffer);
 }
 
-std::string JingYiDirectoryTailName(const std::string &path) {
+std::string ExtSupport1DirectoryTailName(const std::string &path) {
     std::string normalized = path;
     std::replace(normalized.begin(), normalized.end(), '/', '\\');
     while (!normalized.empty() && normalized.back() == '\\') {
@@ -248,9 +248,9 @@ std::string JingYiDirectoryTailName(const std::string &path) {
     return slash == std::string::npos ? normalized : normalized.substr(slash + 1);
 }
 
-std::int32_t JingYiDirectoryFileCount(const std::string &path) {
+std::int32_t ExtSupport1DirectoryFileCount(const std::string &path) {
     WIN32_FIND_DATAW data{};
-    HANDLE handle = ::FindFirstFileW((jingyi::Utf8ToWide(path) + L"\\*").c_str(), &data);
+    HANDLE handle = ::FindFirstFileW((ext_support_1::Utf8ToWide(path) + L"\\*").c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
         return -1;
     }
@@ -264,9 +264,9 @@ std::int32_t JingYiDirectoryFileCount(const std::string &path) {
     return count;
 }
 
-std::int32_t JingYiDirectorySubdirectoryCount(const std::string &path) {
+std::int32_t ExtSupport1DirectorySubdirectoryCount(const std::string &path) {
     WIN32_FIND_DATAW data{};
-    HANDLE handle = ::FindFirstFileW((jingyi::Utf8ToWide(path) + L"\\*").c_str(), &data);
+    HANDLE handle = ::FindFirstFileW((ext_support_1::Utf8ToWide(path) + L"\\*").c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
         return -1;
     }
@@ -281,89 +281,89 @@ std::int32_t JingYiDirectorySubdirectoryCount(const std::string &path) {
     return count;
 }
 
-std::string JingYiDirectorySystem32() {
-    return jingyi::WideToUtf8(SystemPath(1));
+std::string ExtSupport1DirectorySystem32() {
+    return ext_support_1::WideToUtf8(SystemPath(1));
 }
 
-std::string JingYiDirectoryWindows() {
-    return jingyi::WideToUtf8(SystemPath(0));
+std::string ExtSupport1DirectoryWindows() {
+    return ext_support_1::WideToUtf8(SystemPath(0));
 }
 
-std::string JingYiDirectorySysWow64() {
+std::string ExtSupport1DirectorySysWow64() {
     wchar_t buffer[MAX_PATH]{};
     const UINT length = ::GetSystemWow64DirectoryW(buffer, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) {
-        return JingYiDirectorySystem32();
+        return ExtSupport1DirectorySystem32();
     }
     std::wstring path(buffer, length);
     if (!path.empty() && path.back() != L'\\') {
         path.push_back(L'\\');
     }
-    return jingyi::WideToUtf8(path);
+    return ext_support_1::WideToUtf8(path);
 }
 
-std::vector<std::uint8_t> JingYiDirectoryCurrentWide() {
-    const std::string text = JingYiDirectoryCurrent();
+std::vector<std::uint8_t> ExtSupport1DirectoryCurrentWide() {
+    const std::string text = ExtSupport1DirectoryCurrent();
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::vector<std::uint8_t> JingYiDirectoryRuntimeWide() {
-    const std::string text = JingYiDirectoryRuntime();
+std::vector<std::uint8_t> ExtSupport1DirectoryRuntimeWide() {
+    const std::string text = ExtSupport1DirectoryRuntime();
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::string JingYiDirectorySpecialEx(std::int32_t type) {
-    return JingYiDirectorySpecial(type, 0);
+std::string ExtSupport1DirectorySpecialEx(std::int32_t type) {
+    return ExtSupport1DirectorySpecial(type, 0);
 }
 
-bool JingYiDirectoryDeleteWide(const std::vector<std::uint8_t> &path) {
-    return JingYiDirectoryDelete(std::string(path.begin(), path.end()));
+bool ExtSupport1DirectoryDeleteWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1DirectoryDelete(std::string(path.begin(), path.end()));
 }
 
-bool JingYiDirectoryExistsWide(const std::vector<std::uint8_t> &path) {
-    return JingYiDirectoryExists(std::string(path.begin(), path.end()));
+bool ExtSupport1DirectoryExistsWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1DirectoryExists(std::string(path.begin(), path.end()));
 }
 
-bool JingYiDirectoryIsEmptyWide(const std::vector<std::uint8_t> &path) {
-    return JingYiDirectoryIsEmpty(std::string(path.begin(), path.end()));
+bool ExtSupport1DirectoryIsEmptyWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1DirectoryIsEmpty(std::string(path.begin(), path.end()));
 }
 
-bool JingYiDirectoryHasSubdirectory(const std::string &path) {
-    return JingYiDirectorySubdirectoryCount(path) > 0;
+bool ExtSupport1DirectoryHasSubdirectory(const std::string &path) {
+    return ExtSupport1DirectorySubdirectoryCount(path) > 0;
 }
 
-bool JingYiDirectoryHasSubdirectoryWide(const std::vector<std::uint8_t> &path) {
-    return JingYiDirectoryHasSubdirectory(std::string(path.begin(), path.end()));
+bool ExtSupport1DirectoryHasSubdirectoryWide(const std::vector<std::uint8_t> &path) {
+    return ExtSupport1DirectoryHasSubdirectory(std::string(path.begin(), path.end()));
 }
 
-std::string JingYiDirectoryAppend(const std::string &directory, const std::string &child) {
-    return jingyi::JoinPath(directory, child);
+std::string ExtSupport1DirectoryAppend(const std::string &directory, const std::string &child) {
+    return ext_support_1::JoinPath(directory, child);
 }
 
-std::vector<std::uint8_t> JingYiDirectoryAppendWide(const std::vector<std::uint8_t> &directory,
+std::vector<std::uint8_t> ExtSupport1DirectoryAppendWide(const std::vector<std::uint8_t> &directory,
                                                     const std::vector<std::uint8_t> &child) {
-    const std::string text = JingYiDirectoryAppend(
+    const std::string text = ExtSupport1DirectoryAppend(
         std::string(directory.begin(), directory.end()),
         std::string(child.begin(), child.end()));
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::vector<std::uint8_t> JingYiDirectoryTailNameWide(const std::vector<std::uint8_t> &path) {
-    const std::string text = JingYiDirectoryTailName(std::string(path.begin(), path.end()));
+std::vector<std::uint8_t> ExtSupport1DirectoryTailNameWide(const std::vector<std::uint8_t> &path) {
+    const std::string text = ExtSupport1DirectoryTailName(std::string(path.begin(), path.end()));
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::string JingYiDirectoryProcess(const std::string &path) {
-    return jingyi::NormalizeDirectory(path);
+std::string ExtSupport1DirectoryProcess(const std::string &path) {
+    return ext_support_1::NormalizeDirectory(path);
 }
 
-std::vector<std::uint8_t> JingYiDirectoryFullPathWide(const std::vector<std::uint8_t> &path) {
-    const std::string text = JingYiDirectoryFullPath(std::string(path.begin(), path.end()));
+std::vector<std::uint8_t> ExtSupport1DirectoryFullPathWide(const std::vector<std::uint8_t> &path) {
+    const std::string text = ExtSupport1DirectoryFullPath(std::string(path.begin(), path.end()));
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-bool JingYiDirectorySetSystem(const std::string &path) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1DirectorySetSystem(const std::string &path) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     const DWORD attributes = ::GetFileAttributesW(wide.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         return false;
@@ -371,8 +371,8 @@ bool JingYiDirectorySetSystem(const std::string &path) {
     return ::SetFileAttributesW(wide.c_str(), attributes | FILE_ATTRIBUTE_SYSTEM) != FALSE;
 }
 
-bool JingYiDirectoryClearSystem(const std::string &path) {
-    const std::wstring wide = jingyi::Utf8ToWide(path);
+bool ExtSupport1DirectoryClearSystem(const std::string &path) {
+    const std::wstring wide = ext_support_1::Utf8ToWide(path);
     const DWORD attributes = ::GetFileAttributesW(wide.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         return false;
@@ -380,13 +380,13 @@ bool JingYiDirectoryClearSystem(const std::string &path) {
     return ::SetFileAttributesW(wide.c_str(), attributes & ~FILE_ATTRIBUTE_SYSTEM) != FALSE;
 }
 
-bool JingYiDirectoryHasSystem(const std::string &path) {
-    const DWORD attributes = ::GetFileAttributesW(jingyi::Utf8ToWide(path).c_str());
+bool ExtSupport1DirectoryHasSystem(const std::string &path) {
+    const DWORD attributes = ::GetFileAttributesW(ext_support_1::Utf8ToWide(path).c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
            (attributes & FILE_ATTRIBUTE_SYSTEM) != 0;
 }
 
-bool JingYiDirectoryIsValid(const std::string &path, bool forbid_root) {
+bool ExtSupport1DirectoryIsValid(const std::string &path, bool forbid_root) {
     if (path.empty()) {
         return false;
     }
@@ -409,13 +409,13 @@ bool JingYiDirectoryIsValid(const std::string &path, bool forbid_root) {
     return true;
 }
 
-bool JingYiDirectoryRename(const std::string &path, const std::string &new_path) {
-    return ::MoveFileW(jingyi::Utf8ToWide(path).c_str(),
-                       jingyi::Utf8ToWide(new_path).c_str()) != FALSE;
+bool ExtSupport1DirectoryRename(const std::string &path, const std::string &new_path) {
+    return ::MoveFileW(ext_support_1::Utf8ToWide(path).c_str(),
+                       ext_support_1::Utf8ToWide(new_path).c_str()) != FALSE;
 }
 
-void JingYiDirectoryClearStrong(const std::string &path) {
-    const std::wstring root = jingyi::Utf8ToWide(path);
+void ExtSupport1DirectoryClearStrong(const std::string &path) {
+    const std::wstring root = ext_support_1::Utf8ToWide(path);
     WIN32_FIND_DATAW data{};
     HANDLE handle = ::FindFirstFileW((root + L"\\*").c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -434,17 +434,17 @@ void JingYiDirectoryClearStrong(const std::string &path) {
     }
 }
 
-std::int32_t JingYiDirectoryEnumRecursive(const std::string &path,
+std::int32_t ExtSupport1DirectoryEnumRecursive(const std::string &path,
                                           std::vector<std::string> &directories,
                                           bool with_path, bool recursive) {
     directories.clear();
     std::vector<std::string> level;
-    JingYiDirectoryEnum(path, level, true, false);
+    ExtSupport1DirectoryEnum(path, level, true, false);
     for (const std::string &full : level) {
-        directories.push_back(with_path ? full : JingYiDirectoryTailName(full));
+        directories.push_back(with_path ? full : ExtSupport1DirectoryTailName(full));
         if (recursive) {
             std::vector<std::string> nested;
-            JingYiDirectoryEnumRecursive(full, nested, with_path, true);
+            ExtSupport1DirectoryEnumRecursive(full, nested, with_path, true);
             directories.insert(directories.end(), nested.begin(), nested.end());
         }
     }
