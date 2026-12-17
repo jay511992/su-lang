@@ -157,7 +157,7 @@ class ModuleReferenceDialog(QDialog):
                 lines.append(f"函数（{len(symbols.functions)}）：")
                 for func in symbols.functions:
                     desc = f" — {func.description}" if func.description else ""
-                    lines.append(f"  {func.signature}{desc}")
+                    lines.append(f"  {func.display_signature()}{desc}")
             if symbols.types:
                 lines.append(f"类型（{len(symbols.types)}）：")
                 for typ in symbols.types:

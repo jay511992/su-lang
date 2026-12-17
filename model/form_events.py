@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from model.component_events import ComponentEventDefinition
+from model.component_events import ComponentEventDefinition, EventParameterDefinition
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,18 +23,23 @@ class FormEventDefinition:
 
 _FORM_EVENTS: tuple[FormEventDefinition, ...] = (
     FormEventDefinition(ComponentEventDefinition("window_create", "创建完毕"), "WM_CREATE"),
-    FormEventDefinition(ComponentEventDefinition("window_close_query", "可否被关闭"), "WM_CLOSE"),
+    FormEventDefinition(ComponentEventDefinition("window_close_query", "可否被关闭", return_type="逻辑型"), "WM_CLOSE"),
     FormEventDefinition(ComponentEventDefinition("window_destroy", "将被销毁"), "WM_DESTROY"),
     FormEventDefinition(ComponentEventDefinition("window_move", "位置被改变"), "WM_MOVE"),
     FormEventDefinition(ComponentEventDefinition("window_size", "尺寸被改变"), "WM_SIZE"),
     FormEventDefinition(ComponentEventDefinition("window_activate", "被激活"), "WM_ACTIVATE", "WA_ACTIVE"),
     FormEventDefinition(ComponentEventDefinition("window_deactivate", "被取消激活"), "WM_ACTIVATE", "WA_INACTIVE"),
-    FormEventDefinition(ComponentEventDefinition("window_idle", "空闲"), ""),
+    FormEventDefinition(ComponentEventDefinition(
+        "window_idle", "空闲", (EventParameterDefinition("已空闲时间", "整数型"),),
+        return_type="逻辑型",
+    )),
     FormEventDefinition(ComponentEventDefinition("window_first_activate", "首次激活"), "WM_ACTIVATE"),
-    FormEventDefinition(ComponentEventDefinition("window_tray", "托盘事件"), ""),
+    FormEventDefinition(ComponentEventDefinition(
+        "window_tray", "托盘事件", (EventParameterDefinition("操作类型", "整数型"),),
+    )),
     FormEventDefinition(ComponentEventDefinition("window_show", "被显示"), "WM_SHOWWINDOW", "TRUE"),
     FormEventDefinition(ComponentEventDefinition("window_hide", "被隐藏"), "WM_SHOWWINDOW", "FALSE"),
-    FormEventDefinition(ComponentEventDefinition("window_close_request", "窗口可否被关闭"), "WM_CLOSE"),
+    FormEventDefinition(ComponentEventDefinition("window_close_request", "窗口可否被关闭", return_type="逻辑型"), "WM_CLOSE"),
 )
 
 FORM_EVENT_DEFINITIONS: tuple[FormEventDefinition, ...] = _FORM_EVENTS

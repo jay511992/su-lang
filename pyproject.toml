@@ -32,7 +32,7 @@ py-modules = ["app", "logging_config", "project_formats"]
 
 [tool.setuptools.package-data]
 # UI 的非 Python 资源需要显式声明，否则源码运行正常但安装版缺失样式或图标。
-ui = ["theme.qss", "assets/*.svg"]
+ui = ["assets/*.svg"]
 "plugins.ai_agent" = ["web/*.html", "web/*.css", "web/*.js"]
 
 [tool.setuptools.data-files]
@@ -40,8 +40,15 @@ ui = ["theme.qss", "assets/*.svg"]
 # lib 是随附 C++ 支持库，tools 下的大型工具链不进入 wheel。
 "share/sulang-ide" = ["docs/RELEASE_ENVIRONMENT.json"]
 "share/sulang-ide/templates" = ["templates/*.json", "templates/README.md"]
-# MFC 组件库与控件库已迁移到 DUI；旧 data-files 条目指向不存在的目录，
-# 安装时会生成空匹配告警，故移除。DUI 模板随 templates/*.json 一并打包。
+# DUI 控件元数据由安装后的支持库扫描使用，SDK 头和示例用于开发自定义组件。
+"share/sulang-ide/templates/dui_component_library" = ["templates/dui_component_library/README.md"]
+"share/sulang-ide/templates/dui_component_library/my_component" = ["templates/dui_component_library/my_component/*.sulib"]
+"share/sulang-ide/templates/dui_component_library/my_component/include" = ["templates/dui_component_library/my_component/include/*.h"]
+"share/sulang-ide/templates/dui_component_library/my_component/src" = ["templates/dui_component_library/my_component/src/*.cpp"]
+"share/sulang-ide/lib/dui_controls" = ["lib/dui_controls/*.sulib"]
+"share/sulang-ide/lib/dui_controls/include" = ["lib/dui_controls/include/*.h"]
+"share/sulang-ide/lib/dui_sdk" = ["lib/dui_sdk/*.sulib"]
+"share/sulang-ide/lib/dui_sdk/include" = ["lib/dui_sdk/include/*.h"]
 "share/sulang-ide/lib/testlib/include" = ["lib/testlib/include/*"]
 "share/sulang-ide/lib/testlib/lib" = ["lib/testlib/lib/*.lib"]
 "share/sulang-ide/lib/testlib" = ["lib/testlib/*.sulib"]

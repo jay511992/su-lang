@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from functools import lru_cache
 from typing import TypedDict
 
@@ -35,6 +35,7 @@ from ui import themes
 from ui.completion_details import format_completion_detail
 from ui.icons import SolutionIcons
 from ui.text_metrics import mixed_text_height
+from ui.text_ranges import python_character_offset, qt_character_offset
 
 # 显式保留详情格式化的旧导入入口，调用方无需随内部拆分一起修改。
 __all__ = [
@@ -191,6 +192,46 @@ def configure_type_combo_completion(
     return completer
 
 
+def configure_type_input_completion(editor: QLineEdit, names: Callable[[], Collection[str]]) -> None:
+    """输入有效查询后才构造类型候选。"""
+    timer = QTimer(editor)
+    timer.setSingleShot(True)
+    completer: SmartCompleter | None = None
+
+    def update() -> None:
+        nonlocal completer
+        query = editor.text().strip()
+        if not query or not editor.hasFocus():
+            if completer is not None:
+                completer.popup().hide()
+            return
+        if completer is None:
+            completer = SmartCompleter(editor)
+            completer.setWidget(editor)
+            completer.set_completion_entries(
+                (name, name, "数据类型", "", (name.casefold(), to_pinyin(name), pinyin_initials(name)))
+                for name in names()
+            )
+            completer.activated[QModelIndex].connect(accept)
+            editor.setProperty("smart_completer", completer)
+        completer.set_completion_query(query)
+        if not completer.proxy_model.rowCount():
+            completer.popup().hide()
+            return
+        completer.setCurrentRow(0)
+        rect = editor.cursorRect()
+        rect.setWidth(max(editor.width(), 240))
+        completer.complete(rect)
+
+    def accept(index: QModelIndex) -> None:
+        editor.setText(str(index.data(Qt.ItemDataRole.UserRole) or index.data() or ""))
+        if completer is not None:
+            completer.popup().hide()
+
+    timer.timeout.connect(update)
+    editor.textEdited.connect(lambda _text: timer.start(0))
+
+
 class _CompletionGroup(TypedDict):
     name: str
     insert_text: str
@@ -339,6 +380,7 @@ class SmartCompleter(QCompleter):
         self._popup_configured = False
         self._popup_theme = ""
         self._entries_signature: tuple | None = None
+        self._pending_entries: tuple | None = None
         self._detail_by_name: dict[str, str] = {}
         self._detail_html_by_name: dict[str, tuple[str, str, str, str]] = {}
         self._pending_detail_index = QModelIndex()
@@ -514,6 +556,7 @@ class SmartCompleter(QCompleter):
         return super().complete(QRect() if rect is None else rect)
 
     def set_completion_entries(self, entries) -> None:
+        self._pending_entries = None
         entries = tuple(entries)
         try:
             signature = tuple(entries)
@@ -697,12 +740,23 @@ class SmartCompleter(QCompleter):
         while len(_COMPLETION_MODEL_CACHE) > _COMPLETION_MODEL_CACHE_LIMIT:
             _COMPLETION_MODEL_CACHE.popitem(last=False)
 
+    def defer_completion_entries(self, entries: tuple) -> None:
+        """正文的候选清单在查询时装配 Qt 模型。"""
+        self._pending_entries = entries
+        self.popup().hide()
+
+    def _load_pending_entries(self) -> None:
+        if self._pending_entries is not None:
+            self.set_completion_entries(self._pending_entries)
+
     def detail_for_name(self, name: str) -> str:
         """按中文名、英文名或检索别名返回候选详细信息。"""
+        self._load_pending_entries()
         return self._detail_by_name.get(str(name).strip().casefold(), "")
 
     def detail_html_for_name(self, name: str) -> str:
         """返回适合正文悬停显示的彩色候选详情卡片。"""
+        self._load_pending_entries()
         payload = self._detail_html_by_name.get(str(name).strip().casefold())
         if payload is None:
             return ""
@@ -723,6 +777,7 @@ class SmartCompleter(QCompleter):
         excluded_categories: Collection[str] = (),
     ) -> None:
         """设置查询文本和候选分类范围。"""
+        self._load_pending_entries()
         query = prefix.casefold().strip()
         only = None if only_categories is None else frozenset(str(item) for item in only_categories)
         excluded = frozenset(str(item) for item in excluded_categories)
@@ -935,10 +990,11 @@ def _update_line_edit_completion(
     editor: QLineEdit, completer: SmartCompleter, text: str, *, show_popup: bool = True,
 ) -> None:
     """在表格单元格的行内编辑框中主动显示补全。"""
-    if in_protected_code(text, editor.cursorPosition()):
+    position = python_character_offset(text, editor.cursorPosition())
+    if in_protected_code(text, position):
         completer.popup().hide()
         return
-    constant_context = hash_completion_context(text, editor.cursorPosition())
+    constant_context = hash_completion_context(text, position)
     if constant_context is not None:
         word, _start, _end = constant_context
         completer.set_completion_query(
@@ -946,7 +1002,7 @@ def _update_line_edit_completion(
             only_categories=HASH_REFERENCE_CATEGORIES,
         )
     else:
-        match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
+        match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[:position])
         word = match.group(0) if match else ""
         if not word:
             completer.popup().hide()
@@ -976,16 +1032,16 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     if value is None:
         return
     text = editor.text()
-    position = editor.cursorPosition()
+    position = python_character_offset(text, editor.cursorPosition())
     category = str(index.data(Qt.ItemDataRole.UserRole + 1) or "")
-    constant_context = hash_completion_context(text, editor.cursorPosition())
+    constant_context = hash_completion_context(text, position)
     if category in HASH_REFERENCE_CATEGORIES and constant_context is not None:
         _word, start, end = constant_context
-        editor.setSelection(start, end - start)
+        qt_start = qt_character_offset(text, start + 1)
+        editor.setSelection(qt_start, qt_character_offset(text, end + 1) - qt_start)
         editor.insert(str(value))
-        editor.setCursorPosition(start + len(str(value)))
         return
-    match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[: editor.cursorPosition()])
+    match = re.search(rf"{_COMPLETION_IDENTIFIER_PATTERN}$", text[:position])
     start = match.start() if match else position
     suffix = re.match(r"[\w\u4e00-\u9fff]*", text[position:]) if match else None
     end = position + (len(suffix.group(0)) if suffix else 0)
@@ -994,6 +1050,8 @@ def _replace_line_edit_completion(editor: QLineEdit, index: QModelIndex) -> None
     insertion, cursor_offset = avoid_duplicate_call_parentheses(
         str(value), text[end:], int(index.data(Qt.ItemDataRole.UserRole + 7) or 0),
     )
-    editor.setSelection(start, end - start)
+    qt_start = qt_character_offset(text, start + 1)
+    editor.setSelection(qt_start, qt_character_offset(text, end + 1) - qt_start)
     editor.insert(insertion)
-    editor.setCursorPosition(max(start, min(len(editor.text()), start + len(insertion) + cursor_offset)))
+    target = max(start, start + len(insertion) + cursor_offset)
+    editor.setCursorPosition(qt_character_offset(editor.text(), target + 1))

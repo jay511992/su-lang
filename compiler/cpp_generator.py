@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import ClassVar, Protocol
 
 from compiler.debug_output_runtime import RUNTIME_HEADER, debug_output_statement
+from compiler.dll_bridge import dll_bridge_name, render_dll_bridges
+from model import project_metadata
 from model.ast import Assembly, CodeFile, CppEmbed, DataType, Program, Statement, Subroutine, TypeDefinition, Variable
+from model.component_cursor import CURSOR_PROPERTY
+from model.component_font import FONT_CPP_TYPE, FONT_MEMBERS, FONT_TYPE_NAME
 from model.data_types import (
     effective_return_type,
     effective_value_type,
@@ -19,6 +23,7 @@ from model.data_types import (
     type_label,
 )
 from model.declarations import named_declarations
+from model.dll_commands import dll_signatures
 from model.flow_ast import (
     FlowAst,
     FlowBreak,
@@ -42,11 +47,37 @@ from model.module_fields import (
     validate_package_name,
 )
 from model.resources import resource_reference_names
-from modules.call_validation import extract_calls
+from model.window_form import (
+    BUILTIN_COMPONENT_KEYS,
+    NONVISUAL_COMPONENT_KINDS,
+    RANGE_INTEGER_PROPERTIES,
+    ComponentInterfaceDefinition,
+    component_definition,
+)
+from modules.call_validation import CallExpression, extract_calls
 from modules.debug_output import DEBUG_OUTPUT_COMMANDS
+from modules.header_paths import resolve_reference_header
+from modules.library_classes import (
+    LibraryClassInfo,
+    LibraryClassMethod,
+    library_class_map,
+    load_library_classes,
+)
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryType
 from modules.system_keywords import translate_system_keywords
 from storage.source_serializer import SourceSerializer
+
+# 预编译静态正则，避免代码生成阶段每次调用重复编译。
+_RE_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_RE_FUNCTION_CALL = re.compile(r'([\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z_0-9]*)\s*(\(|（)')
+_RE_MISSING_ARGS = re.compile(r'(\()\s*,|,\s*(?=,|\))')
+_RE_STRING_CONCAT = re.compile(r'("(?:\\.|[^"\\])*")\s*\+')
+_RE_BYTE_SET_LITERAL = re.compile(r'\{(?:\s*\d+\s*,?)*\s*\}')
+_RE_IDENTIFIER = re.compile(r'[A-Za-z_]\w*')
+_RE_DOUBLE_EQUAL = re.compile(r'(?<![=!<>])=(?!=)')
+_RE_MAIN_ENTRY = re.compile(r'\b(?:main|wmain|WinMain|wWinMain)\s*\(')
+_RE_DRIVE_PATH = re.compile(r'^[A-Za-z]:[\\/]')
+_RE_TOKEN_SANITIZE = re.compile(r'[^0-9A-Za-z_]')
 
 
 class _NamedNode(Protocol):
@@ -179,7 +210,13 @@ class CppGenerator:
         self._assembly_symbol_maps: dict[str, dict[str, str]] = {}
         self._subroutine_symbol_maps: dict[str, dict[str, str]] = {}
         self._qualified_subroutine_symbols: dict[str, str] = {}
+        self._dll_call_symbols: dict[str, str] = {}
+        self._dll_call_pattern: re.Pattern[str] | None = None
         self._current_expression_symbols: dict[str, str] = {}
+        self._component_properties: dict[str, tuple[str, str]] = {}
+        self._component_property_types: dict[str, str] = {}
+        self._typed_component_methods: dict[str, ComponentInterfaceDefinition] = {}
+        self._component_methods: dict[str, tuple[str, str]] = {}
         self._shared_header_name = ""
         self._current_source_file_id = ""
         self._current_source_lines: dict[str, tuple[int, int]] = {}
@@ -195,6 +232,8 @@ class CppGenerator:
         self._library_constant_map: dict[str, str] = {}
         self._resource_symbol_map: dict[str, str] = {}
         self._library_type_map: dict[str, str] = {}
+        self._library_class_map: dict[str, LibraryClassInfo] = {}
+        self._current_library_objects: dict[str, str] = {}
         self._library_header_symbols: dict[str, set[str]] = {}
         self._shared_header_library_includes: set[str] = set()
         self._library_diagnostics: list[str] = []
@@ -210,21 +249,13 @@ class CppGenerator:
         *,
         symbol_mode: str = "readable",
     ) -> CppProject:
-        self._has_forms = bool(program.forms)
-        # 易语言“控件名.属性”赋值的运行期翻译表；源码保持原样。
-        self._component_names = {
-            component.name: component.kind
-            for form in program.forms
-            for component in form.components
-        }
         root, output_root = self._prepare_generation(
             program,
             project_root,
             generated_root,
             symbol_mode=symbol_mode,
         )
-        diagnostics = list(self._library_diagnostics)
-        diagnostics.extend(self._build_flow_cache(program.assemblies))
+        diagnostics = self._build_flow_cache(program.assemblies)
         files: list[GeneratedCppFile] = []
         generated_paths: set[str] = set()
         has_embedded_main = self._has_embedded_main(program, root)
@@ -263,7 +294,7 @@ class CppGenerator:
             if len(startup_candidates) > 1:
                 entry_label = self._startup_label(program)
                 diagnostics.append(f"项目存在多个{entry_label}，可执行项目只能有一个默认入口")
-            elif startup is None:
+            elif startup is None and self._ui_framework != "dui":
                 entry_label = self._startup_label(program)
                 diagnostics.append(f"项目没有名为{entry_label}的默认入口，也没有嵌入 C++ main() 入口")
         if any("#include \"eide_debug_output.hpp\"" in item.content for item in files):
@@ -273,7 +304,7 @@ class CppGenerator:
             program.name,
             files,
             cmake,
-            diagnostics,
+            [*self._library_diagnostics, *diagnostics],
             symbols=self._generated_symbols(program),
         )
 
@@ -383,16 +414,65 @@ class CppGenerator:
         symbol_mode: str,
     ) -> tuple[Path | None, Path | None]:
         """初始化生成上下文，并按用途选择可读或哈希符号。"""
+        issues = project_metadata.target_metadata_issues(program.metadata)
+        if issues:
+            raise ValueError(issues[0][1])
         program.ensure_code_files()
         self._program = program
         self._flow_ast_cache = {}
         self._library_diagnostics = []
         self._shared_header_library_includes = set()
-        self._target_kind = str(program.metadata.get("target_kind", "executable"))
-        self._subsystem = str(program.metadata.get("subsystem", "console"))
-        self._ui_framework = str(program.metadata.get("ui_framework", ""))
-        if self._target_kind not in {"executable", "static", "shared", "module"}:
-            raise ValueError(f"不支持的 C++ 目标类型：{self._target_kind}")
+        self._target_kind = project_metadata.target_kind(program.metadata)
+        self._subsystem = project_metadata.subsystem(program.metadata)
+        self._ui_framework = project_metadata.ui_framework(program.metadata)
+        self._component_names = {
+            component.name: component.kind
+            for form in program.forms
+            for component in form.components
+        } if self._ui_framework == "dui" else {}
+        self._component_properties.clear()
+        self._component_methods.clear()
+        self._typed_component_methods.clear()
+        self._component_property_types.clear()
+        for name, kind in self._component_names.items():
+            if kind not in BUILTIN_COMPONENT_KEYS:
+                continue
+            aliases = [("标题", "get_text"), ("内容", "get_text"), ("文本", "get_text"), ("启用", "get_enabled")]
+            # 「可见」为旧工程别名，「可视」遵守当前组件声明。
+            if kind not in NONVISUAL_COMPONENT_KINDS:
+                aliases.extend((("可见", "get_visible"), ("可视", "get_visible")))
+            for alias, getter in aliases:
+                self._component_properties[f"{name}.{alias}"] = (name, getter)
+            definition = component_definition(kind)
+            if definition is not None:
+                for prop in definition.property_interfaces:
+                    access = f"{name}.{prop.display_name}"
+                    if prop.key in {"text", "visible"}:
+                        getter = "get_text" if prop.key == "text" else "get_visible"
+                        self._component_properties[access] = (name, getter)
+                        continue
+                    self._component_properties[access] = (name, prop.key)
+                    self._component_property_types[access] = "文本型" if prop.type_name == "字体型" else prop.type_name
+                    if kind in {"button", "label"} and prop.key == "alignment":
+                        self._component_properties[f"{name}.对齐方式"] = (name, prop.key)
+                        self._component_property_types[f"{name}.对齐方式"] = prop.type_name
+                    if kind == "edit" and prop.key == "text_color":
+                        self._component_properties[f"{name}.文字颜色"] = (name, prop.key)
+                        self._component_property_types[f"{name}.文字颜色"] = "颜色型"
+                    if prop.type_name == FONT_TYPE_NAME:
+                        for label, (_, key, member_type) in FONT_MEMBERS.items():
+                            member_access = f"{access}.{label}"
+                            self._component_properties[member_access] = (name, key)
+                            self._component_property_types[member_access] = member_type
+                    if kind in {"combo", "listbox"} and prop.key == "current_index":
+                        self._component_properties[f"{name}.当前索引"] = (name, prop.key)
+                        self._component_property_types[f"{name}.当前索引"] = prop.type_name
+                for method in definition.method_interfaces:
+                    key = f"{name}.{method.display_name}"
+                    if method.parameters or method.return_display_type not in {"", "无返回值"}:
+                        self._typed_component_methods[key] = method
+                    else:
+                        self._component_methods[key] = (name, method.key)
         self._api_macro = f"{self._target_name(program).upper()}_API"
         self._building_macro = f"{self._target_name(program).upper()}_BUILDING"
         if symbol_mode == "readable":
@@ -457,9 +537,16 @@ class CppGenerator:
         self._project_constant_map = self._build_project_constant_map(program)
         self._resource_symbol_map = self._build_resource_symbol_map(program)
         self._custom_type_map = self._build_custom_type_map(program)
+        commands = dll_signatures(program)
+        self._dll_call_symbols = {command.name.casefold(): dll_bridge_name(command) for command in commands}
+        self._dll_call_pattern = re.compile(
+            r"(?<![\w.:>])(?:" + "|".join(re.escape(name) for name in self._dll_call_symbols)
+            + r")(?=\s*\()", re.IGNORECASE,
+        ) if commands else None
         self._shared_header_name = (
             "eide_generated_types.hpp"
             if self._target_kind != "executable" or len(program.assemblies) > 1
+            or commands
             or any(assembly.type_definitions or assembly.is_class for assembly in program.assemblies)
             else ""
         )
@@ -740,6 +827,11 @@ class CppGenerator:
         includes: list[str] = []
         if "eide_debug_output::" in content:
             includes.append('#include "eide_debug_output.hpp"')
+        uses_component_bridge = "sulang::component_bridge::" in searchable
+        if any(symbol in searchable for symbol in (
+            FONT_CPP_TYPE, "sulang::component_bridge::get_property_font", "sulang::component_bridge::set_property_font",
+        )):
+            includes.append('#include "dui_font.h"')
         standard_headers = (
             ("any", ("std::any",)),
             ("chrono", ("std::chrono::",)),
@@ -752,7 +844,7 @@ class CppGenerator:
             ("cstdlib", ("std::rand",)),
             ("functional", ("std::function",)),
             ("iostream", ("std::cout", "std::cin", "std::cerr", "std::clog", "std::endl")),
-            ("string", ("std::string",)),
+            ("string", ("std::string", "sulang::component_bridge::")),
             ("vector", ("std::vector",)),
         )
         for header, tokens in standard_headers:
@@ -783,6 +875,67 @@ class CppGenerator:
         insertion = min(2, len(lines))
         if includes:
             lines[insertion:insertion] = [*includes, ""]
+            insertion += len(includes) + 1
+        if uses_component_bridge:
+            bridge_declarations = [
+                "#include <cstddef>",
+                "#include <cstdint>",
+                "#include <initializer_list>",
+                "#include <chrono>",
+                "#include <vector>",
+                "struct SuDuiFont;",
+                "namespace sulang { namespace component_bridge {",
+                "void set_text(const char* name, const char* text);",
+                "inline void set_text(const char* name, const std::string& text) { set_text(name, text.c_str()); }",
+                "void set_visible(const char* name, bool visible);",
+                "void set_enabled(const char* name, bool enabled);",
+                "std::string get_text(const char* name);",
+                "bool get_visible(const char* name);",
+                "bool get_enabled(const char* name);",
+                "int get_range_value(const char* name, const char* property);",
+                "void set_range_value(const char* name, const char* property, int value);",
+                "std::chrono::system_clock::time_point get_property_date(const char* name, const char* prop);",
+                "void set_property_date(const char* name, const char* prop, std::chrono::system_clock::time_point value);",
+                "std::string get_property_text(const char* name, const char* prop);",
+                "void set_property_text(const char* name, const char* prop, const std::string& value);",
+                "std::vector<std::string> get_property_strings(const char* name);",
+                "void set_property_strings(const char* name, const std::vector<std::string>& values);",
+                "std::vector<std::uint8_t> get_mouse_pointer(const char* name);",
+                "void set_mouse_pointer(const char* name, const std::vector<std::uint8_t>& value);",
+                "bool get_property_bool(const char* name, const char* prop);",
+                "void set_property_bool(const char* name, const char* prop, bool value);",
+                "SuDuiFont get_property_font(const char* name);",
+                "void set_property_font(const char* name, const SuDuiFont& value);",
+                "std::string argument(const std::string& value);",
+                "inline std::string argument(const char* value) { return argument(std::string(value)); }",
+                "inline std::string argument(std::nullptr_t) { return \"null\"; }",
+                "inline std::string argument(int value) { return std::to_string(value); }",
+                "inline std::string argument(bool value) { return value ? \"true\" : \"false\"; }",
+                "int call_integer(const char* name, const char* method, std::initializer_list<std::string> args);",
+                "std::vector<int> call_integer_array(const char* name, const char* method, std::initializer_list<std::string> args);",
+                "bool call_boolean(const char* name, const char* method, std::initializer_list<std::string> args);",
+                "std::string call_text(const char* name, const char* method, std::initializer_list<std::string> args);",
+                "void call_void(const char* name, const char* method, std::initializer_list<std::string> args);",
+                "void call_method(const char* name, const char* method);",
+                "}}  // namespace sulang::component_bridge",
+                "",
+            ]
+            lines[insertion:insertion] = bridge_declarations
+            insertion += len(bridge_declarations)
+        if "const SuLangLibraryHandleGuard " in searchable:
+            lines[insertion:insertion] = [
+                "namespace {",
+                "template <typename Handle, typename Release>",
+                "struct SuLangLibraryHandleGuard {",
+                "    Handle* handle;",
+                "    Release release;",
+                "    ~SuLangLibraryHandleGuard() { if (*handle) release(*handle); }",
+                "};",
+                "template <typename Handle, typename Release>",
+                "SuLangLibraryHandleGuard(Handle*, Release) -> SuLangLibraryHandleGuard<Handle, Release>;",
+                "}",
+                "",
+            ]
         clean_lines: list[str] = []
         source_mappings: list[GeneratedSourceMapping] = []
         for line in lines:
@@ -803,11 +956,8 @@ class CppGenerator:
         """生成只在内存渲染阶段存在的源码映射占位行。"""
         if not getattr(self, "_collect_source_mappings", True):
             return ""
-        source_line = (
-            statement.source_position.line
-            if statement.source_position
-            else self._current_source_lines.get(statement.id, (0, 0))[0]
-        )
+        # 调试和诊断使用构建快照对应的易源码行号，避免沿用导入时的旧位置。
+        source_line = self._current_source_lines.get(statement.id, (0, 0))[0]
         marker = f"__EIDE_INTERNAL_SOURCE_MARKER_{self._source_marker_counter}__"
         self._source_marker_counter += 1
         self._source_marker_data[marker] = (
@@ -952,7 +1102,7 @@ class CppGenerator:
         value_params = params.replace("std::any&", "std::any&&")
         names = []
         for parameter in params.split(","):
-            identifiers = re.findall(r"[A-Za-z_]\w*", parameter)
+            identifiers = _RE_IDENTIFIER.findall(parameter)
             if identifiers:
                 names.append(identifiers[-1])
         call = f"{name}({', '.join(names)})"
@@ -1045,6 +1195,8 @@ class CppGenerator:
             lines.extend([f"}}  // namespace {namespace}", ""])
         content = "\n".join(lines).rstrip() + "\n"
         includes = self._required_library_includes(content)
+        if FONT_CPP_TYPE in content:
+            includes.append('#include "dui_font.h"')
         self._shared_header_library_includes = set(includes)
         if not includes:
             return content
@@ -1131,21 +1283,7 @@ class CppGenerator:
                 lines.append("")
             return lines
         namespace = self._assembly_symbol(assembly)
-        # 易项目导入后的“控件名.属性”语句会调用运行期桥，声明放在每个程序集源文件顶部，
-        # 不依赖公共头文件是否存在。
-        bridge = (
-            [
-                "namespace sulang { namespace component_bridge {",
-                "void set_text(const char* name, const char* text);",
-                "inline void set_text(const char* name, const std::string& text) { set_text(name, text.c_str()); }",
-                "void set_visible(const char* name, bool visible);",
-                "void set_enabled(const char* name, bool enabled);",
-                "}}  // namespace sulang::component_bridge",
-                "",
-            ]
-            if getattr(self, "_has_forms", False) else []
-        )
-        lines = [*bridge, f"namespace {namespace} {{", ""]
+        lines = [f"namespace {namespace} {{", ""]
         if include_types:
             for type_definition in named_declarations(assembly.type_definitions):
                 lines.extend(self._render_type_definition(type_definition))
@@ -1168,6 +1306,7 @@ class CppGenerator:
                 f"{storage}{self._variable_type(variable)} {self._symbol(variable)}"
                 f"{self._declaration_initializer(variable)};"
             )
+        lines.extend(self._library_object_guard_lines(variables, indent=""))
         if any(named_declarations(variables)):
             lines.append("")
         for subroutine in named_declarations(assembly.subroutines):
@@ -1279,6 +1418,7 @@ class CppGenerator:
                 f"    {storage}{self._variable_declaration_type(variable, array_ids, container_ids, scalar_ids)} {self._symbol(variable)}"
                 f"{self._declaration_initializer(variable)};"
             )
+        lines.extend(self._library_object_guard_lines(subroutine.variables, indent="    "))
         if subroutine.variables and subroutine.statements:
             lines.append("")
         self._current_return_type = effective_return_type(subroutine.return_type)
@@ -1374,8 +1514,12 @@ class CppGenerator:
                 if nested is not None and not member.is_array:
                     expand(field_path, field_cpp, nested, seen)
 
+        objects: dict[str, str] = {}
         for path, variable in scope_variables(self._program, assembly, routine).items():
             cpp = self._symbol(variable)
+            label = type_label(variable.type)
+            if not variable.is_array and label in self._library_class_map:
+                objects[path] = label
             owner = next((item for item in self._program.assemblies
                           if not item.is_class and any(
                               field.id == variable.id
@@ -1386,6 +1530,9 @@ class CppGenerator:
                 if owner.id != assembly.id and isinstance(variable, Variable) and variable.is_static:
                     continue
             self._current_expression_symbols[path] = cpp
+            if label == FONT_TYPE_NAME and not variable.is_array and self._data_type(variable.type) == FONT_CPP_TYPE:
+                for member, (field, _, _) in FONT_MEMBERS.items():
+                    self._current_expression_symbols[f"{path}.{member}"] = f"{cpp}.{field}"
             target = class_for_type(self._program, variable.type)
             if target is not None and not variable.is_array:
                 expand(path, cpp, target, frozenset())
@@ -1408,6 +1555,80 @@ class CppGenerator:
                 self._current_expression_symbols.setdefault(
                     f"{current.name}.{member.name}", f"this->{self._symbol(member)}"
                 )
+        self._current_library_objects = objects
+
+    def _rewrite_typed_component_calls(self, value: str) -> str:
+        if not self._typed_component_methods:
+            return value
+        for _ in range(64):
+            target = next((
+                call for call in reversed(extract_calls(value))
+                if call.name in self._typed_component_methods
+                and call.name.rpartition(".")[0] not in self._current_expression_symbols
+            ), None)
+            if target is None:
+                break
+            owner = target.name.rpartition(".")[0]
+            method = self._typed_component_methods[target.name]
+            result = {
+                "整数型": "call_integer", "逻辑型": "call_boolean", "文本型": "call_text",
+                "整数型数组": "call_integer_array",
+            }.get(method.return_display_type, "call_void")
+            arguments = []
+            for position, item in enumerate(target.arguments):
+                parameter = method.parameters[position] if position < len(method.parameters) else (
+                    method.parameters[-1] if method.repeat_last_parameter else None
+                )
+                argument = item.strip() or "nullptr"
+                if parameter is not None and argument != "nullptr":
+                    if parameter.type_name == "整数型":
+                        argument = f"static_cast<int>({argument})"
+                    elif parameter.type_name == "逻辑型":
+                        argument = f"static_cast<bool>({argument})"
+                arguments.append(f"sulang::component_bridge::argument({argument})")
+            base = f"{self._cpp_string(owner)}, {self._cpp_string(method.key)}"
+            replacement = (
+                f"sulang::component_bridge::{result}({base}, "
+                f"std::initializer_list<std::string>{{{', '.join(arguments)}}})"
+            )
+            value = value[:target.start] + replacement + value[target.end:]
+        return value
+
+    def _rewrite_library_object_calls(self, value: str) -> str:
+        """把 对象.方法(参数) 改写为 C 导出函数(对象, 参数)。
+
+        支持库类模块以句柄承载实例，IDE 侧声明类类型后无需显式传 self；
+        这里在符号替换前注入句柄首参，嵌套调用同样按最内层优先处理。
+        """
+        if not self._current_library_objects:
+            return value
+        result = value
+        # 每次只替换最内层（起始位置最靠后）的对象方法，再重新扫描，
+        # 避免嵌套调用替换后外层偏移失效。
+        for _ in range(64):
+            target: tuple[CallExpression, LibraryClassMethod, str] | None = None
+            for call in extract_calls(result):
+                owner, dot, method_name = call.name.rpartition(".")
+                if not dot:
+                    continue
+                class_name = self._current_library_objects.get(owner)
+                info = self._library_class_map.get(class_name) if class_name else None
+                method = info.method(method_name) if info is not None else None
+                if method is None:
+                    continue
+                handle = self._current_expression_symbols.get(owner, owner)
+                if target is None or call.start > target[0].start:
+                    target = (call, method, handle)
+            if target is None:
+                return result
+            call, method, handle = target
+            arguments = ", ".join(call.arguments)
+            replacement = (
+                f"{method.symbol} ({handle}, {arguments})" if arguments
+                else f"{method.symbol} ({handle})"
+            )
+            result = result[:call.start] + replacement + result[call.end:]
+        return result
 
     def _render_flow_nodes(self, nodes: Iterable[FlowNode], indent: int = 1) -> list[str]:
         """渲染结构化流程，并在内存中记录源码行映射。"""
@@ -1739,6 +1960,8 @@ class CppGenerator:
             return self.TYPE_MAP[label]
         if label in self._custom_type_map:
             return self._custom_type_map[label]
+        if label == FONT_TYPE_NAME and self._ui_framework == "dui":
+            return FONT_CPP_TYPE
         if label in self._library_type_map:
             return self._library_type_map[label]
         if data_type.is_custom and data_type.qualified_name:
@@ -1765,9 +1988,30 @@ class CppGenerator:
             base = f"std::vector<{base}>"
         return f"{base}&" if parameter.is_by_ref else base
 
-    @staticmethod
-    def _declaration_initializer(variable: Variable) -> str:
-        """空类型声明按整数零初始化，避免生成未定义值。"""
+    def _library_object_guard_lines(self, variables, indent: str = "    ") -> list[str]:
+        """声明即创建的库类变量配 RAII 守卫，函数（或程序）退出时自动释放句柄。
+
+        数组变量无自动创建语义、静态变量随进程存活，守卫同样保持对应存储期；
+        手动调用过 释放 的句柄由实例表 erase 语义保证二次释放安全。
+        """
+        lines: list[str] = []
+        for variable in named_declarations(variables):
+            info = self._library_class_map.get(type_label(variable.type))
+            if info is None or not info.release_symbol or variable.is_array:
+                continue
+            storage = "static " if variable.is_static else ""
+            symbol = self._symbol(variable)
+            lines.append(
+                f"{indent}{storage}const SuLangLibraryHandleGuard {symbol}_guard"
+                f"{{ &{symbol}, &{info.release_symbol} }};"
+            )
+        return lines
+
+    def _declaration_initializer(self, variable: Variable) -> str:
+        """空类型声明按整数零初始化；支持库类声明即创建实例，可直接用 对象.方法。"""
+        info = self._library_class_map.get(type_label(variable.type))
+        if info is not None and info.create_symbol and not variable.is_array:
+            return f" = {info.create_symbol}()"
         if not is_unspecified_type(variable.type):
             return ""
         return "{}" if variable.is_array else " = 0"
@@ -1872,18 +2116,19 @@ class CppGenerator:
         初始化时按设计期名称登记，运行期由名称查表。
         """
         match = re.match(
-            r"^(?P<name>[^\s.＝=]+)\.(?P<prop>[^\s.＝=]+)\s*[＝=]\s*(?P<value>.+?)\s*;?$",
+            r"^(?P<name>[^\s.＝=]+)\s*\.\s*(?P<prop>[^\s.＝=]+(?:\s*\.\s*[^\s.＝=]+)?)\s*[＝=](?![＝=])\s*(?P<value>.+?)\s*;?$",
             text,
         )
         if match is None:
             return None
         name = match.group("name")
-        if name not in getattr(self, "_component_names", {}):
+        if name not in getattr(self, "_component_names", {}) or name in self._current_expression_symbols:
             return None
         raw_value = match.group("value").strip()
-        prop = match.group("prop")
+        prop = re.sub(r"\s*\.\s*", ".", match.group("prop"))
         quoted_name = self._cpp_string(name)
-        if prop in {"标题", "内容", "文本"}:
+        interface = self._component_properties.get(f"{name}.{prop}")
+        if prop in {"标题", "内容", "文本"} or interface == (name, "get_text"):
             # 右侧既可以是字面量，也可以是模块方法、变量等字符串表达式。
             # 字面量继续走 _cpp_string，避免中文引号被 _expression 当普通文本。
             if len(raw_value) >= 2 and raw_value[0] in "“\"" and raw_value[-1] in "”\"":
@@ -1891,13 +2136,42 @@ class CppGenerator:
             else:
                 text_value = self._expression(raw_value)
             return f"sulang::component_bridge::set_text({quoted_name}, {text_value});"
-        if prop in {"可见", "启用"}:
-            function = "set_visible" if prop == "可见" else "set_enabled"
+        if prop == "启用" or (
+            prop in {"可见", "可视"} and self._component_names[name] not in NONVISUAL_COMPONENT_KINDS
+        ):
+            function = "set_visible" if prop in {"可见", "可视"} else "set_enabled"
             if raw_value in {"真", "假"}:
                 bool_value = "true" if raw_value == "真" else "false"
             else:
                 bool_value = self._expression(raw_value, condition=True)
             return f"sulang::component_bridge::{function}({quoted_name}, {bool_value});"
+        if interface is not None:
+            if interface[1] == "allow_multiline":
+                diagnostic = f"{name}.是否允许多行在窗口创建时应用，请在窗体设计器设置"
+                if diagnostic not in self._library_diagnostics:
+                    self._library_diagnostics.append(diagnostic)
+                return f"// E: {text}"
+            typ = self._component_property_types.get(f"{name}.{prop}")
+            key = self._cpp_string(interface[1])
+            if interface[1] == CURSOR_PROPERTY:
+                return f"sulang::component_bridge::set_mouse_pointer({quoted_name}, {self._expression(raw_value)});"
+            if typ in {"文本型", "颜色型"}:
+                value = self._expression(raw_value)
+                return f"sulang::component_bridge::set_property_text({quoted_name}, {key}, {value});"
+            if typ in {"文本型数组", "文本数组"}:
+                return f"sulang::component_bridge::set_property_strings({quoted_name}, {self._expression(raw_value)});"
+            if typ == "日期时间型":
+                value = self._expression(raw_value)
+                return f"sulang::component_bridge::set_property_date({quoted_name}, {key}, {value});"
+            if typ == FONT_TYPE_NAME:
+                value = self._expression(raw_value)
+                return f"sulang::component_bridge::set_property_font({quoted_name}, {value});"
+            if typ == "逻辑型":
+                value = self._expression(raw_value, condition=True)
+                return f"sulang::component_bridge::set_property_bool({quoted_name}, {key}, {value});"
+            if interface[1] in RANGE_INTEGER_PROPERTIES or typ == "整数型":
+                value = self._expression(raw_value)
+                return f"sulang::component_bridge::set_range_value({quoted_name}, {key}, {value});"
         return None
 
     @staticmethod
@@ -1991,6 +2265,8 @@ class CppGenerator:
         converted = self._escape_windows_path_literals(converted)
         # 参数分隔符只在字符串外规范化，保留字符串中的原始中文标点。
         converted = self._normalize_expression_punctuation(converted)
+        converted = self._rewrite_library_object_calls(converted)
+        converted = self._rewrite_typed_component_calls(converted)
         # 项目与支持库声明优先于旧版内置函数兼容转换，避免用户定义的
         # “相加”“取整”等同名函数被提前改写为 C++ 运算表达式。
         converted = self._replace_expression_symbols(converted)
@@ -2012,11 +2288,9 @@ class CppGenerator:
     @staticmethod
     def _escape_windows_path_literals(value: str) -> str:
         """让易源码中的单反斜杠 Windows 绝对路径安全进入 C++ 字符串。"""
-        pattern = re.compile(r'"(?:\\.|[^"\\])*"')
-
         def replace(match: re.Match[str]) -> str:
             content = match.group()[1:-1]
-            drive_path = re.match(r"^[A-Za-z]:[\\/]", content) is not None
+            drive_path = _RE_DRIVE_PATH.match(content) is not None
             unc_path = content.startswith("\\\\")
             if not drive_path and not unc_path:
                 return match.group()
@@ -2027,7 +2301,7 @@ class CppGenerator:
                 content = re.sub(r"\\+", r"\\", content)
             return '"' + content.replace("\\", "\\\\") + '"'
 
-        return pattern.sub(replace, value)
+        return _RE_STRING_LITERAL.sub(replace, value)
 
     @staticmethod
     def _normalize_condition_equality(value: str) -> str:
@@ -2165,7 +2439,7 @@ class CppGenerator:
             result.append(text[start:].strip())
             return [item for item in result if item]
 
-        pattern = re.compile(r"([\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z_0-9]*)\s*(\(|（)")
+        pattern = _RE_FUNCTION_CALL
         while True:
             matches = list(pattern.finditer(value))
             candidate = None
@@ -2221,7 +2495,7 @@ class CppGenerator:
     @staticmethod
     def _normalize_empty_arguments(value: str) -> str:
         """易语言允许省略中间参数，C++ 里补 0 占位（跳过字符串）。"""
-        pattern = re.compile(r"(\()\s*,|,\s*(?=,|\))")
+        pattern = _RE_MISSING_ARGS
 
         def replace(segment: str) -> str:
             previous = None
@@ -2238,8 +2512,7 @@ class CppGenerator:
     @staticmethod
     def _wrap_text_concatenation(value: str) -> str:
         """文本字面量参与 + 连接时转成 std::string，避免指针相加。"""
-        pattern = re.compile(r'("(?:\\.|[^"\\])*")\s*\+')
-        return pattern.sub(lambda match: f"std::string({match.group(1)}) +", value)
+        return _RE_STRING_CONCAT.sub(lambda match: f"std::string({match.group(1)}) +", value)
 
     @staticmethod
     def _simplify_boolean_select(value: str) -> str:
@@ -2250,7 +2523,7 @@ class CppGenerator:
 
         def replace(match: re.Match[str]) -> str:
             condition, yes, no = match.group(1), match.group(2), match.group(3)
-            condition = re.sub(r"(?<![=!<>])=(?!=)", "==", condition)
+            condition = _RE_DOUBLE_EQUAL.sub("==", condition)
             if yes == no:
                 return yes
             return f"({condition})" if yes == "true" else f"(!({condition}))"
@@ -2260,11 +2533,12 @@ class CppGenerator:
     @staticmethod
     def _qualify_array_literals(value: str) -> str:
         """把 { 1, 2 } 形式的字节集字面量补上 C++ 容器类型。"""
-        pattern = re.compile(r"\{(?:\s*\d+\s*,?)*\s*\}")
+        pattern = _RE_BYTE_SET_LITERAL
         prefix = "std::vector<std::uint8_t>"
 
         def replace(match: re.Match[str]) -> str:
-            if value[max(0, match.start() - len(prefix)):match.start()] == prefix:
+            before = value[:match.start()]
+            if before.endswith((prefix, "std::initializer_list<std::string>")):
                 return match.group()
             return prefix + match.group()
 
@@ -2305,9 +2579,9 @@ class CppGenerator:
             **getattr(self, "_module_subroutine_symbols", {}),
             **self._current_expression_symbols,
         }
-        if not replacements:
+        if not (replacements or self._component_properties or self._component_methods or self._dll_call_pattern):
             return value
-        symbol_regex = self._symbol_pattern(frozenset(replacements))
+        symbol_regex = self._symbol_pattern(frozenset(replacements)) if replacements else None
         parts: list[str] = []
         buffer: list[str] = []
         quote: str | None = None
@@ -2317,7 +2591,12 @@ class CppGenerator:
             if not buffer:
                 return
             segment = "".join(buffer)
-            segment = symbol_regex.sub(lambda match: replacements[match.group()], segment)
+            if self._dll_call_pattern is not None:
+                segment = self._replace_dll_calls(segment, symbol_regex, replacements)
+            elif symbol_regex is not None:
+                segment = symbol_regex.sub(lambda match: replacements[match.group()], segment)
+            if self._component_properties or self._component_methods:
+                segment = self._rewrite_component_access(segment)
             parts.append(segment)
             buffer.clear()
 
@@ -2340,153 +2619,67 @@ class CppGenerator:
         flush()
         return "".join(parts)
 
+    def _replace_dll_calls(
+        self, segment: str, symbol_regex: re.Pattern[str] | None, replacements: dict[str, str],
+    ) -> str:
+        """仅替换调用名，避免随后替换生成的 DLL 桥命名空间。"""
+        pattern = self._dll_call_pattern
+        if pattern is None:
+            return segment
+        parts: list[str] = []
+        position = 0
+        for match in pattern.finditer(segment):
+            name = match.group()
+            if name in self._current_expression_symbols or name in self._module_subroutine_symbols:
+                continue
+            before = segment[position:match.start()]
+            if symbol_regex is not None:
+                before = symbol_regex.sub(lambda item: replacements[item.group()], before)
+            parts.extend((before, self._dll_call_symbols[name.casefold()]))
+            position = match.end()
+        tail = segment[position:]
+        if symbol_regex is not None:
+            tail = symbol_regex.sub(lambda item: replacements[item.group()], tail)
+        parts.append(tail)
+        return "".join(parts)
+
+    def _rewrite_component_access(self, value: str) -> str:
+        """此方法只处理字符串外的片段；同名局部变量优先。"""
+        def replace(match: re.Match[str]) -> str:
+            owner, member, call = match.groups()
+            if owner in self._current_expression_symbols:
+                return match.group()
+            key = f"{owner}." + re.sub(r"\s*\.\s*", ".", member)
+            interface = (self._component_methods if call else self._component_properties).get(key)
+            if interface is None:
+                return match.group()
+            name, symbol = interface
+            if call:
+                return f"sulang::component_bridge::call_method({self._cpp_string(name)}, {self._cpp_string(symbol)})"
+            typ = self._component_property_types.get(key)
+            if symbol == CURSOR_PROPERTY:
+                return f"sulang::component_bridge::get_mouse_pointer({self._cpp_string(name)})"
+            if typ == FONT_TYPE_NAME:
+                return f"sulang::component_bridge::get_property_font({self._cpp_string(name)})"
+            if typ == "日期时间型":
+                return f"sulang::component_bridge::get_property_date({self._cpp_string(name)}, {self._cpp_string(symbol)})"
+            if typ in {"文本型", "颜色型", "逻辑型"}:
+                getter = "get_property_bool" if typ == "逻辑型" else "get_property_text"
+                return f"sulang::component_bridge::{getter}({self._cpp_string(name)}, {self._cpp_string(symbol)})"
+            if typ in {"文本型数组", "文本数组"}:
+                return f"sulang::component_bridge::get_property_strings({self._cpp_string(name)})"
+            if symbol in RANGE_INTEGER_PROPERTIES or typ == "整数型":
+                return f"sulang::component_bridge::get_range_value({self._cpp_string(name)}, {self._cpp_string(symbol)})"
+            return f"sulang::component_bridge::{symbol}({self._cpp_string(name)})"
+
+        return re.sub(
+            r"(?<![\w.])([^\W\d]\w*)\s*\.\s*(字体(?:\s*\.\s*[^\W\d]\w*)?|[^\W\d]\w*)"
+            r"(\s*\(\s*\))?(?!\w|\s*\()",
+            replace, value,
+        )
+
     def _render_dll_commands(self, program: Program) -> list[str]:
-        """把易语言 DLL 命令声明生成内联 Win32 桥，供模块源码编译。"""
-        commands = program.metadata.get("dll_commands")
-        if not isinstance(commands, list) or not commands:
-            e_project = program.metadata.get("e_project")
-            commands = e_project.get("dll_commands") if isinstance(e_project, dict) else []
-        if not isinstance(commands, list) or not commands:
-            return []
-        type_map = {
-            "整数型": "int", "长整数型": "long long", "短整数型": "short",
-            "字节型": "unsigned char", "逻辑型": "bool", "小数型": "float",
-            "双精度小数型": "double", "文本型": "std::string",
-            "字节集": "std::vector<std::uint8_t>", "通用型": "std::any",
-        }
-
-        def param_type(item: dict) -> str:
-            base = type_map.get(str(item.get("type", "")).strip(), "std::any")
-            return f"{base}&" if item.get("by_ref") else base
-
-        def pointer_arg(item: dict, argument: str, *, wide: bool = False) -> str:
-            kind = str(item.get("type", "")).strip()
-            cast = "LPCWSTR" if wide else "void*"
-            if kind == "字节集":
-                return f"reinterpret_cast<{cast}>({argument}.data())"
-            if kind == "文本型":
-                return f"reinterpret_cast<{cast}>({argument}.data())"
-            return f"reinterpret_cast<{cast}>(static_cast<std::intptr_t>({argument}))"
-
-        def text_arg(item: dict, argument: str) -> str:
-            if str(item.get("type", "")).strip() == "文本型":
-                return f"{argument}.c_str()"
-            return pointer_arg(item, argument)
-
-        def ansi_text_arg(item: dict, argument: str) -> str:
-            kind = str(item.get("type", "")).strip()
-            if kind == "文本型":
-                return f"{argument}.c_str()"
-            if kind == "字节集":
-                return f"reinterpret_cast<LPCCH>({argument}.data())"
-            return f"reinterpret_cast<LPCCH>(static_cast<std::intptr_t>({argument}))"
-
-        def wide_text_arg(item: dict, argument: str) -> str:
-            kind = str(item.get("type", "")).strip()
-            if kind in {"文本型", "字节集"}:
-                return f"reinterpret_cast<LPCWSTR>({argument}.data())"
-            return f"reinterpret_cast<LPCWSTR>(static_cast<std::intptr_t>({argument}))"
-
-        def buffer_arg(item: dict, argument: str, *, wide: bool = False) -> str:
-            kind = str(item.get("type", "")).strip()
-            cast = "LPWSTR" if wide else "LPSTR"
-            if kind in {"文本型", "字节集"}:
-                return f"reinterpret_cast<{cast}>({argument}.data())"
-            return f"reinterpret_cast<{cast}>(static_cast<std::intptr_t>({argument}))"
-
-        lines = ["#if defined(_WIN32)", "#include <windows.h>", "#include <shlwapi.h>",
-                 "#pragma comment(lib, \"shlwapi.lib\")", ""]
-        for command in commands:
-            if not isinstance(command, dict):
-                continue
-            name = str(command.get("name", "")).strip()
-            function = str(command.get("function", "")).strip().lstrip("@")
-            if not name or not function:
-                continue
-            params = [item for item in command.get("parameters", []) if isinstance(item, dict)]
-            args = [f"su_p{index}" for index in range(len(params))]
-            lower = function.casefold()
-            if lower in {"lstrlena", "lstrcmpa"} and any(
-                str(item.get("type", "")).strip() == "通用型" for item in params
-            ):
-                # 通用型实参既可能是整数地址，也可能是字符串字面量，用模板承接。
-                template = ", ".join(f"class T{index}" for index in range(len(params)))
-                template_args = ", ".join(f"T{index} su_p{index}" for index in range(len(params)))
-                casts = ", ".join(f"CoreCStrA(su_p{index})" for index in range(len(params)))
-                lines.append(
-                    f"template <{template}> inline int {name}({template_args}) "
-                    f"{{ return ::{function}({casts}); }}"
-                )
-                continue
-            signature = ", ".join(
-                f"{param_type(item)} su_p{index}" for index, item in enumerate(params)
-            )
-            return_type = type_map.get(str(command.get("return_type", "")).strip(), "void")
-            call_args: list[str]
-            if lower in {"lstrlenw", "lstrlenA".casefold()}:
-                call = f"::{function}({pointer_arg(params[0], args[0], wide=lower == 'lstrlenw')})"
-            elif lower in {"lstrcmpa", "lstrcmpw", "lstrcmpiw"}:
-                wide = lower != "lstrcmpa"
-                call = f"::{function}({pointer_arg(params[0], args[0], wide=wide)}, {pointer_arg(params[1], args[1], wide=wide)})"
-            elif lower in {"rtlmovememory", "rtlzeromemory"}:
-                call_args = [pointer_arg(params[0], args[0])]
-                if len(params) > 1:
-                    if lower == "rtlmovememory":
-                        call_args.append(pointer_arg(params[1], args[1]))
-                    else:
-                        call_args.append(f"static_cast<std::size_t>({args[1]})")
-                if len(params) > 2:
-                    call_args.append(f"static_cast<std::size_t>({args[2]})")
-                call = f"::RtlZeroMemory({', '.join(call_args)})" if lower != "rtlmovememory" else f"::RtlMoveMemory({', '.join(call_args)})"
-            elif lower == "heapcreate":
-                call = (f"reinterpret_cast<std::intptr_t>(::HeapCreate(static_cast<DWORD>({args[0]}), "
-                        f"static_cast<SIZE_T>({args[1]}), static_cast<SIZE_T>({args[2]})))")
-            elif lower == "heapdestroy":
-                call = f"::HeapDestroy(reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})))"
-            elif lower == "heapalloc":
-                call = (f"reinterpret_cast<std::intptr_t>(::HeapAlloc("
-                        f"reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})), "
-                        f"static_cast<DWORD>({args[1]}), static_cast<SIZE_T>({args[2]})))")
-            elif lower == "heapfree":
-                call = (f"::HeapFree(reinterpret_cast<HANDLE>(static_cast<std::intptr_t>({args[0]})), "
-                        f"static_cast<DWORD>({args[1]}), reinterpret_cast<LPVOID>(static_cast<std::intptr_t>({args[2]})))")
-            elif lower == "getprocessheap":
-                call = "static_cast<int>(reinterpret_cast<std::intptr_t>(::GetProcessHeap()))"
-            elif lower == "multibytetowidechar":
-                call = (f"::MultiByteToWideChar(static_cast<UINT>({args[0]}), static_cast<DWORD>({args[1]}), "
-                        f"{ansi_text_arg(params[2], args[2])}, static_cast<int>({args[3]}), "
-                        f"{buffer_arg(params[4], args[4], wide=True)}, static_cast<int>({args[5]}))")
-            elif lower == "widechartomultibyte":
-                call = (f"::WideCharToMultiByte(static_cast<UINT>({args[0]}), static_cast<DWORD>({args[1]}), "
-                        f"{wide_text_arg(params[2], args[2])}, static_cast<int>({args[3]}), "
-                        f"{buffer_arg(params[4], args[4])}, static_cast<int>({args[5]}), "
-                        f"reinterpret_cast<LPCCH>(nullptr), reinterpret_cast<LPBOOL>(nullptr))")
-            elif lower in {"strtointw", "strtointexw"}:
-                call_args = [wide_text_arg(params[0], args[0])]
-                if lower == "strtointexw":
-                    call_args.append(f"static_cast<DWORD>({args[1]})")
-                    call_args.append(f"&{args[2]}")
-                call = f"::{function}({', '.join(call_args)})"
-            elif lower == "wsprintfa":
-                call = f"::wsprintfA({buffer_arg(params[0], args[0])}, {text_arg(params[1], args[1])}, {args[2]}, {args[3]})"
-            elif lower == "wsprintfw":
-                call = f"::wsprintfW({buffer_arg(params[0], args[0], wide=True)}, {wide_text_arg(params[1], args[1])}, {args[2]}, {args[3]})"
-            elif lower == "_wtoi64":
-                call = f"::_wtoi64({wide_text_arg(params[0], args[0])})"
-            elif lower == "iswspace":
-                call = f"::iswspace(static_cast<wint_t>({args[0]}))"
-            elif lower == "wcsncmp":
-                call = (f"::wcsncmp({wide_text_arg(params[0], args[0])}, "
-                        f"{wide_text_arg(params[1], args[1])}, "
-                        f"static_cast<std::size_t>({args[2]}))")
-            else:
-                call = f"::{function}({', '.join(args)})"
-            if return_type == "void":
-                lines.append(f"inline void {name}({signature}) {{ {call}; }}")
-            else:
-                lines.append(f"inline {return_type} {name}({signature}) {{ return {call}; }}")
-        lines.extend(["#endif", ""])
-        return lines
+        return render_dll_bridges(dll_signatures(program), self._cpp_string, self._library_diagnostics)
 
     def _build_project_constant_map(self, program: Program) -> dict[str, str]:
         """把 ``#常量名`` 展开为 C++ 字面量；支持库常量优先保留原映射。"""
@@ -2550,8 +2743,21 @@ class CppGenerator:
         self._library_constant_map = {}
         self._library_type_map = {}
         self._library_header_symbols = {}
+        self._library_class_map = {}
+        self._current_library_objects = {}
         from modules.header_parser import HeaderParser
         parser = HeaderParser()
+        self._library_class_map = library_class_map(load_library_classes(program, project_root))
+        for reference in program.module_references:
+            if not reference.enabled:
+                continue
+            qualifiers = [item for item in (reference.name, reference.module_id) if item]
+            for class_name, info in self._library_class_map.items():
+                if not info.handle:
+                    continue
+                self._register_library_type(class_name, info.handle)
+                for qualifier in qualifiers:
+                    self._register_library_type(f"{qualifier}.{class_name}", info.handle)
 
         def register(alias: str, symbol: str, *, constant: bool = False) -> None:
             alias = alias.strip()
@@ -2570,17 +2776,12 @@ class CppGenerator:
         for reference in program.module_references:
             if not reference.enabled:
                 continue
-            module_root = self._resolve_module_path(reference.path, project_root)
-            if module_root is not None and (module_root.is_file() or (not module_root.exists() and module_root.suffix)):
-                module_root = module_root.parent
             qualifiers = [item for item in (reference.name, reference.module_id) if item]
             for header in reference.headers:
-                path = self._resolve_module_path(header, project_root, module_root)
+                path = resolve_reference_header(reference.path, header, project_root)
                 include_name = self._module_header_include(reference, header, project_root)
                 if path is None:
-                    continue
-                if not path.is_file():
-                    self._library_diagnostics.append(f"支持库头文件不存在：{path}（{reference.name}）")
+                    self._library_diagnostics.append(f"支持库头文件不存在：{header}（{reference.name}）")
                     continue
                 try:
                     symbols = parser.parse_file(path)
@@ -2692,7 +2893,7 @@ class CppGenerator:
     @classmethod
     def _startup_names(cls, program: Program) -> tuple[str, ...]:
         """DUI 同时兼容旧项目入口和窗口模板的创建完毕事件。"""
-        if program.metadata.get("ui_framework") == "dui":
+        if project_metadata.ui_framework(program.metadata) == "dui":
             return cls.STARTUP_SUBROUTINE_NAME, "_window_created", "_启动子程序", "_启动窗口_创建完毕"
         return (cls.STARTUP_SUBROUTINE_NAME, "_启动子程序")
 
@@ -2722,12 +2923,21 @@ class CppGenerator:
     @classmethod
     def _find_startups(cls, program: Program) -> list[tuple[Assembly, Subroutine]]:
         """查找系统约定的默认入口，普通“启动”函数不参与入口推导。"""
+        bound_creation_ids = {
+            form.events.get("window_create") for form in program.forms
+        } if project_metadata.ui_framework(program.metadata) == "dui" else set()
+        window_assembly_ids = {
+            form.assembly_id for form in program.forms if form.assembly_id
+        } if program.metadata.get("project_template") == "window" else set()
         return [
             (assembly, subroutine)
             for assembly in program.assemblies
             if not assembly.is_class
             for subroutine in named_declarations(assembly.subroutines)
-            if cls._is_startup_name(subroutine.name, program)
+            # 窗口程序集的创建事件由绑定触发。解除绑定后保留下来的代码也不能隐式执行。
+            if subroutine.id not in bound_creation_ids
+            and not (assembly.id in window_assembly_ids and subroutine.name.endswith("_创建完毕"))
+            and cls._is_startup_name(subroutine.name, program)
         ]
 
     @classmethod
@@ -2740,7 +2950,7 @@ class CppGenerator:
     @staticmethod
     def _has_embedded_main(program: Program, project_root: Path | None = None) -> bool:
         return any(
-            embed.enabled and re.search(r"\b(?:main|wmain|WinMain|wWinMain)\s*\(", CppGenerator._embed_content(embed, project_root))
+            embed.enabled and _RE_MAIN_ENTRY.search(CppGenerator._embed_content(embed, project_root))
             for code_file in program.code_files
             for embed in code_file.cpp_embeds
         )
@@ -2788,7 +2998,7 @@ class CppGenerator:
 
     @staticmethod
     def _ascii_token(value: str) -> str:
-        token = re.sub(r"[^0-9A-Za-z_]", "_", value.strip())
+        token = _RE_TOKEN_SANITIZE.sub("_", value.strip())
         return token or "value"
 
     @staticmethod

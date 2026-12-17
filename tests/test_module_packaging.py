@@ -65,3 +65,45 @@ def test_support_library_page_exposes_module_edit_actions(qtbot, tmp_path: Path)
     assert page._current_module_id == manifest.id
     assert page.edit_button.isEnabled()
     assert page.open_button.isEnabled()
+
+
+def test_module_viewer_loads_packaged_headers_on_selection(qtbot, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from model.ast import Program
+    from model.editor_settings import EditorSettings
+    from modules.syntax_registry import SyntaxRegistry
+    from ui.module_code_view_dialog import ModuleCodeViewDialog
+    from ui.table_code_editor import TableCodeEditor
+
+    manifest, _ = _module_package(tmp_path)
+    reference = manifest.to_reference()
+    resolve_manifest = Mock(return_value=manifest)
+    viewer = ModuleCodeViewDialog(
+        Program(module_references=[reference]), [reference],
+        resolve_manifest, SyntaxRegistry(), EditorSettings.defaults(),
+    )
+    qtbot.addWidget(viewer)
+    resolve_manifest.assert_not_called()
+    assert viewer.tree.topLevelItem(0).childCount() == 0
+    assert viewer.tables.count() == 0
+
+    viewer.open_reference(reference.id)
+
+    resolve_manifest.assert_called_once_with(reference)
+    module = viewer.tree.currentItem()
+    assert module.parent() is None and viewer.tables.count() == 0
+    item = module.child(0)
+    viewer.tree.setCurrentItem(item)
+    assert item.text(0) in manifest.headers
+    preview = viewer.tables.currentWidget()
+    assert isinstance(preview, TableCodeEditor) and preview.isReadOnly()
+    assert preview.highlighter.language == "cpp"
+    expected = manifest.resolve(item.text(0)).read_text(encoding="utf-8-sig")
+    assert preview.toPlainText() == expected
+    directory = module.child(module.childCount() - 1)
+    assert directory.text(0) == "DLL目录"
+    viewer.tree.setCurrentItem(directory)
+    assert viewer.tables.currentWidget().model().rowCount() == sum(
+        map(len, (manifest.library_dirs, manifest.libraries, manifest.runtime_files))
+    )

@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -32,8 +32,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from model.ast import Program
+from model import project_metadata
+from model.ast import Assembly, DataType, Parameter, Program, Subroutine
 from model.build_configuration import BuildConfiguration
+from model.component_events import EventParameterDefinition
+from model.dll_commands import project_dll_commands
 from model.e_language_colors import e_language_property_grid_colors
 from model.editor_settings import EditorSettings
 from model.reference_kinds import (
@@ -46,20 +49,31 @@ from model.reference_kinds import (
 )
 from model.window_form import component_property_names
 from modules.core_syntax import CORE_SYNTAX, CORE_SYNTAX_CATEGORIES
+from modules.syntax_registry import SyntaxRegistry
+from state.document import ProjectDocument
 from storage.source_identity import visible_value
 from ui import themes
 from ui.breakpoint_panel import BreakpointPanel
 from ui.call_property_editor import CallPropertyEditor, CallPropertyTarget
-from ui.diagnostic_panel import DiagnosticListWidget, DiagnosticTextEdit
+from ui.code_table_view import CodeTableView, ReferenceTableTabs
+from ui.diagnostic_panel import DiagnosticListWidget, DiagnosticTextEdit, configure_output_table_header
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
+from ui.structured_editor import StructuredCodeEditor
 from ui.tree_widgets import ConnectableTreeWidget
 
 NODE_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = int(NODE_ROLE) + 1
 DEFAULT_EXPANDED_ROLE = int(NODE_ROLE) + 2
 SUPPORT_LIBRARY_TOOLTIP_ROLE = int(NODE_ROLE) + 3
+LIBRARY_SYMBOL_LABELS = {"library_function": "函数", "type_definition": "数据类型"}
+
+
+def _library_method_label(label: str, class_name: str) -> str:
+    prefix = f"{class_name}."
+    short_name = label.removeprefix(prefix).strip()
+    return short_name or label
 
 
 def configure_table(table: QTableWidget, headers: list[str]) -> None:
@@ -114,6 +128,7 @@ class ProjectPanel(QWidget):
         self._unfiltered_expanded: dict[tuple[str, str], bool] | None = None
         self._support_library_has_project = False
         self._support_library_project_states: dict[str, bool] = {}
+        self._library_statistics: dict[tuple[str, str], dict[str, int]] = {}
         self.tabs = QTabWidget()
         self.tabs.setObjectName("WorkspaceTabs")
         self.tabs.setTabPosition(QTabWidget.TabPosition.South)
@@ -122,12 +137,10 @@ class ProjectPanel(QWidget):
         self.tabs.setUsesScrollButtons(False)
         self.tabs.tabBar().setExpanding(True)
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
-        self.tree = ConnectableTreeWidget()
+        self.tree = ConnectableTreeWidget(icons=self.icons)
         self.tree.setObjectName("ProjectTree")
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
-        self.tree.setIndentation(16)
-        self.tree.setIconSize(QSize(16, 16))
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -170,7 +183,7 @@ class ProjectPanel(QWidget):
         folder_layout.addWidget(self.filter_hint)
         folder_layout.addWidget(self.tree, 1)
         self.project_tab_index = self.tabs.addTab(folder_page, "项目")
-        self.library_tree = ConnectableTreeWidget()
+        self.library_tree = ConnectableTreeWidget(icons=self.icons)
         self.library_tree.setHeaderHidden(True)
         self.library_tree.setUniformRowHeights(True)
         self.library_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -179,7 +192,7 @@ class ProjectPanel(QWidget):
         self.library_tree.itemChanged.connect(self._support_library_item_changed)
         self.library_tree.currentItemChanged.connect(self._select_library)
         self.library_tree.itemActivated.connect(lambda item, _column: self._select_library(item, None))
-        self.syntax_tree = ConnectableTreeWidget()
+        self.syntax_tree = ConnectableTreeWidget(icons=self.icons)
         self.syntax_tree.setHeaderHidden(True)
         self.syntax_tree.setUniformRowHeights(True)
         self.syntax_tree.currentItemChanged.connect(self._select_syntax)
@@ -237,6 +250,19 @@ class ProjectPanel(QWidget):
         """显示支持库选择页，供启动页和视图入口直接调用。"""
         self.tabs.setCurrentIndex(self.support_library_tab_index)
 
+    def locate_support_library(self, module_id: str) -> bool:
+        self.show_support_libraries()
+        for index in range(self.library_tree.topLevelItemCount()):
+            item = self.library_tree.topLevelItem(index)
+            if item is not None and item.data(0, NODE_ROLE) == ("support_library", module_id):
+                with QSignalBlocker(self.library_tree):
+                    self.library_tree.setCurrentItem(item)
+                self.library_tree.scrollToItem(item)
+                self.library_tree.setFocus()
+                self._select_library(item, None)
+                return True
+        return False
+
     def show_project(self) -> None:
         """显示项目页，作为软件启动和项目工作的默认入口。"""
         self.tabs.setCurrentIndex(self.project_tab_index)
@@ -246,28 +272,28 @@ class ProjectPanel(QWidget):
             "流程控制": "flow_control",
             "系统关键词": "syntax_command",
             "数据类型": "type_definition",
-            "核心函数": "syntax_command",
+            "核心函数": "subroutine",
         }
         categories: dict[str, QTreeWidgetItem] = {}
         category: QTreeWidgetItem | None
         for name in CORE_SYNTAX_CATEGORIES:
             category = QTreeWidgetItem([name])
-            category.setIcon(0, self.icons.icon(category_icons[name]))
+            self.syntax_tree.set_node_icon(category, category_icons[name])
             self.syntax_tree.addTopLevelItem(category)
             categories[name] = category
         for syntax in CORE_SYNTAX:
             category = categories.get(syntax.category)
             if category is None:
                 category = QTreeWidgetItem([syntax.category])
-                category.setIcon(0, self.icons.icon("syntax_command"))
+                self.syntax_tree.set_node_icon(category, "syntax_command")
                 self.syntax_tree.addTopLevelItem(category)
                 categories[syntax.category] = category
             # 内部头、分支和尾节点不开放入口，由公开命令补全配套结构。
             if syntax.hidden:
                 continue
             item = QTreeWidgetItem([syntax.name])
-            icon_name = "type_definition" if syntax.category == "数据类型" else "syntax_command"
-            item.setIcon(0, self.icons.icon(icon_name))
+            icon_name = category_icons.get(syntax.category, "syntax_command")
+            self.syntax_tree.set_node_icon(item, icon_name)
             english_label = (
                 "C++ 类型" if syntax.category == "数据类型"
                 else "C++ 转换" if syntax.category == "系统关键词"
@@ -325,7 +351,7 @@ class ProjectPanel(QWidget):
         manifest,
         component_definitions: list,
         event_definitions: dict,
-    ) -> None:
+    ) -> dict[str, int]:
         """把一个支持库注册的组件及其公开接口加入树。"""
         definitions = sorted(
             (
@@ -337,9 +363,10 @@ class ProjectPanel(QWidget):
             key=lambda definition: (definition.display_name.casefold(), definition.key.casefold()),
         )
         if not definitions:
-            return
-        components_group = QTreeWidgetItem([f"组件 ({len(definitions)})"])
-        components_group.setIcon(0, self.icons.icon("component"))
+            return {}
+        statistics = {"组件": len(definitions), "组件属性": 0, "组件方法": 0, "组件事件": 0}
+        components_group = QTreeWidgetItem(["组件"])
+        self.library_tree.set_node_icon(components_group, "component")
         components_group.setData(
             0,
             NODE_ROLE,
@@ -348,12 +375,12 @@ class ProjectPanel(QWidget):
         library_item.addChild(components_group)
         interface_groups = (
             ("属性", "component_property", "variable", "properties"),
-            ("方法", "component_method", "library_function", "methods"),
+            ("方法", "component_method", "subroutine", "methods"),
             ("事件", "component_event", "syntax_command", "events"),
         )
         for definition in definitions:
             component_item = QTreeWidgetItem([definition.display_name])
-            component_item.setIcon(0, self.icons.icon("component"))
+            self.library_tree.set_node_icon(component_item, "component")
             component_item.setToolTip(
                 0,
                 f"{definition.description or '未填写说明'}\n"
@@ -381,8 +408,9 @@ class ProjectPanel(QWidget):
                         definition,
                     ) != "未设置中文名称"
                 )
-                group = QTreeWidgetItem([f"{title} ({len(values)})"])
-                group.setIcon(0, self.icons.icon(icon_name, muted=not values))
+                statistics[f"组件{title}"] += len(values)
+                group = QTreeWidgetItem([title])
+                self.library_tree.set_node_icon(group, icon_name, muted=not values)
                 group.setData(
                     0,
                     NODE_ROLE,
@@ -396,6 +424,7 @@ class ProjectPanel(QWidget):
                 component_item.addChild(group)
                 if not values:
                     empty_item = QTreeWidgetItem([f"未声明{title}"])
+                    self.library_tree.set_node_icon(empty_item, icon_name, muted=True)
                     empty_item.setDisabled(True)
                     group.addChild(empty_item)
                     continue
@@ -408,7 +437,7 @@ class ProjectPanel(QWidget):
                             definition,
                         )
                     ])
-                    child.setIcon(0, self.icons.icon(icon_name))
+                    self.library_tree.set_node_icon(child, icon_name)
                     child.setData(
                         0,
                         NODE_ROLE,
@@ -422,6 +451,7 @@ class ProjectPanel(QWidget):
                     )
                     group.addChild(child)
         components_group.setExpanded(False)
+        return statistics
 
     def set_support_libraries(
         self,
@@ -430,6 +460,7 @@ class ProjectPanel(QWidget):
         component_event_definitions=None,
     ) -> None:
         """在支持库树中直接展示已发现的 .sulib 支持库列表。"""
+        self._library_statistics.clear()
         manifests = list(manifests)
         component_definitions = list(component_definitions)
         component_event_definitions = dict(component_event_definitions or {})
@@ -448,7 +479,7 @@ class ProjectPanel(QWidget):
             return
         for manifest in sorted(manifests, key=lambda item: item.id.casefold()):
             item = QTreeWidgetItem([manifest.name])
-            item.setIcon(0, self.icons.icon("support_library"))
+            self.library_tree.set_node_icon(item, "support_library")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(0, Qt.CheckState.Unchecked)
             item.setToolTip(
@@ -460,15 +491,17 @@ class ProjectPanel(QWidget):
             item.setData(0, NODE_ROLE, ("support_library", manifest.id))
             item.setData(0, DEFAULT_EXPANDED_ROLE, False)
             self.library_tree.addTopLevelItem(item)
-            self._append_component_nodes(
+            component_statistics = self._append_component_nodes(
                 item,
                 manifest,
                 component_definitions,
                 component_event_definitions,
             )
+            self._library_statistics[manifest.id, "components"] = component_statistics
             symbols, parse_error = self._parse_library_symbols(manifest)
             if parse_error:
                 error_item = QTreeWidgetItem([f"符号解析失败：{parse_error}"])
+                self.library_tree.set_node_icon(error_item, "syntax_hidden")
                 error_item.setData(0, NODE_ROLE, ("support_library_error", manifest.id))
                 item.addChild(error_item)
                 item.setExpanded(False)
@@ -485,11 +518,12 @@ class ProjectPanel(QWidget):
                     value for value in getattr(symbols, "types", ())
                     if str(value.display_name).strip()
                 ), lambda value: value.display_name),
-                ("常量", "library_constant", "library_constant", tuple(
-                    value for value in getattr(symbols, "constants", ())
-                    if str(value.display_name).strip()
-                ), lambda value: value.display_name),
             )
+            constant_count = sum(bool(str(value.display_name).strip()) for value in getattr(symbols, "constants", ()))
+            if constant_count:
+                constant_table = QTreeWidgetItem(item, ["常量表"])
+                self.library_tree.set_node_icon(constant_table, "library_constant")
+                constant_table.setData(0, NODE_ROLE, ("support_library_group", manifest.id, "constants_table"))
 
             def symbol_icon_name(symbol_kind: str, icon_name: str | None, value) -> str:
                 """返回支持库符号在树中的图标名。"""
@@ -510,7 +544,7 @@ class ProjectPanel(QWidget):
                 category = getattr(value, "category", "")
                 description = getattr(value, "description", "") or label(value)
                 child = QTreeWidgetItem([label(value)])
-                child.setIcon(0, self.icons.icon(symbol_icon_name(symbol_kind, icon_name, value)))
+                self.library_tree.set_node_icon(child, symbol_icon_name(symbol_kind, icon_name, value))
                 child.setToolTip(
                     0,
                     f"分类：{category}\n{description}" if category else description,
@@ -527,7 +561,74 @@ class ProjectPanel(QWidget):
                 )
                 parent.addChild(child)
 
+            # 类模块单独成组：类节点下挂成员方法，与普通函数分类区分，避免点号命令混入函数分类。
+            library_classes = tuple(
+                value for value in getattr(symbols, "classes", ())
+                if str(getattr(value, "name", "")).strip()
+            )
+            statistics = {title: len(values) for title, _, _, values, _ in groups}
+            statistics["常量"] = constant_count
+            statistics["类模块"] = len(library_classes)
+            statistics.update(component_statistics)
+            self._library_statistics[manifest.id, ""] = statistics
+            self._library_statistics[manifest.id, "类模块"] = {"类模块": len(library_classes)}
+            if library_classes:
+                class_root = QTreeWidgetItem(["类模块"])
+                self.library_tree.set_node_icon(class_root, "class")
+                class_root.setToolTip(0, "可声明为变量的类模块；子节点为成员方法")
+                class_root.setData(0, NODE_ROLE, ("support_library_group", manifest.id, "类模块"))
+                item.addChild(class_root)
+                for library_class in library_classes:
+                    class_item = QTreeWidgetItem([library_class.name])
+                    self.library_tree.set_node_icon(class_item, "class")
+                    class_item.setToolTip(
+                        0,
+                        f"类模块：{library_class.name}\n"
+                        f"成员方法：{len(library_class.methods)}\n"
+                        f"来源：{library_class.source or '未标注'}",
+                    )
+                    class_item.setData(
+                        0,
+                        NODE_ROLE,
+                        ("support_library_class", manifest.id, library_class.name),
+                    )
+                    class_root.addChild(class_item)
+                    # 成员方法 + 句柄生命周期补充命令（创建实例/释放），与对象调用语法一致。
+                    method_symbols = {method.name for method in library_class.methods}
+                    lifecycle_functions = [
+                        function
+                        for function in getattr(symbols, "functions", ())
+                        if getattr(function, "category", "") == library_class.category
+                        and function.name not in method_symbols
+                        and str(getattr(function, "display_name", "")).strip()
+                    ]
+                    # 创建类生命周期命令排在成员方法之前，释放类排在末尾。
+                    creates = [item for item in lifecycle_functions
+                               if item.display_name.split(".", 1)[-1].startswith("创建")]
+                    releases = [item for item in lifecycle_functions
+                                if item not in creates]
+                    for entry in (*creates, *library_class.methods, *releases):
+                        method_label = _library_method_label(entry.label.strip() or entry.name, library_class.name)
+                        method_item = QTreeWidgetItem([method_label])
+                        self.library_tree.set_node_icon(method_item, "subroutine")
+                        description = str(entry.description).strip() or method_label
+                        method_item.setToolTip(0, description)
+                        method_item.setData(
+                            0,
+                            NODE_ROLE,
+                            ("support_library_symbol", manifest.id, "library_function", entry.name),
+                        )
+                        class_item.addChild(method_item)
+                    self._library_statistics[manifest.id, f"类模块·{library_class.name}"] = {
+                        "方法": class_item.childCount(),
+                    }
+                    class_item.setExpanded(False)
+                class_root.setExpanded(False)
+
             # 离线符号索引可能只在符号上保存分类；合并两处分类信息，避免公开符号遗漏。
+            # 类模块成员方法已在上方类节点中展示，这里排除其分类避免重复平铺；
+            # 仅当类模块节点可用时排除，兼容只有分类没有类节点的旧索引。
+            class_prefix = "类模块·" if library_classes else "\u0000"
             categories = tuple(dict.fromkeys(
                 str(category).strip()
                 for category in (
@@ -538,7 +639,7 @@ class ProjectPanel(QWidget):
                         for value in values
                     ),
                 )
-                if str(category).strip()
+                if str(category).strip() and not str(category).startswith(class_prefix)
             ))
             if categories:
                 for category in categories:
@@ -550,10 +651,13 @@ class ProjectPanel(QWidget):
                     ]
                     if not category_values:
                         continue
-                    category_item = QTreeWidgetItem([
-                        f"{category} ({len(category_values)})"
-                    ])
-                    category_item.setIcon(0, self.icons.icon("references_root"))
+                    counts: dict[str, int] = {}
+                    for symbol_kind, _, _, _ in category_values:
+                        title = LIBRARY_SYMBOL_LABELS[symbol_kind]
+                        counts[title] = counts.get(title, 0) + 1
+                    self._library_statistics[manifest.id, category] = counts
+                    category_item = QTreeWidgetItem([category])
+                    self.library_tree.set_node_icon(category_item, "references_root")
                     category_item.setToolTip(0, f"来源分类：{category}")
                     category_item.setData(
                         0,
@@ -576,6 +680,9 @@ class ProjectPanel(QWidget):
                         append_symbol(item, symbol_kind, icon_name, value, label)
             item.setExpanded(False)
             self._set_support_library_check_state(item, manifest.id)
+
+    def support_library_statistics(self, module_id: str, category: str = "") -> dict[str, int]:
+        return self._library_statistics.get((module_id, category), {})
 
     def set_support_library_project_state(
         self,
@@ -635,17 +742,16 @@ class ProjectPanel(QWidget):
         if isinstance(data, tuple) and data[0] == "support_library":
             self.support_library_selected.emit(str(data[1]), "library", "")
         elif isinstance(data, tuple) and data[0] == "support_library_group":
-            # 分组节点保留分组名，组件分组仍可打开完整支持库详情。
+            # 常量表由详情页整组绘制。
             self.support_library_selected.emit(str(data[1]), "group", str(data[2]))
+        elif isinstance(data, tuple) and data[0] == "support_library_class":
+            # 类节点复用分组路由：详情页按「类模块·类名」分类展示对应头文件与命令。
+            self.support_library_selected.emit(str(data[1]), "group", f"类模块·{data[2]}")
         elif isinstance(data, tuple) and data[0] == "support_library_symbol":
             self.support_library_selected.emit(str(data[1]), str(data[2]), str(data[3]))
-        elif (
-            isinstance(data, tuple)
-            and data[0] in {
-                "support_library_component",
-                "support_library_component_group",
-            }
-        ):
+        elif isinstance(data, tuple) and data[0] == "support_library_component_group":
+            self.support_library_selected.emit(str(data[1]), "component_group", (str(data[2]), item.text(0)))
+        elif isinstance(data, tuple) and data[0] == "support_library_component":
             self.support_library_selected.emit(str(data[1]), "component", str(data[2]))
         elif isinstance(data, tuple) and data[0] == "support_library_component_interface":
             self.support_library_selected.emit(
@@ -715,8 +821,8 @@ class ProjectPanel(QWidget):
                 menu.addSeparator()
 
         program = self._program
-        target_kind = str(program.metadata.get("target_kind", "executable")) if program else "executable"
-        is_dui = bool(program and program.metadata.get("ui_framework") == "dui")
+        target_kind = project_metadata.target_kind(program.metadata) if program else "executable"
+        is_dui = bool(program and project_metadata.ui_framework(program.metadata) == "dui")
 
         if kind == "program":
             request("new_code_file", "新建代码文件", "code_file")
@@ -770,7 +876,8 @@ class ProjectPanel(QWidget):
             elif kind in {"support_libraries_root", "support_library_group"}:
                 request("import_support_library", "导入 C++ 支持库（.sulib）…", "library")
             else:
-                request("add_module_reference", "添加C++依赖", "references_root")
+                label = "添加项目参考" if kind == "native_dependency_group" and node_id == "project" else "添加C++依赖"
+                request("add_module_reference", label, "references_root")
 
         if kind == "windows_root" and is_dui:
             request("new_form", "新建窗口", "form")
@@ -782,6 +889,14 @@ class ProjectPanel(QWidget):
         if kind == "types_root":
             request("open_declaration_file", "打开自定义数据类型表", "type_definition")
             request("add_type_definition", "新建数据类型", "type_definition")
+
+        if kind == "dll_commands_root":
+            request("open_dll_declarations", "打开 DLL 命令表", "dll_commands_root")
+            request("add_dll_command", "新建 DLL 命令", "dll_commands_root")
+
+        if kind == "constants_root":
+            request("open_constant_table", "打开常量表", "constants_root")
+            request("add_constant", "新建常量", "library_constant")
 
         if kind == "resources_root":
             request("open_resource_editor", "打开资源编辑器", "resource")
@@ -880,7 +995,11 @@ class ProjectPanel(QWidget):
 
         if kind == "module_reference":
             reference = next((item for item in self._reference_items(node_id)), None)
-            label = category_label(reference_category(reference.kind, reference.module_id)) if reference is not None else "项目依赖"
+            category = reference_category(reference.kind, reference.module_id) if reference is not None else None
+            label = category_label(category) if category is not None else "项目依赖"
+            if category in {MODULE_CATEGORY, SUPPORT_LIBRARY_CATEGORY}:
+                action_label = "转到支持库" if category == SUPPORT_LIBRARY_CATEGORY else "查看代码"
+                request("view_project_reference", action_label, "library")
             request("configure_module_reference", f"配置{label}…", "references_root")
             if reference is not None and reference.module_id:
                 request("edit_sulang_module", "编辑模块清单…", "settings")
@@ -952,7 +1071,7 @@ class ProjectPanel(QWidget):
 
     def refresh(self, program: Program, configuration: BuildConfiguration | None = None) -> None:
         self._program = program
-        self._configuration = configuration or BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+        self._configuration = configuration or project_metadata.build_configuration(program.metadata)
         self.tree.setEnabled(True)
         self.search.setEnabled(True)
         self.toolbar.setEnabled(True)
@@ -998,7 +1117,7 @@ class ProjectPanel(QWidget):
         item.setData(0, SEARCH_ROLE, node.search_text)
         item.setData(0, DEFAULT_EXPANDED_ROLE, node.expanded)
         item.setToolTip(0, node.tooltip or node.label)
-        item.setIcon(0, self.icons.icon(node.icon or node.kind, node.muted))
+        self.tree.set_node_icon(item, node.icon or node.kind, node.muted)
         if node.muted:
             item.setForeground(0, QColor(themes.current_semantic().muted))
         self._nodes[node.key] = item
@@ -1256,7 +1375,7 @@ class PropertyPanel(QWidget):
                 "sources_root": ("代码", [("数量", sum(item.file_kind == "code" for item in program.code_files)), ("格式", "纯文本 .su"), ("编辑方式", "表格 / 源码")]),
                 "assemblies_root": ("程序集", [("数量", sum(not item.is_class and item.id not in module_assemblies for item in program.assemblies)), ("编辑方式", "展开程序集查看子程序")]),
                 "classes_root": ("类模块", [("数量", sum(item.is_class and item.id not in module_assemblies for item in program.assemblies)), ("编辑方式", "展开类模块查看方法")]),
-                "dll_commands_root": ("DLL命令", [("数量", 0), ("说明", "当前版本暂未提供 DLL 命令声明编辑")]),
+                "dll_commands_root": ("DLL命令", [("数量", len(project_dll_commands(program))), ("查看方式", "命令声明与参数表")]),
                 "constants_root": ("常量表", [("数量", sum(item.id not in module_constants for item in program.constants)), ("作用域", "工程级常量"), ("引用", "#常量名")]),
                 "references_root": ("参考", [("数量", dependency_count(REFERENCE_CATEGORY)), ("用途", "外部 CMake 项目参考")]),
                 "windows_root": ("窗口", [("数量", len(program.forms)), ("编辑方式", "窗口设计器")]),
@@ -1264,9 +1383,9 @@ class PropertyPanel(QWidget):
                 "resource_editor": ("资源编辑器", [("数量", len(program.resources)), ("用途", "管理项目资源文件和资源 ID")]),
                 "global_variables_root": ("全局变量", [("数量", sum(len(assembly.global_variables) for assembly in project_assemblies)), ("作用域", "工程级声明文件")]),
                 "types_root": ("自定义数据类型", [("数量", sum(len(assembly.type_definitions) for assembly in project_assemblies)), ("作用域", "工程级声明文件")]),
-                "modules_root": ("模块引用表", [("数量", dependency_count(MODULE_CATEGORY)), ("用途", "速语言模块和语法候选")]),
-                "support_libraries_root": ("支持库引用", [("数量", dependency_count(SUPPORT_LIBRARY_CATEGORY)), ("用途", "C++ 封装的静态/动态支持库")]),
-                "native_dependencies_root": ("C++依赖", [("数量", dependency_count(NATIVE_DEPENDENCY_CATEGORY)), ("用途", "包含目录 / 源码目录 / 静态库 / 动态库 / CMake 包")]),
+                "modules_root": ("模块", [("数量", dependency_count(MODULE_CATEGORY)), ("用途", "速语言模块和语法候选")]),
+                "support_libraries_root": ("支持库", [("数量", dependency_count(SUPPORT_LIBRARY_CATEGORY)), ("用途", "C++ 封装的静态/动态支持库")]),
+                "native_dependencies_root": ("C++依赖", [("数量", dependency_count(NATIVE_DEPENDENCY_CATEGORY) + dependency_count(REFERENCE_CATEGORY)), ("用途", "项目引用 / 包含目录 / 源码目录 / 静态库 / 动态库 / CMake 包")]),
             }
             title, rows = root_details[kind]
             self.display(title, rows)
@@ -1441,7 +1560,6 @@ class SupportLibraryPage(QWidget):
         self.setObjectName("SupportLibraryPage")
         self.registry = registry
         self._current_module_id = ""
-        self._current_manifest = None
         self._has_open_project = False
         self._project_module_states: dict[str, bool] = {}
         self.add_button = QToolButton()
@@ -1460,36 +1578,6 @@ class SupportLibraryPage(QWidget):
         self.open_button.clicked.connect(self._request_open_module)
         self.project_status = QLabel()
         self.project_status.setObjectName("MutedLabel")
-        self.module_filter_bar = QWidget()
-        filter_layout = QHBoxLayout(self.module_filter_bar)
-        filter_layout.setContentsMargins(0, 0, 0, 4)
-        filter_layout.setSpacing(6)
-        self.module_filter_edit = QLineEdit()
-        self.module_filter_edit.setObjectName("ModuleFunctionFilter")
-        self.module_filter_edit.setPlaceholderText("搜索函数名、签名或说明")
-        self.module_filter_edit.setClearButtonEnabled(True)
-        self.module_filter_edit.setMinimumWidth(180)
-        self.module_scope_combo = QComboBox()
-        self.module_scope_combo.setObjectName("ModuleScopeFilter")
-        self.module_scope_combo.addItem("公开函数", "public")
-        self.module_scope_combo.addItem("全部函数", "all")
-        self.module_scope_combo.addItem("仅内部函数", "internal")
-        self.module_filter_count = QLabel()
-        self.module_filter_count.setObjectName("MutedLabel")
-        filter_layout.addWidget(self.module_filter_edit, 1)
-        filter_layout.addWidget(self.module_scope_combo)
-        filter_layout.addWidget(self.module_filter_count)
-        self._module_overview_context: tuple | None = None
-        self._module_overview_html = ""
-        self._module_filter_timer = QTimer(self)
-        self._module_filter_timer.setSingleShot(True)
-        self._module_filter_timer.setInterval(120)
-        self._module_filter_timer.timeout.connect(self._render_module_overview)
-        self.module_filter_edit.textChanged.connect(self._schedule_module_filter_refresh)
-        self.module_scope_combo.currentIndexChanged.connect(
-            self._schedule_module_filter_refresh
-        )
-        self.module_filter_bar.hide()
         self.action_bar = QWidget()
         action_layout = QHBoxLayout(self.action_bar)
         action_layout.setContentsMargins(0, 0, 0, 4)
@@ -1498,7 +1586,17 @@ class SupportLibraryPage(QWidget):
         action_layout.addWidget(self.open_button)
         action_layout.addWidget(self.project_status)
         action_layout.addStretch(1)
+        self._editor_settings = EditorSettings.defaults()
+        self._declaration_view: StructuredCodeEditor | None = None
+        self.detail_header = QLabel()
+        self.detail_header.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail_header.setWordWrap(True)
+        self.detail_tables = ReferenceTableTabs(self)
+        self.detail_tables.setAccessibleName("支持库代码表格")
         self.browser = QTextBrowser()
+        self.detail_stack = QStackedWidget(self)
+        self.detail_stack.addWidget(self.browser)
+        self.detail_stack.addWidget(self.detail_tables)
         self.browser.setOpenExternalLinks(True)
         self.browser.setReadOnly(True)
         self.browser.setPlaceholderText("从左侧支持库列表选择一个支持库")
@@ -1510,8 +1608,8 @@ class SupportLibraryPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.addWidget(self.action_bar)
-        layout.addWidget(self.module_filter_bar)
-        layout.addWidget(self.browser)
+        layout.addWidget(self.detail_header)
+        layout.addWidget(self.detail_stack)
         self.show_empty()
 
     def set_project_state(
@@ -1566,6 +1664,7 @@ class SupportLibraryPage(QWidget):
     def shutdown(self) -> None:
         """与代码页保持兼容的关闭接口；详情页没有后台资源需要释放。"""
         self.browser.clear()
+        self._clear_detail_tables()
 
     @staticmethod
     def _parse_library_symbols(manifest):
@@ -1603,29 +1702,15 @@ class SupportLibraryPage(QWidget):
             )
         )
 
-    def _clear_module_overview(self) -> None:
-        self._module_filter_timer.stop()
-        self._module_overview_context = None
-        self._module_overview_html = ""
-        self.module_filter_bar.hide()
-
-    def _schedule_module_filter_refresh(self) -> None:
-        if self._module_overview_context is None:
-            return
-        self._module_filter_timer.start()
-
     def show_empty(self) -> None:
-        self._clear_module_overview()
         self._current_module_id = ""
-        self._current_manifest = None
         self.action_bar.hide()
         self.edit_button.setEnabled(False)
         self.open_button.setEnabled(False)
         self._update_add_action()
-        self.browser.setHtml(f"<style>{self._theme_css()}</style><h2>支持库信息</h2><p class='muted'>从左侧“支持库”树选择项目，查看中文接口和说明。</p>")
+        self._show_html(f"<style>{self._theme_css()}</style><h2>支持库信息</h2><p class='muted'>从左侧“支持库”树选择项目，查看中文接口和说明。</p>")
 
     def show_syntax(self, syntax) -> None:
-        self._clear_module_overview()
         self._current_module_id = ""
         self.action_bar.hide()
         self._update_add_action()
@@ -1657,14 +1742,7 @@ class SupportLibraryPage(QWidget):
                 f"<h2>{description_title}</h2><p>{escape(syntax.description)}</p>{paired}"
                 f"{parameters}"
                 f"<h2>C++ 理解方式</h2><pre class='codebox'><code>{escape(syntax.cpp)}</code></pre>")
-        self.browser.setHtml(html)
-
-    @staticmethod
-    def _value(value) -> str:
-        if isinstance(value, (list, tuple)):
-            return "<br>".join(escape(str(item)) for item in value) or "<span class='muted'>无</span>"
-        text = str(value) if value not in (None, "") else ""
-        return escape(text) if text else "<span class='muted'>未填写</span>"
+        self._show_html(html)
 
     def _theme_css(self) -> str:
         p = themes.current_palette()
@@ -1694,516 +1772,175 @@ class SupportLibraryPage(QWidget):
                 f".codebox,pre {{background:transparent;border:1px solid {border};border-radius:6px;padding:14px;white-space:pre-wrap;}} "
                 f"a {{color:{link};}} ul {{padding-left:24px;}}")
 
-    def _table(self, rows: list[tuple[str, object]], code_labels: set[str] | None = None) -> str:
-        code_labels = code_labels or set()
-        body = "".join(
-            f"<tr><th>{escape(label)}</th><td>"
-            f"{('<code>' + self._value(value) + '</code>') if label in code_labels else self._value(value)}"
-            f"</td></tr>" for label, value in rows
-        )
-        return f"<table class='detail'><tbody>{body}</tbody></table>"
-
-    def show_group(self, manifest, category: str) -> None:
-        """显示单个符号分类及其对应头文件和开发接口。"""
-        self._clear_module_overview()
-        if manifest is None:
-            self.show_empty()
-            return
-        self._current_module_id = manifest.id
-        self.action_bar.show()
-        self._update_add_action()
-        symbols, parse_error = self._parse_library_symbols(manifest)
-        if parse_error:
-            self.browser.setHtml(
-                f"<style>{self._theme_css()}</style><h1>{escape(category)}</h1>"
-                f"<p>符号解析失败：{escape(str(parse_error))}</p>"
-            )
-            return
-
-        functions = [
-            item for item in self._public_symbols(symbols, "functions")
-            if item.category == category
-        ]
-        types = [
-            item for item in self._public_symbols(symbols, "types")
-            if item.category == category
-        ]
-        constants = [
-            item for item in self._public_symbols(symbols, "constants")
-            if item.category == category
-        ]
-        source_headers = self._category_source_headers(manifest, category)
-        function_rows = "".join(
-            f"<tr><td>{escape(item.display_name or item.name)}</td>"
-            f"<td><code>{escape(item.name)}</code></td>"
-            f"<td><code>{escape(item.signature)}</code></td>"
-            f"<td>{self._value(item.description or item.remark)}</td></tr>"
-            for item in functions
-        )
-        type_rows = "".join(
-            f"<tr><td>{escape(item.display_name or item.name)}</td>"
-            f"<td><code>{escape(item.name)}</code></td>"
-            f"<td><code>{escape(item.kind)}</code></td>"
-            f"<td>{self._value(item.description)}</td></tr>"
-            for item in types
-        )
-        constant_rows = "".join(
-            f"<tr><td>{escape(item.display_name or item.name)}</td>"
-            f"<td><code>{escape(item.name)}</code></td>"
-            f"<td><code>{escape(item.value)}</code></td>"
-            f"<td>{self._value(item.description)}</td></tr>"
-            for item in constants
-        )
-        sections = []
-        if functions:
-            sections.append(
-                f"<h2>函数 ({len(functions)})</h2><table class='symbols'><tr>"
-                f"<th>中文名称</th><th>英文名称</th><th>函数签名</th><th>说明</th></tr>"
-                f"{function_rows}</table>"
-            )
-        if types:
-            sections.append(
-                f"<h2>数据类型 ({len(types)})</h2><table class='symbols'><tr>"
-                f"<th>中文名称</th><th>英文名称</th><th>类型类别</th><th>说明</th></tr>"
-                f"{type_rows}</table>"
-            )
-        if constants:
-            sections.append(
-                f"<h2>常量 ({len(constants)})</h2><table class='symbols'><tr>"
-                f"<th>中文名称</th><th>英文名称</th><th>值</th><th>说明</th></tr>"
-                f"{constant_rows}</table>"
-            )
-        if not sections:
-            sections.append("<p class='muted'>该分类暂未解析到公开符号。</p>")
-        summary = self._table([
-            ("支持库", manifest.name),
-            ("分类", category),
-            ("来源头文件", source_headers),
-            ("函数", len(functions)),
-            ("数据类型", len(types)),
-            ("常量", len(constants)),
-        ], {"来源头文件"})
-        html = (
-            f"<style>{self._theme_css()}</style><div class='hero'><div><h1>{escape(category)}</h1>"
-            f"<div class='subtitle'>{escape(manifest.name)} · 符号分类</div></div>"
-            f"<span class='badge'>分类详情</span></div>"
-            f"{summary}"
-            f"{''.join(sections)}"
-        )
+    def _show_html(self, html: str) -> None:
+        self._clear_detail_tables()
+        self.detail_header.hide()
         self.browser.setHtml(html)
+        self.detail_stack.setCurrentWidget(self.browser)
 
-    def show_module_overview(self, manifest, assemblies, constants) -> None:
-        """模块引用概览只列声明接口，不展示源码和构建文件。"""
-        if manifest is None:
-            self.show_empty()
-            return
-        self._clear_module_overview()
-        self._current_module_id = manifest.id
-        self._current_manifest = manifest
-        self.action_bar.show()
-        root = Path(getattr(manifest, "root", "") or "")
-        self.edit_button.setEnabled(manifest.kind == "module" and bool(manifest.id) and root.is_dir())
-        self.open_button.setEnabled(root.is_dir())
-        self._update_add_action()
-        entries = []
-        for assembly in assemblies:
-            for routine in assembly.subroutines:
-                name = visible_value(routine.name).strip()
-                if not name:
-                    continue
-                signature = self._routine_signature(routine)
-                haystack = " ".join((
-                    visible_value(assembly.name),
-                    name,
-                    signature,
-                    visible_value(routine.remark),
-                )).casefold()
-                entries.append((assembly, routine, signature, haystack))
-        constants = [item for item in constants if visible_value(item.name).strip()]
-        with QSignalBlocker(self.module_filter_edit), QSignalBlocker(
-            self.module_scope_combo
-        ):
-            self.module_filter_edit.clear()
-            self.module_scope_combo.setCurrentIndex(0)
-        self._module_overview_context = (manifest, list(assemblies), entries, constants)
-        self.module_filter_bar.show()
-        self._render_module_overview()
+    def _clear_detail_tables(self) -> None:
+        if self._declaration_view is not None:
+            self._declaration_view.stop_timers()
+            self.detail_stack.removeWidget(self._declaration_view)
+            self._declaration_view.deleteLater()
+            self._declaration_view = None
+        self.detail_tables.clear_tables()
 
-    def _render_module_overview(self) -> None:
-        """按关键词和公开范围重绘模块声明，过滤只在内存条目上进行。"""
-        if self._module_overview_context is None:
-            return
-        manifest, assemblies, entries, constants = self._module_overview_context
-        query = self.module_filter_edit.text().strip()
-        keyword = query.casefold()
-        scope = str(self.module_scope_combo.currentData() or "public")
-        visible_entries = []
-        for entry in entries:
-            routine = entry[1]
-            if scope == "public" and not routine.is_public:
-                continue
-            if scope == "internal" and routine.is_public:
-                continue
-            if keyword and keyword not in entry[3]:
-                continue
-            visible_entries.append(entry)
-        public_count = sum(1 for item in entries if item[1].is_public)
-        internal_count = len(entries) - public_count
-        function_rows = "".join(
-            f"<tr><td>{escape(visible_value(assembly.name))}</td>"
-            f"<td>{escape('类模块' if assembly.is_class else '程序集')}</td>"
-            f"<td>{escape(visible_value(routine.name))}</td>"
-            f"<td>{'是' if routine.is_public else '否'}</td>"
-            f"<td><code>{escape(signature)}</code></td>"
-            f"<td>{len(routine.parameters)}</td></tr>"
-            for assembly, routine, signature, _ in visible_entries
+    def apply_editor_settings(self, settings: EditorSettings) -> None:
+        self._editor_settings = settings
+        for table in self.detail_tables.findChildren(CodeTableView):
+            table.apply_editor_settings(settings)
+        if self._declaration_view is not None:
+            self._declaration_view.apply_editor_settings(self._declaration_settings())
+
+    def _declaration_settings(self) -> EditorSettings:
+        return replace(
+            self._editor_settings, show_line_numbers=False, show_breakpoint_gutter=False, show_fold_markers=False,
         )
-        summary = self._table([
-            ("模块名称", manifest.name),
-            ("模块 ID", manifest.id),
-            ("版本", manifest.version),
-            ("类模块", sum(1 for item in assemblies if item.is_class)),
-            ("程序集", sum(1 for item in assemblies if not item.is_class)),
-            ("公开函数", public_count),
-            ("内部函数", internal_count),
-            ("当前显示", len(visible_entries)),
-            ("常量", len(constants)),
-        ], {"模块 ID", "版本"})
-        headings = {
-            "public": "公开函数",
-            "all": "全部函数",
-            "internal": "内部函数",
-        }
-        heading = headings.get(scope, "函数")
-        if keyword:
-            heading = f"{heading} · “{escape(query)}”"
-        functions = (
-            f"<h2>{heading} ({len(visible_entries)})</h2>"
-            f"<table class='symbols'><tr><th>程序集</th><th>类型</th><th>函数名称</th>"
-            f"<th>公开</th><th>函数签名</th><th>参数数量</th></tr>"
-            f"{function_rows}</table>"
-            if function_rows else f"<p class='muted'>{self._module_no_match_text(scope, query)}</p>"
+
+    def _show_routine_declaration(
+        self, name: str, return_type: str, remark: str, parameters: list[Parameter],
+    ) -> None:
+        """用编辑器的函数块连续绘制声明和参数。"""
+        routine = Subroutine(
+            name=name, return_type=DataType(return_type), is_public=True,
+            remark=remark, parameters=parameters,
         )
-        if scope == "public" and internal_count:
-            functions += (
-                f"<p class='muted'>另有 {internal_count} 个内部函数，不属于模块对外接口；"
-                f"可切换“全部函数”或“仅内部函数”查看。</p>"
-            )
-        elif scope == "internal" and internal_count:
-            functions += (
-                "<p class='muted'>内部函数不属于模块对外接口，模块外调用会受可见性限制。</p>"
-            )
-        constant_rows = "".join(
-            f"<tr><td>{escape(visible_value(item.name))}</td>"
-            f"<td><code>#{escape(visible_value(item.name))}</code></td>"
-            f"<td>{self._value(item.value)}</td>"
-            f"<td>{self._value(item.remark)}</td></tr>"
-            for item in constants
+        assembly = Assembly(name="支持库声明", subroutines=[routine])
+        document = ProjectDocument(Program(assemblies=[assembly]))
+        view = StructuredCodeEditor(
+            document, assembly.id, self.detail_stack, SyntaxRegistry(),
+            self._declaration_settings(),
+            active_subroutine_id=routine.id, lazy_routines=True, read_only=True, declaration_only=True,
         )
-        constant_table = (
-            f"<h2>常量 ({len(constants)})</h2><table class='symbols'><tr>"
-            f"<th>常量名称</th><th>引用格式</th><th>值</th><th>说明</th></tr>"
-            f"{constant_rows}</table>"
-            if constant_rows and not keyword and scope == "public" else ""
-        )
-        self.module_filter_count.setText(f"显示 {len(visible_entries)} / {len(entries)}")
-        html = (
-            f"<style>{self._theme_css()}</style><div class='hero'><div>"
-            f"<h1>{escape(manifest.name)}</h1><div class='subtitle'>速语言模块 · 声明接口</div></div>"
-            f"<span class='badge'>模块引用</span></div>{summary}{functions}{constant_table}"
-        )
-        if html != self._module_overview_html:
-            self._module_overview_html = html
-            self.browser.setHtml(html)
+        self._declaration_view = view
+        self.detail_stack.addWidget(view)
+        self.detail_stack.setCurrentWidget(view)
+        view.refresh_line_numbers()
+
+    def _add_detail_table(self, title: str, columns: Sequence[str], rows: Iterable[Sequence[object]]) -> None:
+        self.detail_tables.add_table(title, columns, rows, self._editor_settings)
+        self.detail_tables.show()
+
+    def _show_reference_header(
+        self, title: str, rows: Iterable[tuple[str, object]], *, statistics: dict[str, int] | None = None,
+    ) -> None:
+        """固定显示当前节点信息，代码表格放在信息下方。"""
+        self._clear_detail_tables()
+        self.browser.clear()
+        summary = "    ".join(f"{label}：{value}" for label, value in rows if value not in ("", None))
+        lines = [title]
+        if summary:
+            lines.append(summary)
+        if statistics:
+            lines.append("统计：" + "    ".join(f"{label} {count} 项" for label, count in statistics.items()))
+        self.detail_header.setText("\n".join(lines))
+        self.detail_header.show()
+        self.detail_stack.setCurrentWidget(self.detail_tables)
+        self.detail_tables.hide()
 
     @staticmethod
-    def _module_no_match_text(scope: str, query: str) -> str:
-        if query:
-            return f"没有匹配“{escape(query)}”的函数。"
-        if scope == "internal":
-            return "该模块没有内部函数。"
-        return "该模块没有公开函数。"
+    def _yes_no(value: bool) -> str:
+        return "是" if value else "否"
 
-    def show_module_assembly(self, module_name: str, assembly, routine=None, *, program=None) -> None:
-        """展示模块程序集或函数的声明信息，不加载任何模块源码。"""
-        self._clear_module_overview()
+    def _add_symbol_tables(self, types, constants) -> None:
+        if types:
+            self._add_detail_table(
+                "数据类型", ("类型名称", "英文名称", "类型类别", "备注"),
+                ((item.display_name or item.name, item.name, item.kind, item.description) for item in types),
+            )
+        if constants:
+            self._add_detail_table(
+                "常量", ("常量名", "英文名称", "值", "备注"),
+                ((item.display_name or item.name, item.name, item.value, item.description) for item in constants),
+            )
+
+    def _set_manifest_actions(self, manifest) -> None:
+        self._current_module_id = manifest.id
+        self.action_bar.show()
+        has_directory = Path(manifest.root).is_dir()
+        self.edit_button.setEnabled(manifest.kind in {"module", "dynamic"} and bool(manifest.id) and has_directory)
+        self.open_button.setEnabled(has_directory)
+        self._update_add_action()
+
+    def show_group(self, manifest, category: str, *, statistics: dict[str, int] | None = None) -> None:
+        """分类显示当前信息，常量表显示整组声明。"""
+        if manifest is None:
+            self.show_empty()
+            return
+        self._set_manifest_actions(manifest)
+        if category == "constants_table":
+            symbols, error = self._parse_library_symbols(manifest)
+            rows = [("支持库", manifest.name)]
+            if error:
+                rows.append(("符号解析失败", str(error)))
+            constants = self._public_symbols(symbols, "constants")
+            self._show_reference_header("常量表", rows, statistics={"常量": len(constants)})
+            self._add_detail_table(
+                "常量表", ("常量名", "英文名称", "值", "备注"),
+                ((item.display_name or item.name, item.name, item.value, item.description) for item in constants),
+            )
+            return
+        name = "组件" if category == "components" else category
+        headers = self._category_source_headers(manifest, category)
+        self._show_reference_header(name, [("支持库", manifest.name), ("来源头文件", "、".join(headers))],
+                                    statistics=statistics)
+
+    def show_module_assembly(self, module_name: str, assembly, routine=None) -> None:
+        """在表格中查看模块声明和继承方法。"""
         self._current_module_id = ""
-        self._current_manifest = None
         self.action_bar.hide()
         assembly_name = visible_value(assembly.name)
         category = "类模块" if assembly.is_class else "程序集"
         if routine is None:
-            from model.class_symbols import class_methods
-
-            methods = (
-                class_methods(program, assembly)
-                if assembly.is_class and program is not None
-                else [(assembly, item) for item in assembly.subroutines]
-            )
-            public_count = sum(1 for _owner, item in methods if item.is_public)
-            rows = [
-                ("所属模块", module_name),
-                ("名称", assembly_name),
-                ("类型", category),
-                ("公开函数", public_count),
-                ("内部函数", len(methods) - public_count),
-                ("说明", assembly.remark),
-            ]
-            if assembly.is_class and assembly.base_class:
-                rows.insert(3, ("基类", visible_value(assembly.base_class)))
-            source_header = "<th>来源</th>" if assembly.is_class else ""
-            function_rows = "".join(
-                f"<tr><td>{escape(visible_value(item.name))}</td>"
-                f"<td>{'是' if item.is_public else '否'}</td>"
-                f"<td><code>{escape(self._routine_signature(item))}</code></td>"
-                f"<td>{len(item.parameters)}</td>"
-                f"<td>{self._value(item.remark)}</td>"
-                f"{f'<td>{escape(visible_value(owner.name))}</td>' if assembly.is_class else ''}</tr>"
-                for owner, item in sorted(
-                    methods,
-                    key=lambda pair: (
-                        not pair[1].is_public,
-                        visible_value(pair[1].name).casefold(),
-                    ),
-                )
-                if visible_value(item.name).strip()
-            )
-            body = (
-                f"<h2>函数 ({len(methods)})</h2>"
-                f"<table class='symbols'><tr><th>函数名称</th><th>公开</th><th>函数签名</th>"
-                f"<th>参数数量</th><th>说明</th>{source_header}</tr>{function_rows}</table>"
-                if function_rows else "<p class='muted'>该程序集没有函数。</p>"
-            )
-            if assembly.is_class and assembly.base_class:
-                body = (
-                    f"<p class='muted'>基类：{escape(visible_value(assembly.base_class))}；"
-                    "基类字段和方法由继承解析进入代码候选。</p>"
-                ) + body
-            html = (
-                f"<style>{self._theme_css()}</style><div class='hero'><div>"
-                f"<h1>{escape(assembly_name)}</h1>"
-                f"<div class='subtitle'>{escape(module_name)} · {category}</div></div>"
-                f"<span class='badge'>{category}</span></div>"
-                f"{self._table(rows)}{body}"
-            )
-            self.browser.setHtml(html)
+            self._show_reference_header(assembly_name, [
+                ("所属模块", module_name), ("类型", category),
+                ("基类", visible_value(assembly.base_class)), ("备注", assembly.remark),
+            ])
             return
         parameters = [item for item in routine.parameters if visible_value(item.name).strip()]
-        parameter_rows = "".join(
-            f"<tr><td>{escape(visible_value(item.name))}</td>"
-            f"<td><code>{escape(visible_value(item.type.name))}</code></td>"
-            f"<td>{'是' if item.is_array else '否'}</td>"
-            f"<td>{'是' if item.is_by_ref else '否'}</td>"
-            f"<td>{self._value(item.remark)}</td></tr>"
-            for item in parameters
-        )
-        rows = [
-            ("所属模块", module_name),
-            ("所属程序集", assembly_name),
-            ("类型", category),
-            ("函数名称", visible_value(routine.name)),
-            ("公开", "是" if routine.is_public else "否"),
-            ("函数签名", self._routine_signature(routine)),
-            ("返回值", visible_value(routine.return_type.name)),
-            ("参数数量", len(parameters)),
-            ("说明", routine.remark),
-        ]
-        body = (
-            f"<h2>参数 ({len(parameters)})</h2><table class='symbols'><tr>"
-            f"<th>参数名称</th><th>参数类型</th><th>数组</th><th>引用</th><th>说明</th></tr>"
-            f"{parameter_rows}</table>"
-            if parameter_rows else "<h2>参数</h2><p class='muted'>该函数没有参数。</p>"
-        )
-        html = (
-            f"<style>{self._theme_css()}</style><div class='hero'><div>"
-            f"<h1>{escape(visible_value(routine.name))}</h1>"
-            f"<div class='subtitle'>{escape(module_name)} · {escape(assembly_name)}</div></div>"
-            f"<span class='badge'>函数</span></div>"
-            f"{self._table(rows, {'函数签名'})}{body}"
-        )
-        self.browser.setHtml(html)
-
-    @staticmethod
-    def _routine_signature(routine) -> str:
-        parameters = "、".join(
-            f"{visible_value(item.name)}: {visible_value(item.type.name)}".rstrip(": ")
-            for item in routine.parameters if visible_value(item.name).strip()
-        )
-        signature = f"{visible_value(routine.name)} ({parameters})"
-        return_type = visible_value(routine.return_type.name).strip()
-        return f"{signature} → {return_type}" if return_type else signature
-
-    def show_constant_list(
-        self,
-        constants,
-        *,
-        title: str = "常量表",
-        subtitle: str = "工程常量",
-    ) -> None:
-        """在中央页显示常量列表，不展开项目树常量节点。"""
-        self._clear_module_overview()
-        self._current_module_id = ""
-        self._current_manifest = None
-        self.action_bar.hide()
-        self._update_add_action()
-        constants = [
-            item for item in constants if visible_value(item.name).strip()
-        ]
-        rows = "".join(
-            f"<tr><td>{escape(visible_value(item.name))}</td>"
-            f"<td><code>#{escape(visible_value(item.name))}</code></td>"
-            f"<td>{self._value(item.value)}</td>"
-            f"<td>{'是' if item.is_public else '否'}</td>"
-            f"<td>{self._value(item.remark)}</td></tr>"
-            for item in constants
-        )
-        public_count = sum(1 for item in constants if item.is_public)
-        summary = self._table([
-            ("范围", subtitle),
-            ("常量数量", len(constants)),
-            ("公开", public_count),
-            ("私有", len(constants) - public_count),
+        self._show_reference_header("子程序", [
+            ("所属模块", module_name), ("所属程序集", assembly_name), ("类型", category),
+            ("子程序名", visible_value(routine.name)), ("公开", self._yes_no(routine.is_public)),
+            ("返回值类型", visible_value(routine.return_type.name)),
+            ("参数数量", len(parameters)), ("备注", routine.remark),
         ])
-        table = (
-            f"<h2>常量 ({len(constants)})</h2><table class='symbols'><tr>"
-            f"<th>常量名称</th><th>引用格式</th><th>值</th><th>公开</th><th>说明</th></tr>"
-            f"{rows}</table>"
-            if rows else "<p class='muted'>当前没有常量。</p>"
-        )
-        self.browser.setHtml(
-            f"<style>{self._theme_css()}</style><div class='hero'><div>"
-            f"<h1>{escape(title)}</h1><div class='subtitle'>{escape(subtitle)}</div></div>"
-            f"<span class='badge'>常量表</span></div>{summary}{table}"
-        )
+        self._add_detail_table("子程序", ("子程序名", "返回值类型", "公开", "备注"), (
+            (visible_value(routine.name), visible_value(routine.return_type.name), self._yes_no(routine.is_public),
+             routine.remark),
+        ))
+        self._add_detail_table("参数", ("参数名", "类型", "参考", "可空", "数组", "备注"), (
+            (visible_value(item.name), visible_value(item.type.name), self._yes_no(item.is_by_ref),
+             self._yes_no(item.is_nullable), self._yes_no(item.is_array), item.remark)
+            for item in parameters
+        ))
+
+    def show_constant_list(self, constants, *, title: str = "常量表", subtitle: str = "工程常量") -> None:
+        """在中央页按表格查看模块常量。"""
+        self._current_module_id = ""
+        self.action_bar.hide()
+        constants = [item for item in constants if visible_value(item.name).strip()]
+        self._show_reference_header(title, [("范围", subtitle), ("常量数量", len(constants))])
+        self._add_detail_table(title, ("常量名", "引用格式", "值", "公开", "备注"), (
+            (visible_value(item.name), f"#{visible_value(item.name)}", item.value,
+             self._yes_no(item.is_public), item.remark) for item in constants
+        ))
 
     def show_module_constant(self, module_name: str, constant) -> None:
-        """展示模块常量，不打开所属模块源码。"""
-        self._clear_module_overview()
-        self._current_module_id = ""
-        self._current_manifest = None
-        self.action_bar.hide()
-        name = visible_value(constant.name)
-        rows = [
-            ("所属模块", module_name),
-            ("常量名称", name),
-            ("引用格式", f"#{name}"),
-            ("常量值", constant.value),
-            ("公开", "是" if constant.is_public else "否"),
-            ("说明", constant.remark),
-        ]
-        self.browser.setHtml(
-            f"<style>{self._theme_css()}</style><div class='hero'><div>"
-            f"<h1>{escape(name)}</h1><div class='subtitle'>{escape(module_name)} · 模块常量</div></div>"
-            f"<span class='badge'>常量</span></div>{self._table(rows, {'引用格式'})}"
-        )
+        self.show_constant_list([constant], title="模块常量", subtitle=module_name)
 
-    def show_manifest(self, manifest) -> None:
-        """显示支持库文件、构建信息和公开接口汇总。"""
-        self._clear_module_overview()
+    def show_manifest(self, manifest, *, statistics: dict[str, int] | None = None) -> None:
+        """查看支持库自身信息，接口表格由子项触发。"""
         if manifest is None:
             self.show_empty()
             return
-        self._current_module_id = manifest.id
-        self._current_manifest = manifest
-        self.action_bar.show()
-        root = Path(getattr(manifest, "root", "") or "")
-        self.edit_button.setEnabled(
-            manifest.kind in {"module", "dynamic"} and bool(manifest.id) and root.is_dir()
-        )
-        self.open_button.setEnabled(root.is_dir())
-        self._update_add_action()
-        symbols, parse_error = self._parse_library_symbols(manifest)
-        functions = [] if parse_error else self._public_symbols(symbols, "functions")
-        types = [] if parse_error else self._public_symbols(symbols, "types")
-        constants = [] if parse_error else self._public_symbols(symbols, "constants")
-        function_rows = ""
-        for item in functions:
-            parameter_names = "、".join(
-                f"{parameter.display_name or parameter.name}（{parameter.name}）"
-                for parameter in item.parameters
-            )
-            function_rows += (
-                f"<tr><td>{escape(item.display_name)}</td>"
-                f"<td><code>{escape(item.name)}</code></td>"
-                f"<td><code>{escape(item.signature)}</code></td>"
-                f"<td>{self._value(parameter_names)}</td>"
-                f"<td>{self._value(item.description or item.remark)}</td></tr>"
-            )
-        type_rows = ""
-        for item in types:
-            member_names = "、".join(
-                f"{member.display_name or member.name}（{member.name}）"
-                for member in item.members
-            )
-            type_rows += (
-                f"<tr><td>{escape(item.display_name)}</td>"
-                f"<td><code>{escape(item.name)}</code></td>"
-                f"<td><code>{escape(item.kind)}</code></td>"
-                f"<td>{self._value(member_names)}</td>"
-                f"<td>{self._value(item.description)}</td></tr>"
-            )
-        constant_rows = "".join(
-            f"<tr><td>{escape(item.display_name)}</td>"
-            f"<td><code>{escape(item.name)}</code></td>"
-            f"<td><code>{escape(item.value)}</code></td>"
-            f"<td>{self._value(item.description)}</td></tr>"
-            for item in constants
-        )
-        display_kind = "组件支持库" if manifest.is_component_library else "普通支持库"
-        component_definitions = []
-        if manifest.is_component_library and self.registry is not None:
-            component_definitions = [
-                definition
-                for definition in self.registry.component_definitions.values()
-                if definition.module_id == manifest.id
-            ]
-        component_rows = ""
-        for definition in component_definitions:
-            event_names = "、".join(
-                getattr(
-                    self.registry.component_event_definitions.get(key),
-                    "display_name",
-                    "",
-                ) or "未设置中文名称"
-                for key in definition.events
-            ) or "无"
-            property_names = "、".join(
-                definition.property_display_name(key)
-                for key in component_property_names(definition.key, definition)
-            ) or "无"
-            component_rows += (
-                f"<tr><td>{escape(definition.display_name)}</td>"
-                f"<td>{escape(event_names)}</td>"
-                f"<td>{escape(property_names)}</td></tr>"
-            )
-        html = f"""
-        <style>{self._theme_css()}</style>
-        <div class='hero'><div><h1>{escape(manifest.name)}</h1><div class='subtitle'>支持库开发信息与公开接口</div></div><span class='badge'>{escape(display_kind)}</span></div>
-        <h2>基本信息</h2>{self._table([
-            ('名称', manifest.name), ('支持库 ID', manifest.id), ('版本', manifest.version),
-            ('清单版本', manifest.manifest_version), ('API 版本', manifest.api_version),
-            ('ABI', manifest.abi), ('类型', display_kind),
-            ('作者', manifest.author), ('说明', manifest.documentation),
-            ('函数数量', len(functions)), ('数据类型数量', len(types)), ('常量数量', len(constants)),
-        ], {'支持库 ID', '版本', '清单版本', 'API 版本', 'ABI'})}
-        <h2>文件与构建信息</h2>{self._table([
-            ('头文件', manifest.headers), ('源码文件', manifest.sources),
-            ('符号索引', manifest.symbol_index), ('运行时文件', manifest.runtime_files),
-            ('全部文件', manifest.files), ('包含目录', manifest.include_dirs),
-            ('库目录', manifest.library_dirs), ('链接库', manifest.libraries),
-            ('编译定义', manifest.compile_definitions), ('工具链', manifest.toolchains),
-            ('构建配置', manifest.configurations), ('依赖', manifest.dependencies),
-        ], {'头文件', '源码文件', '符号索引', '运行时文件', '全部文件', '包含目录', '库目录', '链接库', '编译定义', '工具链', '构建配置', '依赖'})}
-        {('<h2>组件 (' + str(len(component_definitions)) + ')</h2><table class="symbols"><tr><th>名称</th><th>事件</th><th>属性</th></tr>' + component_rows + '</table>') if component_definitions else ''}
-        <h2>函数 ({len(functions)})</h2>
-        {('<table class="symbols"><tr><th>中文名称</th><th>英文名称</th><th>函数签名</th><th>参数</th><th>说明</th></tr>' + function_rows + '</table>') if functions else '<p class="muted">没有函数。</p>'}
-        <h2>数据类型 ({len(types)})</h2>
-        {('<table class="symbols"><tr><th>中文名称</th><th>英文名称</th><th>类型类别</th><th>成员</th><th>说明</th></tr>' + type_rows + '</table>') if types else '<p class="muted">没有数据类型。</p>'}
-        <h2>常量 ({len(constants)})</h2>
-        {('<table class="symbols"><tr><th>中文名称</th><th>英文名称</th><th>值</th><th>说明</th></tr>' + constant_rows + '</table>') if constants else '<p class="muted">没有常量。</p>'}
-        {('<p class="muted">支持库接口读取失败：' + escape(str(parse_error)) + '</p>') if parse_error else ''}
-        """
-        self.browser.setHtml(html)
+        self._set_manifest_actions(manifest)
+        self._show_reference_header(manifest.name, [
+            ("支持库 ID", manifest.id), ("版本", manifest.version),
+            ("清单版本", manifest.manifest_version), ("API 版本", manifest.api_version),
+            ("ABI", manifest.abi), ("类型", "组件支持库" if manifest.is_component_library else "普通支持库"),
+            ("来源目录", manifest.root), ("作者", manifest.author), ("说明", manifest.documentation),
+        ], statistics=statistics)
 
     def _find_component_definition(self, module_id: str, component_key: str):
         """只在指定支持库中查找组件，避免重复 key 显示到错误来源。"""
@@ -2235,10 +1972,7 @@ class SupportLibraryPage(QWidget):
             return
         definition = self._find_component_definition(manifest.id, component_key)
         if definition is None:
-            self.browser.setHtml(
-                f"<style>{self._theme_css()}</style><h1>组件接口</h1>"
-                f"<p class='muted'>未找到组件 {escape(component_key)}，可能支持库已重新加载。</p>"
-            )
+            self._show_reference_header("组件接口", [("状态", f"未找到组件 {component_key}，可能支持库已重新加载。")])
             return
 
         base_rows: list[tuple[str, object]] = [
@@ -2247,18 +1981,13 @@ class SupportLibraryPage(QWidget):
             ("组件名称", definition.display_name),
             ("组件 key", definition.key),
         ]
-        extra = ""
+        parameters: tuple[EventParameterDefinition, ...] = ()
+        routine_name = ""
+        return_type = ""
+        description = ""
+        repeats_last_parameter = False
+        statistics = None
         if symbol_kind == "component":
-            event_names = []
-            event_definitions = (
-                self.registry.component_event_definitions
-                if self.registry is not None
-                else {}
-            )
-            for event_key in definition.events:
-                event = event_definitions.get(event_key)
-                display_name = getattr(event, "display_name", "")
-                event_names.append(display_name or "未设置中文名称")
             rows = base_rows + [
                 ("说明", definition.description or "未填写"),
                 ("DUI 类", getattr(definition.dui, "class_name", "") or "未声明"),
@@ -2269,57 +1998,52 @@ class SupportLibraryPage(QWidget):
                 ("名称前缀", definition.name_prefix),
                 ("默认文本", definition.default_text),
                 ("默认尺寸", f"{definition.default_width} × {definition.default_height}"),
-                ("属性", tuple(
-                    definition.property_display_name(key)
-                    for key in component_property_names(definition.key, definition)
-                )),
-                ("方法", tuple(
-                    definition.method_display_name(key)
-                    for key in definition.methods
-                ) or ("未声明",)),
-                ("事件", tuple(event_names) or ("未声明",)),
             ]
+            statistics = {
+                "属性": len(component_property_names(definition.key, definition)),
+                "方法": len(definition.methods),
+                "事件": len(definition.events),
+            }
             title = f"组件 · {definition.display_name}"
         elif symbol_kind == "component_property":
             default_values = dict(definition.property_defaults)
             interface = definition.property_interface(interface_key)
+            property_name = definition.property_display_name(interface_key)
+            property_type = getattr(interface, "type_name", "") or "未声明"
             rows = base_rows + [
                 ("接口类型", "属性"),
-                ("中文名称", definition.property_display_name(interface_key)),
                 ("英文 key", interface_key),
-                ("中文类型", getattr(interface, "type_name", "") or "未声明"),
                 ("说明", getattr(interface, "description", "") or "未填写"),
                 ("默认值", default_values.get(interface_key, "未设置")),
             ]
-            title = f"组件属性 · {definition.property_display_name(interface_key)}"
+            if interface is not None and interface.runtime_only:
+                rows.append(("使用范围", "运行时可读写"))
+            title = f"组件属性 · {property_name}"
         elif symbol_kind == "component_method":
             interface = definition.method_interface(interface_key)
             parameters = tuple(getattr(interface, "parameters", ()))
+            routine_name = definition.method_display_name(interface_key)
+            return_type = getattr(interface, "return_display_type", "") or "无返回值"
+            description = getattr(interface, "description", "")
+            arguments = []
+            for parameter in parameters:
+                label = parameter.name or parameter.key
+                qualifier = "数组" if parameter.is_array else ""
+                argument = f"{parameter.type_name}{qualifier} {label}"
+                arguments.append(f"［{argument}］" if parameter.is_optional else argument)
+            repeats_last_parameter = bool(interface and interface.repeat_last_parameter and parameters)
+            if repeats_last_parameter:
+                arguments.append("...")
+            signature = f"〈{return_type}〉 对象．{routine_name}（{'，'.join(arguments)}）"
             rows = base_rows + [
                 ("接口类型", "方法"),
-                ("中文名称", definition.method_display_name(interface_key)),
+                ("调用格式", signature),
                 ("英文 key", interface_key),
+                ("来源头文件", getattr(definition.dui, "header", "")),
                 ("说明", getattr(interface, "description", "") or "未填写"),
-                ("返回值名称", getattr(interface, "return_display_name", "") or "未设置"),
-                ("返回值类型", getattr(interface, "return_display_type", "") or "未设置"),
+                ("返回值名称", getattr(interface, "return_display_name", "")),
             ]
-            parameter_rows = "".join(
-                f"<tr><td>{escape(parameter.name)}</td>"
-                f"<td><code>{escape(parameter.key or '未声明')}</code></td>"
-                f"<td>{escape(parameter.type_name)}</td>"
-                f"<td>{'是' if parameter.is_by_ref else '否'}</td>"
-                f"<td>{'是' if parameter.is_array else '否'}</td>"
-                f"<td>{self._value(parameter.remark)}</td></tr>"
-                for parameter in parameters
-            )
-            extra = (
-                "<h2>方法参数</h2><table class='symbols'><tr><th>中文名称</th>"
-                "<th>英文 key</th><th>类型</th><th>引用</th><th>数组</th><th>说明</th></tr>"
-                f"{parameter_rows}</table>"
-                if parameters
-                else "<h2>方法参数</h2><p class='muted'>该方法没有参数。</p>"
-            )
-            title = f"组件方法 · {definition.method_display_name(interface_key)}"
+            title = f"组件方法 · {routine_name}"
         else:
             event = (
                 self.registry.component_event_definitions.get(interface_key)
@@ -2327,6 +2051,9 @@ class SupportLibraryPage(QWidget):
                 else None
             )
             parameters = tuple(getattr(event, "parameters", ()))
+            routine_name = getattr(event, "display_name", "") or interface_key
+            return_type = getattr(event, "return_type", "") or "无返回值"
+            description = getattr(event, "description", "")
             rows = base_rows + [
                 ("接口类型", "事件"),
                 ("事件名称", getattr(event, "display_name", "") or "未设置中文名称"),
@@ -2334,132 +2061,120 @@ class SupportLibraryPage(QWidget):
                 ("说明", getattr(event, "description", "") or "未填写"),
                 ("参数数量", len(parameters)),
             ]
-            parameter_rows = "".join(
-                f"<tr><td>{escape(parameter.name)}</td>"
-                f"<td><code>{escape(parameter.key or '未声明')}</code></td>"
-                f"<td>{escape(parameter.type_name)}</td>"
-                f"<td>{'是' if parameter.is_by_ref else '否'}</td>"
-                f"<td>{'是' if parameter.is_array else '否'}</td>"
-                f"<td>{self._value(parameter.remark)}</td></tr>"
-                for parameter in parameters
-            )
-            extra = (
-                "<h2>事件参数</h2><table class='symbols'><tr><th>中文名称</th><th>英文 key</th><th>类型</th>"
-                f"<th>引用</th><th>数组</th><th>说明</th></tr>{parameter_rows}</table>"
-                if parameters
-                else "<h2>事件参数</h2><p class='muted'>该事件没有参数。</p>"
-            )
             title = f"组件事件 · {getattr(event, 'display_name', '') or '未设置中文名称'}"
-        self.browser.setHtml(
-            f"<style>{self._theme_css()}</style><h1>{escape(title)}</h1>"
-            f"{self._table(rows, {'支持库 ID', '组件 key', 'DUI 类', 'DUI 头文件', '创建方式', '实现方式', '窗口样式', '英文 key'})}{extra}"
-        )
+        self._show_reference_header(title, rows, statistics=statistics)
+        if symbol_kind in {"component_method", "component_event"}:
+            self._show_routine_declaration(
+                routine_name, return_type, description,
+                [
+                    Parameter(
+                        name=param.name or param.key, type=DataType(param.type_name),
+                        is_by_ref=param.is_by_ref, is_nullable=param.is_optional, is_array=param.is_array,
+                        remark="；".join(filter(None, (
+                            param.remark, "可省略" if param.is_optional else "",
+                            "可重复传入" if repeats_last_parameter and index == len(parameters) - 1 else "",
+                            f"英文名称：{param.key}" if param.key and param.key != param.name else "",
+                        ))),
+                    )
+                    for index, param in enumerate(parameters)
+                ],
+            )
+        elif symbol_kind == "component_property":
+            self._add_detail_table("接口声明", ("属性名", "类型", "英文名称"), (
+                (property_name, property_type, interface_key),
+            ))
 
     def show_symbol(self, manifest, symbol_kind: str, symbol_name: object) -> None:
-        """显示支持库树中的普通符号或组件接口详细信息。"""
-        self._clear_module_overview()
+        """显示支持库函数、类型、常量或组件的只读声明表格。"""
         if manifest is None:
             self.show_empty()
             return
-        self._current_module_id = manifest.id
-        self.action_bar.show()
-        self._update_add_action()
-        if symbol_kind in {
-            "component",
-            "component_property",
-            "component_method",
-            "component_event",
-        }:
+        self._set_manifest_actions(manifest)
+        if symbol_kind == "component_group" and isinstance(symbol_name, tuple) and len(symbol_name) == 2:
+            component_key, title = symbol_name
+            definition = self._find_component_definition(manifest.id, component_key)
+            statistics = None
+            if definition is not None:
+                counts = {
+                    "属性": len(component_property_names(definition.key, definition)),
+                    "方法": len(definition.methods),
+                    "事件": len(definition.events),
+                }
+                if title in counts:
+                    statistics = {title: counts[title]}
+            self._show_reference_header(title, [
+                ("支持库", manifest.name), ("组件", definition.display_name if definition else component_key),
+            ], statistics=statistics)
+            return
+        if symbol_kind in {"component", "component_property", "component_method", "component_event"}:
             self._show_component_symbol(manifest, symbol_kind, symbol_name)
             return
         if symbol_kind == "group":
             self.show_group(manifest, str(symbol_name))
             return
-        symbol_name = str(symbol_name)
-        symbols, parse_error = self._parse_library_symbols(manifest)
-        if parse_error:
-            self.browser.setHtml(f"<p>符号解析失败：{escape(str(parse_error))}</p>")
-            return
-        symbol = None
-        title = "支持库符号"
-        rows: list[tuple[str, object]] = [("所属支持库", manifest.name), ("支持库 ID", manifest.id)]
-        if symbol_kind == "library_function":
-            symbol = next((item for item in symbols.functions if item.name == symbol_name), None)
-            title = f"函数 · {symbol.display_name or '未设置中文名称'}" if symbol is not None else "函数"
-            if symbol is not None:
-                rows += [("中文名称", symbol.display_name or "未设置中文名称"),
-                         ("英文名称", symbol.name),
-                         ("函数签名", symbol.signature),
-                         ("分类", symbol.category or "未分类"),
-                         ("返回值名称", symbol.return_display_name or "未设置"),
-                         ("返回值中文类型", symbol.return_display_type or "未设置"),
-                         ("C++ 返回类型", symbol.return_type or "未声明"),
-                         ("参数数量", len(symbol.parameters)),
-                         ("说明", symbol.description or symbol.remark)]
-                params = "".join(
-                    f"<tr><td>{escape(param.display_name or '未设置中文名称')}</td>"
-                    f"<td><code>{escape(param.name)}</code></td>"
-                    f"<td>{escape(param.display_type or '未设置')}</td>"
-                    f"<td><code>{escape(param.type or '未声明')}</code></td>"
-                    f"<td>{'是' if param.is_by_ref else '否'}</td><td>{'是' if param.is_array else '否'}</td>"
-                    f"<td>{self._value(param.description)}</td></tr>" for param in symbol.parameters
-                )
-                extra = (f"<h2>参数列表</h2><table class='symbols'><tr><th>中文名称</th><th>英文名称</th>"
-                         f"<th>中文类型</th><th>C++ 类型</th>"
-                         f"<th>引用参数</th><th>数组参数</th><th>参数说明</th></tr>{params}</table>"
-                         if params else "<h2>参数列表</h2><p class='muted'>无参数。</p>")
-            else:
-                extra = "<p class='muted'>未找到该函数，可能支持库清单已更新。</p>"
-        elif symbol_kind == "type_definition":
-            symbol = next((item for item in symbols.types if item.name == symbol_name), None)
-            title = f"数据类型 · {symbol.display_name or '未设置中文名称'}" if symbol is not None else "数据类型"
-            if symbol is not None:
-                rows += [("中文名称", symbol.display_name or "未设置中文名称"),
-                         ("英文名称", symbol.name),
-                         ("类型类别", symbol.kind),
-                         ("分类", symbol.category or "未分类"), ("成员数量", len(symbol.members)),
-                         ("说明", symbol.description)]
-                members = "".join(
-                    f"<tr><td>{escape(member.display_name or '未设置中文名称')}</td>"
-                    f"<td><code>{escape(member.name)}</code></td>"
-                    f"<td>{escape(member.display_type or '未设置')}</td>"
-                    f"<td><code>{escape(member.type or '未声明')}</code></td>"
-                    f"<td>{'是' if member.is_by_ref else '否'}</td><td>{self._value(member.description)}</td></tr>"
-                    for member in symbol.members
-                )
-                extra = (f"<h2>成员列表</h2><table class='symbols'><tr><th>中文名称</th><th>英文名称</th>"
-                         f"<th>中文类型</th><th>C++ 类型</th>"
-                         f"<th>引用成员</th><th>成员说明</th></tr>{members}</table>"
-                         if members else "<h2>成员列表</h2><p class='muted'>未解析到成员信息。</p>")
-            else:
-                extra = "<p class='muted'>未找到该数据类型，可能支持库清单已更新。</p>"
-        elif symbol_kind == "library_constant":
-            symbol = next((item for item in symbols.constants if item.name == symbol_name), None)
-            title = f"常量 · {symbol.display_name or '未设置中文名称'}" if symbol is not None else "常量"
-            if symbol is not None:
-                rows += [("中文名称", symbol.display_name or "未设置中文名称"),
-                         ("英文名称", symbol.name),
-                         ("分类", symbol.category or "未分类"),
-                         ("常量类型", symbol.type or "未声明"),
-                         ("常量值", symbol.value), ("说明", symbol.description)]
-                extra = ""
-            else:
-                extra = "<p class='muted'>未找到该常量，可能支持库清单已更新。</p>"
-        else:
+        collections = {"library_function": "functions", "type_definition": "types", "library_constant": "constants"}
+        collection = collections.get(symbol_kind)
+        if collection is None:
             self.show_manifest(manifest)
             return
-        code_labels = {
-            "支持库 ID",
-            "英文名称",
-            "函数签名",
-            "C++ 返回类型",
-            "类型类别",
-            "常量类型",
-            "常量值",
-        }
-        self.browser.setHtml(
-            f"<style>{self._theme_css()}</style>"
-            f"<h1>{escape(title)}</h1>{self._table(rows, code_labels)}{extra}"
+        symbols, error = self._parse_library_symbols(manifest)
+        symbol = next((item for item in getattr(symbols, collection, ()) if item.name == str(symbol_name)), None)
+        class_name = ""
+        if collection == "functions":
+            for library_class in getattr(symbols, "classes", ()):
+                method = next((item for item in library_class.methods if item.name == symbol_name), None)
+                if method is not None or (symbol is not None and symbol.label.startswith(f"{library_class.name}.")):
+                    symbol = method or symbol
+                    class_name = library_class.name
+                    break
+        rows = [("所属支持库", manifest.name), ("支持库 ID", manifest.id)]
+        if symbol is None:
+            rows.append(("状态", f"符号解析失败：{error}" if error else "未找到该符号"))
+            self._show_reference_header(str(symbol_name), rows)
+            return
+        display_name = symbol.display_name or symbol.name
+        if class_name:
+            display_name = _library_method_label(display_name, class_name)
+        rows += [("中文名称", display_name), ("英文名称", symbol.name), ("分类", symbol.category)]
+        if collection == "functions":
+            rows += [("函数签名", symbol.display_signature(name=display_name)), ("返回值名称", symbol.return_display_name),
+                     ("返回值类型", symbol.return_display_type or symbol.return_type),
+                     ("C++ 返回类型", symbol.return_type), ("说明", symbol.description or symbol.remark)]
+        elif collection == "types":
+            rows += [("类型类别", symbol.kind), ("说明", symbol.description)]
+        else:
+            rows += [("常量类型", symbol.type), ("常量值", symbol.value), ("说明", symbol.description)]
+        self._show_reference_header(display_name, rows)
+        if collection == "functions":
+            self._show_routine_declaration(
+                display_name, symbol.return_display_type or symbol.return_type,
+                symbol.description or symbol.remark,
+                [
+                    Parameter(
+                        name=p.label,
+                        type=DataType(p.display_type or p.type),
+                        is_by_ref=p.is_by_ref, is_nullable=p.is_nullable, is_array=p.is_array,
+                        remark="；".join(filter(None, (
+                            p.description, f"英文名称：{p.name}" if p.label != p.name else "",
+                            f"C++ 类型：{p.type}" if p.type and p.type != p.display_type else "",
+                            f"默认值：{p.default_value}" if p.default_value else "",
+                        ))),
+                    )
+                    for p in symbol.parameters
+                ],
+            )
+        elif collection == "types":
+            self._add_symbol_tables([symbol], [])
+            if symbol.members:
+                self._add_parameter_table("成员", symbol.members)
+        else:
+            self._add_symbol_tables([], [symbol])
+
+    def _add_parameter_table(self, title: str, parameters) -> None:
+        self._add_detail_table(
+            title, ("中文名称", "类型", "英文名称", "C++ 类型", "参考", "可空", "数组", "默认值", "备注"),
+            ((p.label, p.display_type or p.type, p.name, p.type, self._yes_no(p.is_by_ref),
+              self._yes_no(p.is_nullable), self._yes_no(p.is_array), p.default_value, p.description) for p in parameters),
         )
 
 
@@ -2523,6 +2238,8 @@ class OutputPanel(QWidget):
         self.terminal.setPlaceholderText("终端暂无输出")
         self.breakpoints = BreakpointPanel()
         self.tabs.addTab(self.breakpoints, "断点")
+        for table in (self.call_stack, self.variables, self.breakpoints):
+            configure_output_table_header(table.horizontalHeader())
         self.hints = self.tabs.widget(0)
         self.output.setPlainText("就绪。Ctrl+Shift+B 编译，Ctrl+Alt+F7 检查项目。\nF5 自动编译并启动调试；Ctrl+F5 运行已有程序。")
         for table in (self.call_stack, self.variables):

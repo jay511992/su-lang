@@ -14,7 +14,6 @@ def test_interrupted_save_restores_files_and_document(tmp_path, monkeypatch, int
     target = tmp_path / "project.suproj"
     document.save(target)
     originals = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    document.program.metadata["source_format"] = "legacy"
     # 未变化源码不再发布；必须修改正文后才能注入源码发布中断。
     document.program.assemblies[0].subroutines[0].remark = "待保存的修改"
     document.dirty = True

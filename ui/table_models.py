@@ -33,6 +33,8 @@ _NAME_LABELS = {
     "members": "成员",
     "constants": "常量",
     "resources": "资源",
+    "dll_commands": "DLL命令",
+    "dll_parameters": "参数",
 }
 
 
@@ -95,6 +97,19 @@ TABLE_COLUMNS["resources"] = (
     TableColumn("公开", "is_public", "bool", 44),
     TableColumn("备注", "remark", width=180),
 )
+TABLE_COLUMNS["dll_commands"] = (
+    TableColumn("DLL命令名", "name", width=150),
+    TableColumn("返回值类型", "return_type", "type"),
+    TableColumn("DLL库文件名", "library", width=150),
+    TableColumn("DLL库中对应命令名", "function", width=160),
+    TableColumn("公开", "is_public", "bool", 44),
+    TableColumn("备注", "remark", width=150),
+)
+TABLE_COLUMNS["dll_parameters"] = (
+    TableColumn("参数名", "name", width=150), TableColumn("类型", "type", "type"),
+    TableColumn("传址", "by_ref", "bool", 44), TableColumn("数组", "is_array", "bool", 44),
+    TableColumn("备注", "remark", width=150),
+)
 
 
 class StructureTableModel(QAbstractTableModel):
@@ -107,14 +122,17 @@ class StructureTableModel(QAbstractTableModel):
         section: str,
         parent=None,
         syntax_registry: SyntaxRegistry | None = None,
+        *,
+        read_only: bool = False,
     ):
         super().__init__(parent)
         self.commands = commands
         self.section = section
         self.columns = TABLE_COLUMNS[section]
         self.syntax_registry = syntax_registry
+        self.read_only = read_only
         self._rows = self._read_rows()
-        scope = commands.snapshot()
+        scope = self._read_scope() if section in {"assembly", "assembly_variables"} else None
         if isinstance(scope, Assembly) and section == "assembly" and scope.is_class:
             self.columns = (
                 TableColumn("类名", "name", width=self.columns[0].width),
@@ -161,6 +179,8 @@ class StructureTableModel(QAbstractTableModel):
             "members": "member_variable_color",
             "constants": "constant_color",
             "resources": "constant_color",
+            "dll_commands": "function_color",
+            "dll_parameters": "parameter_color",
         }.get(self.section, "table_foreground")
         return str(getattr(settings, field))
 
@@ -178,7 +198,7 @@ class StructureTableModel(QAbstractTableModel):
             if self._editor_settings is not None else themes.current_palette().comment_color
         )
 
-    def _read_rows(self) -> list:
+    def _read_scope(self):
         # 表格模型只读文档当前对象；这里不需要为每个表格深拷贝整棵
         # 子程序。编辑提交后文档会替换对象，调用 refresh() 时重新取值即可。
         # 大型项目每个函数有三个声明表，逐表 snapshot 会把初始化成本
@@ -188,14 +208,15 @@ class StructureTableModel(QAbstractTableModel):
         # 测试/扩展中的轻量命令适配器可能只提供 snapshot()；保留该
         # 兼容路径，同时让正式编辑器使用当前 AST 避免深拷贝。
         if document is None:
-            return self._rows_from_scope(self.commands.snapshot())
+            return self.commands.snapshot()
         program = document.program
         if hasattr(self.commands, "_existing_scope"):
             routine = self.commands._existing_scope(program)
-            if routine is None:
-                routine = self.commands.snapshot()
-        else:
-            routine = self.commands._scope(program)
+            return self.commands.snapshot() if routine is None else routine
+        return self.commands._scope(program)
+
+    def _read_rows(self) -> list:
+        routine = self._read_scope()
         # 工程常量表需要排除模块常量，过滤逻辑放在编辑命令里，
         # 模型统一走同一条读取路径，避免只读页面和编辑表格看到不同行。
         if hasattr(self.commands, "_rows"):
@@ -211,15 +232,16 @@ class StructureTableModel(QAbstractTableModel):
             return routine.type_definitions
         return getattr(routine, self.section)
 
-    def refresh(self) -> None:
-        rows = self._read_rows()
+    def refresh(self, rows: list | None = None) -> None:
+        rows = self._read_rows() if rows is None else rows
         if rows == self._rows:
+            self._rows = rows
             return
         self.beginResetModel()
         self._rows = rows
         self.endResetModel()
 
-    def _refresh_after_insert(self, position: int, node_id: str) -> bool:
+    def refresh_after_insert(self, position: int, node_id: str) -> bool:
         """单行插入使用 Qt 增量通知，避免重算整张表的每一列。"""
         rows = self._read_rows()
         if (
@@ -231,7 +253,7 @@ class StructureTableModel(QAbstractTableModel):
             self._rows = rows
             self.endInsertRows()
             return True
-        self.refresh()
+        self.refresh(rows)
         return False
 
     def rowCount(self, parent=_INVALID_INDEX) -> int:
@@ -318,6 +340,8 @@ class StructureTableModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if self.read_only:
+            return flags
         kind = self.columns[index.column()].kind
         if kind == "bool":
             return flags | Qt.ItemFlag.ItemIsUserCheckable
@@ -335,7 +359,7 @@ class StructureTableModel(QAbstractTableModel):
         name = value
         label = _NAME_LABELS.get(self.section, "声明")
         if self.section == "assembly_variables":
-            scope = self.commands.snapshot()
+            scope = self._read_scope()
             if isinstance(scope, Assembly) and scope.is_class:
                 label = "类成员"
         if is_blank_name(name):
@@ -345,7 +369,7 @@ class StructureTableModel(QAbstractTableModel):
         return True
 
     def setData(self, index, value: Any, role=Qt.ItemDataRole.EditRole) -> bool:
-        if not index.isValid() or not 0 <= index.row() < self.rowCount():
+        if self.read_only or not index.isValid() or not 0 <= index.row() < self.rowCount():
             return False
         column = self.columns[index.column()]
         if column.kind in {"flow", "reserved"} or role not in {Qt.ItemDataRole.EditRole, Qt.ItemDataRole.CheckStateRole}:
@@ -372,7 +396,15 @@ class StructureTableModel(QAbstractTableModel):
         self._rows = self._read_rows()
         self.dataChanged.emit(index, index)
         if changed:
-            self.navigation_changed = True
+            # 只刷新树中可见文字和悬停提示会用到的字段。
+            navigation_fields = {
+                "resources": {"kind", "resource_id", "path"},
+                "global_variables": {"type", "remark", "is_array"},
+                "type_definitions": {"remark"},
+            }.get(self.section)
+            self.navigation_changed = column.field == "name" or (
+                navigation_fields is not None and column.field in navigation_fields
+            )
             self.changed.emit()
         return True
 
@@ -405,7 +437,7 @@ class StructureTableModel(QAbstractTableModel):
         except (ValueError, KeyError) as error:
             self.fail(error)
             return None
-        self._refresh_after_insert(position if position is not None else len(self._rows), node_id)
+        self.refresh_after_insert(position if position is not None else len(self._rows), node_id)
         self.navigation_changed = not blank_name
         self.changed.emit()
         return node_id
@@ -432,7 +464,7 @@ class StructureTableModel(QAbstractTableModel):
             return None
         self.last_error = ""
         if target_section == self.section:
-            if self._refresh_after_insert(position, node_id):
+            if self.refresh_after_insert(position, node_id):
                 updated_row = row + int(position <= row)
                 self.dataChanged.emit(self.index(updated_row, 0), self.index(updated_row, 0))
         else:

@@ -7,14 +7,15 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QWidget
 
 from model.project_templates import create_project
 from model.window_form import WindowComponent, WindowForm
 from state.document import ProjectDocument
 from state.form_editor import FormEditor
-from ui.form_designer import FormDesignerPage, FormWindowFrame
+from ui.form_designer import COMPONENT_MIME, FormDesignerPage, FormWindowFrame
 
 
 def _editor() -> tuple[ProjectDocument, FormEditor]:
@@ -31,6 +32,149 @@ def _mouse(kind: QEvent.Type, global_pos: QPointF, button: Qt.MouseButton) -> QM
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,
     )
+
+
+def test_rubber_band_placement_matches_component_at_canvas_edge(qtbot):
+    document, editor = _editor()
+    page = FormDesignerPage(document, editor.form.id)
+    qtbot.addWidget(page)
+    page.show()
+    canvas = page.canvas
+    canvas.begin_component_placement("button", 80, 24)
+    start = QPoint(canvas.width() - 91, canvas.height() - 58)
+    end = QPoint(canvas.width() - 2, canvas.height() - 3)
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    canvas.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(end), QPointF(canvas.mapToGlobal(end)),
+                                     Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    preview = canvas._placement_band.geometry()
+    qtbot.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=end)
+    component = editor.form.components[-1]
+    assert QRect(component.x, component.y, component.width, component.height) == preview
+    assert canvas.items[component.id].geometry() == preview
+    assert canvas.rect().contains(preview)
+
+
+def test_drag_placement_previews_sizes_below_default_before_commit(qtbot):
+    document, editor = _editor()
+    page = FormDesignerPage(document, editor.form.id)
+    qtbot.addWidget(page)
+    page.show()
+    canvas = page.canvas
+    canvas.begin_component_placement("button", 80, 32)
+    origin = QPoint(144, 96)
+    initial_count = len(editor.form.components)
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=origin)
+    assert canvas._placement_band.isVisible()
+    assert not canvas._placement_band.findChildren(QWidget)
+    assert canvas._placement_band.geometry().size().toTuple() == (80, 32)
+    for end, expected in (
+        (QPoint(168, 112), QRect(144, 96, 24, 16)),
+        (QPoint(104, 72), QRect(104, 72, 40, 24)),
+    ):
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(end), QPointF(canvas.mapToGlobal(end)),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(canvas, move)
+        assert canvas._placement_band.isVisible()
+        assert canvas._placement_band.geometry() == expected
+        assert len(editor.form.components) == initial_count
+
+    qtbot.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=end)
+    assert not canvas._placement_band.isVisible()
+    assert len(editor.form.components) == initial_count + 1
+    assert canvas.items[editor.form.components[-1].id].geometry() == expected
+
+
+def test_toolbox_display_modes_preserve_component_and_placement(qtbot):
+    from PySide6.QtWidgets import QListView, QToolButton
+
+    document, editor = _editor()
+    page = FormDesignerPage(document, editor.form.id)
+    qtbot.addWidget(page)
+    page.resize(1000, 700)
+    page.show()
+    toolbox = page.toolbox
+    components = [(toolbox.item(i).data(Qt.ItemDataRole.UserRole), toolbox.item(i).text())
+                  for i in range(toolbox.count())]
+    assert len(components) == len(set(components))
+    row = next(i for i, (key, _) in enumerate(components) if key == "button")
+    item = toolbox.item(row)
+    qtbot.mouseClick(toolbox.viewport(), Qt.MouseButton.LeftButton, pos=toolbox.visualItemRect(item).center())
+    assert page.canvas.pending_component_kind == "button"
+    icon_mode = page.findChild(QToolButton, "FormToolboxIconMode")
+    qtbot.mouseClick(icon_mode, Qt.MouseButton.LeftButton)
+    assert icon_mode.isChecked() and toolbox.viewMode() == QListView.ViewMode.IconMode
+    assert toolbox.currentItem() is item and page.canvas.pending_component_kind == "button"
+    qtbot.waitUntil(lambda: toolbox.visualItemRect(toolbox.item(0)).top() == toolbox.visualItemRect(toolbox.item(1)).top())
+    page.reload_components()
+    assert toolbox.currentItem().data(Qt.ItemDataRole.UserRole) == "button"
+    assert toolbox.display_mode == "icon" and icon_mode.isChecked()
+    assert [(toolbox.item(i).data(Qt.ItemDataRole.UserRole), toolbox.item(i).text())
+            for i in range(toolbox.count())] == components
+    qtbot.mouseClick(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(110, 90))
+    assert editor.form.components[-1].kind == "button"
+    assert not page.canvas.pending_component_kind
+    list_mode = page.findChild(QToolButton, "FormToolboxListMode")
+    qtbot.mouseClick(list_mode, Qt.MouseButton.LeftButton)
+    assert list_mode.isChecked() and toolbox.viewMode() == QListView.ViewMode.ListMode
+    assert toolbox.visualItemRect(toolbox.item(0)).top() < toolbox.visualItemRect(toolbox.item(1)).top()
+
+
+def test_toolbox_drop_matches_preview_and_existing_drag_keeps_snap(qtbot, monkeypatch):
+    document, editor = _editor()
+    page = FormDesignerPage(document, editor.form.id)
+    qtbot.addWidget(page)
+    page.show()
+    canvas = page.canvas
+    mime = QMimeData()
+    mime.setData(COMPONENT_MIME, b"button")
+    point = QPoint(131, 83)
+    args = Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    canvas.dragEnterEvent(QDragEnterEvent(point, *args))
+    assert canvas._placement_band.isVisible()
+    initial_preview = canvas._placement_band.geometry()
+    point += QPoint(24, 16)
+    event = QDragMoveEvent(point, *args)
+    canvas.dragMoveEvent(event)
+    preview = canvas._placement_band.geometry()
+    assert event.isAccepted() and event.answerRect().size().toTuple() == (1, 1)
+    assert preview == initial_preview.translated(24, 16)
+    canvas.dropEvent(QDropEvent(QPointF(point), *args))
+    component = editor.form.components[-1]
+    item = canvas.items[component.id]
+    assert item.geometry() == preview
+    from unittest.mock import Mock
+
+    apply_preview = Mock()
+    refresh_page = Mock()
+    monkeypatch.setattr("ui.form_designer._apply_component_preview", apply_preview)
+    monkeypatch.setattr(page, "refresh_from_document", refresh_page)
+
+    start = QPointF(item.mapToGlobal(QPoint(12, 12)))
+    finish = start + QPointF(13, 11)
+    item.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton))
+    item.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, finish, Qt.MouseButton.NoButton))
+    assert item.geometry() == preview
+    moved = canvas._placement_band.geometry()
+    item.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, finish, Qt.MouseButton.LeftButton))
+    assert moved == preview.translated(16, 8)
+    assert canvas.items[component.id].geometry() == moved
+    assert canvas._placement_band.isHidden()
+
+    start = QPointF(item.mapToGlobal(QPoint(item.width() - 1, item.height() - 1)))
+    item.begin_external_resize("rb", _mouse(QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton))
+    finish = start + QPointF(21, 12)
+    item.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, finish, Qt.MouseButton.NoButton))
+    resized = canvas._placement_band.geometry()
+    assert resized.width() > moved.width()
+    assert resized.height() > moved.height()
+    assert item.geometry() == moved
+    item.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, finish, Qt.MouseButton.LeftButton))
+    assert canvas.items[component.id].geometry() == resized
+    assert canvas._placement_band.isHidden()
+    apply_preview.assert_not_called()
+    refresh_page.assert_not_called()
 
 
 def test_resize_form_shrinks_and_clamps_components() -> None:

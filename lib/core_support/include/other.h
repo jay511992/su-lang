@@ -113,3 +113,22 @@ std::string CoreRunConsole(const std::string &command_line);
 // @description 返回核心支持库接口版本 1.0。
 // @return_type 双精度小数型
 long double CoreLibraryVersion();
+
+// @name 多项选择
+// @description 从参数列表项目中选择并返回一个值。
+// @return_type 通用型
+// @param_name index 索引值
+// @param_type index 整数型
+// @param index 命令会根据本索引值来返回选择项列表中的某个值。如果索引值是 1，则命令会返回列表中的第 1 个选择项。如果索引值小于 1 或者大于最大可选择项，将会产生运行错误。
+// @param_name values 待选择项数据
+// @param_type values 通用型
+// @param values 提供参数数据时可以同时提供数组或非数组数据。
+CoreSelectedValue CoreChoose(std::int32_t index, const std::vector<std::any> &values);
+
+// @name 是否为空
+// @description 返回一个逻辑值，指出在调用子程序时是否为指定参数提供了数据。
+// @return_type 逻辑型
+// @param_name value 欲测试的参数变量
+// @param_type value 通用型
+// @param value 提供参数数据时只能提供变量及变量数组。
+bool CoreIsMissing(const std::any &value);

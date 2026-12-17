@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
@@ -12,6 +13,7 @@ from model.component_events import (
     EventParameterDefinition,
     event_definition,
 )
+from model.component_font import FONT_MEMBERS, FONT_TYPE_NAME
 
 
 def _new_id(prefix: str) -> str:
@@ -60,6 +62,8 @@ class ComponentInterfaceDefinition:
     return_display_name: str = ""
     return_display_type: str = ""
     group_name: str = ""
+    runtime_only: bool = False
+    repeat_last_parameter: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,18 +125,236 @@ def _builtin_component_definition(
 COMPONENT_DEFINITIONS: list[ComponentDefinition] = [
     _builtin_component_definition("label", "标签", "标签", "标签", 88, 24),
     _builtin_component_definition("button", "按钮", "按钮", "按钮", 96, 32),
-    _builtin_component_definition("edit", "单行编辑框", "编辑框", "", 160, 28),
-    _builtin_component_definition("multiline_edit", "多行编辑框", "多行编辑框", "", 220, 96),
+    _builtin_component_definition("edit", "编辑框", "编辑框", "", 160, 28),
     _builtin_component_definition("checkbox", "复选框", "复选框", "复选框", 112, 26),
     _builtin_component_definition("radio", "单选框", "单选框", "单选框", 112, 26),
     _builtin_component_definition("combo", "组合框", "组合框", "", 160, 28),
     _builtin_component_definition("listbox", "列表框", "列表框", "", 180, 104),
     _builtin_component_definition("picture", "图片框", "图片框", "图片", 180, 120),
+    _builtin_component_definition("progress", "进度条", "进度条", "", 176, 22),
+    _builtin_component_definition("slider", "滑块条", "滑块条", "", 168, 28),
+    _builtin_component_definition("hscrollbar", "横向滚动条", "横向滚动条", "", 168, 20),
+    _builtin_component_definition("vscrollbar", "纵向滚动条", "纵向滚动条", "", 20, 144),
+    _builtin_component_definition("groupbox", "分组框", "分组框", "分组框", 200, 124),
+    _builtin_component_definition("image_button", "图形按钮", "图形按钮", "图形按钮", 112, 34),
+    _builtin_component_definition("shape", "外形框", "外形框", "", 140, 92),
+    _builtin_component_definition("animation", "影像框", "影像框", "", 160, 112),
+    _builtin_component_definition("file_box", "文件框", "文件框", "", 200, 116),
+    _builtin_component_definition("date_picker", "日期框", "日期框", "", 152, 28),
+    _builtin_component_definition("calendar", "月历", "月历", "", 270, 180),
+    _builtin_component_definition("canvas", "画板", "画板", "", 220, 140),
+    _builtin_component_definition("directory_box", "目录框", "目录框", "", 200, 116),
+    _builtin_component_definition("grid", "表格", "表格", "", 280, 146),
+    _builtin_component_definition("spin", "调节器", "调节器", "", 88, 28),
+    _builtin_component_definition("hyperlink", "超级链接框", "超级链接框", "超级链接", 152, 24),
+    _builtin_component_definition("checked_list", "选择列表框", "选择列表框", "", 180, 112),
+    _builtin_component_definition("tabs", "选择夹", "选择夹", "", 256, 156),
+    _builtin_component_definition("color_picker", "颜色选择器", "颜色选择器", "选择颜色", 116, 28),
+    _builtin_component_definition("drive_box", "驱动器选择框", "驱动器选择框", "", 148, 28),
+    _builtin_component_definition("timer", "时钟", "时钟", "", 80, 26),
+    _builtin_component_definition("common_dialog", "通用对话框", "通用对话框", "", 94, 26),
 ]
 COMPONENT_DEFINITION_BY_KEY = {item.key: item for item in COMPONENT_DEFINITIONS}
 _BUILTIN_COMPONENT_DEFINITIONS = tuple(COMPONENT_DEFINITIONS)
 BUILTIN_COMPONENT_KEYS = frozenset(item.key for item in _BUILTIN_COMPONENT_DEFINITIONS)
 BUNDLED_COMPONENT_MODULE_ID = "sulang-dui-controls"
+
+# 与 DUI SDK 的范围属性共用，供属性编辑、预览及易工程导入识别。
+TAB_HEADER_HEIGHT = 28
+CONTAINER_COMPONENT_KINDS = frozenset({"groupbox", "shape", "tabs"})
+NONVISUAL_COMPONENT_KINDS = frozenset({"timer", "common_dialog"})
+# 文本编辑、选择列表和数值控件继续使用方向键操作内容。
+COMPONENT_ARROW_FOCUS_KINDS = frozenset({"button", "checkbox", "canvas"})
+
+RANGE_COMPONENT_KINDS = frozenset({"progress", "slider", "hscrollbar", "vscrollbar"})
+RANGE_INTEGER_PROPERTIES = frozenset({"minimum", "maximum", "value"})
+
+COMPONENT_GEOMETRY_PROPERTIES = ("left", "top", "width", "height")
+
+
+def component_tab_order(value: Any) -> int:
+    try:
+        return max(0, min(2147483647, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+# 参考颜色值按 Windows COLORREF 读写，设计器可保留已有十六进制配置。
+COMPONENT_COLORREF_PROPERTIES = {
+    "canvas": frozenset(['background_color', 'line_color']),
+    "common_dialog": frozenset({"font_color"}),
+    "checkbox": frozenset({"background_color", "text_color"}),
+    "combo": frozenset({"background_color", "text_color"}),
+    "edit": frozenset({"background_color", "text_color"}),
+    "groupbox": frozenset({"background_color", "text_color"}),
+    "grid": frozenset({"background_color", "line_color"}),
+    "label": frozenset({"background_color", "text_color"}),
+    "listbox": frozenset({"background_color", "text_color"}),
+    "picture": frozenset(['background_color']),
+    "radio": frozenset({"background_color", "text_color"}),
+    "shape": frozenset({"background_color", "line_color", "fill_color"}),
+}
+def normalize_range_component_properties(kind: str, properties: dict[str, Any]) -> None:
+    """统一范围控件的设计值、序列化数据及 C++ 整数参数。"""
+    if kind not in RANGE_COMPONENT_KINDS:
+        return
+
+    def integer(key: str, default: int) -> int:
+        try:
+            value = int(properties.get(key, default))
+        except (TypeError, ValueError, OverflowError):
+            value = default
+        return max(-2147483648, min(2147483647, value))
+
+    minimum = integer("minimum", 0)
+    maximum = max(minimum, integer("maximum", 100))
+    properties.update(minimum=minimum, maximum=maximum, value=max(minimum, min(maximum, integer("value", 0))))
+    if kind in {"progress", "slider"}:
+        properties["orientation"] = 1 if integer("orientation", 0) == 1 else 0
+        properties["border_style"] = max(0, min(5, integer("border_style", 5 if kind == "progress" else 0)))
+    if kind == "progress":
+        properties["draw_mode"] = 0 if integer("draw_mode", 1) == 0 else 1
+    else:
+        properties["line_step"] = max(1, integer("line_step", 1))
+    if kind in {"slider", "hscrollbar", "vscrollbar"}:
+        properties["page_step"] = max(1, integer("page_step", 10))
+    if kind == "slider":
+        start = max(minimum, min(maximum, integer("selection_start", 0)))
+        properties.update(
+            tick_style=max(0, min(3, integer("tick_style", 0))),
+            tick_frequency=max(1, integer("tick_frequency", 1)),
+            selection_start=start,
+            selection_length=max(0, min(maximum - start, integer("selection_length", 0))),
+        )
+    if kind in {"hscrollbar", "vscrollbar"}:
+        track_drag = properties.get("track_drag", True)
+        properties["track_drag"] = track_drag.strip().casefold() in {"1", "true", "真", "是"} if isinstance(track_drag, str) else bool(track_drag)
+
+
+def component_alignment(value: object) -> str:
+    """兼容已保存的文本对齐值和参考整数值。"""
+    return {"0": "left", "1": "center", "2": "right"}.get(str(value), str(value or "left"))
+
+
+def component_color_text(value: object) -> str:
+    """把参考 COLORREF 或历史设计值转换为预览颜色。"""
+    if isinstance(value, int):
+        if value == -16777216:
+            return "transparent"
+        return f"#{value & 255:02x}{value >> 8 & 255:02x}{value >> 16 & 255:02x}"
+    return str(value or "")
+
+
+def resolve_component_directory(value: object, project_root: str | Path | None) -> str:
+    """让预览和生成后的目录控件使用相同的相对路径基准。"""
+    text = str(value or "").strip()
+    if not text or project_root is None:
+        return text
+    path = Path(text)
+    return text if path.is_absolute() else str(Path(project_root).absolute() / path)
+
+
+def component_preview_properties(kind: str, source: dict[str, Any]) -> dict[str, Any]:
+    """统一设计预览和生成器的内置控件初始值。"""
+    props = default_component_properties(kind)
+    props.update(source)
+    normalize_range_component_properties(kind, props)
+
+    if kind in NONVISUAL_COMPONENT_KINDS:
+        props.pop("visible", None)
+
+    def integer(key: str, default: int) -> int:
+        try:
+            return max(-2147483648, min(2147483647, int(props.get(key, default))))
+        except (ValueError, TypeError, OverflowError):
+            return default
+
+    definition = component_definition(kind)
+    if definition is not None and "tab_order" in definition.properties:
+        props["tab_order"] = component_tab_order(props.get("tab_order"))
+    font_interface = definition.property_interface("font") if definition is not None else None
+    if font_interface is not None and font_interface.type_name == FONT_TYPE_NAME:
+        props["font_family"] = str(props.get("font_family") or "Microsoft YaHei UI")
+        props["font_size"] = max(1, min(1638, integer("font_size", 9)))
+        props["font_angle"] = integer("font_angle", 0)
+        for _, key, field_type in FONT_MEMBERS.values():
+            if field_type == "逻辑型":
+                props[key] = bool(props.get(key, False))
+    if kind in {"label", "button", "checkbox", "radio"}:
+        props["vertical_alignment"] = max(0, min(2, integer("vertical_alignment", 1)))
+
+    if kind in {"combo", "listbox", "checked_list", "tabs"}:
+        items = props.get("items", [])
+        props["items"] = [str(item) if item is not None else "" for item in items] if isinstance(items, (list, tuple)) else []
+        index = integer("current_index", -1)
+        count = len(props["items"])
+        if kind == "combo" and index >= 0:
+            index = min(index, count - 1)
+        elif kind == "tabs" and count:
+            index = max(0, min(index, count - 1))
+        props["current_index"] = index if 0 <= index < count else -1
+        if kind in {"combo", "listbox"}:
+            props["row_spacing"] = max(0, min(32767, integer("row_spacing", 0)))
+        if kind == "listbox" and props.get("multi_select"):
+            props["current_index"] = -1
+    elif kind == "edit":
+        props["allow_multiline"] = bool(props.get("allow_multiline", False))
+        props["max_length"] = max(0, integer("max_length", 0))
+        legacy_mode = 1 if props.get("read_only") else 2 if props.get("password") else 0
+        props["input_mode"] = max(0, min(11, integer("input_mode", legacy_mode)))
+        props["read_only"] = props["input_mode"] == 1
+        props["password"] = props["input_mode"] == 2
+        props["border_style"] = max(0, min(5, integer("border_style", 5)))
+        props["scrollbars"] = max(0, min(3, integer("scrollbars", 0)))
+        props["convert_mode"] = max(0, min(2, integer("convert_mode", 0)))
+        for key in ("selection_start", "selection_length"):
+            if key in props:
+                props[key] = max(-1, integer(key, 0))
+        mask = str(props.get("password_char") or "*")[0]
+        props["password_char"] = mask if 0 < ord(mask) <= 0xFFFF and not 0xD800 <= ord(mask) <= 0xDFFF else "*"
+        props["spin_mode"] = max(0, min(2, integer("spin_mode", 0)))
+        spin_minimum = max(-32767, min(32767, integer("spin_minimum", -32767)))
+        props["spin_minimum"] = spin_minimum
+        props["spin_maximum"] = max(spin_minimum, min(32767, integer("spin_maximum", 32767)))
+    elif kind == "spin":
+        minimum = integer("minimum", 0)
+        maximum = max(minimum, integer("maximum", 100))
+        props.update(minimum=minimum, maximum=maximum, value=max(minimum, min(maximum, integer("value", 0))))
+    elif kind in {"date_picker", "calendar"}:
+        def parse(key: str) -> date | None:
+            value = props.get(key)
+            if not isinstance(value, str) or len(value) != 10:
+                return None
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError:
+                return None
+            return parsed if parsed.year >= 1601 else None
+
+        minimum_date = parse("minimum_date")
+        maximum_date = parse("maximum_date")
+        if minimum_date and maximum_date:
+            maximum_date = max(minimum_date, maximum_date)
+        selected = parse("date")
+        if selected is not None:
+            selected = max(minimum_date or date(1601, 1, 1), min(maximum_date or date.max, selected))
+        props.update(
+            minimum_date=minimum_date.isoformat() if minimum_date else "",
+            maximum_date=maximum_date.isoformat() if maximum_date else "",
+            date=selected.isoformat() if selected else "",
+        )
+        if kind == "calendar":
+            today = parse("today")
+            props["today"] = today.isoformat() if today else ""
+            props["first_day_of_week"] = max(0, min(6, integer("first_day_of_week", 0)))
+            props["month_step"] = max(1, min(65535, integer("month_step", 1)))
+    elif kind == "shape":
+        props["shape"] = max(0, min(7, integer("shape", 0)))
+        props["line_effect"] = max(0, min(2, integer("line_effect", 0)))
+        props["line_style"] = max(0, min(5, integer("line_style", 1)))
+    elif kind == "color_picker" and props.get("color") == -16777216 and not props.get("allow_transparent"):
+        props["color"] = default_component_properties(kind).get("color", 16750899)
+    return props
 
 
 def component_definitions() -> tuple[ComponentDefinition, ...]:
@@ -258,6 +480,8 @@ def default_form_properties() -> dict[str, Any]:
 class WindowComponent:
     """窗体中的一个可视组件；坐标均为窗体客户区逻辑像素。"""
 
+    MIN_DESIGN_SIZE: ClassVar[int] = 16
+
     id: str = field(default_factory=lambda: _new_id("component"))
     kind: str = "label"
     name: str = "标签1"
@@ -273,16 +497,10 @@ class WindowComponent:
     properties: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """统一补齐直接构造、工厂创建和旧项目载入的组件属性。"""
+        """统一补齐组件声明中的默认属性。"""
         normalized_properties = default_component_properties(self.kind)
         normalized_properties.update(deepcopy(self.properties))
-        # 复选框/单选框/标签在 DUI 下靠自绘或纯文字呈现，旧版默认灰底会把控件糊成一整块色块；
-        # 仅当属性仍是历史默认值时才换成白色，用户手动设置过的颜色保持原样。
-        if (
-            self.kind in {"checkbox", "radio", "label"}
-            and str(normalized_properties.get("background_color", "")).upper() == "#F0F0F0"
-        ):
-            normalized_properties["background_color"] = "#FFFFFF"
+        normalize_range_component_properties(self.kind, normalized_properties)
         self.properties = normalized_properties
 
     def to_dict(self) -> dict[str, Any]:
@@ -322,11 +540,12 @@ class WindowComponent:
             }
         except (TypeError, ValueError) as error:
             raise ValueError("组件坐标和尺寸必须是整数") from error
-        normalized_properties = default_component_properties(str(data.get("kind", "label")))
-        normalized_properties.update(deepcopy(properties))
+        kind = str(data.get("kind", "label"))
+        if kind == "multiline_edit":
+            raise ValueError("多行编辑框已合并，请使用编辑框的「是否允许多行」属性")
         return cls(
             id=str(data.get("id") or _new_id("component")),
-            kind=str(data.get("kind", "label")),
+            kind=kind,
             name=str(data.get("name", "标签1")),
             text=str(data.get("text", "")),
             x=geometry["x"],
@@ -337,7 +556,7 @@ class WindowComponent:
             z_order=geometry["z_order"],
             locked=bool(data.get("locked", False)),
             events=dict(events),
-            properties=normalized_properties,
+            properties=properties,
         )
 
 
@@ -347,15 +566,17 @@ class WindowForm:
 
     MIN_WIDTH: ClassVar[int] = 240
     MIN_HEIGHT: ClassVar[int] = 160
+    DEFAULT_NAME: ClassVar[str] = "_启动窗口"
 
     id: str = field(default_factory=lambda: _new_id("form"))
-    name: str = "主窗口"
+    name: str = DEFAULT_NAME
     title: str = "SuLang 窗口程序"
     width: int = 960
     height: int = 640
     components: list[WindowComponent] = field(default_factory=list)
     properties: dict[str, Any] = field(default_factory=default_form_properties)
     events: dict[str, str] = field(default_factory=dict)
+    assembly_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -367,6 +588,7 @@ class WindowForm:
             "components": [item.to_dict() for item in self.components],
             "properties": deepcopy(self.properties),
             "events": dict(self.events),
+            "assembly_id": self.assembly_id,
         }
 
     @classmethod
@@ -391,12 +613,13 @@ class WindowForm:
         normalized_properties.update(deepcopy(properties))
         return cls(
             id=str(data.get("id") or _new_id("form")),
-            name=str(data.get("name", "主窗口")),
+            name=str(data.get("name", cls.DEFAULT_NAME)),
             title=str(data.get("title", "SuLang 窗口程序")),
             width=width,
             height=height,
             components=[WindowComponent.from_dict(item) for item in components],
             properties=normalized_properties,
+            assembly_id=str(data.get("assembly_id") or ""),
             events={
                 str(key): str(target)
                 for key, target in events.items()

@@ -1,4 +1,4 @@
-"""图片框图片：编入 EXE 资源，而不是复制到 EXE 旁边。
+"""窗体图片资源：编入 EXE 资源，而不是复制到 EXE 旁边。
 
 项目里的「图片」属性存相对项目根的 posix 路径（``resources/logo.png``），
 构建时把文件复制进生成目录，并写进 ``rc.exe`` 的自定义资源类型（``SUIMAGE``）；
@@ -19,7 +19,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from model.ast import Program
 
-PICTURE_KIND = "picture"
+PICTURE_PROPERTIES = {
+    "picture": ("image",),
+    "image_button": ("image", "hot_image", "pushed_image", "disabled_image"),
+}
 # EXE 内资源的类型名：必须与 .rc 里写的类型字符串完全一致。
 PICTURE_RESOURCE_TYPE = "SUIMAGE"
 # 图片在生成目录/编译工作区中的落地目录（纯 ASCII，rc.exe 直接引用）。
@@ -70,23 +73,21 @@ def picture_resource_files(
     program: Program,
     project_root: str | Path | None,
 ) -> list[tuple[Path, str, str]]:
-    """收集图片框引用到的图片：``(源文件, 生成目录内相对路径, 资源名)``。
+    """收集图片框和图形按钮引用的图片：``(源文件, 生成目录内相对路径, 资源名)``。
 
     同一张图片被多个图片框引用时只保留一条；文件不存在的条目直接跳过。
     """
     entries: dict[str, tuple[Path, str, str]] = {}
     for form in program.forms:
         for component in form.components:
-            if component.kind != PICTURE_KIND:
-                continue
-            value = component.properties.get("image", "")
-            source = picture_source_path(value, project_root)
-            if source is None:
-                continue
-            name = picture_resource_name(value, project_root)
-            if name in entries:
-                continue
-            entries[name] = (source, _resource_target(source, name), name)
+            for key in PICTURE_PROPERTIES.get(component.kind, ()):
+                value = component.properties.get(key, "")
+                source = picture_source_path(value, project_root)
+                if source is None:
+                    continue
+                name = picture_resource_name(value, project_root)
+                if name not in entries:
+                    entries[name] = (source, _resource_target(source, name), name)
     return [entries[name] for name in sorted(entries)]
 
 

@@ -181,20 +181,26 @@ class ModuleRegistry:
         return runtime
 
     def resolve_dependencies(self, module_id: str) -> list[ModuleManifest]:
+        """迭代式拓扑排序，避免深层依赖链触发 Python 递归限制。"""
         result: list[ModuleManifest] = []
         visiting: set[str] = set()
         visited: set[str] = set()
-
-        def visit(current: str) -> None:
-            if current in visiting:
-                raise ValueError(f"支持库依赖循环：{current}")
-            if current in visited:
-                return
-            manifest = self.modules.get(current)
+        # 显式栈：每帧 (module_id, next_dependency_index)。
+        stack: list[tuple[str, int]] = [(module_id, 0)]
+        while stack:
+            current_id, dep_index = stack[-1]
+            if current_id in visited:
+                stack.pop()
+                continue
+            manifest = self.modules.get(current_id)
             if manifest is None:
-                raise ValueError(f"找不到支持库依赖：{current}")
-            visiting.add(current)
-            for dependency in manifest.dependencies:
+                raise ValueError(f"找不到支持库依赖：{current_id}")
+            if dep_index == 0:
+                if current_id in visiting:
+                    raise ValueError(f"支持库依赖循环：{current_id}")
+                visiting.add(current_id)
+            if dep_index < len(manifest.dependencies):
+                dependency = manifest.dependencies[dep_index]
                 dependency_manifest = self.modules.get(dependency)
                 specifier = manifest.dependency_version(dependency)
                 if dependency_manifest is not None and specifier and not version_matches(
@@ -205,12 +211,13 @@ class ModuleRegistry:
                         f"支持库依赖版本不兼容：{manifest.id} 需要 {dependency} {specifier}，"
                         f"当前为 {dependency_manifest.version}"
                     )
-                visit(dependency)
-            visiting.remove(current)
-            visited.add(current)
-            result.append(manifest)
-
-        visit(module_id)
+                stack[-1] = (current_id, dep_index + 1)
+                stack.append((dependency, 0))
+            else:
+                visiting.remove(current_id)
+                visited.add(current_id)
+                result.append(manifest)
+                stack.pop()
         return result
 
 

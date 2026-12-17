@@ -27,6 +27,20 @@ def code_path(workspace):
     return next(item.path for item in workspace.list_files() if item.kind == "code")
 
 
+def test_search_and_case_insensitive_access_follow_staged_and_created_sources(document):
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    workspace.stage_source(path, workspace.read_source(path) + '\n打印输出 ("Straße")\n')
+    original = '.版本 2\n\n.程序集 Extra\n\n.子程序 新方法\n'
+    workspace.create_source("Extra.su", original)
+    with pytest.raises(ValueError, match="源码已存在"):
+        workspace.create_source("EXTRA.su", original)
+    updated = original + '打印输出 ("STRASSE")\n'
+    workspace.stage_source("extra.su", updated)
+    assert workspace.read_source("EXTRA.SU") == updated
+    assert [match["path"] for match in workspace.search("strasse")] == [path, "Extra.su"]
+
+
 def test_source_proposal_isolated_apply_preserves_ids_and_undo(document):
     workspace = SourceWorkspaceService(document)
     path = code_path(workspace)

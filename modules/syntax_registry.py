@@ -8,29 +8,36 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from modules.code_punctuation import empty_call_completion
 from modules.core_syntax import CORE_SYNTAX, CoreSyntax, flow_command_source_name
 from modules.flow_commands import flow_command_spec
 from modules.loader import ModuleRegistry
 from modules.pinyin import search_keys
+from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter, LibraryType
+
+if TYPE_CHECKING:
+    from model.component_events import EventParameterDefinition
 
 _HIDDEN_CORE_COMMANDS = frozenset(item.name for item in CORE_SYNTAX if item.hidden)
 
 
-def _parameter_detail(parameter) -> str:
+def parameter_completion_detail(parameter: LibraryParameter | EventParameterDefinition) -> str:
     """把支持库参数转换成候选提示中的一行中文说明。"""
-    type_name = str(getattr(parameter, "display_type", "") or getattr(parameter, "type", "") or "未指定类型")
-    name = str(getattr(parameter, "display_name", "") or "参数")
+    if isinstance(parameter, LibraryParameter):
+        name, type_name = parameter.label, parameter.display_type or parameter.type
+        description, default_value = parameter.description, parameter.default_value
+    else:
+        name, type_name = parameter.name or parameter.key, parameter.type_name
+        description, default_value = parameter.remark, ""
     flags = []
-    if getattr(parameter, "is_by_ref", False):
+    if parameter.is_by_ref:
         flags.append("引用")
-    if getattr(parameter, "is_array", False):
+    if parameter.is_array:
         flags.append("数组")
     suffix = f"（{'、'.join(flags)}）" if flags else ""
-    description = str(getattr(parameter, "description", "") or "").strip()
-    default_value = str(getattr(parameter, "default_value", "") or "").strip()
-    line = f"  {name}: {type_name}{suffix}"
+    line = f"  {name}: {type_name or '未指定类型'}{suffix}"
     if default_value:
         line += f"，默认值：{default_value}"
     if description:
@@ -38,7 +45,7 @@ def _parameter_detail(parameter) -> str:
     return line
 
 
-def _library_function_detail(function, library_name: str) -> str:
+def library_function_detail(function: LibraryFunction, library_name: str) -> str:
     """生成支持库函数的完整悬停信息。"""
     display_name = str(function.display_name or function.name)
     return_type = str(function.return_display_type or function.return_type or "无返回值")
@@ -49,14 +56,14 @@ def _library_function_detail(function, library_name: str) -> str:
     ]
     if function.parameters:
         lines.append("参数：")
-        lines.extend(_parameter_detail(item) for item in function.parameters)
+        lines.extend(parameter_completion_detail(item) for item in function.parameters)
     description = str(function.description or function.remark or "").strip()
     if description:
         lines.append(f"说明：{description}")
     return "\n".join(lines)
 
 
-def _library_type_detail(type_definition, library_name: str) -> str:
+def library_type_detail(type_definition: LibraryType, library_name: str) -> str:
     """生成支持库数据类型的完整悬停信息。"""
     display_name = str(type_definition.display_name or type_definition.name)
     lines = [
@@ -66,13 +73,13 @@ def _library_type_detail(type_definition, library_name: str) -> str:
     ]
     if type_definition.members:
         lines.append("成员：")
-        lines.extend(_parameter_detail(item) for item in type_definition.members)
+        lines.extend(parameter_completion_detail(item) for item in type_definition.members)
     if type_definition.description:
         lines.append(f"说明：{type_definition.description}")
     return "\n".join(lines)
 
 
-def _library_constant_detail(constant, library_name: str) -> str:
+def library_constant_detail(constant: LibraryConstant, library_name: str) -> str:
     """生成支持库常量的完整悬停信息。"""
     display_name = str(constant.display_name or constant.name)
     lines = [
@@ -280,7 +287,7 @@ def build_syntax_registry(
                 display_name,
                 parameter_count,
             )
-            detail = _library_function_detail(function, manifest.name or manifest.id)
+            detail = library_function_detail(function, manifest.name or manifest.id)
             registry.register(SyntaxEntry(
                 display_name,
                 "library_function",
@@ -297,7 +304,18 @@ def build_syntax_registry(
                 type_definition.display_name or type_definition.name,
                 "library_type",
                 tuple(item for item in (type_definition.name,) if item != (type_definition.display_name or type_definition.name)),
-                _library_type_detail(type_definition, manifest.name or manifest.id),
+                library_type_detail(type_definition, manifest.name or manifest.id),
+                source,
+                "",
+                0,
+            ))
+        for library_class in symbols.classes:
+            # 类模块以中文类名进入「数据类型」候选，声明后即可用 对象.方法 调用。
+            registry.register(SyntaxEntry(
+                library_class.name,
+                "library_type",
+                tuple(item for item in (library_class.handle,) if item and item != library_class.name),
+                f"支持库类模块，{len(library_class.methods)} 个成员方法（{manifest.name or manifest.id}）",
                 source,
                 "",
                 0,
@@ -309,7 +327,7 @@ def build_syntax_registry(
                 constant.display_name or constant.name,
                 "library_constant",
                 tuple(item for item in (constant.name,) if item != (constant.display_name or constant.name)),
-                _library_constant_detail(constant, manifest.name or manifest.id),
+                library_constant_detail(constant, manifest.name or manifest.id),
                 source,
                 "",
                 0,

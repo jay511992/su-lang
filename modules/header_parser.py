@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
 from modules.symbols import (
+    LibraryClass,
     LibraryComponent,
     LibraryComponentInterface,
     LibraryComponentParameter,
@@ -202,7 +202,7 @@ class HeaderParser:
         """解析单个头文件并返回符号集合。"""
         target = Path(path).resolve()
         stat = target.stat()
-        return deepcopy(_parse_header_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+        return _copy_symbol_set(_parse_header_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
 
     def parse_text(self, text: str) -> LibrarySymbolSet:
         """解析头文件文本并返回符号集合。"""
@@ -217,6 +217,20 @@ class HeaderParser:
         declaration_line = 1
         namespace_stack: list[str] = []
         pending_namespace = ""
+        # 类模块元数据：文件头的 @class / @class_handle / @class_source 与每个方法的 @method。
+        class_name = next(
+            (match.group(1).strip() for match in re.finditer(r"^// @class\s+(.+)$", text, re.MULTILINE)),
+            "",
+        )
+        class_handle = next(
+            (match.group(1).strip() for match in re.finditer(r"^// @class_handle\s+(.+)$", text, re.MULTILINE)),
+            "",
+        )
+        class_source = next(
+            (match.group(1).strip() for match in re.finditer(r"^// @class_source\s+(.+)$", text, re.MULTILINE)),
+            "",
+        )
+        class_methods: list[LibraryFunction] = []
 
         lines = text.splitlines()
         for line_number, line in enumerate(lines, 1):
@@ -250,7 +264,7 @@ class HeaderParser:
                 type_buffer += " " + stripped
                 type_brace_depth += stripped.count("{") - stripped.count("}")
                 if type_brace_depth <= 0 and ("}" in stripped or stripped.endswith(";")):
-                    typ = self._try_parse_type(type_buffer, pending_meta)
+                    typ = self._try_parse_type(type_buffer, pending_meta, pending_params, pending_param_names)
                     if typ is not None:
                         symbols.types.append(typ)
                     elif pending_meta:
@@ -271,7 +285,7 @@ class HeaderParser:
                     or type_brace_depth <= 0 and "}" in stripped
                 )
                 if complete:
-                    typ = self._try_parse_type(type_buffer, pending_meta)
+                    typ = self._try_parse_type(type_buffer, pending_meta, pending_params, pending_param_names)
                     if typ is not None:
                         symbols.types.append(typ)
                     elif pending_meta:
@@ -291,6 +305,7 @@ class HeaderParser:
                     description=pending_meta.get("description", ""), display_name=pending_meta.get("name", "")))
                 pending_meta = {}
                 pending_params = {}
+                pending_param_names = {}
                 pending_continuation = None
                 continue
             constant = _CONST_RE.match(line)
@@ -301,6 +316,7 @@ class HeaderParser:
                     description=pending_meta.get("description", ""), display_name=pending_meta.get("name", "")))
                 pending_meta = {}
                 pending_params = {}
+                pending_param_names = {}
                 pending_continuation = None
                 continue
 
@@ -362,6 +378,14 @@ class HeaderParser:
             )
             if func is not None:
                 symbols.functions.append(func)
+                method_name = pending_meta.get("method", "").strip()
+                if class_name and method_name:
+                    # 类方法的第一个参数是隐式 this 显式化后的句柄，IDE 侧对象调用不再需要它。
+                    class_methods.append(replace(
+                        func,
+                        display_name=method_name,
+                        parameters=func.parameters[1:],
+                    ))
                 pending_meta = {}
                 pending_params = {}
                 pending_param_names = {}
@@ -370,13 +394,14 @@ class HeaderParser:
                 continue
 
             # 尝试解析类型定义
-            typ = self._try_parse_type(buffer, pending_meta)
+            typ = self._try_parse_type(buffer, pending_meta, pending_params, pending_param_names)
             if typ is not None and namespace_stack:
                 typ = replace(typ, name=f"{'::'.join(namespace_stack)}::{typ.name}")
             if typ is not None:
                 symbols.types.append(typ)
                 pending_meta = {}
                 pending_params = {}
+                pending_param_names = {}
                 pending_continuation = None
                 buffer = ""
                 continue
@@ -390,22 +415,32 @@ class HeaderParser:
 
         if (buffer or type_buffer) and (pending_meta or pending_params):
             symbols.diagnostics.append(f"第 {declaration_line} 行：声明未结束或语法不受支持，请提供 symbol_index。")
+        if class_name:
+            symbols.classes.append(LibraryClass(
+                name=class_name,
+                handle=class_handle,
+                methods=tuple(class_methods),
+                source=class_source,
+                description=f"类模块 {class_name}，共 {len(class_methods)} 个成员方法；声明来源 {class_source}",
+            ))
         return symbols
 
     def parse_component_file(self, path: str | Path) -> tuple[LibraryComponent, ...]:
         """从组件头文件读取类、属性、方法和事件的中文接口名称。"""
         target = Path(path).resolve()
         stat = target.stat()
-        return deepcopy(_parse_component_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+        return tuple(_parse_component_file_cached(str(target), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
 
     def parse_component_text(self, text: str) -> tuple[LibraryComponent, ...]:
         """解析组件类及紧贴声明宏的属性、方法和事件元数据。"""
         result: list[LibraryComponent] = []
         component_key = ""
+        is_base = False
         component_meta: dict[str, str] = {}
         component_dui_events: list[tuple[str, str, str]] = []
         class_buffer = ""
         class_name = ""
+        base_classes: tuple[str, ...] = ()
         class_depth = 0
         interfaces: dict[str, list[LibraryComponentInterface]] = {
             "property": [],
@@ -417,13 +452,15 @@ class HeaderParser:
         interface_param_names: dict[str, str] = {}
 
         def reset_component() -> None:
-            nonlocal component_key, component_meta, component_dui_events
-            nonlocal class_buffer, class_name, class_depth, interfaces
+            nonlocal component_key, is_base, component_meta, component_dui_events
+            nonlocal class_buffer, class_name, base_classes, class_depth, interfaces
             component_key = ""
+            is_base = False
             component_meta = {}
             component_dui_events = []
             class_buffer = ""
             class_name = ""
+            base_classes = ()
             class_depth = 0
             interfaces = {"property": [], "method": [], "event": []}
 
@@ -460,6 +497,8 @@ class HeaderParser:
                     in {"1", "true", "yes"},
                     remark=interface_params.get(key, ""),
                     key=key,
+                    is_optional=interface_meta.get(f"param_optional_{key}", "").casefold()
+                    in {"1", "true", "yes"},
                 ))
             return tuple(parameters)
 
@@ -472,6 +511,15 @@ class HeaderParser:
             if kind == "property" and "default" in interface_meta:
                 default_value = json_value(interface_meta["default"], "@default")
                 has_default = True
+            runtime_only = interface_meta.get("runtime_only", "").casefold() == "true"
+            repeat_last = interface_meta.get("repeat_last_parameter", "").casefold() == "true"
+            if runtime_only and (kind != "property" or has_default):
+                raise ValueError(f"组件 {component_key} 的 @runtime_only 仅用于无设计初值的属性")
+            if repeat_last and (kind != "method" or len(parts) < 2):
+                raise ValueError(f"组件 {component_key} 的 @repeat_last_parameter 要求方法声明最少一个参数")
+            parameters = interface_parameters(parts[1:]) if kind != "property" else ()
+            if repeat_last and parameters[-1].is_optional:
+                raise ValueError(f"组件 {component_key} 的可重复末参数必须为必填项")
             interfaces[kind].append(LibraryComponentInterface(
                 key=parts[0],
                 display_name=interface_meta.get("name", ""),
@@ -479,14 +527,16 @@ class HeaderParser:
                 type_name=interface_meta.get("type", "") if kind == "property" else "",
                 default_value=default_value,
                 has_default=has_default,
-                parameters=interface_parameters(parts[1:]) if kind != "property" else (),
+                parameters=parameters,
                 return_display_name=(
                     interface_meta.get("return_name", "") if kind == "method" else ""
                 ),
                 return_display_type=(
-                    interface_meta.get("return_type", "") if kind == "method" else ""
+                    interface_meta.get("return_type", "") if kind != "property" else ""
                 ),
                 group_name=interface_meta.get("group", ""),
+                runtime_only=runtime_only,
+                repeat_last_parameter=repeat_last,
             ))
             reset_interface_meta()
 
@@ -525,6 +575,9 @@ class HeaderParser:
                 properties=tuple(interfaces["property"]),
                 methods=tuple(interfaces["method"]),
                 events=tuple(interfaces["event"]),
+                is_base=is_base,
+                base_classes=base_classes,
+                default_event=component_meta.get("default_event", ""),
             ))
 
         for line in text.splitlines():
@@ -544,10 +597,11 @@ class HeaderParser:
                         continue
                     tag = match.group(1).casefold()
                     value = match.group(2).strip()
-                    if tag == "component":
+                    if tag in {"component", "component_base"}:
                         if component_key:
                             reset_component()
                         component_key = value
+                        is_base = tag == "component_base"
                     elif component_key and tag == "dui_event":
                         parts = value.split()
                         if len(parts) == 3:
@@ -577,6 +631,9 @@ class HeaderParser:
                 match = _COMPONENT_CLASS_RE.search(class_buffer)
                 if match and "{" in class_buffer:
                     class_name = match.group(1)
+                    # 只读取显式 public 基类，运行时 C++ 基类仍交给编译器处理。
+                    tail = class_buffer[match.end(1):].partition("{")[0]
+                    base_classes = tuple(re.findall(r"\bpublic\s+(?:virtual\s+)?([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)", tail))
                     class_depth = brace_delta(class_buffer)
                     class_buffer = ""
                     if class_depth <= 0:
@@ -619,7 +676,7 @@ class HeaderParser:
                 meta[f"param_type_{parts[0]}"] = parts[1]
         elif key in {
             "param_by_ref", "parameter_by_ref", "param_array", "parameter_array",
-            "param_nullable", "parameter_nullable",
+            "param_nullable", "parameter_nullable", "param_optional", "parameter_optional",
         }:
             parts = value.split(None, 1)
             if len(parts) == 2:
@@ -627,6 +684,8 @@ class HeaderParser:
                     prefix = "param_by_ref"
                 elif "nullable" in key:
                     prefix = "param_nullable"
+                elif "optional" in key:
+                    prefix = "param_optional"
                 else:
                     prefix = "param_array"
                 meta[f"{prefix}_{parts[0]}"] = parts[1]
@@ -681,27 +740,26 @@ class HeaderParser:
             parameters=tuple(enriched),
         )
 
-    def _try_parse_type(self, text: str, meta: dict[str, str] | None = None) -> LibraryType | None:
+    def _try_parse_type(
+        self, text: str, meta: dict[str, str], descriptions: dict[str, str], names: dict[str, str],
+    ) -> LibraryType | None:
         """尝试将文本解析为类型定义（typedef 别名）。"""
         text = _strip_comment(text)
         body_match = _TYPEDEF_BODY_RE.match(text)
         if body_match:
-            meta = meta or {}
             return LibraryType(
                 name=body_match.group(3),
                 kind=body_match.group(1),
                 description=meta.get("description", ""),
-                members=self._parse_type_members(body_match.group(2)),
+                members=self._parse_type_members(body_match.group(2), meta, descriptions, names),
                 display_name=meta.get("name", ""),
             )
         match = _TYPEDEF_RE.match(text)
         if match:
-            meta = meta or {}
             return LibraryType(name=match.group(2), kind="typedef", description=meta.get("description", ""),
                                display_name=meta.get("name", ""))
         match = _USING_RE.match(text)
         if match:
-            meta = meta or {}
             return LibraryType(
                 name=match.group(1),
                 kind="using",
@@ -711,13 +769,15 @@ class HeaderParser:
         match = _TYPE_START_RE.match(text)
         if match and match.group(2):
             body = text[text.find("{") + 1:text.rfind("}")] if "{" in text and "}" in text else ""
-            meta = meta or {}
             return LibraryType(name=match.group(2), kind=match.group(1), description=meta.get("description", ""),
-                               members=self._parse_type_members(body), display_name=meta.get("name", ""))
+                               members=self._parse_type_members(body, meta, descriptions, names),
+                               display_name=meta.get("name", ""))
         return None
 
     @staticmethod
-    def _parse_type_members(body: str) -> tuple[LibraryParameter, ...]:
+    def _parse_type_members(
+        body: str, meta: dict[str, str], descriptions: dict[str, str], names: dict[str, str],
+    ) -> tuple[LibraryParameter, ...]:
         """解析简单公开数据成员，忽略方法、访问标签和复杂实现。"""
         members: list[LibraryParameter] = []
         for declaration in body.split(";"):
@@ -726,10 +786,27 @@ class HeaderParser:
                 "",
                 declaration.strip().strip("{}"),
             )
-            member = re.match(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?$", cleaned)
+            member = re.fullmatch(r"(.+?)\s+([A-Za-z_]\w*)(?:\s*\[[^]]*\])?(?:\s*=\s*(.+))?", cleaned)
             if member:
-                members.append(LibraryParameter(name=member.group(2), type=member.group(1).strip()))
+                name = member.group(2)
+                members.append(LibraryParameter(
+                    name=name, type=member.group(1).strip(), display_name=names.get(name, ""),
+                    display_type=meta.get(f"param_type_{name}", ""), description=descriptions.get(name, ""),
+                    default_value=member.group(3) or "",
+                ))
         return tuple(members)
+
+
+def _copy_symbol_set(symbols: LibrarySymbolSet) -> LibrarySymbolSet:
+    """浅拷贝符号集合：列表新建、元素共享（均为 frozen dataclass）。"""
+    return LibrarySymbolSet(
+        functions=list(symbols.functions),
+        classes=list(symbols.classes),
+        types=list(symbols.types),
+        constants=list(symbols.constants),
+        diagnostics=list(symbols.diagnostics),
+        categories=list(symbols.categories),
+    )
 
 
 @lru_cache(maxsize=128)

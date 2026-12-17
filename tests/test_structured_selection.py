@@ -177,7 +177,8 @@ def test_routine_name_and_parameters_are_contiguous(selection_page):
 
 def test_routine_tables_keep_bottom_borders(selection_page):
     """函数名与参数共享接缝，变量表保留完整上下边框。"""
-    _editor, block = selection_page
+    editor, block = selection_page
+    editor.add_row_for_routine(block.subroutine_id, "variables")
     assert not block.tables["declaration"]._show_bottom_border
     assert block.tables["parameters"]._show_bottom_border
     assert block.tables["variables"]._show_bottom_border
@@ -360,6 +361,68 @@ def test_drag_from_code_into_bottom_blank_still_extends_selection(selection_page
     _mouse(body.viewport(), QEvent.Type.MouseButtonRelease, end)
     assert body.textCursor().hasSelection()
     assert body.textCursor().selectionEnd() == body.document().characterCount() - 1
+
+
+@pytest.mark.parametrize("action", ["Delete", "Backspace", "F10", "menu"])
+def test_body_selection_delete_uses_body_instead_of_declaration(selection_page, qtbot, action):
+    page, block = selection_page
+    body = block.body
+    body.setFocus()
+    cursor = body.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+    body.setTextCursor(cursor)
+    if action == "menu":
+        menu = page.build_context_menu_for_widget(body.viewport(), body.mapToGlobal(QPoint(5, 5)))
+        assert menu is not None
+        delete = next(item for item in menu.actions() if item.text().startswith("E.删除选区"))
+        assert delete.isEnabled()
+        delete.trigger()
+        menu.deleteLater()
+    else:
+        qtbot.keyClick(body, getattr(Qt.Key, f"Key_{action}"))
+    assert body.to_source_text().startswith("行0")
+    assert block.subroutine_id in page.blocks
+    body.undo()
+    assert body.to_source_text().startswith("第一行0")
+
+
+def test_background_body_drag_can_delete_selected_rows(selection_page, qtbot):
+    page, block = selection_page
+    body = block.body
+    gutter = page.shared_line_number_area
+    start = body.viewport().mapToGlobal(body.cursorRect(QTextCursor(body.document().firstBlock())).center())
+    end = body.viewport().mapToGlobal(
+        body.cursorRect(QTextCursor(body.document().findBlockByNumber(1))).center()
+    )
+    start.setX(gutter.mapToGlobal(QPoint(1, 0)).x())
+    end.setX(start.x())
+    _mouse(gutter, QEvent.Type.MouseButtonPress, start)
+    _mouse(gutter, QEvent.Type.MouseMove, end)
+    _mouse(gutter, QEvent.Type.MouseButtonRelease, end)
+    assert page.has_composite_selection()
+    assert page.hasFocus()
+    qtbot.keyClick(page, Qt.Key.Key_Delete)
+    assert [item.text for item in page.document.get_subroutine(block.subroutine_id).statements] == ["第一行2", "第一行3"]
+    assert not page.has_composite_selection()
+
+
+def test_composite_delete_refreshes_body_with_pending_draft(selection_page, qtbot):
+    page, block = selection_page
+    body = block.body
+    cursor = body.textCursor()
+    cursor.setPosition(0)
+    cursor.insertText("草稿")
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    cursor.movePosition(QTextCursor.MoveOperation.NextBlock, QTextCursor.MoveMode.MoveAnchor, 2)
+    cursor.insertText("保留")
+    assert body.pending
+    parameters = block.tables["parameters"]
+    page._apply_composite_selection((parameters, 2), (body, 1))
+    qtbot.keyClick(parameters, Qt.Key.Key_Delete)
+    assert body.to_source_text() == "保留第一行2\n第一行3"
+    assert not body.pending
+    assert len(page.document.get_subroutine(block.subroutine_id).parameters) == 2
 
 
 def test_reverse_drag_only_selects_header_when_pointer_reaches_it(selection_page):

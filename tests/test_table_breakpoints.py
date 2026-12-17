@@ -69,6 +69,33 @@ def test_shared_table_gutter_click_binds_target_statement(breakpoint_window, qtb
     assert block.body._breakpoint_lines
 
 
+def test_inserting_body_line_shifts_next_function_mapping_without_rebuilding(breakpoint_window, qtbot, monkeypatch):
+    window = breakpoint_window
+    page = window.current_page()
+    first, second = window.document.program.assemblies[0].subroutines
+    earlier = page.structured.blocks[first.id].body
+    later = page.structured.blocks[second.id].body
+    statement_id = second.statements[0].id
+    original_map = later.source_line_map
+    original = original_map.statement_to_editor(statement_id)
+    assert original is not None
+    rebuild = Mock(wraps=later._rebuild_source_line_map)
+    monkeypatch.setattr(later, "_rebuild_source_line_map", rebuild)
+
+    earlier.setFocus()
+    qtbot.keyClick(earlier, Qt.Key.Key_Return)
+
+    shifted = later.source_line_map
+    reference = shifted.statement_to_editor(statement_id)
+    assert reference is not None
+    assert reference.source_line == original.source_line + 1
+    assert reference.physical_row == original.physical_row
+    assert shifted.source_to_editor(page.code_file_id, reference.source_line) == reference
+    assert shifted.editor_to_source(reference.physical_row) == reference
+    assert original_map.statement_to_editor(statement_id) == original
+    rebuild.assert_not_called()
+
+
 def test_call_stack_uses_current_table_display_line(breakpoint_window):
     """调用栈位置应使用表格可见行号，而不是 `.su` 序列化物理行。"""
     window = breakpoint_window
@@ -226,6 +253,7 @@ def test_table_breakpoint_with_moved_line_reaches_real_gdb(tmp_path: Path):
         [Breakpoint(code_file.id, 999, statement.id)],
         source_positions,
         generated_project=result.generated_project,
+        debug_build=True,
     )
     assert len(target.breakpoints) == 1
 

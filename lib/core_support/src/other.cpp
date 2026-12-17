@@ -104,3 +104,15 @@ long double CoreLibraryVersion()
 {
     return 1.0L;
 }
+
+CoreSelectedValue CoreChoose(std::int32_t index, const std::vector<std::any> &values)
+{
+    if (index < 1 || index > static_cast<std::int32_t>(values.size()))
+        throw std::runtime_error("索引值超出选择项范围");
+    return CoreSelectedValue(values[static_cast<std::size_t>(index) - 1]);
+}
+
+bool CoreIsMissing(const std::any &value)
+{
+    return value.has_value() == false;
+}

@@ -30,6 +30,10 @@ const char* SuTestVersion();
 int SuTestAdd(int left, int right);
 
 // @name 测试点
+// @param_name x 横坐标
+// @param_type x 整数型
+// @param_name y 纵坐标
+// @param_type y 整数型
 struct SuTestPoint {
     int x;
     int y;

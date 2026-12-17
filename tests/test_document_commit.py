@@ -5,6 +5,32 @@ import pytest
 from state.document import ProjectDocument
 
 
+def test_build_configuration_preserves_extensions_through_save_and_undo(tmp_path):
+    program = ProjectDocument.create_default().program
+    raw_config = {
+        "platform": "x64", "compiler": "custom.exe", "auto_toolchain": False, "output_dir": ".sulang/generated/cpp",
+        "environment": {"EXAMPLE": "old"}, "arguments": ["old"], "future_field": {"version": 2},
+    }
+    program.metadata.update(build_configuration=raw_config, plugin_extension={"value": 3})
+    project = ProjectDocument(program).save(tmp_path / "current.suproj")
+    document = ProjectDocument.load(project)
+    config = document.get_build_configuration()
+    assert (config.platform, config.output_dir, config.auto_toolchain) == ("x64", ".sulang/generated/cpp", False)
+
+    config.environment["EXAMPLE"] = "updated"
+    config.arguments.append("updated")
+    assert document.program.metadata["build_configuration"] == raw_config
+    assert document.set_build_configuration(config)
+    assert document.undo()
+    assert document.program.metadata["build_configuration"] == raw_config
+    assert document.redo()
+    saved = document.save(tmp_path / "updated.suproj")
+    reloaded = ProjectDocument.load(saved)
+    assert reloaded.get_build_configuration() == config
+    assert reloaded.program.metadata["build_configuration"]["future_field"] == {"version": 2}
+    assert reloaded.program.metadata["plugin_extension"] == {"value": 3}
+
+
 def test_commit_preserves_history_and_clean_checkpoint():
     document = ProjectDocument.create_default()
     document._mark_clean()

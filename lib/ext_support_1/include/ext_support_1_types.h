@@ -22,3 +22,16 @@ using ExtSupport1Bytes = std::vector<std::uint8_t>;
 using ExtSupport1Handle = std::intptr_t;
 // 与 sulang::core::DateTime 同构，避免扩展库依赖核心库头文件。
 using ExtSupport1DateTime = std::chrono::system_clock::time_point;
+
+// 类变量作用域守卫：库类变量“声明即创建”，函数退出时由守卫自动释放句柄，
+// 与易语言“对象离开作用域即销毁”的语义对齐。手动调用过 释放 的句柄
+// 由各实例表的 erase 语义保证二次释放安全（返回假、不崩溃）。
+struct ExtSupport1HandleGuard {
+    ExtSupport1Handle *handle;
+    bool (*release)(ExtSupport1Handle);
+    ~ExtSupport1HandleGuard() {
+        if (handle != nullptr && *handle != 0) {
+            release(*handle);
+        }
+    }
+};

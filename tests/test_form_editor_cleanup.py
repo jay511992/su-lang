@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPalette
 
 from compiler.dui_generator import DuiProjectGenerator
-from model.ast import DataType, Subroutine
+from model.ast import DataType, Statement, Subroutine
 from model.project_templates import create_project
 from model.window_form import WindowComponent, component_definition
 from modules.loader import ModuleLoader
@@ -57,14 +58,14 @@ def test_builtin_definition_matches_header_contract(builtin_components) -> None:
     # 按钮对齐易语言事件表：单击 + 交互十项。
     assert button is not None and tuple(button.events) == ("click", *INTERACTION_EVENTS)
     edit = component_definition("edit")
-    assert edit is not None and "alignment" not in edit.properties
-    assert tuple(edit.events) == ("text_changed", *INTERACTION_EVENTS)
+    assert edit is not None and "alignment" in edit.properties
+    assert tuple(edit.events) == ("edit_spin_pressed", "text_changed", *INTERACTION_EVENTS)
     combo = component_definition("combo")
     assert combo is not None and "font_family" not in combo.properties
-    assert tuple(combo.events) == ("selection_changed", *INTERACTION_EVENTS)
-    multiline = component_definition("multiline_edit")
-    assert multiline is not None and multiline.dui is not None
-    assert multiline.dui.class_name == "RichEdit"
+    assert tuple(combo.events) == ("selection_changed", "combo_opening", "combo_closed", *INTERACTION_EVENTS)
+    assert component_definition("multiline_edit") is None
+    assert edit.dui is not None and edit.dui.class_name == "Edit"
+    assert "allow_multiline" in edit.properties
 
 
 def test_label_rejects_event_binding(builtin_components) -> None:
@@ -90,6 +91,7 @@ def test_clear_event_handler_keeps_user_subroutine(builtin_components) -> None:
     document, editor = _editor()
     component_id = editor.add_component("button", 20, 20)
     user_routine = Subroutine(name="业务处理", return_type=DataType("无返回值"))
+    document.create_code_file("业务代码")
     document.program.assemblies[0].subroutines.append(user_routine)
     assert editor.update_component(component_id, events={"click": user_routine.id})
 
@@ -162,7 +164,7 @@ def test_window_xml_wraps_controls_in_container(builtin_components, tmp_path: Pa
 
 
 def test_property_editor_reflects_trimmed_contract(qtbot, builtin_components) -> None:
-    """属性面板不再显示 tab_stop，事件区只列出 duilib 真实会发的通知。"""
+    """属性面板按组件显示焦点属性和可派发的事件。"""
     from ui.form_property_editor import FormPropertyEditor
 
     program = create_project("window", "属性面板")
@@ -180,16 +182,16 @@ def test_property_editor_reflects_trimmed_contract(qtbot, builtin_components) ->
     widget = FormPropertyEditor()
     qtbot.addWidget(widget)
 
-    assert "tab_stop" not in widget._component_checks
-
     widget.show_node(program, "form_component", "label_1")
+    assert widget.property_table.isRowHidden(widget._row_indices["component:tab_stop"])
     assert widget._active_event_names == list(INTERACTION_EVENTS)
 
     widget.show_node(program, "form_component", "edit_1")
-    assert widget._active_event_names == ["text_changed", *INTERACTION_EVENTS]
+    assert not widget.property_table.isRowHidden(widget._row_indices["component:tab_stop"])
+    assert widget._active_event_names == ["edit_spin_pressed", "text_changed", *INTERACTION_EVENTS]
 
 
-def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qtbot) -> None:
+def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qtbot, monkeypatch) -> None:
     """按钮事件下拉列出 11 项，选中即创建 _组件名_事件名 并可重复跳转。"""
     from ui.form_property_editor import FormPropertyEditor
 
@@ -234,7 +236,12 @@ def test_button_event_dropdown_creates_and_reuses_handler(builtin_components, qt
     assert combo.itemText(1) == "✔ 鼠标左键被按下（_按钮3_鼠标左键被按下）"
 
     # 已绑定后再次点选同一项：复用同一子程序，不重复创建。
-    combo.activated[int].emit(0)
+    with monkeypatch.context() as patch:
+        def unexpected_commit(*args, **kwargs):
+            pytest.fail("打开已绑定事件不应执行文档事务")
+
+        patch.setattr(document, "commit_validated", unexpected_commit)
+        combo.activated[int].emit(0)
     assert created[-1][0] == handler_id
     assert created[-1][2] is False
 
@@ -372,6 +379,83 @@ def test_property_target_selector_synchronizes_main_window(qtbot, builtin_compon
     assert window.property_panel.selection == ("form", form.id)
     assert window.property_panel.form_editor.selection == ("form", form.id)
     assert window.code_tabs.currentWidget().form_id == form.id
+    window.close()
+
+
+def test_button_event_opens_only_target_code(qtbot, builtin_components, monkeypatch, tmp_path) -> None:
+    from ui.code_page import CodePage
+    from ui.main_window import MainWindow
+
+    document, editor = _editor()
+    component = editor.add_component("button", 20, 20)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = document
+    window.current_file = tmp_path / "事件.suproj"
+    window.refresh_project_tree()
+    window.open_form_designer(editor.form.id)
+    window.show()
+    designer = window.current_form_designer()
+
+    def unexpected_refresh():
+        pytest.fail("打开事件时不应重绘窗体设计页")
+
+    monkeypatch.setattr(designer, "refresh_from_document", unexpected_refresh)
+    item = designer.canvas.items[component]
+    qtbot.mouseClick(item, Qt.MouseButton.LeftButton)
+    qtbot.mouseDClick(item, Qt.MouseButton.LeftButton)
+    handler_id = editor.form.find_component(component).events["click"]
+    page = window.code_tabs.currentWidget()
+    assert isinstance(page, CodePage)
+    assert page.subroutine_id == handler_id
+    assert set(page.structured.blocks) == {handler_id}
+    assert ("subroutine", handler_id) in window.project_panel._nodes
+    body = page.structured.blocks[handler_id].body
+    qtbot.waitUntil(body.hasFocus)
+    assert body.textCursor().position() == 0
+    qtbot.keyClicks(body, "123")
+    assert body.toPlainText() == "123"
+    window.open_form_designer(editor.form.id)
+    designer.select_component(component)
+    window.property_panel.form_editor.event_binding.activated[int].emit(0)
+    qtbot.waitUntil(body.hasFocus)
+    assert window.current_page().subroutine_id == handler_id
+    assert editor.form.find_component(component).events["click"] == handler_id
+    window.close()
+
+
+def test_event_focus_scrolls_past_existing_functions(qtbot, builtin_components, tmp_path):
+    from ui.main_window import MainWindow
+
+    document, editor = _editor()
+    component_id = editor.add_component("button", 20, 20)
+    editor.create_event_handler(editor.form.id, "window_create")
+    assembly = editor.event_assembly()
+    assert assembly is not None
+    assembly.subroutines.extend(
+        Subroutine(name=f"Worker{i}", statements=[Statement(text="") for _ in range(25)]) for i in range(16)
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = document
+    window.current_file = tmp_path / "事件.suproj"
+    window.resize(1000, 800)
+    window.open_code_file(document.program.code_files[0].id, show_all=True)
+    window.open_form_designer(editor.form.id)
+    window.show()
+    designer = window.current_form_designer()
+    canvas = designer.canvas
+    item = canvas.items[component_id]
+    qtbot.mouseClick(item, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    qtbot.mouseDClick(item, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    page = window.current_page()
+    body = page.structured.blocks[page.subroutine_id].body
+    viewport = page.structured.viewport()
+    qtbot.waitUntil(lambda: body.hasFocus() and viewport.rect().contains(
+        body.viewport().mapTo(viewport, body.cursorRect().center())
+    ))
     window.close()
 
 

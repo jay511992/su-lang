@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -67,7 +68,8 @@ class SourceLineMap:
     """提供源码行、编辑器物理行和视觉行的双向查询。"""
 
     def __init__(self, refs: tuple[SourceLineRef, ...] = ()) -> None:
-        self.refs = refs
+        self._refs = refs
+        self._source_line_offset = 0
         self._by_source = {(item.file_id, item.source_line): item for item in refs}
         self._by_physical = {item.physical_row: item for item in refs}
         self._by_statement = {
@@ -82,6 +84,25 @@ class SourceLineMap:
             if item.display_mode == FlowDisplayMode.FLOW_ONLY:
                 structural_hidden += 1
         self._display_count = max(0, len(refs) - structural_hidden)
+
+    @property
+    def refs(self) -> tuple[SourceLineRef, ...]:
+        if not self._source_line_offset:
+            return self._refs
+        return tuple(replace(item, source_line=item.source_line + self._source_line_offset) for item in self._refs)
+
+    def shifted(self, offset: int) -> SourceLineMap:
+        """上方代码增删只平移绝对行号，共用已有的行与语句索引。"""
+        if not offset:
+            return self
+        shifted = copy(self)
+        shifted._source_line_offset += offset
+        return shifted
+
+    def _shift_ref(self, ref: SourceLineRef | None) -> SourceLineRef | None:
+        if ref is None or not self._source_line_offset:
+            return ref
+        return replace(ref, source_line=ref.source_line + self._source_line_offset)
 
     @classmethod
     def from_flow_layout(
@@ -98,6 +119,9 @@ class SourceLineMap:
         """根据流程布局建立稳定的逐行映射。"""
         hidden_rows = hidden_rows or set()
         statement_ids = statement_ids or {}
+        fold_starts: dict[int, int] = {}
+        for start, end in layout.fold_ranges.items():
+            fold_starts.setdefault(end, start)
         rows: list[SourceLineRef] = []
         visual_row = 0
         for physical_row, _text in enumerate(lines):
@@ -121,10 +145,7 @@ class SourceLineMap:
             if row is not None and row.role == "start":
                 paired_row = layout.fold_ranges.get(physical_row)
             elif row is not None and row.role == "tail":
-                paired_row = next(
-                    (start for start, end in layout.fold_ranges.items() if end == physical_row),
-                    None,
-                )
+                paired_row = fold_starts.get(physical_row)
             rows.append(
                 SourceLineRef(
                     file_id=file_id,
@@ -149,18 +170,18 @@ class SourceLineMap:
 
     def source_to_editor(self, file_id: str, source_line: int) -> SourceLineRef | None:
         """将源码文件行映射到编辑器行。"""
-        return self._by_source.get((file_id, int(source_line)))
+        return self._shift_ref(self._by_source.get((file_id, int(source_line) - self._source_line_offset)))
 
     def editor_to_source(self, physical_row: int) -> SourceLineRef | None:
         """将编辑器物理行映射回源码行。"""
-        return self._by_physical.get(int(physical_row))
+        return self._shift_ref(self._by_physical.get(int(physical_row)))
 
     def statement_to_editor(self, statement_id: str) -> SourceLineRef | None:
         """按稳定语句 ID 查询编辑器位置。"""
-        return self._by_statement.get(statement_id)
+        return self._shift_ref(self._by_statement.get(statement_id))
 
     def visible_row(self, physical_row: int) -> int | None:
-        ref = self.editor_to_source(physical_row)
+        ref = self._by_physical.get(int(physical_row))
         return ref.visual_row if ref else None
 
     def display_row(self, physical_row: int) -> int | None:

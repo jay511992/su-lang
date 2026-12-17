@@ -47,7 +47,7 @@ std::string ExtSupport1PostDataM01(ExtSupport1PostDataHandle self);
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 arr
+// @param_name p1 结果数组
 // @param_type p1 文本型数组
 // @param_array p1 true
 // @param_by_ref p1 true
@@ -80,7 +80,7 @@ std::string ExtSupport1PostDataM03(ExtSupport1PostDataHandle self, bool p1 = fal
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 arr
+// @param_name p1 结果数组
 // @param_type p1 文本型数组
 // @param_array p1 true
 // @param_by_ref p1 true
@@ -125,7 +125,7 @@ void ExtSupport1PostDataM06(ExtSupport1PostDataHandle self);
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 key
+// @param_name p1 键名
 // @param_type p1 文本型
 // @param p1 参数“key”
 std::string ExtSupport1PostDataM07(ExtSupport1PostDataHandle self, const std::string & p1);
@@ -140,7 +140,7 @@ std::string ExtSupport1PostDataM07(ExtSupport1PostDataHandle self, const std::st
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 key
+// @param_name p1 键名
 // @param_type p1 文本型
 // @param p1 参数“key”
 void ExtSupport1PostDataM08(ExtSupport1PostDataHandle self, const std::string & p1);
@@ -155,10 +155,10 @@ void ExtSupport1PostDataM08(ExtSupport1PostDataHandle self, const std::string & 
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 key
+// @param_name p1 键名
 // @param_type p1 文本型
 // @param p1 参数“key”
-// @param_name p2 value
+// @param_name p2 值
 // @param_type p2 文本型
 // @param p2 当前值会进行utf-8的编码
 // @param_name p3 转码
@@ -196,10 +196,10 @@ void ExtSupport1PostDataM10(ExtSupport1PostDataHandle self, const std::string & 
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_POST数据类 实例句柄，由“类_POST数据类.创建”返回
-// @param_name p1 key
+// @param_name p1 键名
 // @param_type p1 文本型
 // @param p1 参数“key”
-// @param_name p2 value
+// @param_name p2 值
 // @param_type p2 文本型
 // @param p2 参数“value”
 void ExtSupport1PostDataM11(ExtSupport1PostDataHandle self, const std::string & p1, const std::string & p2);

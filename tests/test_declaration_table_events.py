@@ -7,10 +7,24 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
-from model.ast import Assembly, TypeDefinition, Variable
+from model.ast import Assembly, Constant, Statement, TypeDefinition, Variable
 from state.document import ProjectDocument
 from ui.declaration_file_page import DeclarationFilePage
 from ui.main_window import MainWindow
+
+
+def _clipboard_ready(qtbot, text: str | None = None) -> str:
+    """Windows 剪贴板由 COM 独占，并发占用时读写可能静默失败。"""
+    clipboard = QApplication.clipboard()
+
+    def ready() -> bool:
+        if text is None:
+            return bool(clipboard.text().strip())
+        clipboard.setText(text)
+        return clipboard.text() == text
+
+    qtbot.waitUntil(ready, timeout=3000)
+    return clipboard.text()
 
 
 def test_empty_assemblies_do_not_render_blank_declaration_tables(qtbot):
@@ -56,6 +70,29 @@ def test_declaration_page_keeps_one_empty_table_when_no_declarations(qtbot):
     assert len(types_page.tables) == 1
     assert types_page.tables[0].model().rowCount() == 0
     assert types_page.tables[0].model().section == "type_definitions"
+
+
+@pytest.mark.parametrize("kind,label", [("globals", "全局变量"), ("types", "数据类型")])
+def test_empty_declaration_hint_adds_and_returns_after_undo(qtbot, kind, label):
+    from ui.declaration_empty_hint import DeclarationEmptyHint
+
+    document = ProjectDocument.create_default()
+    page = DeclarationFilePage(document, document.code_file_for_kind(kind).id)
+    qtbot.addWidget(page)
+    page.resize(800, 520)
+    page.show()
+    hint = page.content.findChild(DeclarationEmptyHint)
+    assert hint.text() == "右键添加"
+    position = hint.rect().center()
+    assert abs(hint.mapTo(page, position).y() - page.rect().center().y()) < 45
+    menu = page.build_context_menu(hint.mapToGlobal(position), hint)
+    next(action for action in menu.actions() if f"新建{label}" in action.text()).trigger()
+    qtbot.waitUntil(lambda: hint.text() == "")
+    for table in page.tables:
+        table.cell_delegate.cancel()
+    assert document.undo()
+    page.refresh_from_document()
+    assert hint.text() == "右键添加"
 
 
 @pytest.fixture(params=[
@@ -250,10 +287,10 @@ def test_copy_select_all_and_paste_shortcuts(declaration_table, qtbot):
     _page, table = declaration_table
     table.select_rows([0])
     qtbot.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
-    assert QApplication.clipboard().text().strip()
+    assert _clipboard_ready(qtbot).strip()
     qtbot.keyClick(table, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
     assert table.selected_rows() == list(range(table.model().rowCount()))
-    QApplication.clipboard().setText("pasted_name")
+    _clipboard_ready(qtbot, "pasted_name")
     table.select_rows([0])
     qtbot.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
     QApplication.processEvents()
@@ -287,8 +324,33 @@ def test_main_window_ctrl_n_prefers_declaration_cell(qtbot):
     page.shutdown()
 
 
-def test_main_window_declaration_commit_refreshes_once(qtbot, monkeypatch):
-    """提交声明只刷新表格结构一次，不同步生成源码或 C++ 预览。"""
+def test_build_sync_submits_active_constant_and_skips_clean_code_page(qtbot, monkeypatch):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = ProjectDocument.create_default()
+    window.document.program.constants = [Constant(name="编译常量", value="1")]
+    window.open_code_file(window.document.program.code_files[0].id)
+    clean_sync = Mock(wraps=window.current_page().sync)
+    monkeypatch.setattr(window.current_page(), "sync", clean_sync)
+    page = window._open_constant_table()
+    window.show()
+    QApplication.processEvents()
+
+    table = page.table
+    assert table.edit_from_end(table.model().index(0, 1))
+    editor = table.cell_delegate._line_editor(table.cell_delegate.active_editor)
+    editor.setText("42")
+    assert page.has_pending
+    assert window.document.program.constants[0].value == "1"
+    window.sync_all_pages()
+    assert window.document.program.constants[0].value == "42"
+    assert not page.has_pending
+    clean_sync.assert_not_called()
+
+
+def test_main_window_declaration_commit_reuses_current_table(qtbot, monkeypatch):
+    """局部提交复用已同步的表格，不生成源码或 C++ 预览。"""
     window = MainWindow()
     qtbot.addWidget(window)
     window.autosave_timer.stop()
@@ -315,8 +377,55 @@ def test_main_window_declaration_commit_refreshes_once(qtbot, monkeypatch):
     assert table.submit()
     QApplication.processEvents()
     assert window.document.program.assemblies[0].global_variables[0].name == "changed"
-    local_refresh.assert_called_once()
+    local_refresh.assert_not_called()
     outer_refresh.assert_not_called()
     source_read.assert_not_called()
     cpp_generate.assert_not_called()
+    page.shutdown()
+
+
+def test_new_type_and_member_enter_keep_layout_and_body_local(qtbot, monkeypatch):
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    routine = assembly.subroutines[0]
+    routine.statements = [Statement(text="输出调试文本 (1)")]
+    assembly.type_definitions = [TypeDefinition(name=f"Type{index}") for index in range(40)]
+    page = DeclarationFilePage(document, document.code_file_for_kind("types").id, defer_source_load=True)
+    qtbot.addWidget(page)
+    page.resize(900, 550)
+    page.show()
+    QApplication.processEvents()
+    page.select_node(assembly.type_definitions[3].id)
+    anchor = page.active_table()
+    general_commit = Mock(side_effect=AssertionError("新增声明不应提交整个项目"))
+    monkeypatch.setattr(document, "commit", general_commit)
+    reconcile = Mock(wraps=page._reconcile_tables)
+    monkeypatch.setattr(page, "_reconcile_tables", reconcile)
+
+    menu = anchor.build_context_menu(QPoint(5, 5))
+    menu.actions()[0].trigger()
+    definitions = document.program.assemblies[0].type_definitions
+    created = definitions[4]
+    assert page.active_table().model().node_id(0) == created.id
+    reconcile.assert_not_called()
+    name_editor = page.active_table().cell_delegate.active_editor
+    name_editor.setText("新建记录")
+    qtbot.keyClick(name_editor, Qt.Key.Key_Return)
+    assert document.program.assemblies[0].type_definitions[4].name == "新建记录"
+    assert page.active_table().model().section == "members"
+    editor = page.active_table().cell_delegate.active_editor
+    editor.setText("成员甲")
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    QApplication.processEvents()
+
+    assert page.active_table().currentIndex().row() == 1
+    assert [item.name for item in document.program.assemblies[0].type_definitions[4].members] == ["成员甲", ""]
+    assert document.get_subroutine(routine.id).statements is routine.statements
+    assert len(document.history.past) == 3
+    general_commit.assert_not_called()
+    assert page.active_table().submit()
+    assert document.undo()
+    assert [item.name for item in document.program.assemblies[0].type_definitions[4].members] == [""]
+    assert document.redo()
+    assert [item.name for item in document.program.assemblies[0].type_definitions[4].members] == ["成员甲", ""]
     page.shutdown()

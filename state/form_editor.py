@@ -2,15 +2,25 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
-from model.ast import Assembly, CodeFile, DataType, Parameter, Program, Subroutine
-from model.component_events import event_display_name, event_parameters
+from model.ast import Assembly, DataType, Parameter, Program, Statement, Subroutine
+from model.component_events import EventParameterDefinition, event_definition, event_display_name, event_parameters
 from model.form_events import form_event_definition
 from model.identifiers import is_identifier
-from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
-from project_formats import SOURCE_SUFFIX
+from model.window_form import (
+    COMPONENT_DEFINITION_BY_KEY,
+    CONTAINER_COMPONENT_KINDS,
+    NONVISUAL_COMPONENT_KINDS,
+    WindowComponent,
+    WindowForm,
+    normalize_range_component_properties,
+)
 from state.document import ProjectDocument
+
+_DEFAULT_BOOLEAN_EVENT_BODY = "返回 (真)"
+_DEFAULT_IDLE_EVENT_BODY = "返回 (假)"
 
 
 class FormEditor:
@@ -38,33 +48,32 @@ class FormEditor:
         y: int,
         width: int | None = None,
         height: int | None = None,
+        *,
+        parent_id: str = "",
     ) -> str:
         definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
         if definition is None:
             raise ValueError(f"不支持的窗体组件类型：{kind}")
-        component_id = ""
-
-        def operation(program: Program) -> None:
-            nonlocal component_id
-            form = self._form(program)
-            component = form.create_component(kind, x, y)
-            if width is not None:
-                component.width = min(
-                    form.width,
-                    max(definition.default_width, int(width)),
-                )
-            if height is not None:
-                component.height = min(
-                    form.height,
-                    max(definition.default_height, int(height)),
-                )
-            component.x = min(component.x, max(0, form.width - component.width))
-            component.y = min(component.y, max(0, form.height - component.height))
-            form.components.append(component)
-            component_id = component.id
-
-        self.document.commit_validated("添加窗体组件", operation)
-        return component_id
+        form = self.form
+        component = form.create_component(kind, x, y)
+        minimum = WindowComponent.MIN_DESIGN_SIZE
+        component.width = min(form.width, max(minimum, int(width) if width is not None else component.width))
+        component.height = min(form.height, max(minimum, int(height) if height is not None else component.height))
+        component.x = min(component.x, max(0, form.width - component.width))
+        component.y = min(component.y, max(0, form.height - component.height))
+        if parent_id and kind not in NONVISUAL_COMPONENT_KINDS:
+            parent = self._component(form, parent_id)
+            if parent.kind not in CONTAINER_COMPONENT_KINDS:
+                raise ValueError(f"组件不能作为容器：{parent.name}")
+            component.parent_id = parent.id
+            if parent.kind == "tabs":
+                component.properties["tab_page"] = parent.properties.get("current_index", 0)
+        if not is_identifier(component.name) or min(component.width, component.height) < minimum:
+            raise ValueError(f"组件名称或尺寸无效：{component.name}")
+        forms = self.document.program.forms
+        index = next(i for i, item in enumerate(forms) if item is form)
+        self.document.commit_form_change(index, replace(form, components=[*form.components, component]), "添加窗体组件")
+        return component.id
 
     def update_component(self, component_id: str, **values) -> bool:
         unknown = set(values) - self.EDITABLE_COMPONENT_FIELDS
@@ -84,6 +93,8 @@ class FormEditor:
                     value = bool(value)
                 elif name in {"events", "properties"}:
                     value = deepcopy(value)
+                    if name == "properties":
+                        normalize_range_component_properties(component.kind, value)
                 setattr(component, name, value)
             component.x = max(0, min(component.x, max(0, form.width - component.width)))
             component.y = max(0, min(component.y, max(0, form.height - component.height)))
@@ -96,64 +107,60 @@ class FormEditor:
         ``component_id`` 传窗体 ID 时按窗体事件处理（命名 ``_窗体名_事件名``），
         否则按组件事件处理（命名 ``_组件名_事件名``）。
         """
-        handler_id = ""
-        handler_name = ""
-
-        def operation(program: Program) -> None:
-            nonlocal handler_id, handler_name
-            form = self._form(program)
-            if component_id == form.id:
-                event = form_event_definition(event_name)
-                if event is None:
-                    raise ValueError(f"窗体不支持事件：{event_name}")
-                current_target = str(form.events.get(event_name, "")).strip()
-                current = program.find_subroutine(current_target) if current_target else None
-                if current is not None:
-                    handler_id = current[1].id
-                    handler_name = current[1].name
-                    return
-                assembly = self._event_assembly(program)
-                base_name = self._auto_handler_name(form.name, event.event.display_name, "_窗口")
-                handler_name = self._unique_routine_name(assembly, base_name)
-                routine = Subroutine(
-                    name=handler_name,
-                    return_type=DataType("无返回值"),
-                    parameters=self._event_parameter_list(event_name, ()),
-                )
-                assembly.subroutines.append(routine)
-                form.events[event_name] = routine.id
-                handler_id = routine.id
-                return
-
+        form = self.form
+        component = None
+        definitions: tuple[EventParameterDefinition, ...]
+        if component_id == form.id:
+            event = form_event_definition(event_name)
+            if event is None:
+                raise ValueError(f"窗体不支持事件：{event_name}")
+            events = form.events
+            base_name = self._auto_handler_name(form.name, event.event.display_name, "_窗口")
+            definitions = event.event.parameters
+            return_type = event.event.return_type
+        else:
             component = self._component(form, component_id)
             definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
             if definition is None or event_name not in definition.events:
                 raise ValueError(f"组件“{component.name}”不支持事件：{event_name}")
-            current_target = str(component.events.get(event_name, "")).strip()
-            current = program.find_subroutine(current_target) if current_target else None
-            if current is not None:
-                handler_id = current[1].id
-                handler_name = current[1].name
-                return
-
-            assembly = self._event_assembly(program)
+            events = component.events
             base_name = self._auto_handler_name(
                 component.name if is_identifier(component.name) else "组件",
                 event_display_name(event_name) or "事件",
                 "_组件",
             )
-            handler_name = self._unique_routine_name(assembly, base_name)
-            routine = Subroutine(
-                name=handler_name,
-                return_type=DataType("无返回值"),
-                parameters=self._event_parameter_list(event_name, event_parameters(event_name)),
-            )
-            assembly.subroutines.append(routine)
-            component.events[event_name] = routine.id
-            handler_id = routine.id
+            definitions = event_parameters(event_name)
+            metadata = event_definition(event_name)
+            return_type = metadata.return_type if metadata is not None else "无返回值"
+        current_target = str(events.get(event_name, "")).strip()
+        program = self.document.program
+        current = program.find_subroutine(current_target) if current_target else None
+        if current is not None:
+            return current[1].id, current[1].name, False
 
-        changed = self.document.commit_validated("创建并绑定组件事件", operation)
-        return handler_id, handler_name, changed
+        assembly = self.event_assembly()
+        handler_name = self._unique_routine_name(assembly, base_name) if assembly is not None else base_name
+        routine = Subroutine(
+            name=handler_name,
+            return_type=DataType(return_type),
+            statements=[Statement(text=_DEFAULT_IDLE_EVENT_BODY if event_name == "window_idle" else _DEFAULT_BOOLEAN_EVENT_BODY)]
+            if return_type == "逻辑型" else [],
+            parameters=self._event_parameter_list(event_name, definitions),
+        )
+        binding = {**events, event_name: routine.id}
+        if component is None:
+            updated_form = replace(form, events=binding)
+        else:
+            updated_component = replace(component, events=binding)
+            updated_form = replace(form, components=[
+                updated_component if item is component else item for item in form.components
+            ])
+        self.document.append_form_event(updated_form, routine)
+        return routine.id, handler_name, True
+
+    def event_assembly(self) -> Assembly | None:
+        assembly_id = self.form.assembly_id
+        return next((item for item in self.document.program.assemblies if item.id == assembly_id), None)
 
     @staticmethod
     def _auto_handler_name(owner_name: str, display_name: str, fallback: str) -> str:
@@ -202,21 +209,6 @@ class FormEditor:
             return []
         return parameters
 
-    @staticmethod
-    def _event_assembly(program: Program) -> Assembly:
-        """返回窗体事件默认程序集；空白项目首次绑定时补齐源码归属。"""
-        if program.assemblies:
-            return program.assemblies[0]
-        assembly = Assembly(name="FormEvents")
-        code_file = CodeFile(
-            name="窗体事件",
-            relative_path=f"窗体事件{SOURCE_SUFFIX}",
-            assembly_ids=[assembly.id],
-        )
-        program.assemblies.append(assembly)
-        program.code_files.append(code_file)
-        return assembly
-
     def clear_event_handler(self, component_id: str, event_name: str) -> bool:
         """解除事件绑定，并清理仅由该绑定引用的自动生成子程序（组件或窗体）。"""
         removed_id = ""
@@ -255,7 +247,11 @@ class FormEditor:
                 # 自动名形如 _按钮3_被单击（以 _ 开头且至少两段）；_启动子程序
                 # 这类单段下划线名称不会被当作组件事件处理函数清理。
                 automatic = routine.name.startswith("_") and routine.name.count("_") >= 2
-                if not automatic or routine.statements or routine.variables:
+                default_body = (
+                    routine.return_type.name == "逻辑型" and len(routine.statements) == 1
+                    and routine.statements[0].text in {_DEFAULT_BOOLEAN_EVENT_BODY, _DEFAULT_IDLE_EVENT_BODY}
+                )
+                if not automatic or (routine.statements and not default_body) or routine.variables:
                     return False
                 assembly.subroutines.remove(routine)
                 return True
@@ -330,6 +326,11 @@ class FormEditor:
                 if target
             })
             form.components[:] = [item for item in form.components if item.id not in selected_ids]
+            # 保留子组件的绝对坐标，容器删除后把直接子组件移回窗体。
+            for item in form.components:
+                if item.parent_id in selected_ids:
+                    item.parent_id = ""
+                    item.properties.pop("tab_page", None)
             # 删除组件后，其事件绑定指向的自动子程序若已无任何引用，一并清理。
             for handler_id in removed_handlers:
                 self._prune_handler(program, handler_id)
@@ -450,24 +451,56 @@ class FormEditor:
         if not normalized:
             return False
 
-        def operation(program: Program) -> None:
-            form = self._form(program)
-            components = {
-                component_id: self._component(form, component_id)
-                for component_id in normalized
-            }
-            for component_id, values in normalized.items():
-                component = components[component_id]
-                if component.locked:
-                    raise ValueError(f"组件已锁定，不能调整位置或尺寸：{component.name}")
-                for name, value in values.items():
-                    setattr(component, name, value)
-                component.width = max(16, min(component.width, form.width))
-                component.height = max(16, min(component.height, form.height))
-                component.x = max(0, min(component.x, form.width - component.width))
-                component.y = max(0, min(component.y, form.height - component.height))
-
-        return self.document.commit_validated("批量调整窗体组件", operation)
+        form = self.form
+        components = {component.id: component for component in form.components}
+        updated: dict[str, WindowComponent] = {}
+        for component_id, values in normalized.items():
+            component = components.get(component_id)
+            if component is None:
+                raise KeyError(f"找不到窗体组件：{component_id}")
+            if component.locked:
+                raise ValueError(f"组件已锁定，不能调整位置或尺寸：{component.name}")
+            minimum = WindowComponent.MIN_DESIGN_SIZE
+            width = max(minimum, min(values.get("width", component.width), form.width))
+            height = max(minimum, min(values.get("height", component.height), form.height))
+            x = max(0, min(values.get("x", component.x), form.width - width))
+            y = max(0, min(values.get("y", component.y), form.height - height))
+            if (x, y, width, height) != (component.x, component.y, component.width, component.height):
+                updated[component_id] = replace(component, x=x, y=y, width=width, height=height)
+        # 容器移动与子控件移动在同一事务中提交。显式多选位移优先。
+        inherited: dict[str, tuple[int, int]] = {}
+        for component in form.components:
+            if component.id in normalized or not component.parent_id or component.locked:
+                continue
+            current = component
+            seen = {current.id}
+            while current.parent_id:
+                parent = components.get(current.parent_id)
+                if parent is None or parent.id in seen:
+                    break
+                seen.add(parent.id)
+                if parent.id in updated:
+                    new_parent = updated[parent.id]
+                    inherited[component.id] = (new_parent.x - parent.x, new_parent.y - parent.y)
+                    break
+                if parent.id in normalized or parent.locked:
+                    break
+                current = parent
+        for component_id, (dx, dy) in inherited.items():
+            if not dx and not dy:
+                continue
+            component = components[component_id]
+            updated[component_id] = replace(
+                component,
+                x=max(0, min(component.x + dx, form.width - component.width)),
+                y=max(0, min(component.y + dy, form.height - component.height)),
+            )
+        if not updated:
+            return False
+        new_form = replace(form, components=[updated.get(component.id, component) for component in form.components])
+        index = next(index for index, item in enumerate(self.document.program.forms) if item is form)
+        self.document.commit_form_change(index, new_form, "批量调整窗体组件")
+        return True
 
     def set_components_locked(
         self,

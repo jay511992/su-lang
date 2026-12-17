@@ -5,15 +5,6 @@
   "target_kind": "executable",
   "subsystem": "windows",
   "ui_framework": "dui",
-  "has_startup": true,
-  "initial_content": "startup",
-  "assembly_name": "MainAssembly",
-  "code_file_name": "程序集_启动窗口",
-  "routine_name": "_window_created",
-  "startup_statements": [],
-  "sample_statements": [
-    ""
-  ],
-  "file_embeds": [],
-  "startup_embeds": []
+  "has_startup": false,
+  "initial_content": "blank"
 }

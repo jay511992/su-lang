@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from model.ast import Program
-from model.build_configuration import BuildConfiguration
 from model.data_types import effective_return_type, type_label
 from model.declarations import is_blank_name, named_declarations
 from model.flow_ast import FlowReturn, build_flow_ast
@@ -17,18 +16,18 @@ from model.module_fields import (
     validate_package_name,
 )
 from model.project_metadata import (
-    KEY_BUILD_CONFIGURATION,
     KEY_SOURCE_FOLDERS,
     KEY_SPLIT_DECLARATION_FILES,
-    KEY_SUBSYSTEM,
-    KEY_TARGET_KIND,
-    KEY_UI_FRAMEWORK,
+    build_configuration,
+    target_metadata_issues,
+    ui_framework,
 )
 from model.reference_kinds import SUPPORTED_REFERENCE_KINDS
-from model.resources import RESOURCE_KINDS
+from model.resources import RESOURCE_KINDS, ProjectResource
 from model.source_identity import decode_index_value
 from model.window_form import COMPONENT_DEFINITION_BY_KEY
 from modules.call_validation import validate_function_calls
+from project_formats import is_source_path
 
 _IDENTIFIER = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 _DECLARATION_IDENTIFIER_LABELS = frozenset({
@@ -90,18 +89,13 @@ class ModelValidator:
         """项目 ID、构建配置、名称、UI 框架与源码目录检查。"""
         check_id(program.id, "项目")
         try:
-            BuildConfiguration.from_dict(program.metadata.get(KEY_BUILD_CONFIGURATION))
+            build_configuration(program.metadata)
         except ValueError as error:
             issues.append(ValidationIssue("error", "invalid_build_configuration", str(error), program.id))
         self._check_name(program.name, "项目", program.id, issues)
-        ui_framework = program.metadata.get(KEY_UI_FRAMEWORK, "")
-        if not isinstance(ui_framework, str):
-            issues.append(ValidationIssue("error", "invalid_ui_framework", "UI 框架必须是文本", program.id))
-        elif ui_framework not in {"", "dui"}:
-            issues.append(ValidationIssue("error", "invalid_ui_framework", f"不支持的 UI 框架：{ui_framework}", program.id))
-        elif ui_framework == "dui":
-            if program.metadata.get(KEY_TARGET_KIND, "executable") != "executable" or program.metadata.get(KEY_SUBSYSTEM) != "windows":
-                issues.append(ValidationIssue("error", "invalid_dui_target", "DUI 项目必须是 Windows 可执行目标", program.id))
+        issues.extend(ValidationIssue("error", code, message, program.id)
+                      for code, message in target_metadata_issues(program.metadata))
+        if ui_framework(program.metadata) == "dui":
             if not program.forms:
                 issues.append(ValidationIssue("error", "missing_form", "DUI 项目至少需要一个窗体", program.id))
             elif len(program.forms) > 1:
@@ -143,6 +137,8 @@ class ModelValidator:
                 issues.append(ValidationIssue("error", "empty_path", "代码文件路径不能为空", code_file.id))
             elif Path(code_file.relative_path).is_absolute() or ".." in Path(code_file.relative_path).parts:
                 issues.append(ValidationIssue("error", "invalid_path", f"代码文件路径必须位于项目目录内：{code_file.relative_path}", code_file.id))
+            elif not is_source_path(code_file.relative_path):
+                issues.append(ValidationIssue("error", "invalid_path", f"代码文件必须使用 .su 扩展名：{code_file.relative_path}", code_file.id))
             else:
                 normalized_path = self._normalize_relative_path(code_file.relative_path)
                 path_parts = normalized_path.split("/")
@@ -184,36 +180,76 @@ class ModelValidator:
             check_id(resource.id, "资源")
             self._check_name(resource.name, "资源", resource.id, issues)
             self._check_unique(resource_names, resource.name, "资源", resource.id, issues)
-            if resource.kind not in RESOURCE_KINDS:
-                issues.append(ValidationIssue(
-                    "error", "invalid_resource_kind", f"不支持的资源类型：{resource.kind}", resource.id,
-                ))
-            path = Path(resource.path)
-            if not resource.path.strip():
-                issues.append(ValidationIssue(
-                    "warning", "empty_resource_path", f"资源“{resource.name}”尚未选择文件", resource.id,
-                ))
-            elif path.is_absolute() or ".." in path.parts:
-                issues.append(ValidationIssue(
-                    "error", "invalid_resource_path", f"资源文件必须位于项目目录内：{resource.path}", resource.id,
-                ))
-            elif project_root is not None and not (Path(project_root) / path).is_file():
-                issues.append(ValidationIssue(
-                    "error", "missing_resource_file", f"找不到资源文件：{resource.path}", resource.id,
-                ))
+            self._check_resource_fields(resource, project_root, issues)
             identifier = resource.resource_id.strip()
-            if not identifier:
-                issues.append(ValidationIssue(
-                    "warning", "empty_resource_id", f"资源“{resource.name}”尚未设置资源 ID", resource.id,
-                ))
-            elif not (identifier.isdecimal() or re.fullmatch(r"[A-Za-z_]\w*", identifier)):
-                issues.append(ValidationIssue(
-                    "error", "invalid_resource_id", f"资源 ID 必须是整数或英文标识符：{identifier}", resource.id,
-                ))
-            elif identifier.casefold() in resource_identifiers:
+            if identifier and identifier.casefold() in resource_identifiers:
                 issues.append(ValidationIssue("error", "duplicate_resource_id", f"资源 ID 重复：{identifier}", resource.id))
-            else:
+            elif identifier and (identifier.isdecimal() or re.fullmatch(r"[A-Za-z_]\w*", identifier)):
                 resource_identifiers.add(identifier.casefold())
+
+    def validate_resource_edit(
+        self, program: Program, resource: ProjectResource, project_root: Path | None,
+    ) -> list[ValidationIssue]:
+        """校验正在修改的资源，并在项目清单内检查资源 ID 冲突。"""
+        issues: list[ValidationIssue] = []
+        if is_blank_name(resource.name):
+            return issues
+        self._check_name(resource.name, "资源", resource.id, issues)
+        self._check_resource_fields(resource, project_root, issues)
+        identifier = resource.resource_id.strip()
+        if identifier and any(
+            item.id != resource.id and item.resource_id.strip().casefold() == identifier.casefold()
+            for item in named_declarations(program.resources)
+        ):
+            issues.append(ValidationIssue("error", "duplicate_resource_id", f"资源 ID 重复：{identifier}", resource.id))
+        return issues
+
+    @staticmethod
+    def _check_resource_fields(
+        resource: ProjectResource, project_root: str | Path | None, issues: list[ValidationIssue],
+    ) -> None:
+        if resource.kind not in RESOURCE_KINDS:
+            issues.append(ValidationIssue(
+                "error", "invalid_resource_kind", f"不支持的资源类型：{resource.kind}", resource.id,
+            ))
+        path = Path(resource.path)
+        if not resource.path.strip():
+            issues.append(ValidationIssue(
+                "warning", "empty_resource_path", f"资源“{resource.name}”尚未选择文件", resource.id,
+            ))
+        elif path.is_absolute() or ".." in path.parts:
+            issues.append(ValidationIssue(
+                "error", "invalid_resource_path", f"资源文件必须位于项目目录内：{resource.path}", resource.id,
+            ))
+        elif project_root is not None and not (Path(project_root) / path).is_file():
+            issues.append(ValidationIssue(
+                "error", "missing_resource_file", f"找不到资源文件：{resource.path}", resource.id,
+            ))
+        identifier = resource.resource_id.strip()
+        if not identifier:
+            issues.append(ValidationIssue(
+                "warning", "empty_resource_id", f"资源“{resource.name}”尚未设置资源 ID", resource.id,
+            ))
+        elif not (identifier.isdecimal() or re.fullmatch(r"[A-Za-z_]\w*", identifier)):
+            issues.append(ValidationIssue(
+                "error", "invalid_resource_id", f"资源 ID 必须是整数或英文标识符：{identifier}", resource.id,
+            ))
+
+    def validate_module_references(self, program: Program) -> list[ValidationIssue]:
+        """检查引用列表，适用于只修改模块引用的事务。"""
+        issues: list[ValidationIssue] = []
+        ids: set[str] = set()
+
+        def check_id(node_id: str, label: str) -> None:
+            if not node_id:
+                issues.append(ValidationIssue("error", "missing_id", f"{label}缺少稳定 ID"))
+            elif node_id in ids:
+                issues.append(ValidationIssue("error", "duplicate_id", f"重复 ID：{node_id}", node_id))
+            else:
+                ids.add(node_id)
+
+        self._check_module_references(program, check_id, issues)
+        return issues
 
     def _check_module_references(self, program: Program, check_id,
                                  issues: list[ValidationIssue]) -> None:
@@ -273,11 +309,23 @@ class ModelValidator:
     def _check_forms(self, program: Program, check_id, issues: list[ValidationIssue]) -> None:
         """窗体标题/尺寸、组件几何、事件目标检查。"""
         form_names: set[str] = set()
+        assembly_ids = {item.id for item in program.assemblies}
         subroutine_ids = {item.id for item in program.all_subroutines()}
+        owned_assemblies: set[str] = set()
         for form in program.forms:
             check_id(form.id, "窗体")
             self._check_name(form.name, "窗体", form.id, issues)
             self._check_unique(form_names, form.name, "窗体", form.id, issues)
+            if form.assembly_id:
+                if form.assembly_id not in assembly_ids or form.assembly_id in owned_assemblies:
+                    issues.append(ValidationIssue(
+                        "error", "invalid_form_assembly", f"窗体程序集关联无效：{form.name}", form.id,
+                    ))
+                owned_assemblies.add(form.assembly_id)
+            if any(target and target not in subroutine_ids for target in form.events.values()):
+                issues.append(ValidationIssue(
+                    "error", "missing_event_target", f"窗体事件目标子程序不存在：{form.name}", form.id,
+                ))
             if not isinstance(form.title, str):
                 issues.append(ValidationIssue("error", "invalid_form_title", "窗体标题必须是文本", form.id))
             if form.width < form.MIN_WIDTH or form.height < form.MIN_HEIGHT:

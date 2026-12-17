@@ -8,8 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
-from model.ast import Statement
+from compiler.msvc_bundle import inspect_msvc_bundle
+from model.ast import DataType, Statement, Variable
+from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from modules.loader import ModuleRegistry
 from modules.manifest import ModuleManifest
@@ -28,7 +31,11 @@ def _document_root() -> Path:
 
 def _reference_functions():
     """以 GBK 文档的调用格式和方括号为准读取参数契约。"""
-    for document in sorted(_document_root().glob("*.txt")):
+    root = _document_root()
+    # 文档目录现按 功能函数/常量/数据类型/类模块 分子目录，函数契约在 功能函数/ 下。
+    nested = root / "功能函数"
+    documents = sorted((nested if nested.is_dir() else root).glob("*.txt"))
+    for document in documents:
         text = document.read_text(encoding="gbk")
         for match in re.finditer(r"调用格式：[^\n]+", text):
             signature = match.group(0)
@@ -54,8 +61,8 @@ def test_reference_parameter_contract():
     by_name = {}
     for function in symbols.functions:
         by_name.setdefault(function.display_name, []).append(function)
-    # 这些原命令依赖输出变量、窗口对象或可变参数列表；当前库明确只实现安全子集。
-    reduced_interfaces = {"运行控制台程序", "同步播放MP3", "取命令行", "信息框"}
+    # 这些原命令依赖输出变量、窗口对象或可变参数列表，支持库只实现其中的可用签名。
+    reduced_interfaces = {"运行控制台程序", "同步播放MP3", "取命令行", "信息框", "输入框"}
     matched = 0
     for category, name, count, optional in _reference_functions():
         overloads = by_name.get(name)
@@ -95,6 +102,31 @@ def test_documented_pointer_text_and_window_color_are_exported():
     } <= names
 
 
+@pytest.mark.skipif(not inspect_msvc_bundle(ROOT / "tools" / "msvc")["ready"], reason="需要托管 MSVC")
+@pytest.mark.parametrize("platform", ["Win32", "x64"])
+def test_core_classes_link_using_only_distributed_library(platform, tmp_path):
+    """通过正常 IDE 构建入口验证核心类声明和新命令只链接预编译库。"""
+    manifest = ModuleManifest.load(LIBRARY / "core_support.sulib")
+    assert not manifest.sources
+    program = create_project("console", name="CoreSupport")
+    program.module_references = [manifest.to_reference()]
+    routine = next(program.all_subroutines())
+    routine.variables = [
+        Variable(name="值", type=DataType("变体型", "变体型", True)),
+        Variable(name="组件", type=DataType("对象", "对象", True)),
+        Variable(name="输出值", type=DataType("通用型")),
+    ]
+    routine.statements = [Statement(text=text) for text in (
+        "打印输出 (值.取数值 ())", "打印输出 (组件.是否为空 ())", "返回 ()",
+        # 编译该调用，自动回归期间无需等待用户关闭输入框。
+        '输入框 ("", "", "", 输出值)',
+    )]
+    result = BuildManager().build(program, tmp_path, BuildConfiguration(name="Debug", platform=platform))
+    assert result.success, result.output
+    assert result.output_path is not None
+    assert subprocess.check_output([str(result.output_path)], cwd=tmp_path, timeout=10).splitlines() == [b"0", b"1"]
+
+
 @pytest.mark.skipif(not COMPILER.is_file(), reason="未安装随附 MinGW 编译器")
 def test_new_binary_functions_translate_from_e_code(tmp_path):
     """易代码名称应映射到真实 C++ 符号，返回值可被后续命令消费。"""
@@ -119,7 +151,7 @@ def test_new_binary_functions_translate_from_e_code(tmp_path):
         str(COMPILER), "-std=c++20", "-O0", "-static", "-static-libgcc", "-static-libstdc++",
         "-DNOMINMAX", "-I", str(LIBRARY / "include"), str(source_path),
         *(str(path) for path in sources), "-o", str(output), "-lws2_32", "-liphlpapi", "-lwinmm",
-        "-luser32", "-lshell32", "-lgdi32",
+        "-luser32", "-lshell32", "-lgdi32", "-lole32", "-loleaut32", "-luuid",
     ]
     built = subprocess.run(command, cwd=tmp_path, capture_output=True, check=False)
     assert built.returncode == 0, built.stderr.decode("utf-8", errors="replace")[:4000]
@@ -262,7 +294,7 @@ int main() {
         "-I", str(LIBRARY / "include"), str(source),
         *(str(path) for path in sources),
         "-o", str(output), "-lws2_32", "-liphlpapi", "-lwinmm",
-        "-luser32", "-lshell32", "-lgdi32",
+        "-luser32", "-lshell32", "-lgdi32", "-lole32", "-loleaut32", "-luuid",
     ]
     built = subprocess.run(command, cwd=tmp_path, capture_output=True, check=False)
     assert built.returncode == 0, built.stderr.decode("utf-8", errors="replace")[:4000]
@@ -294,7 +326,7 @@ def test_e_code_calls_core_support_and_returns_values(tmp_path):
         str(COMPILER), "-std=c++20", "-O0", "-static", "-static-libgcc", "-static-libstdc++",
         "-DNOMINMAX", "-I", str(LIBRARY / "include"), str(source_path),
         *(str(path) for path in sources), "-o", str(output), "-lws2_32", "-liphlpapi", "-lwinmm",
-        "-luser32", "-lshell32", "-lgdi32",
+        "-luser32", "-lshell32", "-lgdi32", "-lole32", "-loleaut32", "-luuid",
     ]
     built = subprocess.run(command, cwd=tmp_path, capture_output=True, check=False)
     assert built.returncode == 0, built.stderr.decode("utf-8", errors="replace")[:4000]

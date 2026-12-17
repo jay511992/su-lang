@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -440,4 +441,117 @@ std::int32_t CoreRuntimeDataType(const std::any &value)
     if (type == typeid(sulang::core::ByteArray))
         return 11;
     return 0;
+}
+
+namespace
+{
+constexpr int input_field_id = 100;
+
+struct InputDialog
+{
+    std::wstring prompt;
+    std::wstring title;
+    std::wstring text;
+    std::int32_t mode;
+};
+
+INT_PTR CALLBACK input_dialog_proc(HWND dialog, UINT message, WPARAM command, LPARAM data)
+{
+    if (message == WM_INITDIALOG)
+    {
+        auto &input = *reinterpret_cast<InputDialog *>(data);
+        SetWindowLongPtrW(dialog, DWLP_USER, data);
+        SetWindowTextW(dialog, input.title.c_str());
+        const auto font = GetStockObject(DEFAULT_GUI_FONT);
+        auto control = [&](const wchar_t *kind, const wchar_t *label, DWORD style, int id, RECT bounds)
+        {
+            MapDialogRect(dialog, &bounds);
+            const auto child = CreateWindowW(kind, label, WS_CHILD | WS_VISIBLE | style,
+                                             bounds.left, bounds.top, bounds.right - bounds.left,
+                                             bounds.bottom - bounds.top, dialog,
+                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                             GetModuleHandleW(nullptr), nullptr);
+            if (child)
+                SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            return child;
+        };
+        const DWORD edit_style = ES_AUTOHSCROLL | (input.mode == 4 ? ES_PASSWORD : 0);
+        if (!control(L"STATIC", input.prompt.c_str(), SS_LEFT | SS_NOPREFIX, -1, {8, 8, 252, 56}) ||
+            !control(L"EDIT", input.text.c_str(), WS_BORDER | WS_TABSTOP | edit_style,
+                     input_field_id, {8, 60, 252, 74}) ||
+            !control(L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, {142, 84, 194, 100}) ||
+            !control(L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, {200, 84, 252, 100}))
+        {
+            EndDialog(dialog, IDCANCEL);
+        }
+        else
+        {
+            SendMessageW(dialog, DM_SETDEFID, IDOK, 0);
+            SetFocus(GetDlgItem(dialog, input_field_id));
+            SendDlgItemMessageW(dialog, input_field_id, EM_SETSEL, 0, -1);
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(command) == IDCANCEL))
+    {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(command) == IDOK)
+    {
+        auto &input = *reinterpret_cast<InputDialog *>(GetWindowLongPtrW(dialog, DWLP_USER));
+        const auto edit = GetDlgItem(dialog, input_field_id);
+        const int capacity = GetWindowTextLengthW(edit) + 1;
+        input.text.resize(static_cast<std::size_t>(capacity));
+        input.text.resize(static_cast<std::size_t>(GetWindowTextW(edit, input.text.data(), capacity)));
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+} // namespace
+
+bool CoreInputBox(const std::string &prompt, const std::string &title,
+                  const std::string &default_text, std::any &result,
+                  std::int32_t input_mode, std::intptr_t parent)
+{
+    // 使用标准对话框模板，交给 Windows 管理模态窗口、焦点和键盘导航。
+    const struct alignas(DWORD)
+    {
+        DLGTEMPLATE dialog;
+        WORD menu = 0;
+        WORD window_class = 0;
+        WORD caption = 0;
+    } layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER, 0, 0, 0, 0, 260, 108}};
+    InputDialog input{wide(prompt), title.empty() ? L"请输入：" : wide(title), wide(default_text), input_mode};
+    if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog, reinterpret_cast<HWND>(parent),
+                                input_dialog_proc, reinterpret_cast<LPARAM>(&input)) != IDOK)
+        return false;
+
+    auto text = utf8(input.text);
+    try
+    {
+        if (input_mode == 2)
+            result = std::stoi(text);
+        else if (input_mode == 3)
+            result = std::stod(text);
+        else
+            result = std::move(text);
+    }
+    catch (const std::invalid_argument &)
+    {
+        if (input_mode == 2)
+            result = 0;
+        else
+            result = 0.0;
+    }
+    catch (const std::out_of_range &)
+    {
+        if (input_mode == 2)
+            result = 0;
+        else
+            result = 0.0;
+    }
+    return true;
 }

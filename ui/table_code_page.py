@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from compiler.cpp_generator import CppGenerator
 from model.editor_settings import EditorSettings
+from model.editor_symbols import collect_editor_symbols
 from modules.code_formatter import trim_nonblank_line_ends
 from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
@@ -56,6 +57,8 @@ TABLE_CODE_PAGE_PROFILES = MappingProxyType({
 
 class TableCodePage(QWidget):
     """统一页面外壳，子类只提供结构布局、提交和导航钩子。"""
+
+    source_baseline: str
 
     navigate_requested = Signal(str)
     document_changed = Signal()
@@ -108,8 +111,9 @@ class TableCodePage(QWidget):
         # 表格页首次打开默认显示表格，易源码预览按需读取；大型项目中
         # 这里若立即序列化整个代码文件，会在创建第一个页面时阻塞界面。
         self._source_deferred = bool(defer_source_load)
-        self.source_baseline: str = "" if self._source_deferred else document.read_code_file_source(code_file_id)
-        self._load_source(self.source_baseline)
+        self.source_baseline = "" if self._source_deferred else document.read_code_file_source(code_file_id)
+        if not self._source_deferred:
+            self._load_source(self.source_baseline)
 
     @classmethod
     def create_for_file(
@@ -287,10 +291,14 @@ class TableCodePage(QWidget):
     def _load_source(self, source: str) -> None:
         self._loading_source = True
         try:
+            self._refresh_source_symbols()
             self._set_preview_text(self.source_editor, trim_nonblank_line_ends(source))
             self.source_baseline = source
         finally:
             self._loading_source = False
+
+    def _refresh_source_symbols(self) -> None:
+        self.source_editor.set_project_symbols(collect_editor_symbols(self.document.program))
 
     @staticmethod
     def _set_preview_text(editor: CodeEditor, text: str) -> None:
@@ -420,10 +428,11 @@ class TableCodePage(QWidget):
         self.last_error = ""
 
     def _register_context_menu_widget(self, widget: QWidget) -> None:
-        if widget not in self._context_menu_widgets:
-            self._context_menu_widgets.add(widget)
-            # 声明布局会随 AST 重建，及时释放已销毁控件的包装对象。
-            widget.destroyed.connect(lambda: self._context_menu_widgets.discard(widget))
+        if widget in self._context_menu_widgets:
+            return
+        self._context_menu_widgets.add(widget)
+        # 声明布局会随 AST 重建，及时释放已销毁控件的包装对象。
+        widget.destroyed.connect(lambda: self._context_menu_widgets.discard(widget))
         widget.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         widget.installEventFilter(self)
 

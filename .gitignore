@@ -7,7 +7,6 @@ __pycache__/
 .mypy_cache/
 .tmp-*/
 .tmp/
-.github/
 .trae/
 .coverage
 htmlcov/
@@ -28,7 +27,6 @@ dist/
 *.vs
 *.obj
 *.pdb
-.trae/
 /debug/*
 !/debug/*.py
 .sulang/
@@ -47,6 +45,7 @@ test_output.txt
 !/tools/check_msvc_environment.py
 !/tools/generate_release_manifest.py
 !/tools/validate_support_library.py
+!/tools/audit_dui_reference.py
 !/tools/probe_agent_compatibility.py
 !/tools/build_e_packager.py
 !/tools/e_packager_unpack_entry.cpp

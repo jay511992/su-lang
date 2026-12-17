@@ -1011,3 +1011,63 @@
 // @name 纵向像素单位
 // @description 纵向像素单位常量。
 #define CoreConstant335 4
+
+// @name 变体类型未知
+// @description 变体型中所能够容纳数据类型的枚举值：未知。
+#define CoreConstant336 -1
+
+// @name 变体类型空
+// @description 变体型中所能够容纳数据类型的枚举值：空。
+#define CoreConstant337 0
+
+// @name 变体类型数值型
+// @description 变体型中所能够容纳数据类型的枚举值：数值型。
+#define CoreConstant338 1
+
+// @name 变体类型文本型
+// @description 变体型中所能够容纳数据类型的枚举值：文本型。
+#define CoreConstant339 2
+
+// @name 变体类型逻辑型
+// @description 变体型中所能够容纳数据类型的枚举值：逻辑型。
+#define CoreConstant340 3
+
+// @name 变体类型日期型
+// @description 变体型中所能够容纳数据类型的枚举值：日期型。
+#define CoreConstant341 4
+
+// @name 变体类型对象型
+// @description 变体型中所能够容纳数据类型的枚举值：对象型。
+#define CoreConstant342 5
+
+// @name 变体类型错误值型
+// @description 变体型中所能够容纳数据类型的枚举值：错误值型。
+#define CoreConstant343 6
+
+// @name 变体类型数值型数组
+// @description 变体型中所能够容纳数据类型的枚举值：数值型数组。
+#define CoreConstant344 7
+
+// @name 变体类型文本型数组
+// @description 变体型中所能够容纳数据类型的枚举值：文本型数组。
+#define CoreConstant345 8
+
+// @name 变体类型逻辑型数组
+// @description 变体型中所能够容纳数据类型的枚举值：逻辑型数组。
+#define CoreConstant346 9
+
+// @name 变体类型日期型数组
+// @description 变体型中所能够容纳数据类型的枚举值：日期型数组。
+#define CoreConstant347 10
+
+// @name 变体类型对象型数组
+// @description 变体型中所能够容纳数据类型的枚举值：对象型数组。
+#define CoreConstant348 11
+
+// @name 变体类型错误值型数组
+// @description 变体型中所能够容纳数据类型的枚举值：错误值型数组。
+#define CoreConstant349 12
+
+// @name 变体类型变体型数组
+// @description 变体型中所能够容纳数据类型的枚举值：变体型数组。
+#define CoreConstant350 13

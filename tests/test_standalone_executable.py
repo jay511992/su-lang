@@ -11,9 +11,11 @@ from pathlib import Path
 import pytest
 
 from compiler.build_manager import BuildManager
-from compiler.environment import resolve_toolchain_configuration
+from compiler.environment import detect_msvc_environment, resolve_toolchain_configuration
 from compiler.msvc_bundle import _REQUIRED_PATHS
-from model.ast import DataType, Program, Statement
+from debug.source_map import SourceMap
+from model import project_metadata
+from model.ast import DataType, Program, SourcePosition, Statement
 from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from services.build_service import BuildService
@@ -300,6 +302,47 @@ def test_managed_windows_resolves_portable_msvc(
     assert resolved.compiler == str(compiler)
     assert resolved.debugger == str(debugger)
     assert resolved.auto_toolchain
+
+
+def test_normal_and_debug_build_reuse_separate_msvc_artifacts(tmp_path: Path):
+    config = BuildConfiguration()
+    status = detect_msvc_environment(tmp_path, config)
+    if os.name != "nt" or status["error"]:
+        pytest.skip("未安装 MSVC 工具链")
+    manager = BuildManager()
+    program = create_project("console", name="DebugCache")
+    statement = Statement(text='输出调试文本 ("缓存")', source_position=SourcePosition(999, 1))
+    next(program.all_subroutines()).statements = [statement]
+    normal = manager.build(program, tmp_path, config)
+    debug = manager.build(program, tmp_path, config, operation="debug")
+    assert normal.success, normal.output
+    assert debug.success, debug.output
+    assert normal.output_path is not None and debug.output_path is not None
+    assert normal.output_path != debug.output_path
+    assert normal.output_path.is_file() and debug.output_path.with_suffix(".pdb").is_file()
+    assert manager.launch_executable(program, tmp_path, config, debug_build=True) == str(debug.output_path)
+    assert debug.generated_project is not None
+    mapping = SourceMap.from_generated(debug.generated_project.files)
+    entry = mapping.generated_for_breakpoint(program.code_files[0].id, 999, statement.id)[0]
+    assert entry.source_line != 999
+
+    program.metadata[project_metadata.KEY_WORKSPACE_SESSION] = {"active_index": 0}
+    program.metadata[project_metadata.KEY_DEBUG_BREAKPOINTS] = [{"statement_id": statement.id}]
+    config.arguments = ["运行参数"]
+    project_metadata.set_build_configuration(program.metadata, config)
+    for operation in ("build", "debug"):
+        cached = manager.build(program, tmp_path, config, operation=operation)
+        assert cached.success and not cached.commands, cached.output
+    debug.output_path.with_suffix(".pdb").unlink()
+    repaired = manager.build(program, tmp_path, config, operation="debug")
+    assert repaired.success and repaired.commands, repaired.output
+    assert debug.output_path.with_suffix(".pdb").is_file()
+    statement.text = '输出调试文本 ("源码已修改")'
+    updated = manager.build(program, tmp_path, config, operation="debug")
+    assert updated.success and updated.commands, updated.output
+    assert manager.build(program, tmp_path, config, operation="clean").success
+    assert not normal.output_path.exists() and not debug.output_path.exists()
+    assert all(not path.exists() for path in debug.generated)
 
 
 def test_launch_only_uses_current_platform_and_configuration_output(tmp_path: Path):

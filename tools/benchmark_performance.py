@@ -318,7 +318,8 @@ def _run_child(kind: str, editor_lines: int) -> dict[str, object]:
     process = subprocess.Popen(
         [
             sys.executable,
-            str(Path(__file__).resolve()),
+            "-m",
+            "tools.benchmark_performance",
             "--child",
             kind,
             "--editor-lines",

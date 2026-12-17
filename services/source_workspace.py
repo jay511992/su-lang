@@ -93,6 +93,9 @@ class SourceWorkspaceService:
             item.relative_path: SourceFile(item.id, item.relative_path, item.file_kind)
             for item in self._document.program.code_files
         }
+        self._paths_by_key: dict[str, str] = {}
+        for path in self._files:
+            self._paths_by_key.setdefault(path.casefold(), path)
         # 按工具实际访问序列化源码，避免打开会话时展开全部代码文件。
         self._original: dict[str, str] = {}
         self._staged: dict[str, str] = {}
@@ -117,10 +120,12 @@ class SourceWorkspaceService:
 
     def _existing_path(self, value: str) -> str:
         path = source_path(value)
-        return next((item for item in (*self._files, *self._created) if item.casefold() == path.casefold()), path)
+        return self._paths_by_key.get(path.casefold(), path)
 
     def read_source(self, path: str) -> str:
-        path = self._existing_path(path)
+        return self._read_source(self._existing_path(path))
+
+    def _read_source(self, path: str) -> str:
         if path in self._created:
             return self._created[path]
         if path not in self._files:
@@ -132,10 +137,12 @@ class SourceWorkspaceService:
     def search(self, text: str) -> list[dict]:
         if not text or len(text) > 200:
             raise ValueError("检索文本长度须为 1～200 字符")
+        query = text.casefold()
         matches = []
         for item in self.list_files():
-            for line, content in enumerate(self.read_source(item.path).splitlines(), 1):
-                if text.casefold() in content.casefold():
+            path = self._paths_by_key[item.path.casefold()]
+            for line, content in enumerate(self._read_source(path).splitlines(), 1):
+                if query in content.casefold():
                     matches.append({"path": item.path, "line": line, "text": content[:500]})
                     if len(matches) >= 80:
                         return matches
@@ -154,7 +161,7 @@ class SourceWorkspaceService:
 
     def stage_source(self, path: str, source: str) -> None:
         path = self._existing_path(path)
-        self.read_source(path)
+        self._read_source(path)
         target = self._created if path in self._created else self._staged
         target[path] = self._check_source(path, source)
 
@@ -162,7 +169,8 @@ class SourceWorkspaceService:
         path = source_path(path)
         if PurePosixPath(path).suffix != ".su":
             raise ValueError("新建源码使用 .su 扩展名")
-        if any(item.path.casefold() == path.casefold() for item in self.list_files()):
+        key = path.casefold()
+        if key in self._paths_by_key:
             raise ValueError(f"源码已存在：{path}")
         # 使用文档的路径规则检查保留名和非法字符；暂存期间不创建磁盘文件。
         ProjectDocument._normalized_code_file_path(path)
@@ -172,6 +180,7 @@ class SourceWorkspaceService:
             if root not in target.parents or target.exists():
                 raise ValueError("新建路径已被磁盘文件占用或位于项目目录之外")
         self._created[path] = self._check_source(path, source)
+        self._paths_by_key[key] = path
 
     def _candidate(self):
         return self._document.parse_code_file_sources(
@@ -190,7 +199,8 @@ class SourceWorkspaceService:
     def describe_language(self, query: str = "") -> str:
         lines = self._language.splitlines()
         if query:
-            lines = [line for line in lines if query.casefold() in line.casefold()]
+            folded_query = query.casefold()
+            lines = [line for line in lines if folded_query in line.casefold()]
         return "\n".join(lines[:100])[:20_000]
 
     def changes(self) -> ChangeSet:

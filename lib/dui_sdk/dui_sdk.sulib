@@ -26,10 +26,18 @@
     "MinSizeRel"
   ],
   "files": [
-    "include/dui_component_sdk.h"
+    "include/dui_component_sdk.h",
+    "include/dui_cursor.h",
+    "include/dui_edit_input.h",
+    "include/dui_font.h",
+    "include/dui_grid.h",
+    "include/dui_grid_data.h",
+    "include/dui_extended_controls.h",
+    "include/dui_native_controls.h"
   ],
   "headers": [
-    "include/dui_component_sdk.h"
+    "include/dui_component_sdk.h",
+    "include/dui_font.h"
   ],
   "sources": [],
   "include_dirs": [

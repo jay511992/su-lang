@@ -55,8 +55,6 @@ def _resolve_open_path(value: str | None) -> Path | None:
     if path.is_dir():
         # 目录启动时优先使用目录中明确的项目清单；只有一个时自动打开。
         projects = sorted(path.glob("*.suproj"), key=lambda item: item.name.casefold())
-        if not projects:
-            projects = sorted(path.glob("*.eproj"), key=lambda item: item.name.casefold())
         if len(projects) == 1:
             return projects[0]
     return path
@@ -65,7 +63,26 @@ def _resolve_open_path(value: str | None) -> Path | None:
 def main():
     from logging_config import configure_logging
     configure_logging()
+
+    # 抑制 PySide6/Qt 内部警告，避免控制台输出大量无关信息。
+    import warnings
+    warnings.filterwarnings("ignore", message=".*Can't find type resolver.*")
+
+    from PySide6.QtCore import QtMsgType, qInstallMessageHandler
     from PySide6.QtWidgets import QApplication
+
+    def _quiet_qt_messages(message_type, context, message):
+        # 抑制 Qt 的非关键控制台输出，避免启动时刷屏。
+        # 保留 critical 消息以便排查真正的错误。
+        if message_type == QtMsgType.QtCriticalMsg:
+            import sys
+            print(message, file=sys.stderr)
+            return
+        # 抑制 debug/info/warning 输出。
+        return
+
+    qInstallMessageHandler(_quiet_qt_messages)
+
     app = QApplication(sys.argv)
     app.setOrganizationName("SuLang")
     app.setApplicationName("SuLang IDE")

@@ -46,6 +46,7 @@ public:
     RECT* GetClientRect() { return &rcClient; }
     BOOL IsWordWrap(void) { return fWordWrap; }
     void SetWordWrap(BOOL fWordWrap);
+    void UpdateWindowStyle(LONG style);
     BOOL IsReadOnly();
     void SetReadOnly(BOOL fReadOnly);
 
@@ -761,6 +762,21 @@ HRESULT	CTxtWinHost::TxGetSelectionBarWidth (LONG *plSelBarWidth)
     return S_OK;
 }
 
+void CTxtWinHost::UpdateWindowStyle(LONG style)
+{
+    const DWORD change = dwStyle ^ style;
+    dwStyle = style;
+    if (change & (WS_VSCROLL | WS_HSCROLL | ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_DISABLENOSCROLL)) {
+        pserv->OnTxPropertyBitsChange(TXTBIT_SCROLLBARCHANGE, TXTBIT_SCROLLBARCHANGE);
+    }
+    if (change & ES_PASSWORD) {
+        pserv->OnTxPropertyBitsChange(TXTBIT_USEPASSWORD, (style & ES_PASSWORD) ? TXTBIT_USEPASSWORD : 0);
+    }
+    if (change & ES_NOHIDESEL) {
+        pserv->OnTxPropertyBitsChange(TXTBIT_HIDESELECTION, (style & ES_NOHIDESEL) ? 0 : TXTBIT_HIDESELECTION);
+    }
+}
+
 void CTxtWinHost::SetWordWrap(BOOL fWordWrap)
 {
     fWordWrap = fWordWrap;
@@ -1222,6 +1238,7 @@ LONG CRichEditUI::GetWinStyle()
 void CRichEditUI::SetWinStyle(LONG lStyle)
 {
     m_lTwhStyle = lStyle;
+    if (m_pTwh) m_pTwh->UpdateWindowStyle(lStyle);
 }
 
 DWORD CRichEditUI::GetTextColor()

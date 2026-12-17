@@ -26,9 +26,11 @@ class PlainBodyEditor(TableCodeEditor):
         *,
         embedded: bool = False,
         source_file_id: str = "",
+        read_only: bool = False,
     ) -> None:
         self._pending_projection_cache: tuple[int, str] | None = None
         super().__init__(syntax_registry, embedded=embedded)
+        self.setReadOnly(read_only)
         self.commands = commands
         self._source_context_file_id = str(source_file_id)
         self.setObjectName("PlainBodyEditor")
@@ -81,6 +83,8 @@ class PlainBodyEditor(TableCodeEditor):
 
     def sync(self) -> bool:
         """把当前草稿提交到子程序正文。"""
+        if self.isReadOnly():
+            return False
         # 编辑时允许先输入行尾空格；提交时再清理未形成代码内容的空格。
         trimmed = self.trim_trailing_whitespace()
         draft = self.pending_source()
@@ -109,8 +113,12 @@ class PlainBodyEditor(TableCodeEditor):
         """在本地没有草稿时从项目文档刷新正文。"""
         if self.pending:
             return
+        self.reload_from_document()
+
+    def reload_from_document(self) -> None:
+        """载入已提交的正文，供已把当前草稿纳入事务的操作刷新。"""
         text = self.commands.read_body()
-        if text == self._baseline:
+        if text == self._baseline and not self.pending:
             return
         position = self.textCursor().position()
         self.setPlainText(text)

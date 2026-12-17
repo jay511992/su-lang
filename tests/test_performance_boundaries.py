@@ -6,9 +6,11 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from model.ast import Statement, TypeDefinition, Variable
+from model.ast import Assembly, CodeFile, Program, Statement, TypeDefinition, Variable
 from modules.header_parser import HeaderParser
 from state.document import ProjectDocument
+from storage.source_file_cache import SourceFileCache
+from storage.source_serializer import SourceSerializer
 from ui.declaration_file_page import DeclarationFilePage
 
 
@@ -104,13 +106,13 @@ def test_save_cache_skips_unchanged_serialization(tmp_path, monkeypatch):
     document = ProjectDocument.create_default()
     target = document.save(tmp_path / "project.suproj")
     calls = []
-    serialize = document.serializer.serialize_code_file
+    serialize = document.serializer.serialize_resolved_code_file
 
-    def record(program, file_id):
-        calls.append(file_id)
-        return serialize(program, file_id)
+    def record(program, code_file, assemblies):
+        calls.append(code_file.id)
+        return serialize(program, code_file, assemblies)
 
-    monkeypatch.setattr(document.serializer, "serialize_code_file", record)
+    monkeypatch.setattr(document.serializer, "serialize_resolved_code_file", record)
     document.save(target)
     assert calls == []
     routine = next(document.program.all_subroutines())
@@ -118,6 +120,26 @@ def test_save_cache_skips_unchanged_serialization(tmp_path, monkeypatch):
     document.save(target)
     assert len(calls) == 1
     assert "直接修改后也要失效" in ProjectDocument.load(target).read_source()
+
+
+def test_batch_source_serialization_preserves_project_order_and_shared_declarations():
+    first = Assembly(name="第一", global_variables=[Variable(name="全局甲")])
+    second = Assembly(name="第二", global_variables=[Variable(name="全局乙")])
+    ids = [second.id, first.id, first.id]
+    files = [
+        CodeFile(assembly_ids=ids),
+        CodeFile(assembly_ids=ids, file_kind="globals"),
+        CodeFile(file_kind="types"),
+        CodeFile(assembly_ids=ids, file_kind="resources"),
+    ]
+    program = Program(assemblies=[first, second], code_files=files, metadata={"split_declaration_files": True})
+    serializer = SourceSerializer()
+    cache = SourceFileCache()
+    resolved = cache.index_assemblies_by_file(program)
+    assert resolved[files[0].id] == resolved[files[1].id] == [first, second]
+    assert [cache.serialize(serializer, program, item, resolved.get(item.id, ())) for item in files] == [
+        serializer.serialize_code_file(program, item.id) for item in files
+    ]
 
 
 def test_distant_type_height_refresh_and_cross_range_selection(qtbot):

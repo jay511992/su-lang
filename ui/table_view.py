@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
     QEvent,
@@ -24,6 +26,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPalette,
     QPen,
+    QTextCharFormat,
     QTextLayout,
     QTextOption,
     QValidator,
@@ -46,16 +49,22 @@ from PySide6.QtWidgets import (
 
 from model.declarations import is_blank_name
 from model.editor_settings import EditorSettings
+from model.editor_symbols import EditorSymbolSet
 from model.identifiers import is_identifier
 from modules.syntax_registry import SyntaxRegistry
 from ui import themes
-from ui.completion import configure_type_combo_completion
+from ui.completion import configure_type_combo_completion, configure_type_input_completion
 from ui.menu_actions import add_menu_action
 from ui.table_models import StructureTableModel
 from ui.text_metrics import mixed_text_height
+from ui.text_ranges import qt_character_offset
+
+if TYPE_CHECKING:
+    from ui.table_code_editor import TableCodeEditor
 
 TABLE_CELL_HORIZONTAL_PADDING = 6
 TABLE_CELL_VERTICAL_PADDING = 3
+TABLE_WIDTH_SAMPLE_ROWS = 64
 
 DECLARATION_CONTEXT_LABELS = {
     "assembly_variables": "新建程序集变量",
@@ -64,6 +73,8 @@ DECLARATION_CONTEXT_LABELS = {
     "members": "新建成员",
     "constants": "新建常量",
     "resources": "新建资源",
+    "dll_commands": "新建 DLL 命令",
+    "dll_parameters": "新建参数",
 }
 
 
@@ -196,12 +207,17 @@ class CellLineEdit(QLineEdit):
 
 class CellDelegate(QStyledItemDelegate):
     LINE_EDIT_HORIZONTAL_MARGIN = 2
+    # QLineEdit 顶对齐绘制时在文本边距之外再保留一个垂直像素。
     LINE_EDIT_VERTICAL_MARGIN = 1
 
     draft_changed = Signal()
     def __init__(self, parent=None, syntax_registry: SyntaxRegistry | None = None):
         super().__init__(parent)
         self.syntax_registry = syntax_registry
+        self.project_symbols: EditorSymbolSet | None = None
+        self._color_key: tuple | None = None
+        self._colored_words: dict[str, QColor] = {}
+        self._color_pattern: re.Pattern[str] | None = None
         self.active_editor: QLineEdit | QComboBox | None = None
         self._submitting = False
         self._pressed_check_index = QPersistentModelIndex()
@@ -234,16 +250,25 @@ class CellDelegate(QStyledItemDelegate):
             cell_option.fontMetrics = table.fontMetrics()
         cell_option.rect = self._content_rect(option.rect, index)
         cell_option.state &= ~(QStyle.StateFlag.State_HasFocus | QStyle.StateFlag.State_MouseOver)
-        if isinstance(table, QTableView) and not table.selectedIndexes():
+        if isinstance(table, QTableView) and not table.selectionModel().hasSelection():
             cell_option.state &= ~QStyle.StateFlag.State_Selected
             cell_option.backgroundBrush = cell_option.palette.brush(QPalette.ColorRole.Base)
         is_boolean = index.model().column_for_index(index).kind == "bool"
         if is_boolean:
             cell_option.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
         style = cell_option.widget.style() if cell_option.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, cell_option, painter, cell_option.widget)
+
+        # 语法着色：代码列的正文用支持库符号和系统关键词着色。
         column_kind = index.model().column_for_index(index).kind
-        if column_kind in {"type", "resource_kind"}:
+        text = str(cell_option.text) if cell_option.text else ""
+        if (text and self.syntax_registry and isinstance(table, StructureTableView)
+                and column_kind in {"text", "statement", "code"}
+                and self._draw_highlighted_text(painter, style, cell_option, text, table)):
+            self._paint_grid(painter, option, index, table, style, cell_option)
+            return
+
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, cell_option, painter, cell_option.widget)
+        if column_kind == "resource_kind" and index.flags() & Qt.ItemFlag.ItemIsEditable:
             # 非编辑态仍提示此列可下拉；右侧保留独立区域，不覆盖文字。
             arrow = QRectF(cell_option.rect.right() - 16, cell_option.rect.top(), 14, cell_option.rect.height())
             center = arrow.center()
@@ -273,6 +298,10 @@ class CellDelegate(QStyledItemDelegate):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
             painter.restore()
+        self._paint_grid(painter, option, index, table, style, cell_option)
+
+    def _paint_grid(self, painter, option, index, table, style, cell_option):
+        """绘制单元格网格线。"""
         settings = getattr(table, "_editor_settings", None)
         grid_color = (
             QColor(settings.table_grid)
@@ -285,13 +314,15 @@ class CellDelegate(QStyledItemDelegate):
                 ) & 0xffffffff
             )
         )
-        # 单元格和表头统一使用配置中的一像素网格线；选中、点击只改变
-        # 内容背景，不能依赖平台样式返回的颜色，否则多选时可能融入背景。
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         if index.column() < index.model().columnCount() - 1:
             painter.fillRect(option.rect.right(), option.rect.top(), 1, option.rect.height(), grid_color)
-        if index.row() < index.model().rowCount() - 1:
+        if index.row() < index.model().rowCount() - 1 or (
+            isinstance(table, StructureTableView)
+            and not table._fit_content
+            and option.rect.bottom() < table.viewport().height() - 1
+        ):
             painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, grid_color)
         elif (
             isinstance(table, StructureTableView)
@@ -299,8 +330,6 @@ class CellDelegate(QStyledItemDelegate):
             and table._bottom_selection_active
             and table.selectionModel().isSelected(index)
         ):
-            # 表格关闭底边时，委托区域仍会留下最后一行的一像素保留区；
-            # 末行选中时必须与外框使用相同选中色，避免表格接缝出现黑线。
             selection_color = QColor(
                 table._editor_settings.table_selection_background
                 if table._editor_settings is not None
@@ -308,6 +337,88 @@ class CellDelegate(QStyledItemDelegate):
             )
             painter.fillRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1, selection_color)
         painter.restore()
+
+    def _update_color_pattern(self, settings: EditorSettings) -> None:
+        colors = (
+            settings.keyword_color, settings.function_color, settings.user_type_color, settings.builtin_type_color,
+            settings.component_color, settings.global_variable_color, settings.local_variable_color,
+            settings.member_variable_color, settings.parameter_color, settings.constant_color,
+        )
+        key = (id(self.syntax_registry), self.project_symbols, colors)
+        if key == self._color_key:
+            return
+        self._color_key = key
+        colored_words: dict[str, QColor] = {}
+        if self.syntax_registry is not None:
+            for category, color in zip(("system_keyword", "library_function", "library_type", "builtin_type"), colors):
+                colored_words.update(dict.fromkeys(self.syntax_registry.names(category), QColor(color)))
+        symbols = self.project_symbols
+        if symbols is not None:
+            for names, color in (
+                (symbols.user_functions, settings.function_color), (symbols.user_types, settings.user_type_color),
+                (symbols.components, settings.component_color), (symbols.global_variables, settings.global_variable_color),
+                (symbols.local_variables, settings.local_variable_color), (symbols.member_variables, settings.member_variable_color),
+                (symbols.parameters, settings.parameter_color), (symbols.constants, settings.constant_color),
+            ):
+                colored_words.update(dict.fromkeys(names, QColor(color)))
+        self._colored_words = colored_words
+        alternatives = "|".join(re.escape(name) for name in sorted(colored_words, key=len, reverse=True))
+        self._color_pattern = re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)") if alternatives else None
+
+    def _draw_highlighted_text(self, painter, style, option, text, table) -> bool:
+        """保持 Qt 单元格排版，按完整名称叠加编辑器语义色。"""
+        if table._editor_settings is None or option.state & QStyle.StateFlag.State_Selected:
+            return False
+        self._update_color_pattern(table._editor_settings)
+        if self._color_pattern is None:
+            return False
+        text_rect = self._text_rect(style, option)
+        if text_rect.width() <= 0 or "\n" in text:
+            return False
+        text = option.fontMetrics.elidedText(text, option.textElideMode, text_rect.width())
+        formats = []
+        for match in self._color_pattern.finditer(text):
+            span = QTextLayout.FormatRange()
+            span.start = qt_character_offset(text, match.start() + 1)
+            span.length = qt_character_offset(match.group(), len(match.group()) + 1)
+            span.format = QTextCharFormat()
+            span.format.setForeground(self._colored_words[match.group()])
+            formats.append(span)
+        if not formats:
+            return False
+        layout = QTextLayout(text, option.font)
+        layout.setFormats(formats)
+        text_top = self._layout_cell_text(layout, option, text_rect)
+        option.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)
+        painter.save()
+        painter.setClipRect(text_rect, Qt.ClipOperation.IntersectClip)
+        painter.setPen(option.palette.color(QPalette.ColorRole.Text))
+        layout.draw(painter, QPoint(text_rect.left(), text_top))
+        painter.restore()
+        return True
+
+    @staticmethod
+    def _text_rect(style, option):
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, option, option.widget)
+        margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, option.widget) + 1
+        return text_rect.adjusted(margin, 0, -margin, 0)
+
+    @staticmethod
+    def _layout_cell_text(layout, option, text_rect) -> int:
+        """单行布局按 Qt 单元格样式取整，着色和编辑态共用。"""
+        text_option = QTextOption()
+        text_option.setWrapMode(QTextOption.WrapMode.ManualWrap)
+        text_option.setTextDirection(option.direction)
+        text_option.setAlignment(QStyle.visualAlignment(option.direction, option.displayAlignment))
+        layout.setTextOption(text_option)
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLineWidth(max(1, text_rect.width()))
+        layout.endLayout()
+        return QStyle.alignedRect(
+            option.direction, option.displayAlignment, layout.boundingRect().size().toSize(), text_rect,
+        ).top()
 
     @staticmethod
     def _content_rect(rect, index):
@@ -362,7 +473,7 @@ class CellDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         column_kind = index.model().column_for_index(index).kind
-        if column_kind in {"type", "resource_kind"}:
+        if column_kind == "resource_kind":
             editor = QComboBox(parent)
             editor.setFrame(False)
             cell_option = QStyleOptionViewItem(option)
@@ -376,24 +487,19 @@ class CellDelegate(QStyledItemDelegate):
             editor.setProperty("semantic_foreground", foreground)
             editor.setEditable(True)
             editor.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            if column_kind == "resource_kind":
-                for key, label in index.model().available_resource_kinds():
-                    editor.addItem(label, key)
-                editor.setCompleter(None)
-                configure_type_combo_completion(
-                    editor,
-                    [editor.itemText(row) for row in range(editor.count())],
-                    category="项目资源",
-                )
-            else:
-                choices = index.model().available_types(index.column())
-                editor.addItems(choices)
-                editor.setCompleter(None)
-                configure_type_combo_completion(editor, choices)
-            editor.setProperty("resource_kind_editor", column_kind == "resource_kind")
+            for key, label in index.model().available_resource_kinds():
+                editor.addItem(label, key)
+            editor.setCompleter(None)
+            configure_type_combo_completion(
+                editor, [editor.itemText(row) for row in range(editor.count())], category="项目资源",
+            )
+            editor.setProperty("resource_kind_editor", True)
         else:
             editor = CellLineEdit(parent)
             editor.setFrame(False)
+            if column_kind == "type":
+                model, column = index.model(), index.column()
+                configure_type_input_completion(editor, lambda: model.available_types(column))
             if index.model().column_for_index(index).field == "name":
                 # 声明名称在输入阶段就限制为与模型校验一致的标识符，
                 # 允许清空以便用户替换已有的非法名称。
@@ -556,27 +662,17 @@ class CellDelegate(QStyledItemDelegate):
             f" selection-color: {selection_foreground.name()};"
         )
         # 样式初始化可能清除编辑器创建阶段设置的显式字体，必须在
-        # polished 之后重新应用，确保文本框和类型下拉框都不回退。
+        # polished 之后重新应用，确保文本框和资源类别下拉框都不回退。
         editor.setFont(cell_option.font)
         line_editor.setFont(cell_option.font)
         if isinstance(editor, QComboBox):
             self._configure_combo_popup(editor)
         style = cell_option.widget.style() if cell_option.widget else QApplication.style()
-        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, cell_option, cell_option.widget)
-        text_margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, cell_option.widget) + 1
-        text_rect.adjust(text_margin, 0, -text_margin, 0)
+        text_rect = self._text_rect(style, cell_option)
         text_layout = QTextLayout(cell_option.text or " ", cell_option.font)
-        text_option = QTextOption()
-        text_option.setWrapMode(QTextOption.WrapMode.ManualWrap)
-        text_option.setTextDirection(cell_option.direction)
-        text_layout.setTextOption(text_option)
-        text_layout.beginLayout()
-        text_line = text_layout.createLine()
-        text_line.setLineWidth(max(1, text_rect.width()))
-        text_layout.endLayout()
-        aligned_rect = QStyle.alignedRect(cell_option.direction, cell_option.displayAlignment,
-                                         text_layout.boundingRect().size().toSize(), text_rect)
-        baseline = aligned_rect.top() + text_line.ascent()
+        text_top = self._layout_cell_text(text_layout, cell_option, text_rect)
+        # QLineEdit 将文字上升高度按 Qt 的规则取整，再放到编辑框基线。
+        baseline = text_top + int(text_layout.lineAt(0).ascent() + 0.5)
         frame_option = QStyleOptionFrame()
         line_editor.initStyleOption(frame_option)
         contents = line_editor.style().subElementRect(QStyle.SubElement.SE_LineEditContents, frame_option, line_editor)
@@ -586,7 +682,7 @@ class CellDelegate(QStyledItemDelegate):
         origin = line_editor.mapTo(parent_widget, contents.topLeft())
         contents_right = line_editor.mapTo(parent_widget, contents.bottomRight()).x()
         left_margin = text_rect.left() - origin.x() - self.LINE_EDIT_HORIZONTAL_MARGIN
-        top_margin = round(baseline) - origin.y() - line_editor.fontMetrics().ascent() - self.LINE_EDIT_VERTICAL_MARGIN
+        top_margin = baseline - origin.y() - line_editor.fontMetrics().ascent() - self.LINE_EDIT_VERTICAL_MARGIN
         right_margin = contents_right - text_rect.right() + self.LINE_EDIT_HORIZONTAL_MARGIN
         line_editor.setTextMargins(left_margin, top_margin, right_margin, 0)
 
@@ -716,8 +812,11 @@ class StructureTableView(QTableView):
     # 列宽或表格高度变化后通知所属声明块重新同步组宽度。
     dimensions_changed = Signal()
 
-    def __init__(self, model: StructureTableModel, parent=None, syntax_registry: SyntaxRegistry | None = None):
+    def __init__(self, model, parent=None, syntax_registry: SyntaxRegistry | None = None, *,
+                 read_only: bool = False, fit_content: bool = True):
         super().__init__(parent)
+        self.read_only = read_only
+        self._fit_content = fit_content
         self._edit_click_position = QPoint()
         self._first_line_number = 1
         self._selection_controller = None
@@ -740,7 +839,7 @@ class StructureTableView(QTableView):
         self._context_delete_callback = None
         self._path_picker_callback = None
         self._enter_add_callback = None
-        self._enter_insert_target: tuple[str, Callable[[str, int], None]] | None = None
+        self._enter_insert_target: tuple[str, Callable[[str, int], None], Callable[[], int] | None] | None = None
         # 连续声明表只保留上一张表的底边，避免相邻外框叠成两像素粗线。
         self._show_top_border = True
         self._show_bottom_border = True
@@ -750,7 +849,6 @@ class StructureTableView(QTableView):
         # 空表只绘制表头。新增声明统一通过右键菜单、快捷键或关联结构
         # 的回车入口完成，不能用一行虚拟数据撑高表格，否则表头下方会
         # 出现无法定位到真实节点的空白行。
-        self._show_empty_row = False
         self.setModel(model)
         self.setHorizontalHeader(StructureHeaderView(self))
         self.setObjectName("StructureTable")
@@ -766,7 +864,7 @@ class StructureTableView(QTableView):
             "statements": "代码行表",
             "constants": "常量表",
             "resources": "资源表",
-        }[model.section])
+        }.get(model.section, "声明表"))
         # 单元格显示状态由样式提供统一内边距；编辑器几何继续使用
         # SE_ItemViewItemText，因此双击进入编辑后文字不会跳回单元格边缘。
         self.setStyleSheet(
@@ -781,6 +879,8 @@ class StructureTableView(QTableView):
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed | QAbstractItemView.EditTrigger.AnyKeyPressed)
+        if self.read_only:
+            self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAlternatingRowColors(False)
         self.setShowGrid(False)
@@ -802,6 +902,7 @@ class StructureTableView(QTableView):
         # 鼠标事件通常由表头的 viewport 接收，必须同时过滤 viewport，
         # 否则按下表头时不会进入整页选择协调逻辑。
         self.horizontalHeader().viewport().installEventFilter(self)
+        self.viewport().installEventFilter(self)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for position, column in enumerate(model.columns):
@@ -810,6 +911,11 @@ class StructureTableView(QTableView):
                 self.horizontalHeader().setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
+        if not self._fit_content:
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.horizontalHeader().setStretchLastSection(True)
+            self.horizontalScrollBar().rangeChanged.connect(lambda *_: self.fit_height())
         self.clicked.connect(self._edit_clicked_cell)
         self.selectionModel().selectionChanged.connect(
             lambda *_args: self._update_header_selection()
@@ -817,6 +923,7 @@ class StructureTableView(QTableView):
         self.selectionModel().currentChanged.connect(self._current_index_changed)
         model.modelReset.connect(self._refresh_dimensions)
         model.rowsInserted.connect(self._refresh_inserted_row)
+        model.rowsRemoved.connect(lambda *_: self.fit_height())
         model.dataChanged.connect(self._refresh_changed_columns)
         self.horizontalHeader().sectionResized.connect(lambda *_: self.fit_height())
         self._refresh_dimensions()
@@ -844,13 +951,6 @@ class StructureTableView(QTableView):
                 self._bottom_selection_active = bottom_active
                 if self._editor_settings is not None:
                     self._apply_table_stylesheet(self._editor_settings)
-
-    def _has_edit_focus(self) -> bool:
-        """判断表格或其活动单元格编辑器是否仍是当前编辑区域。"""
-        focus = QApplication.focusWidget()
-        if focus is None:
-            return self.hasFocus()
-        return focus is self or self.isAncestorOf(focus)
 
     def set_selection_controller(self, controller) -> None:
         """接入组合代码页的跨控件选择协调器。"""
@@ -942,10 +1042,11 @@ class StructureTableView(QTableView):
         self._enter_add_callback = callback
 
     def set_enter_insert_target(
-        self, target_section: str, callback: Callable[[str, int], None]
+        self, target_section: str, callback: Callable[[str, int], None], *,
+        target_position: Callable[[], int] | None = None,
     ) -> None:
         """为名称回车提供单次事务的插入目标和新行定位动作。"""
-        self._enter_insert_target = (target_section, callback)
+        self._enter_insert_target = (target_section, callback, target_position)
 
     def handle_enter_add(self, row: int) -> None:
         """按当前结构块新增下一项，名称先保持为空。"""
@@ -970,9 +1071,11 @@ class StructureTableView(QTableView):
             if (editor is not None and self._enter_insert_target is not None
                     and self.currentIndex().column() == 0
                     and self.model().columns[0].field == "name"):
-                target_section, reveal = self._enter_insert_target
+                target_section, reveal, target_position = self._enter_insert_target
                 value = self.cell_delegate._line_editor(editor).text()
                 position = row + 1 if target_section == self.model().section else 0
+                if target_position is not None:
+                    position = target_position()
                 node_id = self.model().update_name_and_insert(
                     row, value, target_section, position
                 )
@@ -1114,14 +1217,21 @@ class StructureTableView(QTableView):
             self._show_bottom_border = bool(bottom)
         if previous == (self._show_top_border, self._show_bottom_border):
             return
-        # 当前主题设置保存在样式表中；重新应用即可只更新边框规则，
-        # 不触发表格模型刷新或编辑器重建。
+        # 边线变化只影响框架和尺寸，复用已有字体、表头和列宽。
         if self._editor_settings is not None:
-            self.apply_editor_settings(self._editor_settings)
+            self._apply_table_stylesheet(self._editor_settings)
+            self.fit_height()
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
         """更新后续单元格编辑器持有的语法注册表。"""
         self.cell_delegate.syntax_registry = registry
+
+    def set_project_symbols(self, symbols: EditorSymbolSet | None) -> None:
+        """更新单元格着色用的项目符号。"""
+        if symbols == self.cell_delegate.project_symbols:
+            return
+        self.cell_delegate.project_symbols = symbols
+        self.viewport().update()
 
     def fit_height(self) -> None:
         # 24px 保持默认紧凑布局；大字号则按实际字形高度扩展，确保表头、
@@ -1132,8 +1242,6 @@ class StructureTableView(QTableView):
         )
         self.verticalHeader().setDefaultSectionSize(section_height)
         rows = self.model().rowCount()
-        if rows == 0 and self._show_empty_row:
-            rows = 1
         self.horizontalHeader().setFixedHeight(section_height)
         # 有数据时上下外框各占一像素；空表的表头底线已经占用最后一行，
         # 只再保留顶部外框，避免表头底线和表格底框相邻叠成粗线。
@@ -1143,6 +1251,13 @@ class StructureTableView(QTableView):
             + rows * self.verticalHeader().defaultSectionSize()
             + frame_count * self.frameWidth()
         )
+        if not self._fit_content:
+            # 少量行时把底边收在最后一行，大列表仍由表格自身滚动。
+            if self.horizontalScrollBar().maximum() > 0:
+                target_height += self.horizontalScrollBar().sizeHint().height()
+            if self.maximumHeight() != target_height:
+                self.setMaximumHeight(target_height)
+            return
         content_width = (
             sum(self.columnWidth(column) for column in range(self.model().columnCount()))
             + 2 * self.frameWidth()
@@ -1190,14 +1305,6 @@ class StructureTableView(QTableView):
                 layout.activate()
             parent.updateGeometry()
             parent = parent.parentWidget()
-
-    def set_empty_row_visible(self, visible: bool) -> None:
-        """设置空表是否保留一行视觉占位，不改变模型中的真实行。"""
-        visible = bool(visible)
-        if self._show_empty_row == visible:
-            return
-        self._show_empty_row = visible
-        self.fit_height()
 
     def set_uniform_width(self, width: int | None) -> None:
         """让同一声明组内的表格共享宽度，并拉伸最后一列。"""
@@ -1279,7 +1386,17 @@ class StructureTableView(QTableView):
             return
 
         width = self._text_content_width(header_text)
-        for row in range(model.rowCount()):
+        row_count = model.rowCount()
+        rows: list[int] | range
+        if not self._fit_content and row_count > TABLE_WIDTH_SAMPLE_ROWS:
+            # 长列表按全表均匀取样，宽列仍可手动调整，完整文字可悬停查看。
+            rows = [offset * (row_count - 1) // (TABLE_WIDTH_SAMPLE_ROWS - 1)
+                    for offset in range(TABLE_WIDTH_SAMPLE_ROWS)]
+            if draft_row is not None and draft_row not in rows:
+                rows.append(draft_row)
+        else:
+            rows = range(row_count)
+        for row in rows:
             if row == draft_row:
                 value = draft_text
             else:
@@ -1289,7 +1406,9 @@ class StructureTableView(QTableView):
                 )
             width = max(width, self._text_content_width(value))
 
-        header.setSectionResizeMode(position, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(
+            position, QHeaderView.ResizeMode.Fixed if self._fit_content else QHeaderView.ResizeMode.Interactive,
+        )
         header.resizeSection(position, max(minimum_width, width))
 
     def fit_column_to_editor(self, index: QPersistentModelIndex, value: object) -> None:
@@ -1359,7 +1478,7 @@ class StructureTableView(QTableView):
         ]
         column = index.column()
         with QSignalBlocker(self.selectionModel()):
-            self.model().refresh()
+            self.model().refresh(rows)
             self.select_node_ids(
                 selected_node_ids,
                 column,
@@ -1504,6 +1623,14 @@ class StructureTableView(QTableView):
         if handled is not None:
             return handled
         header = self.horizontalHeader()
+        if (
+            event.type() == QEvent.Type.ContextMenu
+            and self.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+            and watched in {self.viewport(), header, header.viewport()}
+        ):
+            self.show_context_menu(event.globalPos())
+            event.accept()
+            return True
         if watched not in {header, header.viewport()}:
             return super().eventFilter(watched, event)
         event_type = event.type()
@@ -2003,15 +2130,25 @@ class StructureTableView(QTableView):
             if not self.submit():
                 return
         rows = self.selected_rows(include_current=True)
-        if not rows:
-            return
+        if rows:
+            self._copy_rows(rows)
+
+    def _copy_rows(self, rows: list[int], *, verify: bool = False) -> bool:
         try:
             text = self.model().serialize_rows(rows)
         except (ValueError, KeyError) as error:
             self.model().fail(error)
-            return
-        if text:
-            QApplication.clipboard().setText(text)
+            return False
+        if not text:
+            return False
+        clipboard = QApplication.clipboard()
+        clipboard.setText(text)
+        # Windows 剪贴板被占用时写入可能失败，剪切必须先确认内容已经写入。
+        copied = clipboard.text() if verify else text
+        if copied.replace("\r\n", "\n") != text.replace("\r\n", "\n"):
+            self.model().fail(ValueError("无法写入剪贴板，请重试"))
+            return False
+        return True
 
     def cut(self) -> None:
         controller = self._selection_controller
@@ -2029,9 +2166,8 @@ class StructureTableView(QTableView):
         rows = self.selected_rows()
         if not rows and self.model().section != "declaration":
             rows = self.selected_rows(include_current=True)
-        if not rows:
+        if not rows or not self._copy_rows(rows, verify=True):
             return
-        self.copy()
         if self.model().section != "assembly":
             if callable(self._context_delete_callback):
                 self._context_delete_callback([
@@ -2112,6 +2248,16 @@ class StructureTableView(QTableView):
             self.setCurrentIndex(self.model().index(row, column))
 
     def keyPressEvent(self, event):
+        if self.read_only:
+            if self._selection_key_handled(event):
+                return
+            if event.matches(QKeySequence.StandardKey.Copy):
+                self.copy()
+                return
+            if event.matches(QKeySequence.StandardKey.SelectAll):
+                self.select_all_rows()
+                return
+            return super().keyPressEvent(event)
         if self._handle_structure_shortcut(event):
             return
         if self._selection_key_handled(event):
@@ -2143,8 +2289,12 @@ class StructureTableView(QTableView):
             super().keyPressEvent(event)
 
     def event(self, event):
-        if event.type() == QEvent.Type.ShortcutOverride and (
+        if not getattr(self, "read_only", False) and event.type() == QEvent.Type.ShortcutOverride and (
             self._is_context_new_shortcut(event) or self._is_variable_shortcut(event)
+            or (event.key() == Qt.Key.Key_F10 and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and (bool(self.selected_rows()) or (
+                    self._selection_controller is not None and self._selection_controller.has_composite_selection()
+                )))
         ):
             event.accept()
             return True
@@ -2199,10 +2349,20 @@ class StructureTableView(QTableView):
         for block in list(getattr(controller, "blocks", {}).values()):
             controller.set_routine_collapsed(block.subroutine_id, False)
 
-    def build_context_menu(self, position) -> QMenu:
+    def build_context_menu(
+        self, position, *, body: TableCodeEditor | None = None, allow_insert: bool = True,
+    ) -> QMenu:
         """构建表格编辑器右键菜单，供界面和自动化测试复用。"""
+        if self.read_only:
+            menu = QMenu(self)
+            index = self.indexAt(position)
+            if index.isValid() and not self.selected_rows():
+                self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+            menu.addAction("复制\tCtrl+C", self.copy).setEnabled(bool(self.selected_rows(include_current=True)))
+            menu.addAction("全选\tCtrl+A", self.select_all_rows).setEnabled(self.model().rowCount() > 0)
+            return menu
         section = self.model().section
-        can_insert = section not in {"assembly", "declaration"}
+        can_insert = allow_insert and section not in {"assembly", "declaration"}
         can_delete = section != "assembly"
         controller = self._selection_controller
         has_routine_actions = self._selection_routine_block() is not None
@@ -2212,8 +2372,7 @@ class StructureTableView(QTableView):
         if is_declaration_file:
             add_label = DECLARATION_CONTEXT_LABELS[section]
             if section == "assembly_variables":
-                scope = self.model().commands.snapshot()
-                add_label = "新建类成员" if getattr(scope, "is_class", False) else "新建程序集变量"
+                add_label = "新建类成员" if self.model().columns[0].title == "类成员" else "新建程序集变量"
             add_callback = self._context_add_callback
             if not callable(add_callback):
                 add_callback = lambda: self.add_row(
@@ -2225,6 +2384,7 @@ class StructureTableView(QTableView):
             new_action.triggered.connect(
                 self.request_context_new if callable(self._context_add_callback) else add_callback
             )
+            new_action.setEnabled(can_insert)
         else:
             new_action = add_menu_action(menu, "N.新子程序\tCtrl+N")
             add_subroutine = getattr(controller, "add_subroutine", None)
@@ -2240,16 +2400,20 @@ class StructureTableView(QTableView):
         menu.addAction("C.复制\tCtrl+C", self.copy)
         menu.addAction("T.剪切\tCtrl+X", self.cut)
         paste_action = menu.addAction("P.粘贴\tCtrl+V", self.paste)
-        paste_action.setEnabled(bool(QApplication.clipboard().text()))
+        paste_action.setEnabled(allow_insert and bool(QApplication.clipboard().text()))
         menu.addAction("F.全选\tCtrl+A", self.select_all_rows)
         menu.addSeparator()
 
-        delete_action = menu.addAction("E.删除行\tF10", self.delete_selected)
-        composite_rows = bool(
-            controller is not None
-            and getattr(controller, "has_selection_in_table", lambda _table: False)(self)
-        )
-        delete_action.setEnabled(can_delete and (bool(self.selected_rows()) or composite_rows))
+        if controller is not None and controller.has_composite_selection():
+            label = "E.删除行\tF10" if is_declaration_file else "E.删除选区\tF10"
+            delete_action = menu.addAction(label, controller.delete_composite_selection)
+            delete_action.setEnabled(not self.read_only)
+        elif body is not None:
+            delete_action = menu.addAction("E.删除选区\tF10", body.delete_selected_text)
+            delete_action.setEnabled(not body.isReadOnly() and body.textCursor().hasSelection())
+        else:
+            delete_action = menu.addAction("E.删除行\tF10", self.delete_selected)
+            delete_action.setEnabled(can_delete and bool(self.selected_rows()))
         insert_action = menu.addAction(
             "I.插入新行\tIns",
             lambda: self.add_row(self.currentIndex().row() + 1),
@@ -2296,4 +2460,9 @@ class StructureTableView(QTableView):
         return menu
 
     def _context_menu(self, position) -> None:
-        self.build_context_menu(position).exec(self.viewport().mapToGlobal(position))
+        self.show_context_menu(self.viewport().mapToGlobal(position))
+
+    def show_context_menu(self, global_position: QPoint) -> None:
+        menu = self.build_context_menu(self.viewport().mapFromGlobal(global_position))
+        menu.exec(global_position)
+        menu.deleteLater()

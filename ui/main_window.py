@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import inspect
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
@@ -38,8 +37,11 @@ from compiler.environment import ide_application_root
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugSession, DebugState
 from debug.source_map import SourceMap
+from model import project_metadata
 from model.ast import Assembly, Parameter, Program, TypeDefinition, Variable
+from model.dll_commands import dll_signatures
 from model.editor_settings import EditorSettings
+from model.reference_kinds import MODULE_CATEGORY, SUPPORT_LIBRARY_CATEGORY, reference_category
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
@@ -67,9 +69,12 @@ from ui.code_page import CodePage
 from ui.constant_table_page import ConstantTablePage
 from ui.debug_mixin import DebugMixin
 from ui.declaration_file_page import DeclarationFilePage
+from ui.dll_declaration_page import DllDeclarationPage
 from ui.form_designer import FormDesignerPage
 from ui.icons import SolutionIcons
 from ui.inline_parameters import ParameterField, call_expression_at
+from ui.menu_actions import add_menu_groups
+from ui.module_code_view_dialog import ModuleCodeViewDialog
 from ui.module_reference_mixin import ModuleReferenceMixin
 from ui.new_code_file_dialog import NewCodeFileDialog
 from ui.options_dialog import EditorOptionsDialog
@@ -77,9 +82,11 @@ from ui.panels import NODE_ROLE, OutputPanel, ProjectPanel, PropertyPanel, Suppo
 from ui.process_runner import ProcessRunner
 from ui.project_lifecycle import ProjectLifecycleMixin
 from ui.resource_editor import ResourceEditorPage
+from ui.solution_tree import named_project_references
 from ui.source_line_map import FlowDisplayMode
 from ui.startup_page import StartupPage
 from ui.table_code_page import TableCodePage
+from ui.table_view import StructureTableView
 from ui.text_ranges import mapped_character_column, qt_character_offset
 from ui.toolbar_controls import ToolbarComboBox
 
@@ -125,9 +132,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._module_registry_directories
         )
         self.syntax_registry = build_syntax_registry(self.module_registry, ())
-        self.build_configuration = BuildConfiguration.from_dict(
-            self.document.program.metadata.get("build_configuration")
-        )
+        self.build_configuration = self.document.get_build_configuration()
         self.current_file: Path | None = None
         self._syncing_page = False
         self._workspace_location_history: list[QWidget] = []
@@ -186,9 +191,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._update_window_title()
         self.statusBar().showMessage("就绪", 3000)
 
-    def _apply_runtime_configuration(self) -> None:
-        self.autosave_timer.setInterval(self.build_configuration.autosave_interval * 1000)
-
     @property
     def has_open_project(self) -> bool:
         return self.document is not self._startup_document
@@ -202,6 +204,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.code_tabs.setDocumentMode(True)
         self.code_tabs.setUsesScrollButtons(True)
         self.code_tabs.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.code_tabs.setIconSize(QSize(14, 14))
+        self._code_tab_icons = SolutionIcons()
         self.empty_editor = self._make_empty_editor()
         self.editor_stack = QStackedWidget()
         self.editor_stack.setMinimumWidth(400)
@@ -214,6 +218,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.editor_stack.addWidget(self.empty_editor)
         self.editor_stack.addWidget(self.startup_page)
         self.editor_stack.addWidget(self.code_tabs)
+        self.editor_stack.currentChanged.connect(lambda _index: self._update_debug_actions())
         self.support_library_page = SupportLibraryPage(self.module_registry, self)
         self.support_library_page.add_to_project_requested.connect(self.add_support_library)
         self.support_library_page.edit_module_requested.connect(self.edit_sulang_module)
@@ -225,7 +230,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.home_tab_button.setObjectName("HomeTabButton")
         self.home_tab_button.setAutoRaise(True)
         self.home_tab_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirHomeIcon))
-        self.home_tab_button.setIconSize(QSize(16, 16))
+        self.home_tab_button.setIconSize(QSize(14, 14))
         self.home_tab_button.setToolTip("首页")
         self.home_tab_button.setAccessibleName("首页")
         self.home_tab_button.clicked.connect(self.show_startup_page)
@@ -300,20 +305,15 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._validation_source_lines: dict[str, list[str]] = {}
         return self._validation_line_ranges, self._validation_source_lines
 
-    def _project_validation_errors(self) -> list[str]:
+    def _project_validation_errors(self, *, reuse_call_checks: bool = False) -> list[str]:
         """返回当前项目可直接展示的预检错误。
 
         模块引用引入的程序集属于外部依赖，模块内部调用诊断不进入当前
         项目错误列表；同时限制单次展示数量，避免数百条问题把界面拖住。
         """
-        mapping = self.document.program.metadata.get("module_assembly_ids")
-        excluded: set[str] = set()
-        if isinstance(mapping, dict):
-            for values in mapping.values():
-                if isinstance(values, list):
-                    excluded.update(item for item in values if isinstance(item, str))
         issues = [
-            issue for issue in self._run_project_validation(excluded) if issue.level == "error"
+            issue for issue in self._run_project_validation(reuse_call_checks=reuse_call_checks)
+            if getattr(issue, "level", "error") == "error"
         ]
         limit = 80
         messages = [self._format_validation_issue(issue) for issue in issues[:limit]]
@@ -321,17 +321,25 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             messages.append(f"另有 {len(issues) - limit} 个问题未列出。")
         return messages
 
-    def _run_project_validation(self, excluded: set[str]):
-        """调用文档预检；测试替换的无参校验函数保持兼容。"""
+    def _run_project_validation(self, *, reuse_call_checks: bool):
+        """构建和调试复用同一份调用预检，构建时仍核对刷新后的支持库。"""
         validate = self.document.validate
-        parameters: Mapping[str, inspect.Parameter] = {}
         try:
             parameters = inspect.signature(validate).parameters
         except (TypeError, ValueError):
-            parameters = {}
-        if "excluded_call_assembly_ids" in parameters:
-            return validate(excluded_call_assembly_ids=excluded)
-        return validate()
+            return validate()
+        if reuse_call_checks and "validate_calls" in parameters:
+            issues = validate(validate_calls=False)
+            return [*issues, *self.build_service.validate_calls(self.document.program, self._project_root())]
+        if "excluded_call_assembly_ids" not in parameters:
+            return validate()
+        mapping = self.document.program.metadata.get("module_assembly_ids")
+        excluded: set[str] = set()
+        if isinstance(mapping, dict):
+            for values in mapping.values():
+                if isinstance(values, list):
+                    excluded.update(item for item in values if isinstance(item, str))
+        return validate(excluded_call_assembly_ids=excluded)
 
     def _format_validation_issue(self, issue) -> str:
         """把模型校验问题补齐为错误列表可识别的源码位置。"""
@@ -504,23 +512,24 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         for dock, visible in visibility.items():
             dock.setVisible(visible)
 
-    def refresh_project_tree(self, *, skip_page: CodePage | None = None):
+    def refresh_project_tree(self, *, skip_page: TableCodePage | None = None, refresh_pages: bool = True):
         self.build_configuration = self._effective_build_configuration()
         if self.has_open_project:
             self.project_panel.refresh(self.document.program, self.build_configuration)
         else:
             self.project_panel.clear_project()
         self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
-        for index in range(self.code_tabs.count()):
-            page = self.code_tabs.widget(index)
-            if (
-                isinstance(page, TableCodePage)
-                and page.document is self.document
-                and page is not skip_page
-            ):
-                page.refresh_navigation()
-        self._refresh_breakpoint_markers()
-        self._refresh_properties()
+        if refresh_pages:
+            for index in range(self.code_tabs.count()):
+                page = self.code_tabs.widget(index)
+                if (
+                    isinstance(page, TableCodePage)
+                    and page.document is self.document
+                    and page is not skip_page
+                ):
+                    page.refresh_navigation()
+            self._refresh_breakpoint_markers()
+            self._refresh_properties()
         self._sync_build_controls()
 
     def _refresh_properties(self) -> None:
@@ -550,8 +559,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.new_action = self._action("新建项目", self.new_project, standard.New)
         self.open_action = self._action("打开项目…", self.open_project, standard.Open)
         self.save_action = self._action("保存", self.save_project, standard.Save)
-        self.save_all_action = self._action("全部保存", self.save_project, "Ctrl+Shift+S")
-        self.save_as_action = self._action("另存为…", self.save_as_project)
+        self.save_as_action = self._action("另存为…", self.save_as_project, "Ctrl+Shift+S")
         self.save_source_action = self._action("导出源码…", self.save_source_file)
         self.exit_action = self._action("退出", self.close, standard.Quit)
         self.undo_action = self._action("撤销", self.undo_current, standard.Undo)
@@ -568,6 +576,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.build_action = self._action("编译", self.build_cpp_project, "Ctrl+Shift+B")
         self.rebuild_action = self._action("重新构建", lambda: self.build_cpp_project("rebuild"))
         self.clean_action = self._action("清理构建", lambda: self.build_cpp_project("clean"))
+        self.cancel_build_action = self._action("取消构建", self.stop_project)
         self.restart_debug_action = self._action("重新启动", self.restart_debug, "Ctrl+Shift+F5")
         self.continue_debug_action = self._action("继续", self.continue_debug, "F5")
         self.break_debug_action = self._action("中断调试", self.break_debug)
@@ -581,25 +590,27 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.environment_action = self._action("项目环境…", self.configure_build_environment, "Alt+Enter")
         self.detect_environment_action = self._action("检测开发环境", self.detect_build_environment)
         self.options_action = self._action("选项…", self.show_options)
-        self.show_call_stack_action = self._action("调用堆栈", lambda: self.show_output_tab("调用表"))
-        self.show_variables_action = self._action("局部变量", lambda: self.show_output_tab("变量表"))
+        self.show_call_stack_action = self._action("调用表", lambda: self.show_output_tab("调用表"))
+        self.show_variables_action = self._action("变量表", lambda: self.show_output_tab("变量表"))
         self.show_breakpoints_action = self._action("断点", lambda: self.show_output_tab("断点"), "Ctrl+Alt+B")
         self.evaluate_action = self._action("求值表达式…", self.evaluate_debug_expression)
         self.set_value_action = self._action("修改变量值…", self.set_debug_value)
         self.show_errors_action = self._action("错误列表", lambda: self.show_output_tab("错误列表"))
+        self.new_form_action = self._action("新建窗口", self.new_form)
         self.new_page_action = self._action("新建子程序", self.new_subroutine, "Ctrl+Shift+N")
         self.new_file_action = self._action("新建代码文件", self.new_code_file, "Ctrl+Alt+N")
         self.new_class_action = self._action("新建类", lambda: self.new_code_file(is_class=True))
         self.add_reference_action = self._action(
-            "添加模块引用", lambda: self.add_module_reference(), "Ctrl+Alt+R"
+            "添加引用…", lambda: self.add_module_reference(), "Ctrl+Alt+R"
         )
         self.import_e_module_action = self._action(
             "从易模块解包并引用…", self.import_e_module
         )
-        self.close_page_action = self._action("关闭代码页", self.close_current_page, "Ctrl+W")
+        self.close_page_action = self._action("关闭当前标签", self.close_current_page, "Ctrl+W")
         self.startup_action = self._action("启动页", self.show_startup_page, "Ctrl+Alt+Home")
-        self.next_page_action = self._action("下一个代码页", lambda: self.cycle_page(1), "Ctrl+Tab")
-        self.previous_page_action = self._action("上一个代码页", lambda: self.cycle_page(-1), "Ctrl+Shift+Tab")
+        self.next_page_action = self._action("下一个标签", lambda: self.cycle_page(1), "Ctrl+Tab")
+        self.previous_page_action = self._action("上一个标签", lambda: self.cycle_page(-1), "Ctrl+Shift+Tab")
+        self.agent_action = self._action("AI Agent", self.show_agent, "Ctrl+Alt+A")
         self.about_action = self._action("关于", self.show_about)
         self.project_panel_action = self.project_dock.toggleViewAction()
         self.project_panel_action.setShortcut("Ctrl+B")
@@ -608,59 +619,49 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.bottom_panel_action = self.bottom_dock.toggleViewAction()
         self.bottom_panel_action.setShortcut("Ctrl+`")
         self.reset_layout_action = self._action("恢复默认布局", self.reset_layout)
-        for action, standard_icon in (
-            (self.new_action, QStyle.StandardPixmap.SP_FileIcon),
-            (self.open_action, QStyle.StandardPixmap.SP_DirOpenIcon),
-            (self.save_action, QStyle.StandardPixmap.SP_DialogSaveButton),
-            (self.undo_action, QStyle.StandardPixmap.SP_ArrowBack),
-            (self.redo_action, QStyle.StandardPixmap.SP_ArrowForward),
-            (self.run_action, QStyle.StandardPixmap.SP_DialogApplyButton),
-            (self.start_without_debug_action, QStyle.StandardPixmap.SP_DialogApplyButton),
-            (self.check_action, QStyle.StandardPixmap.SP_DialogApplyButton),
-            (self.build_action, QStyle.StandardPixmap.SP_DialogApplyButton),
-            (self.restart_debug_action, QStyle.StandardPixmap.SP_BrowserReload),
-            (self.stop_action, QStyle.StandardPixmap.SP_DialogCancelButton),
-            (self.new_page_action, QStyle.StandardPixmap.SP_FileDialogNewFolder),
-            (self.new_file_action, QStyle.StandardPixmap.SP_FileIcon),
-            (self.new_class_action, QStyle.StandardPixmap.SP_FileDialogDetailedView),
-        ):
-            action.setIcon(self.style().standardIcon(standard_icon))
-        for action in (self.new_action, self.open_action, self.save_action, self.new_file_action, self.new_class_action, self.new_page_action,
-                       self.build_action, self.run_action, self.check_action):
-            action.setToolTip(f"{action.text()}  {action.shortcut().toString()}")
-        icons = SolutionIcons()
-        for action, icon in (
-            (self.new_action, "code_file"), (self.open_action, "source_folder"),
-            (self.save_action, "save"), (self.save_all_action, "save_all"), (self.save_source_action, "code_file"),
-            (self.undo_action, "undo"), (self.redo_action, "redo"),
-            (self.cut_action, "cut"), (self.copy_action, "copy"), (self.paste_action, "paste"),
-            (self.new_file_action, "code_file"), (self.new_class_action, "type"), (self.new_page_action, "subroutine"), (self.add_reference_action, "references_root"),
-            (self.run_action, "run"), (self.start_without_debug_action, "run"), (self.stop_action, "stop"),
-            (self.restart_debug_action, "restart"),
-            (self.continue_debug_action, "continue"),
-            (self.break_debug_action, "pause"),
-            (self.step_over_action, "step_over"), (self.step_into_action, "step_into"), (self.step_out_action, "step_out"),
-            (self.breakpoint_action, "breakpoint"),
-            (self.remove_breakpoints_action, "breakpoint_remove_all"),
-            (self.show_breakpoints_action, "breakpoint_list"),
-            (self.build_action, "check"), (self.rebuild_action, "restart"), (self.clean_action, "clean"),
-            (self.check_action, "check"),
-            (self.environment_action, "settings"), (self.detect_environment_action, "search"),
-            (self.options_action, "settings"),
-            (self.show_call_stack_action, "assembly"), (self.show_variables_action, "variable"),
-        ):
-            action.setIcon(icons.icon(icon))
+        self._action_icons = SolutionIcons()
+        self._action_icon_names = {
+            self.new_action: "program", self.open_action: "source_folder",
+            self.save_action: "save", self.save_as_action: "save_as",
+            self.save_source_action: "export", self.export_cpp_action: "export", self.exit_action: "exit",
+            self.rename_action: "rename", self.format_action: "format",
+            self.project_panel_action: "program", self.property_panel_action: "settings",
+            self.bottom_panel_action: "terminal", self.show_errors_action: "warning_list",
+            self.startup_action: "home", self.agent_action: "agent", self.reset_layout_action: "panel",
+            self.new_form_action: "form", self.import_e_module_action: "library",
+            self.close_page_action: "clear", self.next_page_action: "forward", self.previous_page_action: "back",
+            self.evaluate_action: "watch", self.set_value_action: "rename", self.about_action: "info",
+            self.cancel_build_action: "stop",
+            self.undo_action: "undo", self.redo_action: "redo",
+            self.cut_action: "cut", self.copy_action: "copy", self.paste_action: "paste",
+            self.new_file_action: "code_file", self.new_class_action: "class",
+            self.new_page_action: "subroutine", self.add_reference_action: "references_root",
+            self.run_action: "run", self.start_without_debug_action: "run", self.stop_action: "stop",
+            self.restart_debug_action: "restart", self.continue_debug_action: "continue", self.break_debug_action: "pause",
+            self.step_over_action: "step_over", self.step_into_action: "step_into", self.step_out_action: "step_out",
+            self.breakpoint_action: "breakpoint", self.remove_breakpoints_action: "breakpoint_remove_all",
+            self.show_breakpoints_action: "breakpoint_list",
+            self.build_action: "build", self.rebuild_action: "restart", self.clean_action: "clean",
+            self.check_action: "check", self.environment_action: "settings", self.detect_environment_action: "search",
+            self.options_action: "settings", self.show_call_stack_action: "assembly", self.show_variables_action: "variable",
+        }
+        for action in self._action_icon_names:
             action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
         self.run_action.setToolTip("F5 · 使用当前配置启动调试，进度和错误显示在输出日志")
         self.continue_debug_action.setToolTip("F5 · 从当前断点或单步位置继续运行")
         self.stop_action.setToolTip("Shift+F5 · 停止当前调试、运行或构建")
         for action in (self.break_debug_action, self.step_over_action, self.step_into_action,
                        self.step_out_action):
-            action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
+            action.setToolTip(f"{action.text()}：需要启动调试会话")
         self.breakpoint_action.setToolTip("F9 · 在当前代码行设置或删除断点（表格 / 源码）")
         self.remove_breakpoints_action.setToolTip("Ctrl+Shift+F9 · 删除当前工程全部断点")
         self.show_breakpoints_action.setToolTip("Ctrl+Alt+B · 打开断点列表")
         self.start_without_debug_action.setToolTip("Ctrl+F5 · 执行环境设置中的已有程序，不自动构建")
+
+    def _refresh_action_icons(self) -> None:
+        for action, icon_name in self._action_icon_names.items():
+            action.setIcon(self._action_icons.icon(icon_name))
+            action.setIconVisibleInMenu(True)
 
     def _action(
         self,
@@ -700,91 +701,74 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self._restoring_workspace_location = False
             return
 
-    def _create_menus(self):
-        file_menu = self.menuBar().addMenu("文件(&F)")
-        for action in (self.new_action, self.open_action, self.save_action, self.save_all_action, self.save_as_action, self.save_source_action):
-            file_menu.addAction(action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.exit_action)
+    def _create_menus(self) -> None:
+        bar = self.menuBar()
+        bar.setObjectName("MainMenuBar")
+        bar.setNativeMenuBar(False)
 
-        edit_menu = self.menuBar().addMenu("编辑(&E)")
-        for action in (self.undo_action, self.redo_action):
-            edit_menu.addAction(action)
-        edit_menu.addSeparator()
-        for action in (self.cut_action, self.copy_action, self.paste_action):
-            edit_menu.addAction(action)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.format_action)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.rename_action)
+        def menu(title: str, parent: QMenu | None = None) -> QMenu:
+            owner = bar if parent is None else parent
+            popup = owner.addMenu(title)
+            popup.setObjectName("MainCommandMenu")
+            return popup
 
-        view_menu = self.menuBar().addMenu("视图(&V)")
-        for action in (self.project_panel_action, self.property_panel_action, self.bottom_panel_action):
-            view_menu.addAction(action)
-        view_menu.addAction(self.show_errors_action)
-        view_menu.addAction(self.startup_action)
-        self.agent_action = QAction("AI Agent", self)
-        self.agent_action.setShortcut("Ctrl+Alt+A")
-        self.agent_action.triggered.connect(self.show_agent)
-        view_menu.addAction(self.agent_action)
-        self.toolbars_menu = view_menu.addMenu("工具栏")
-        self.toolbars_menu.addAction(self.toolbar.toggleViewAction())
-        self.toolbars_menu.addAction(self.debug_toolbar.toggleViewAction())
-        view_menu.addSeparator()
-        view_menu.addAction(self.reset_layout_action)
+        file_menu = menu("文件(&F)")
+        add_menu_groups(
+            file_menu, (self.new_action, self.open_action),
+            (self.save_action, self.save_as_action, self.close_page_action),
+            (self.save_source_action, self.export_cpp_action), (self.exit_action,),
+        )
+        edit_menu = menu("编辑(&E)")
+        add_menu_groups(
+            edit_menu, (self.undo_action, self.redo_action),
+            (self.cut_action, self.copy_action, self.paste_action),
+            (self.rename_action, self.format_action),
+        )
 
-        project_menu = self.menuBar().addMenu("项目(&P)")
-        for action in (self.new_file_action, self.new_class_action, self.new_page_action, self.add_reference_action):
-            project_menu.addAction(action)
-        project_menu.addAction(self.import_e_module_action)
-        project_menu.addSeparator()
-        project_menu.addAction(self.save_source_action)
-        project_menu.addAction(self.environment_action)
+        view_menu = menu("视图(&V)")
+        self.toolbars_menu = menu("工具栏", view_menu)
+        primary_toolbar = self.toolbar.toggleViewAction()
+        debug_toolbar = self.debug_toolbar.toggleViewAction()
+        self.toolbars_menu.addActions((primary_toolbar, debug_toolbar))
+        panels = menu("调试窗口", view_menu)
+        panels.addActions((self.show_breakpoints_action, self.show_call_stack_action, self.show_variables_action))
+        tabs = menu("标签导航", view_menu)
+        tabs.addActions((self.next_page_action, self.previous_page_action))
+        add_menu_groups(
+            view_menu,
+            (self.project_panel_action, self.property_panel_action, self.bottom_panel_action, self.show_errors_action,
+             panels.menuAction(), self.toolbars_menu.menuAction()),
+            (self.startup_action, tabs.menuAction(), self.agent_action, self.reset_layout_action),
+        )
 
-        build_menu = self.menuBar().addMenu("构建(&B)")
-        build_menu.addAction(self.export_cpp_action)
-        build_menu.addAction(self.build_action)
-        build_menu.addAction(self.rebuild_action)
-        build_menu.addAction(self.clean_action)
-        build_menu.addAction(self.stop_action)
-        build_menu.addSeparator()
-        build_menu.addAction(self.check_action)
-        build_menu.addAction(self.environment_action)
+        project_menu = menu("项目(&P)")
+        add_menu_groups(
+            project_menu, (self.new_file_action, self.new_class_action, self.new_page_action, self.new_form_action),
+            (self.add_reference_action, self.import_e_module_action), (self.environment_action,),
+        )
+        build_menu = menu("构建(&B)")
+        add_menu_groups(
+            build_menu, (self.check_action,),
+            (self.build_action, self.rebuild_action, self.clean_action, self.cancel_build_action),
+        )
+        debug_menu = menu("调试(&D)")
+        add_menu_groups(
+            debug_menu, (self.run_action, self.start_without_debug_action, self.restart_debug_action),
+            (self.continue_debug_action, self.break_debug_action, self.stop_action,
+             self.step_over_action, self.step_into_action, self.step_out_action),
+            (self.breakpoint_action, self.remove_breakpoints_action),
+            (self.evaluate_action, self.set_value_action),
+        )
+        add_menu_groups(menu("工具(&T)"), (self.detect_environment_action, self.options_action))
+        menu("帮助(&H)").addAction(self.about_action)
 
-        debug_menu = self.menuBar().addMenu("调试(&D)")
-        debug_menu.addAction(self.run_action)
-        debug_menu.addAction(self.start_without_debug_action)
-        debug_menu.addAction(self.restart_debug_action)
-        debug_menu.addAction(self.continue_debug_action)
-        debug_menu.addAction(self.break_debug_action)
-        debug_menu.addAction(self.stop_action)
-        debug_menu.addSeparator()
-        debug_menu.addAction(self.step_over_action)
-        debug_menu.addAction(self.step_into_action)
-        debug_menu.addAction(self.step_out_action)
-        debug_menu.addSeparator()
-        debug_menu.addAction(self.breakpoint_action)
-        debug_menu.addAction(self.remove_breakpoints_action)
-        debug_windows_menu = debug_menu.addMenu("窗口")
-        debug_windows_menu.addAction(self.show_breakpoints_action)
-        debug_windows_menu.addAction(self.show_call_stack_action)
-        debug_windows_menu.addAction(self.show_variables_action)
-        debug_windows_menu.addAction(self.evaluate_action)
-        debug_windows_menu.addAction(self.set_value_action)
-        debug_menu.addSeparator()
-        debug_menu.addAction(self.environment_action)
-
-        tools_menu = self.menuBar().addMenu("工具(&T)")
-        tools_menu.addAction(self.add_reference_action)
-        tools_menu.addAction(self.environment_action)
-        tools_menu.addAction(self.detect_environment_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.options_action)
-
-        window_menu = self.menuBar().addMenu("窗口(&W)")
-        for action in (self.close_page_action, self.next_page_action, self.previous_page_action):
-            window_menu.addAction(action)
-        self.menuBar().addMenu("帮助(&H)").addAction(self.about_action)
+        self._action_icon_names.update({
+            self.toolbars_menu.menuAction(): "panel",
+            panels.menuAction(): "watch",
+            tabs.menuAction(): "component_tabs",
+            primary_toolbar: "toolbox_list",
+            debug_toolbar: "run",
+        })
 
     def _create_toolbar(self):
         self.toolbar = QToolBar("主工具栏", self)
@@ -795,9 +779,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.toolbar.setIconSize(QSize(16, 16))
         self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.new_button = self._add_toolbar_menu(self.toolbar, self.new_action, (
-            self.new_action, self.new_file_action, self.new_class_action, self.new_page_action, None, self.add_reference_action,
+            self.new_action, self.new_file_action, self.new_class_action, self.new_page_action, self.new_form_action,
         ))
-        for action in (self.open_action, self.save_action, self.save_all_action):
+        for action in (self.open_action, self.save_action):
             self.toolbar.addAction(action)
         self.toolbar.addSeparator()
         for action in (self.undo_action, self.redo_action):
@@ -890,80 +874,42 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.support_library_page.show_empty()
             return
         if symbol_kind == "library":
-            self.support_library_page.show_manifest(manifest)
+            self.support_library_page.show_manifest(
+                manifest, statistics=self.project_panel.support_library_statistics(module_id),
+            )
         elif symbol_kind == "group":
-            if str(symbol_name) == "components":
-                self.support_library_page.show_manifest(manifest)
-            else:
-                self.support_library_page.show_group(manifest, str(symbol_name))
+            category = str(symbol_name)
+            self.support_library_page.show_group(
+                manifest, category, statistics=self.project_panel.support_library_statistics(module_id, category),
+            )
         else:
             self.support_library_page.show_symbol(manifest, symbol_kind, symbol_name)
         self._ensure_support_library_tab()
         self.code_tabs.setCurrentWidget(self.support_library_page)
+        self.editor_stack.setCurrentWidget(self.code_tabs)
         self.property_panel.display("支持库", [("名称", manifest.name), ("ID", manifest.id),
                                              ("版本", manifest.version), ("类型", manifest.kind)])
 
-    def _show_module_reference(self, reference_id: str) -> None:
-        """选中模块引用时展示模块清单、公开符号和可编辑入口。"""
-        reference = self._module_reference(reference_id)
-        manifest: ModuleManifest | SimpleNamespace | None = self._manifest_for_reference(reference)
-        if manifest is None and reference.kind == "module_library":
-            # 模块目录未生成 .sulib 时仍可查看当前工程内已导入的声明接口；
-            # 该替身只提供下方展示所需的同名字段，与清单按鸭子类型兼容。
-            manifest = SimpleNamespace(
-                name=reference.name,
-                id=reference.module_id,
-                version=reference.module_version,
-                kind="module",
-                root=Path(reference.path or ""),
-            )
-        if manifest is None:
-            self.property_panel.display("模块引用", [
-                ("名称", reference.name),
-                ("模块 ID", reference.module_id or "未绑定"),
-                ("类型", reference.kind),
-                ("路径", reference.path),
-                ("状态", "已启用" if reference.enabled else "已禁用"),
-                ("提示", "此引用未绑定 .sulib 清单，构建不会包含该模块；请删除后重新导入。"),
-            ])
+    def _open_project_reference_viewer(self, node_id: str) -> None:
+        if not self.has_open_project:
             return
-        if manifest.kind == "module":
-            assembly_map = self.document.program.metadata.get("module_assembly_ids")
-            constant_map = self.document.program.metadata.get("module_constant_ids")
-            assembly_ids = (
-                assembly_map.get(manifest.id, [])
-                if isinstance(assembly_map, dict) else []
-            )
-            constant_ids = (
-                constant_map.get(manifest.id, [])
-                if isinstance(constant_map, dict) else []
-            )
-            module_assemblies = [
-                item for item in self.document.program.assemblies
-                if item.id in assembly_ids
-            ]
-            module_constants = [
-                item for item in self.document.program.constants
-                if item.id in constant_ids
-            ]
-            self.support_library_page.show_module_overview(
-                manifest,
-                module_assemblies,
-                module_constants,
-            )
-            self._ensure_support_library_tab("模块声明")
-        else:
-            self.support_library_page.show_manifest(manifest)
-            self._ensure_support_library_tab()
-        self.code_tabs.setCurrentWidget(self.support_library_page)
-        self.property_panel.display("模块引用", [
-            ("名称", reference.name),
-            ("模块 ID", manifest.id),
-            ("版本", manifest.version),
-            ("类型", manifest.kind),
-            ("状态", "已启用" if reference.enabled else "已禁用"),
-            ("路径", str(manifest.root)),
-        ])
+        reference = self._module_reference(node_id)
+        category = reference_category(reference.kind, reference.module_id)
+        if category == SUPPORT_LIBRARY_CATEGORY:
+            self.project_dock.show()
+            self.project_dock.raise_()
+            if not self.project_panel.locate_support_library(reference.module_id):
+                self.statusBar().showMessage(f"支持库未找到：{reference.name}", 5000)
+            return
+        if category != MODULE_CATEGORY:
+            return
+        viewer = ModuleCodeViewDialog(
+            self.document.program, named_project_references(self.document.program, MODULE_CATEGORY),
+            self._manifest_for_reference, self.syntax_registry, self.editor_settings, self,
+        )
+        viewer.open_reference(reference.id)
+        viewer.setWindowModality(Qt.WindowModality.WindowModal)
+        viewer.show()
 
     def _is_module_assembly_node(self, node_id: str) -> bool:
         """判断程序集或子程序是否来自模块引用。"""
@@ -1034,7 +980,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             module_name,
             assembly,
             routine if function else None,
-            program=self.document.program,
         )
         self._ensure_support_library_tab("模块声明")
         self.code_tabs.setCurrentWidget(self.support_library_page)
@@ -1127,13 +1072,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             syntax_registry=self.syntax_registry,
             editor_settings=self.editor_settings,
         )
-        page.document_changed.connect(lambda: self._on_document_changed(origin=page))
+        page.document_changed.connect(lambda: self._on_document_changed(origin=page, refresh_navigation=False))
         page.validation_failed.connect(
             lambda message: self._on_page_validation_failed(page, message)
         )
         page.selection_changed.connect(self._on_editor_selection)
         page.cursor_changed.connect(self._update_cursor_status)
-        index = self.code_tabs.addTab(page, page.page_name)
+        index = self._add_code_tab(page, page.page_name, "constants_root")
         self.code_tabs.setTabToolTip(index, "工程常量表 · 双击单元格编辑")
         self.code_tabs.setCurrentIndex(index)
         self.editor_stack.setCurrentWidget(self.code_tabs)
@@ -1215,10 +1160,33 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         # 项目切换会移除信息标签，但页面对象需要复用，不能 deleteLater。
         index = self.code_tabs.indexOf(self.support_library_page)
         if index < 0:
-            index = self.code_tabs.addTab(self.support_library_page, title)
+            index = self._add_code_tab(self.support_library_page, title, "support_library")
             self.code_tabs.setTabToolTip(index, "支持库和系统语法详细信息")
         self.code_tabs.setTabText(index, title)
         self._support_library_tab_index = index
+
+    def _add_code_tab(self, page: QWidget, title: str, icon_name: str) -> int:
+        index = self.code_tabs.addTab(page, self._code_tab_icons.icon(icon_name), title)
+        self.code_tabs.tabBar().setTabData(index, icon_name)
+        return index
+
+    def open_dll_declarations(self) -> DllDeclarationPage:
+        """在代码区打开工程 DLL 命令，重复选择时复用当前标签。"""
+        for index in range(self.code_tabs.count()):
+            page = self.code_tabs.widget(index)
+            if isinstance(page, DllDeclarationPage):
+                page.refresh_from_document()
+                self.code_tabs.setCurrentIndex(index)
+                self.editor_stack.setCurrentWidget(self.code_tabs)
+                return page
+        page = DllDeclarationPage(self.document, self.editor_settings, self, syntax_registry=self.syntax_registry)
+        page.document_changed.connect(lambda: self._on_document_changed(origin=page, refresh_navigation=False))
+        page.validation_failed.connect(lambda message: self._on_page_validation_failed(page, message))
+        index = self._add_code_tab(page, page.page_name, "dll_commands_root")
+        self.code_tabs.setTabToolTip(index, "工程 DLL 命令表 · 点击单元格编辑")
+        self.code_tabs.setCurrentIndex(index)
+        self.editor_stack.setCurrentWidget(self.code_tabs)
+        return page
 
     def _add_toolbar_menu(
         self, toolbar: QToolBar, action: QAction, entries: tuple[QAction | None, ...],
@@ -1226,6 +1194,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         toolbar.addAction(action)
         button = toolbar.widgetForAction(action)
         menu = QMenu(button)
+        menu.setObjectName("MainCommandMenu")
         menu.setToolTipsVisible(True)
         for entry in entries:
             if entry is None:
@@ -1242,18 +1211,23 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         debug_active = self._debug_session_active()
         active = self._execution_active()
         project_open = self.has_open_project
+        executable = project_metadata.target_kind(self.document.program.metadata) == "executable"
+        run_target = bool(self.build_configuration.executable) or executable
+        self.cancel_build_action.setEnabled(self._build_task_active)
         self.stop_action.setEnabled(active)
         self.restart_debug_action.setEnabled(
             project_open
             and (not active or self._process_kind in {"run", "debug"})
-            and (
-                bool(self.build_configuration.executable)
-                or self.document.program.metadata.get("target_kind", "executable") == "executable"
-            )
+            and run_target
         )
-        for action in (self.run_action, self.start_without_debug_action, self.build_action, self.rebuild_action,
+        self.run_action.setEnabled(project_open and not active and run_target)
+        self.start_without_debug_action.setEnabled(project_open and not active and run_target)
+        is_window_project = project_open and project_metadata.ui_framework(self.document.program.metadata) == "dui"
+        self.new_form_action.setVisible(is_window_project)
+        self.new_form_action.setEnabled(is_window_project and not active)
+        for action in (self.build_action, self.rebuild_action,
                        self.clean_action, self.check_action, self.environment_action,
-                       self.export_cpp_action, self.save_action, self.save_all_action,
+                       self.export_cpp_action, self.save_action,
                        self.save_as_action, self.save_source_action, self.new_file_action, self.new_class_action, self.new_page_action,
                        self.add_reference_action, self.import_e_module_action, self.undo_action, self.redo_action):
             action.setEnabled(project_open and not active)
@@ -1266,43 +1240,45 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         )
         self.continue_debug_action.setEnabled(stopped)
         self.break_debug_action.setEnabled(debug_active and not stopped)
+        self.evaluate_action.setEnabled(stopped)
+        self.set_value_action.setEnabled(stopped)
         for action in (self.step_over_action, self.step_into_action, self.step_out_action):
             action.setEnabled(stopped)
             if stopped:
                 action.setToolTip(f"{action.text()}  {action.shortcut().toString()}".strip())
             elif not debug_active:
-                action.setToolTip(f"{action.text()}：需要配置调试适配器（GDB/LLDB）")
+                action.setToolTip(f"{action.text()}：需要启动调试会话")
             else:
                 action.setToolTip(f"{action.text()}：请先中断程序或等待断点命中")
         current_page = self.current_page()
         current_table_page = self.current_table_code_page()
         current_designer = self.current_form_designer()
-        current_resource = self.current_resource_editor()
-        editable_page_open = (
-            current_table_page is not None
-            or current_designer is not None
-            or current_resource is not None
+        declaration_table = self._current_standalone_declaration_table()
+        tabs_visible = self.editor_stack.currentWidget() is self.code_tabs
+        self.close_page_action.setEnabled(tabs_visible and self.code_tabs.currentIndex() >= 0)
+        for action in (self.next_page_action, self.previous_page_action):
+            action.setEnabled(tabs_visible and self.code_tabs.count() > 1)
+        self.copy_action.setEnabled(
+            tabs_visible and (current_table_page is not None or current_designer is not None or declaration_table is not None)
         )
-        for action in (self.close_page_action, self.next_page_action, self.previous_page_action,
-                       self.copy_action):
-            action.setEnabled(project_open and editable_page_open)
         # 表格代码页（包括资源页）统一由 TableCodePage 分派剪贴板和编辑操作；
         # 声明源码预览只读，不能误显示为可编辑代码页。
-        editable_content = (
+        editable_content = tabs_visible and (
             current_table_page is not None and current_table_page.mode == "table"
             or current_designer is not None
+            or declaration_table is not None
         )
-        self.cut_action.setEnabled(project_open and editable_content)
-        self.paste_action.setEnabled(project_open and editable_content)
+        self.cut_action.setEnabled(project_open and editable_content and (not active or stopped))
+        self.paste_action.setEnabled(project_open and editable_content and (not active or stopped))
         self.rename_action.setEnabled(
-            project_open
+            project_open and tabs_visible and not active
             and (
                 current_page is not None and current_page.mode == "table"
                 or current_designer is not None
             )
         )
         self.format_action.setEnabled(
-            project_open and current_page is not None and current_page.mode == "table" and not active
+            project_open and tabs_visible and current_page is not None and current_page.mode == "table" and not active
         )
         # 调试暂停时允许编辑断点；程序运行期间保持源码和断点状态稳定。
         breakpoint_editable = (not self.process_runner.active and
@@ -1331,6 +1307,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             remove_breakpoints_tooltip = "Ctrl+Shift+F9 · 删除当前工程全部断点"
         self.remove_breakpoints_action.setToolTip(remove_breakpoints_tooltip)
         self.show_breakpoints_action.setEnabled(project_open)
+        self.show_call_stack_action.setEnabled(project_open)
+        self.show_variables_action.setEnabled(project_open)
         if hasattr(self, "configuration_combo"):
             self.configuration_combo.setEnabled(project_open and not active)
             self.platform_combo.setEnabled(project_open and not active)
@@ -1382,6 +1360,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.open_code_page(node_id)
             elif command == "open_symbol":
                 self.open_symbol_from_tree(kind, node_id)
+            elif command == "view_project_reference" and kind == "module_reference":
+                self._open_project_reference_viewer(node_id)
             elif command == "open_module_structure":
                 self._show_module_assembly(node_id, function=kind == "module_subroutine")
             elif command == "open_module_constant":
@@ -1392,6 +1372,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.open_resource_editor(node_id)
             elif command == "open_declaration_file":
                 self.open_declaration_file_for_node(kind)
+            elif command == "open_dll_declarations":
+                self.open_dll_declarations()
+            elif command == "add_dll_command":
+                self.open_dll_declarations().add_command()
+            elif command == "open_constant_table":
+                self._show_project_constants()
+            elif command == "add_constant":
+                self._open_constant_table().add_constant()
             elif command == "show_properties":
                 if kind in {"module_assembly", "module_subroutine"}:
                     self._show_module_assembly(node_id, function=kind == "module_subroutine")
@@ -1495,17 +1483,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             raise KeyError(f"找不到{file_kind}声明文件")
         self.open_code_file(code_file.id)
 
-    def _first_declaration_assembly_id(self, file_kind: str) -> str:
-        """返回声明文件使用的程序集，空白项目则由声明编辑器按需创建。"""
-        code_file = self.document.code_file_for_kind(file_kind)
-        if code_file is None:
-            raise KeyError(f"找不到{file_kind}声明文件")
-        return next((
-            assembly_id
-            for assembly_id in code_file.assembly_ids
-            if any(item.id == assembly_id for item in self.document.program.assemblies)
-        ), self.document.program.assemblies[0].id if self.document.program.assemblies else "")
-
     def add_type_definition_from_tree(self) -> None:
         """从数据类型根节点新建类型，并进入名称编辑。"""
         code_file = self.document.code_file_for_kind("types")
@@ -1530,7 +1507,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def new_form(self) -> None:
         """创建一个空白 DUI 窗口并立即打开设计器。"""
-        if self.document.program.metadata.get("ui_framework") != "dui":
+        if project_metadata.ui_framework(self.document.program.metadata) != "dui":
             raise ValueError("当前项目不是 DUI 窗口项目")
         used = {item.name for item in self.document.program.forms}
         number = 1
@@ -2024,6 +2001,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._show_project_constants()
             self.project_panel.select_node(kind, node_id)
             return
+        elif kind == "dll_commands_root":
+            self.open_dll_declarations()
         elif kind == "module_constants":
             self._show_module_constants(node_id)
         elif kind in {"assembly", "subroutine"}:
@@ -2031,8 +2010,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self._show_module_assembly(node_id, function=kind == "subroutine")
             else:
                 self.open_code_page(node_id, select_table_item=False)
-        elif kind == "module_reference":
-            self._show_module_reference(node_id)
         elif kind in {"form", "form_component"}:
             self.open_form_designer(node_id)
         elif kind in {"global_variables_root", "types_root"}:
@@ -2078,7 +2055,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._on_editor_selection(kind, node_id)
 
     def _on_node_activated(self, kind: str, node_id: str) -> None:
-        """双击与单击使用同一导航规则，避免分类节点误打开默认代码页。"""
+        """激活模块打开代码查看窗口，激活支持库定位到支持库页。"""
+        if kind == "module_reference":
+            self._open_project_reference_viewer(node_id)
+            return
+        if kind in {"modules_root", "support_libraries_root"}:
+            return
         self._on_node_selected(kind, node_id)
 
     def _open_fixed_file(self, node_id: str) -> None:
@@ -2109,19 +2091,26 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def _call_fields(self, name: str, editor=None) -> tuple[tuple[ParameterField, ...], str, str, str] | None:
         """从系统、支持库或项目函数解析参数与说明。"""
-        from model.class_symbols import resolve_method
-
         page = self.current_page()
-        scope = page.routine_for_editor(editor) if page is not None and editor is not None else None
         resolved = (
-            resolve_method(self.document.program, scope[0], scope[1], name)
-            if scope is not None
+            page.resolve_object_method(name, editor)
+            if page is not None and editor is not None
             else None
         )
         if resolved is not None:
             owner, method = resolved
             fields = tuple(ParameterField(item.name, item.type.name, item.remark) for item in method.parameters if item.name)
-            return fields, method.name, method.remark, f"类：{owner.name}"
+            signature = f"{method.return_type.name} {method.name}({', '.join(field.name for field in fields)})"
+            return fields, signature, method.remark, f"类：{owner.name}"
+        command = next((item for item in dll_signatures(self.document.program)
+                        if item.name.casefold() == name.casefold()), None)
+        if command is not None:
+            fields = tuple(ParameterField(
+                item.name, item.type_name + ("数组" if item.is_array else ""),
+                "，".join(filter(None, ("传址" if item.by_ref else "", item.remark))),
+            ) for item in command.parameters)
+            signature = f"{command.return_type} {command.name}({', '.join(field.name for field in fields)})"
+            return fields, signature, command.remark, command.library or "DLL 命令"
         core = syntax_by_name(name)
         if core is not None and core.category != "系统关键词":
             return (
@@ -2148,11 +2137,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if function is None:
                 continue
             fields = tuple(ParameterField(
-                item.display_name or item.name,
+                item.label,
                 item.display_type or item.type,
                 item.description,
             ) for item in function.parameters)
-            return fields, function.signature, function.description or function.remark, manifest.name
+            return fields, function.display_signature(), function.description or function.remark, manifest.name
         routine = next((
             item for assembly in self.document.program.assemblies if not assembly.is_class
             for item in assembly.subroutines
@@ -2230,15 +2219,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.statusBar().showMessage("代码编辑器已关闭，请重新打开函数调用", 5000)
 
     def _on_document_changed(
-        self, *, origin: TableCodePage | ConstantTablePage | None = None, refresh_navigation: bool = True
+        self, *, origin: TableCodePage | ConstantTablePage | DllDeclarationPage | FormDesignerPage | None = None,
+        refresh_navigation: bool = True,
     ) -> None:
         if self._syncing_page:
             return
         # 代码页已在本地更新结构；重复载入会重建整页布局，还会打断活动单元格。
         # 属性面板等外部修改仍走完整刷新，其他已打开页面也继续同步。
-        skip_page = origin if getattr(origin, "mode", "") == "table" else None
+        skip_page = origin if isinstance(origin, FormDesignerPage) or getattr(origin, "mode", "") == "table" else None
         if refresh_navigation:
-            self.refresh_project_tree(skip_page=skip_page)
+            self.refresh_project_tree(refresh_pages=False)
         self.refresh_open_pages(skip_page=skip_page)
 
 
@@ -2373,21 +2363,19 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         event_name: str,
     ) -> None:
         """创建事件处理函数、写入绑定并定位到生成的代码。"""
-        node_kind = "form" if component_id == form_id else "form_component"
         try:
             subroutine_id, handler_name, changed = FormEditor(
                 self.document,
                 form_id,
             ).create_event_handler(component_id, event_name)
             if changed:
-                self._on_document_changed()
-            self.project_panel.select_node(node_kind, component_id)
-            self.property_panel.show_node(
-                self.document.program,
-                node_kind,
-                component_id,
-            )
-            self.open_code_page(subroutine_id)
+                self.refresh_project_tree(refresh_pages=False)
+                self._update_window_title()
+            with self.project_panel.defer_selection():
+                self.open_code_page(subroutine_id, select_table_item=False, show_all=False)
+                page = self.current_page()
+                if page is not None and page.subroutine_id == subroutine_id and page.set_mode("table"):
+                    page.structured.focus_body_line(subroutine_id, 0)
             action = "创建并绑定" if changed else "已绑定"
             self.statusBar().showMessage(f"{action}事件处理函数：{handler_name}", 5000)
         except (KeyError, TypeError, ValueError) as error:
@@ -2407,8 +2395,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if show_all:
                 page.show_code_file()
             index = self.code_tabs.indexOf(page)
-            self.code_tabs.setCurrentIndex(index)
-            self.on_code_tab_changed(index)
+            if index == self.code_tabs.currentIndex():
+                self.on_code_tab_changed(index)
+            else:
+                self.code_tabs.setCurrentIndex(index)
         except (KeyError, ValueError) as error:
             QMessageBox.critical(self, "打开代码页失败", str(error))
 
@@ -2428,20 +2418,33 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         ), None)
         if page is None:
             page = FormDesignerPage(self.document, form.id, self)
-            page.document_changed.connect(self._on_document_changed)
+            page.document_changed.connect(lambda origin=page: self._on_document_changed(origin=origin))
+            page.component_added.connect(self._on_form_component_added)
+            page.geometry_changed.connect(self._update_window_title)
             page.selection_changed.connect(self._on_editor_selection)
             page.history_requested.connect(lambda redo: self.redo_current() if redo else self.undo_current())
             page.event_handler_requested.connect(self._create_form_event_handler)
             page.support_library_requested.connect(self.add_support_library)
+            page.placed_component_library_requested.connect(
+                lambda module_id: self.add_support_library(module_id, defer_refresh=True)
+            )
             page.support_library_detail_requested.connect(self._show_support_library)
             page.code_page_requested.connect(self.open_code_page)
             page.previous_location_requested.connect(self.jump_to_previous_location)
-            index = self.code_tabs.addTab(page, page.page_name)
+            index = self._add_code_tab(page, page.page_name, "form")
             self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {form.title}")
         self.code_tabs.setCurrentWidget(page)
         if component_id:
             page.select_component(component_id)
         self.on_code_tab_changed(self.code_tabs.indexOf(page))
+
+    def _on_form_component_added(self) -> None:
+        """新增组件只更新项目树和符号，已打开的代码页保留布局和光标。"""
+        self.refresh_project_tree()
+        designer = self.current_form_designer()
+        if designer is not None:
+            self.project_panel.select_node("form_component", designer.selected_component_id)
+        self._update_window_title()
 
     def open_resource_editor(self, node_id: str = "") -> None:
         """打开项目资源编辑页，并按需选中树中的资源。"""
@@ -2453,7 +2456,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if page is None:
             page = ResourceEditorPage(self.document, self)
             self._connect_table_code_page(page)
-            index = self.code_tabs.addTab(page, page.page_name)
+            index = self._add_code_tab(page, page.page_name, "resource")
             self.code_tabs.setTabToolTip(index, "项目资源编辑器")
         self.code_tabs.setCurrentWidget(page)
         if self.document.program.find_resource(node_id) is not None:
@@ -2522,15 +2525,30 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 return structured.focus_body_line(block.subroutine_id, block_number, column)
         return False
 
-    def open_code_page(self, node_id: str, *, select_table_item: bool = True):
+    def open_code_page(self, node_id: str, *, select_table_item: bool = True, show_all: bool = True):
         code_file = self.document.code_file_for_node(node_id)
         if code_file is not None:
-            self.open_code_file(code_file.id)
+            found = self.document.program.find_subroutine(node_id)
+            if found is not None and not show_all and not any(
+                isinstance(page := self.code_tabs.widget(index), CodePage)
+                and page.document is self.document and page.code_file_id == code_file.id
+                for index in range(self.code_tabs.count())
+            ):
+                created = self._create_code_page(node_id)
+                if self.code_tabs.currentWidget() is not created:
+                    self.code_tabs.setCurrentWidget(created)
+            elif not (
+                found is not None and not show_all
+                and (active := self.current_page()) is not None
+                and active.document is self.document and active.code_file_id == code_file.id
+            ):
+                self.open_code_file(code_file.id)
             page = self.current_page()
-            if page and self.document.program.find_subroutine(node_id):
+            if page and found is not None:
                 page.select_subroutine(
                     node_id,
                     select_table_item=select_table_item,
+                    show_all=show_all,
                 )
                 if not select_table_item:
                     page.structured.clear_table_selection()
@@ -2542,18 +2560,31 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         code_file = self.document.program.find_code_file(node_id) or self.document.code_file_for_node(node_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{node_id}")
-        page = TableCodePage.create_for_file(
-            self.document, code_file.id, self,
-            syntax_registry=self.syntax_registry, editor_settings=self.editor_settings,
-            # 项目加载后的首个表格页默认停留在表格模式；易源码由用户
-            # 点击时再读取，避免打开大型文件时同步序列化整份源码。
-            defer_source_load=True,
-        )
+        if node_id != code_file.id and self.document.program.find_subroutine(node_id) is not None:
+            page: TableCodePage = CodePage(
+                self.document, node_id, self.syntax_registry, self.editor_settings,
+                parent=self, defer_source_load=True,
+            )
+        else:
+            page = TableCodePage.create_for_file(
+                self.document, code_file.id, self,
+                syntax_registry=self.syntax_registry, editor_settings=self.editor_settings,
+                # 表格页按需读取易源码，避免打开大型文件时同步序列化。
+                defer_source_load=True,
+            )
         self._connect_table_code_page(page)
         if isinstance(page, CodePage):
             page.breakpoint_requested.connect(self._on_breakpoint_requested)
             page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(page.code_file_id) if item.enabled])
-        index = self.code_tabs.addTab(page, page.page_name)
+        icon_name = {
+            "globals": "global_variable",
+            "types": "type_definition",
+        }.get(code_file.file_kind, "code_file")
+        if code_file.file_kind == "code" and any(
+            assembly.is_class and assembly.id in code_file.assembly_ids for assembly in self.document.program.assemblies
+        ):
+            icon_name = "class"
+        index = self._add_code_tab(page, page.page_name, icon_name)
         self.code_tabs.setTabToolTip(index, f"{page.profile.title} · {page.page_name}")
         return page
 
@@ -2592,12 +2623,14 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._apply_style()
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, (TableCodePage, ConstantTablePage)):
+            if isinstance(page, (TableCodePage, ConstantTablePage, DllDeclarationPage)):
                 page.apply_editor_settings(self.editor_settings)
         self._update_cursor_status()
         self.statusBar().showMessage("编辑器设置已应用", 3000)
 
-    def _on_page_validation_failed(self, page: TableCodePage, message: str) -> None:
+    def _on_page_validation_failed(
+        self, page: TableCodePage | ConstantTablePage | DllDeclarationPage, message: str,
+    ) -> None:
         """把代码页校验错误同步到统一的底部错误列表。"""
         # 表格单元格提交失败时，错误信号是在活动编辑器仍然存在的同步
         # 调用链中发出的。切换底部错误页会让 Qt 暂时把焦点交给停靠栏，
@@ -2662,7 +2695,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.support_library_page.show_empty()
             self.on_code_tab_changed(self.code_tabs.currentIndex())
             return
-        if isinstance(page, TableCodePage) and page.has_pending:
+        if isinstance(page, (TableCodePage, DllDeclarationPage)) and page.has_pending:
             result = QMessageBox.question(
                 self, "关闭代码页", f"代码页“{page.page_name}”有尚未同步的输入，是否保存项目？\n放弃仅丢弃当前草稿；已提交到项目的结构修改仍然保留。",
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
@@ -2674,7 +2707,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.save_project()
                 if self.document.dirty or page.has_pending:
                     return
-        if isinstance(page, (TableCodePage, ConstantTablePage)):
+        if isinstance(page, (TableCodePage, ConstantTablePage, DllDeclarationPage)):
             page.shutdown()
         self.code_tabs.removeTab(index)
         page.deleteLater()
@@ -2696,10 +2729,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         resource_editor = self.current_resource_editor()
         declaration_page = self.current_declaration_page()
         constant_page = self.current_constant_page()
+        dll_page = isinstance(current_widget, DllDeclarationPage)
         is_support_info = self.code_tabs.currentWidget() is getattr(self, "support_library_page", None)
         if self.has_open_project:
             self._restore_workspace_panels()
-        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or resource_editor or declaration_page or constant_page or is_support_info else
+        self.editor_stack.setCurrentWidget(self.code_tabs if page or designer or resource_editor or declaration_page or constant_page or dll_page or is_support_info else
                                           self.empty_editor if self.has_open_project else self.startup_page)
         # 支持库信息标签在工作区初始化阶段创建，项目面板可能尚未建立。
         if not hasattr(self, "project_panel"):
@@ -2739,6 +2773,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         elif constant_page is not None:
             self.project_panel.select_node("constants_root", self.document.program.id)
             self._display_project_constants_properties()
+            self.property_panel.set_pending(False)
+        elif dll_page:
+            self.project_panel.select_node("dll_commands_root", self.document.program.id)
+            self.property_panel.show_node(self.document.program, "dll_commands_root", self.document.program.id)
             self.property_panel.set_pending(False)
         elif not is_support_info:
             self._refresh_properties()
@@ -2833,7 +2871,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def sync_page_to_document(
         self,
-        page: TableCodePage,
+        page: TableCodePage | ConstantTablePage | DllDeclarationPage,
         *,
         validate: bool = True,
         refresh_ui: bool = True,
@@ -2860,7 +2898,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         changed = False
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
-            if isinstance(page, TableCodePage):
+            if isinstance(page, (TableCodePage, ConstantTablePage, DllDeclarationPage)):
                 # 页面结构已经实时提交到文档时无需再次遍历所有表格和正文。
                 # 运行/编译前只提交确实存在编辑草稿的页面，避免大型项目
                 # 每次 F5 都触发完整编辑器同步。
@@ -2874,13 +2912,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self._update_tab_titles()
             self._update_window_title()
 
-    def _update_tab_titles(self, *, skip_page: CodePage | None = None):
+    def _update_tab_titles(self, *, refresh_navigation: bool = True):
         for index in range(self.code_tabs.count()):
             page = self.code_tabs.widget(index)
             if isinstance(page, TableCodePage):
                 self.code_tabs.setTabText(index, page.page_name + (" *" if page.is_modified else ""))
                 self.code_tabs.setTabToolTip(index, f"{page.profile.title} · {page.page_name}")
-                if page is not skip_page:
+                if refresh_navigation:
                     page.refresh_navigation()
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
@@ -2895,15 +2933,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
 
     def _local_history(self, redo: bool) -> bool:
         page = self.current_table_code_page()
-        if page is None:
-            return False
-        table = page.active_table()
+        table = page.active_table() if page is not None else self._current_standalone_declaration_table()
         if table and table.cell_delegate.active_editor is not None:
             editor = table.cell_delegate.active_editor
             target = editor.lineEdit() if hasattr(editor, "lineEdit") else editor
             getattr(target, "redo" if redo else "undo")()
             return True
-        if page.file_kind != "code":
+        if page is None or page.file_kind != "code":
             return False
         code_editor = page.current_editor()
         if code_editor is None:
@@ -2943,7 +2979,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         except (KeyError, ValueError) as error:
             self.statusBar().showMessage(str(error), 7000)
 
-    def refresh_open_pages(self, *, skip_page: CodePage | None = None):
+    def refresh_open_pages(self, *, skip_page: QWidget | None = None):
         code_file_ids = {item.id for item in self.document.program.code_files}
         for index in reversed(range(self.code_tabs.count())):
             page = self.code_tabs.widget(index)
@@ -2958,12 +2994,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 if self.document.program.find_form(page.form_id) is None:
                     self.code_tabs.removeTab(index)
                     page.deleteLater()
-                else:
+                elif page is not skip_page:
                     page.refresh_from_document()
-            elif isinstance(page, (ConstantTablePage, ResourceEditorPage)):
+            elif isinstance(page, (ConstantTablePage, DllDeclarationPage)) and page is not skip_page:
                 page.refresh_from_document()
         self._refresh_breakpoint_markers()
-        self._update_tab_titles(skip_page=skip_page)
+        self._update_tab_titles(refresh_navigation=False)
         self._update_window_title()
 
     def new_code_file(self, relative_directory: str = "", *, use_name_dialog: bool = False, is_class: bool = False):
@@ -3031,7 +3067,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             )
             routine_name = (
                 "_startup"
-                if self.document.program.metadata.get("target_kind", "executable") == "executable"
+                if project_metadata.target_kind(self.document.program.metadata) == "executable"
                 else None
             )
             node_id = AssemblyEditor(self.document, assembly.id).add_subroutine(routine_name)
@@ -3051,7 +3087,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             )
             node_id = AssemblyEditor(self.document, declaration_assembly.id).add_subroutine(
                 "_startup"
-                if self.document.program.metadata.get("target_kind", "executable") == "executable"
+                if project_metadata.target_kind(self.document.program.metadata) == "executable"
                 else None
             )
             self._open_new_subroutine_for_edit(node_id)
@@ -3071,12 +3107,18 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 page.deleteLater()
 
 
+    def _current_standalone_declaration_table(self) -> StructureTableView | None:
+        page = self.code_tabs.currentWidget()
+        return page.active_table() if isinstance(page, (ConstantTablePage, DllDeclarationPage)) else None
+
     def cut_current(self):
         page = self.current_table_code_page()
         if page:
             page.clipboard_action("cut")
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("cut")
+        elif (table := self._current_standalone_declaration_table()) is not None:
+            table.cut()
 
     def copy_current(self):
         page = self.current_table_code_page()
@@ -3084,6 +3126,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.clipboard_action("copy")
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("copy")
+        elif (table := self._current_standalone_declaration_table()) is not None:
+            table.copy()
 
     def paste_current(self):
         page = self.current_table_code_page()
@@ -3091,6 +3135,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.clipboard_action("paste")
         elif (designer := self.current_form_designer()) is not None:
             designer.clipboard_action("paste")
+        elif (table := self._current_standalone_declaration_table()) is not None:
+            table.paste()
 
     def rename_current(self):
         page = self.current_page()
@@ -3194,7 +3240,13 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             themes.with_editor_overrides(self.theme_id, "", self.editor_settings),
         )
         self.theme_palette = palette
+        self._refresh_action_icons()
         self.property_panel.apply_editor_settings(self.editor_settings)
+        self.support_library_page.apply_editor_settings(self.editor_settings)
+        for index in range(self.code_tabs.count()):
+            name = self.code_tabs.tabBar().tabData(index)
+            if isinstance(name, str):
+                self.code_tabs.setTabIcon(index, self._code_tab_icons.icon(name))
 
     def apply_interface_theme(self, theme_id: str) -> None:
         """切换浅色/深色主题：持久化、刷新界面，编辑器配色未自定义时跟随主题。"""
@@ -3209,14 +3261,16 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if follow_defaults:
             defaults = themes.editor_defaults(theme_id)
             self.editor_settings = replace(
-                self.editor_settings, **defaults  # type: ignore[arg-type]  # defaults 值全为 str
+                self.editor_settings, **defaults
             )
             self.editor_settings_store.save(self.editor_settings)
             for index in range(self.code_tabs.count()):
                 page = self.code_tabs.widget(index)
-                if isinstance(page, TableCodePage):
+                if isinstance(page, (TableCodePage, ConstantTablePage, DllDeclarationPage)):
                     page.apply_editor_settings(self.editor_settings)
         themes.set_current_semantic(theme_id)
         self._apply_style()
+        for tree in (self.project_tree, self.library_tree, self.project_panel.syntax_tree):
+            tree.refresh_node_icons()
 
 

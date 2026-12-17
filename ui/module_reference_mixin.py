@@ -6,10 +6,11 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
+from model import project_metadata
 from model.ast import ModuleReference
 from model.reference_kinds import (
     MODULE_CATEGORY,
@@ -62,11 +63,12 @@ class ModuleReferenceMixin:
         module_ids = self._enabled_support_library_ids() if self.has_open_project else ()
         self.syntax_registry = build_syntax_registry(self.module_registry, module_ids)
         if hasattr(self, "code_tabs"):
+            from ui.dll_declaration_page import DllDeclarationPage
             from ui.table_code_page import TableCodePage
 
             for index in range(self.code_tabs.count()):
                 page = self.code_tabs.widget(index)
-                if isinstance(page, TableCodePage) and page.document is self.document:
+                if isinstance(page, (TableCodePage, DllDeclarationPage)) and page.document is self.document:
                     page.set_syntax_registry(self.syntax_registry)
         support_page = getattr(self, "support_library_page", None)
         project_panel = getattr(self, "project_panel", None)
@@ -114,7 +116,7 @@ class ModuleReferenceMixin:
         if changed:
             self._refresh_module_references()
 
-    def add_support_library(self: MainWindowProtocol, module_id: str) -> None:
+    def add_support_library(self: MainWindowProtocol, module_id: str, *, defer_refresh: bool = False) -> None:
         """把支持库及其依赖作为一次事务加入当前项目。"""
         if not self.has_open_project:
             return
@@ -134,7 +136,7 @@ class ModuleReferenceMixin:
             configuration = self.document.get_build_configuration()
             toolchain = detect_toolchain(
                 configuration.compiler,
-                uses_dui=self.document.program.metadata.get("ui_framework") == "dui",
+                uses_dui=project_metadata.ui_framework(self.document.program.metadata) == "dui",
             )
             incompatible = [
                 f"{item.name}：{message}"
@@ -186,7 +188,12 @@ class ModuleReferenceMixin:
         except (KeyError, OSError, ValueError) as error:
             QMessageBox.critical(self, "添加支持库失败", str(error))
             return
-        self._refresh_module_references()
+        if defer_refresh:
+            # 放置组件先完成文档事务，随后在释放事件返回后更新其他标签的语法。
+            document = self.document
+            QTimer.singleShot(0, lambda: self._refresh_module_references() if self.document is document else None)
+        else:
+            self._refresh_module_references()
         changed_names = [
             *(reference.name for reference in references),
             *(reference.name for reference in disabled_references),
@@ -382,6 +389,8 @@ class ModuleReferenceMixin:
         }
         category = categories.get(kind)
         preferred_kind = node_id if kind.endswith("_group") else ""
+        if kind == "native_dependency_group" and preferred_kind == "project":
+            category = REFERENCE_CATEGORY
         self.add_module_reference(category=category, preferred_kind=preferred_kind)
 
     def add_module_reference(

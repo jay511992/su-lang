@@ -21,6 +21,58 @@ from services.e_project_import import (
 
 ROOT = Path(__file__).resolve().parents[1]
 
+
+def test_import_range_components_and_position_event(tmp_path):
+    from modules.loader import ModuleLoader
+
+    ModuleLoader().discover([ROOT / "lib"])
+    form_xml = tmp_path / "窗体.xml"
+    form_xml.write_text('''<窗口 名称="主窗口">
+    <进度条 名称="进度条1" 最小位置="-20" 最大位置="100" 位置="55" 方向="1" 显示方式="0" />
+    <滑块条 名称="滑块条1" 行改变值="3" 可视="假">
+        <滑块条.事件 名称="位置被改变" 处理器="程序集::滑块改变" />
+    </滑块条>
+    <横向滚动条 名称="滚动条1" 页改变值="15" 允许拖动跟踪="假" />
+    <纵向滚动条 名称="滚动条2" 禁止="真" />
+    <分组框 名称="分组框1" 标题="设置" 对齐方式="1" />
+    </窗口>''', encoding="utf-8")
+    form, warnings, _ = module._parse_form(form_xml, routine_ids={"滑块改变": "slider-handler"})
+    assert not warnings and form is not None
+    progress, slider, horizontal, vertical, group = form.components
+    assert progress.kind == "progress" and progress.properties["value"] == 55
+    assert progress.properties["orientation"] == 1
+    assert progress.properties["draw_mode"] == 0
+    assert slider.events == {"position_changed": "slider-handler"}
+    assert slider.properties["line_step"] == 3 and not slider.properties["visible"]
+    assert horizontal.properties["page_step"] == 15 and not horizontal.properties["track_drag"]
+    assert vertical.kind == "vscrollbar" and not vertical.properties["enabled"]
+    assert group.kind == "groupbox" and group.text == "设置" and group.properties["alignment"] == "center"
+
+def test_import_reference_input_and_calendar_properties(tmp_path):
+    from modules.loader import ModuleLoader
+
+    ModuleLoader().discover([ROOT / "lib"])
+    form_xml = tmp_path / "窗体.xml"
+    form_xml.write_text('''<窗口 名称="主窗口">
+    <编辑框 名称="密码" 输入方式="2" 最大允许长度="6" 密码遮盖字符="#" />
+    <编辑框 名称="多行" 是否允许多行="真" 最大允许长度="0" 输入方式="1" />
+    <组合框 行间距="7" 文本颜色="255" />
+    <列表框 行间距="9" 文本颜色="65280" />
+    <月历 开始星期首日="6" 显示星期序号="真" 滚动月数="3" />
+    </窗口>''', encoding="utf-8")
+    form, warnings, _ = module._parse_form(form_xml, routine_ids={})
+    assert not warnings and form is not None
+    edit, multiline, combo, listing, calendar = form.components
+    assert edit.properties["max_length"] == 6 and edit.properties["password_char"] == "#" and edit.properties["password"]
+    assert not edit.properties["allow_multiline"]
+    assert multiline.kind == "edit" and multiline.properties["allow_multiline"]
+    assert multiline.properties["max_length"] == 0 and multiline.properties["read_only"]
+    assert combo.properties["row_spacing"] == 7 and combo.properties["text_color"] == "#FF0000"
+    assert listing.properties["row_spacing"] == 9 and listing.properties["text_color"] == "#00FF00"
+    assert calendar.properties["first_day_of_week"] == 6 and calendar.properties["month_step"] == 3
+    assert calendar.properties["show_week_numbers"]
+
+
 CODE_PAGE = """.版本 2
 
 .程序集 窗口程序集1
@@ -50,7 +102,8 @@ GLOBALS_PAGE = """.版本 2
 
 DLL_PAGE = """.版本 2
 
-.DLL命令 取系统目录, 文本型, "kernel32.dll", "GetSystemDirectoryA"
+.DLL命令 取系统目录, 文本型, "kernel32.dll", "GetSystemDirectoryA", 公开, 系统目录, Windows
+    .参数 路径, 文本型, 传址 数组, 输出缓冲区
 """
 
 CONSTANTS_PAGE = """.版本 2
@@ -212,12 +265,12 @@ def test_double_underscore_window_create_is_recognized_as_startup(unpacked: Path
     assert program.forms[0].events["window_create"] == next(
         item.id for item in program.assemblies[0].subroutines if item.name == "__启动窗口_创建完毕"
     )
-    # 生成器必须与导入层一致，否则构建时报"没有默认入口"。
-    from compiler.cpp_generator import CppGenerator
+    from compiler.dui_generator import DuiProjectGenerator
 
-    startup = CppGenerator._find_startup(program)
-    assert startup is not None
-    assert startup[1].name == "__启动窗口_创建完毕"
+    assert program.forms[0].assembly_id == program.assemblies[0].id
+    project = DuiProjectGenerator().generate(program)
+    app = next(item.content for item in project.files if item.relative_path == "SuDuiApplication.cpp")
+    assert app.count("::__启动窗口_创建完毕();") == 1
 
 
 def test_dui_startup_helper_keeps_existing_entry() -> None:
@@ -362,7 +415,11 @@ def test_unsupported_declarations_are_preserved_with_warnings(unpacked: Path) ->
     conversion = convert_unpacked_project(unpacked, "示例项目")
     joined = "\n".join(conversion.warnings)
     assert "DLL 命令声明" not in joined
-    assert conversion.program.metadata["dll_commands"]
+    command, = conversion.program.metadata["dll_commands"]
+    assert command["is_public"] and command["remark"] == "系统目录, Windows"
+    assert command["parameters"] == [
+        {"name": "路径", "type": "文本型", "by_ref": True, "is_array": True, "remark": "输出缓冲区"},
+    ]
     assert "常量" not in joined
     assert "超级列表框" in joined
     preserved = {path.name for path in conversion.preserved_files}

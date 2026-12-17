@@ -12,7 +12,7 @@ from compiler.cpp_generator import CppGenerator
 from model.ast import Parameter, Subroutine, TypeDefinition, Variable
 from model.component_events import EventParameterDefinition
 from model.declarations import is_blank_name
-from model.identifiers import is_identifier, migrate_legacy_default_names
+from model.identifiers import is_identifier
 from model.project_templates import create_project
 from model.validator import ModelValidator
 from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
@@ -146,34 +146,8 @@ def test_templates_create_legal_declarations(template):
     program = create_project(template)
     errors = ModelValidator().validate(program, validate_calls=False)
     assert not [issue for issue in errors if issue.code == "invalid_name"]
-    if template in {"console", "window"}:
+    if template == "console":
         assert CppGenerator._find_startup(program) is not None
-
-
-def test_legacy_template_defaults_are_migrated_without_changing_custom_names():
-    document = ProjectDocument.create_default()
-    assembly = document.program.assemblies[0]
-    assembly.name = "主程序集"
-    assembly.global_variables = [
-        Variable(name="全局变量1"),
-        Variable(name="自定义中文名"),
-    ]
-    assembly.type_definitions = [
-        TypeDefinition(name="数据类型1", members=[Variable(name="成员1")]),
-    ]
-    assembly.subroutines.extend([
-        Subroutine(name="子程序1"),
-        Subroutine(name="自定义函数"),
-    ])
-    assert migrate_legacy_default_names(document.program)
-    assert assembly.name == "MainAssembly"
-    assert [item.name for item in assembly.global_variables] == ["global_var1", "自定义中文名"]
-    assert assembly.type_definitions[0].name == "Type1"
-    assert assembly.type_definitions[0].members[0].name == "member1"
-    assert [item.name for item in assembly.subroutines][-2:] == ["Subroutine1", "自定义函数"]
-    messages = [item.message for item in document.validate(validate_calls=False) if item.code == "invalid_name"]
-    assert not any("自定义中文名" in message for message in messages)
-    assert not any("全局变量1" in message or "子程序1" in message for message in messages)
 
 
 def test_open_keeps_chinese_declaration_defaults(tmp_path):
@@ -183,8 +157,7 @@ def test_open_keeps_chinese_declaration_defaults(tmp_path):
     assembly.global_variables = [Variable(name="全局变量1")]
     assembly.type_definitions = [TypeDefinition(name="数据类型1", members=[Variable(name="成员1")])]
     assembly.subroutines.append(Subroutine(name="子程序1"))
-    path = tmp_path / "legacy.eproj"
-    document.store.save_json(document.program, path)
+    path = document.save(tmp_path / "中文声明.suproj")
 
     loaded = ProjectDocument.load(path)
     loaded_assembly = loaded.program.assemblies[0]

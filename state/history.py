@@ -82,6 +82,17 @@ class History:
             self.past.pop(0)
         self.future.clear()
 
+    def coalesce_after(self, previous: HistoryEntry | None, description: str) -> bool:
+        """合并同一操作的连续记录，复用已脱离工作文档的快照。"""
+        start_index = next((index + 1 for index, entry in enumerate(self.past) if entry is previous), 0)
+        if start_index >= len(self.past) - 1:
+            return False
+        self.past[start_index:] = [HistoryEntry.from_data(
+            self.past[start_index]._before, self.past[-1]._after, description,
+        )]
+        self.future.clear()
+        return True
+
     def undo(self, current: Program) -> Program | None:
         if not self.past:
             return None

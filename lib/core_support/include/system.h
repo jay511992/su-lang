@@ -246,3 +246,28 @@ bool CoreRegistryExists(std::int32_t root, const std::string &path);
 // @param_name value 欲取其数据类型的数据
 // @param_type value 通用型
 std::int32_t CoreRuntimeDataType(const std::any &value);
+
+// @name 输入框
+// @description 在一对话框中显示提示，等待用户输入正文并按下按钮。如果用户在确认输入后退出，返回真，否则返回假。
+// @return_type 逻辑型
+// @param_name prompt 提示信息
+// @param_type prompt 文本型
+// @param prompt 无提示时传空文本。多行提示可用换行符分隔。
+// @param_name title 窗口标题
+// @param_type title 文本型
+// @param title 窗口标题，传空文本时使用“请输入：”。
+// @param_name default_text 初始文本
+// @param_type default_text 文本型
+// @param default_text 输入框的初始文本，无初始文本时传空文本。
+// @param_name result 存放输入内容的变量
+// @param_type result 通用型
+// @param result 必须传入通用型变量，确认后写入对应的文本或数值，取消时保持原值。
+// @param_name input_mode 输入方式
+// @param_type input_mode 整数型
+// @param input_mode 可以被省略。参数值可以为以下常量值：1、#输入文本； 2、#输入整数； 3、#输入小数； 4、#输入密码。如果省略本参数，默认为"#输入文本"。
+// @param_name parent 父窗口
+// @param_type parent 长整数型
+// @param parent 可省略。需要指定父窗口时，传入整数形式的窗口句柄。
+bool CoreInputBox(const std::string &prompt, const std::string &title,
+                  const std::string &default_text, std::any &result,
+                  std::int32_t input_mode = 1, std::intptr_t parent = 0);

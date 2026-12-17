@@ -25,8 +25,10 @@ from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
 from compiler.process_executor import CancellationToken
+from model import project_metadata
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
+from modules.call_validation import CallValidationIssue
 
 
 class BuildStatus(str, Enum):
@@ -101,7 +103,7 @@ class BuildService:
         return result
 
     def generate(self, program: Program, root: str | Path,
-                 configuration: BuildConfiguration | None = None):
+                 configuration: BuildConfiguration | None = None, *, debug_output: bool = False):
         """生成 C++ 工程并返回生成工程及文件列表。
 
         参数：
@@ -111,7 +113,10 @@ class BuildService:
         返回：
             C++ 工程对象和生成文件路径列表。
         """
-        return self.manager.generate(program, root, configuration)
+        return self.manager.generate(program, root, configuration, debug_output=debug_output)
+
+    def validate_calls(self, program: Program, root: Path) -> tuple[CallValidationIssue, ...]:
+        return self.manager.validate_calls(program, root)
 
     def check(
         self,
@@ -136,9 +141,9 @@ class BuildService:
         return self.manager.executable_path(program, root, configuration)
 
     def launch_executable(self, program: Program, root: str | Path,
-                          configuration: BuildConfiguration | None = None) -> str:
+                          configuration: BuildConfiguration | None = None, *, debug_build: bool = False) -> str:
         """解析项目启动目标，不扫描无关的可执行文件。"""
-        return self.manager.launch_executable(program, root, configuration)
+        return self.manager.launch_executable(program, root, configuration, debug_build=debug_build)
 
     def effective_configuration(self, configuration: BuildConfiguration, root: str | Path) -> BuildConfiguration:
         """解析项目实际使用的工具链配置。
@@ -160,7 +165,7 @@ class BuildService:
         effective = _resolve_toolchain_configuration(configuration, root)
         report = _environment_report(effective, root)
         if (
-            program is not None and program.metadata.get("ui_framework") == "dui"
+            program is not None and project_metadata.ui_framework(program.metadata) == "dui"
         ) or Path(effective.compiler).name.casefold() == "cl.exe":
             report.extend(_dui_environment_report(effective, root))
         return report
@@ -191,7 +196,7 @@ class BuildService:
                 return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到对应位数的 cdb.exe。"
             return True, ""
         if (
-            program is not None and program.metadata.get("ui_framework") == "dui"
+            program is not None and project_metadata.ui_framework(program.metadata) == "dui"
         ) or Path(effective.compiler).name.casefold() == "cl.exe":
             msvc = _detect_msvc_environment(project_root, effective)
             if msvc["error"]:

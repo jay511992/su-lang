@@ -46,6 +46,7 @@ namespace DuiLib
 		void SetNativeEditBkColor(DWORD dwBkColor);
 		DWORD GetNativeEditBkColor() const;
 
+		void GetSel(long& nStartChar, long& nEndChar) const;
 		void SetSel(long nStartChar, long nEndChar);
 		void SetSelAll();
 		void SetReplaceSel(LPCTSTR lpszReplace);
@@ -72,6 +73,8 @@ namespace DuiLib
 		UINT m_uButtonState;
 		DWORD m_dwEditbkColor;
 		int m_iWindowStyls;
+		long m_selectionStart = -1;
+		long m_selectionEnd = -1;
 
 		TDrawInfo m_diNormal;
 		TDrawInfo m_diHot;

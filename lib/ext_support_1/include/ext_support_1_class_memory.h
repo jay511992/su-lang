@@ -335,7 +335,7 @@ std::vector<std::uint8_t> ExtSupport1MemoryM16(ExtSupport1MemoryHandle self, std
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_内存 实例句柄，由“类_内存.创建”返回
-// @param_name p1 PID
+// @param_name p1 进程 ID
 // @param_type p1 整数型
 // @param p1 进程PID
 // @param_name p2 表达式地址
@@ -529,7 +529,7 @@ bool ExtSupport1MemoryM25(ExtSupport1MemoryHandle self, std::int32_t p1, std::in
 // @param_name self 对象
 // @param_type self 长整数型
 // @param self 类_内存 实例句柄，由“类_内存.创建”返回
-// @param_name p1 PID
+// @param_name p1 进程 ID
 // @param_type p1 整数型
 // @param p1 进程PID
 // @param_name p2 表达式地址

@@ -53,7 +53,7 @@ class ProjectService:
             document.path = project_path(source_path)
             return document
         if not is_project_path(source_path):
-            raise ValueError("仅支持 .suproj、.eproj、.su 和 .e 文件")
+            raise ValueError("请打开 .suproj 项目或 .su 源码。易语言工程请使用导入易项目。")
         return ProjectDocument.load(source_path.resolve())
 
     def save(

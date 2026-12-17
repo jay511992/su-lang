@@ -6,19 +6,30 @@ from pathlib import Path
 
 from compiler.cpp_generator import CppGenerator, CppProject, GeneratedCppFile
 from compiler.picture_assets import (
+    PICTURE_PROPERTIES,
     PICTURE_RESOURCE_TYPE,
     picture_resource_expression,
     picture_resource_files,
 )
+from model import project_metadata
 from model.ast import Program, Subroutine
-from model.component_events import event_parameters, is_uievent_source
+from model.component_cursor import CURSOR_PROPERTY
+from model.component_events import event_definition, event_parameters, is_uievent_source
+from model.component_font import FONT_MEMBERS, FONT_TYPE_NAME
 from model.data_types import effective_value_type
 from model.declarations import is_blank_name, named_declarations
-from model.form_events import FORM_EVENT_KEYS
+from model.form_events import FORM_EVENT_KEYS, form_event_definition
 from model.window_form import (
+    BUNDLED_COMPONENT_MODULE_ID,
+    COMPONENT_ARROW_FOCUS_KINDS,
+    COMPONENT_GEOMETRY_PROPERTIES,
+    CONTAINER_COMPONENT_KINDS,
+    NONVISUAL_COMPONENT_KINDS,
     WindowComponent,
     WindowForm,
     component_definition,
+    component_preview_properties,
+    resolve_component_directory,
 )
 
 EventCall = tuple[WindowComponent, int, str, str, list[str]]
@@ -27,7 +38,29 @@ EventCall = tuple[WindowComponent, int, str, str, list[str]]
 # 这些控件在 XML 里由工厂包装成 ComponentControl，才具备 SDK 事件通道。
 EVENT_SINK_CLASSES = frozenset({
     "Button", "CheckBox", "Option", "Combo", "List", "Label", "Edit", "RichEdit",
+    "Progress", "Slider", "ScrollBar", "SuGroupBox",
 })
+
+EXTENDED_CONTROL_CLASSES = frozenset({
+    "SuImageButton",
+    "SuShape",
+    "SuAnimation",
+    "SuFileBox",
+    "SuDatePicker",
+    "SuCalendar",
+    "SuCanvas",
+    "SuDirectoryBox",
+    "SuGrid",
+    "SuSpin",
+    "SuHyperlink",
+    "SuCheckedList",
+    "SuTabs",
+    "SuColorPicker",
+    "SuDriveBox",
+    "SuTimer",
+    "SuCommonDialog",
+})
+EVENT_SINK_CLASSES |= EXTENDED_CONTROL_CLASSES
 
 WINDOW_XML_NAME = "SuDuiWindow.xml"
 ROOT_CONTAINER_NAME = "su_root_container"
@@ -53,21 +86,14 @@ class DuiProjectGenerator:
         *,
         symbol_mode: str = "readable",
     ) -> CppProject:
-        if program.metadata.get("ui_framework") != "dui":
+        if project_metadata.ui_framework(program.metadata) != "dui":
             raise ValueError("DUI 生成器只能处理 ui_framework=dui 的项目")
-        if program.metadata.get("target_kind", "executable") != "executable":
+        if project_metadata.target_kind(program.metadata) != "executable":
             raise ValueError("DUI 窗体当前只支持可执行项目")
         if not program.forms:
             raise ValueError("DUI 项目至少需要一个窗体")
         if len(program.forms) > 1:
             raise ValueError("当前 DUI 生成器暂只支持一个主窗体")
-        if len(self.cpp_generator._find_startups(program)) != 1:
-            return self.cpp_generator.generate(
-                program,
-                project_root,
-                generated_root,
-                symbol_mode=symbol_mode,
-            )
         project = self.cpp_generator.generate(
             program,
             project_root,
@@ -94,7 +120,7 @@ class DuiProjectGenerator:
         project_root: Path | None = None,
     ) -> str:
         form = program.forms[0]
-        components = sorted(form.components, key=lambda item: (item.z_order, item.id))
+        components = sorted(form.components, key=lambda item: item.z_order)
         declarations, calls = self._event_targets(program, components)
         form_event_declarations, form_event_calls = self._form_event_targets(program, form)
         startup = self.cpp_generator._find_startup(program)
@@ -113,22 +139,29 @@ class DuiProjectGenerator:
         abi_ids = dynamic_ids | code_ids
         sink_ids = self._xml_event_components(components, abi_ids)
         needs_event_sink = bool(abi_ids) or bool(sink_ids)
-        # 按钮、复选框、单选框、组合框和列表框都可能由 SDK 的 ControlFactory 创建：按钮需要
-        # 把鼠标/键盘事件转发到事件通道（有转发事件才需要）；复选框/单选框必须走工厂才能拿到
-        # SDK 自绘的勾选框（duilib 原生实现没有图片资源时不画框）；组合框必须走工厂才能拿到
-        # SDK 自绘的下拉箭头；列表框必须走工厂才能让「禁用」真正禁用条目（原生实现禁用后仍可
-        # 点选、文字也不变灰）。这几类都与是否绑定事件无关。
+        # 组件使用工厂包装实现属性、绘制及字体资源释放，事件绑定只决定是否挂接回调。
         needs_factory = bool(sink_ids) or any(
-            item.kind in {"checkbox", "radio", "combo", "listbox"} for item in components
+            (definition := component_definition(item.kind)) is not None
+            and definition.dui is not None and definition.dui.class_name in EXTENDED_CONTROL_CLASSES
+            or item.kind in {
+                "label", "button", "picture", "checkbox", "radio", "combo", "listbox", "edit",
+                "progress", "slider", "hscrollbar", "vscrollbar", "groupbox",
+            }
+            for item in components
         )
+        boolean_handlers = {
+            handler for handler, (_item, _id, _handler, event, _target) in calls.items()
+            if (metadata := event_definition(event)) is not None and metadata.return_type == "逻辑型"
+        }
         handler_lines = [
-            f"    void {handler}(const char* argumentsJson);"
+            f"    {'bool' if handler in boolean_handlers else 'void'} {handler}(const char* argumentsJson);"
             for _item, _control_id, handler, _event_name, _target in calls.values()
         ]
         handler_bodies = [
             "\n".join([
-                f"void {form_class}::{handler}(const char* argumentsJson) {{",
+                f"{'bool' if handler in boolean_handlers else 'void'} {form_class}::{handler}(const char* argumentsJson) {{",
                 *target_call,
+                *(["    return true;"] if handler in boolean_handlers and not target_call[-1].strip().startswith("return ") else []),
                 "}",
             ]).replace("\n\n", "\n")
             for handler, (_item, _control_id, _handler, _event_name, target_call) in calls.items()
@@ -163,8 +196,10 @@ class DuiProjectGenerator:
             "#include <any>",
             "#include <chrono>",
             "#include <cstdint>",
+            "#include <cstdio>",
             "#include <cstring>",
             "#include <functional>",
+            "#include <initializer_list>",
             "#include <string>",
             "#include <vector>",
             *component_headers,
@@ -201,6 +236,10 @@ class DuiProjectGenerator:
             *handler_lines,
             "",
             "    CPaintManagerUI m_pm;",
+            *(
+                ["    ULONGLONG m_idle_since = 0;", "    bool m_idle_requested = true;"]
+                if "window_idle" in form_event_calls else []
+            ),
             *( ["    HMENU m_mainMenu = nullptr;"] if menu_items else [] ),
             *member_lines,
             "};",
@@ -217,7 +256,7 @@ class DuiProjectGenerator:
                 project_root,
             ),
             "",
-            *self._render_notify(calls, form_class, dynamic_ids),
+            *self._render_notify(calls, form_class),
             "",
             *(
                 self._abi_event_routes(calls, form_class, dynamic_ids, code_ids, sink_ids)
@@ -236,7 +275,7 @@ class DuiProjectGenerator:
 
     @staticmethod
     def _render_component_bridge() -> list[str]:
-        """供导入的易语言“组件名.属性”语句调用的运行期桥。
+        """供易源码“组件名.属性”和无参方法使用的运行期桥。
 
         生成子程序是命名空间内的自由函数，没有窗口对象；桥按控件名查登记表。
         """
@@ -246,14 +285,201 @@ class DuiProjectGenerator:
             "    DuiLib::CControlUI* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
             "    if (control == nullptr) { return; }",
             "    const std::wstring value = sulang::dui::utf8_to_wide(text);",
-            "    if (auto* edit = dynamic_cast<DuiLib::CEditUI*>(control)) {",
-            "        edit->SetText(value.c_str());",
-            "    } else {",
-            "        control->SetAttribute(_T(\"text\"), value.c_str());",
-            "    }",
+            "    control->SetText(value.c_str());",
             "    control->Invalidate();",
             "}",
-            "inline void set_text(const char* name, const std::string& text) { set_text(name, text.c_str()); }",
+            "std::string get_text(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    return control ? sulang::dui::wide_to_utf8(control->GetText().GetData()) : std::string{};",
+            "}",
+            "bool get_visible(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    return control && control->IsVisible();",
+            "}",
+            "bool get_enabled(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    return control && control->IsEnabled();",
+            "}",
+            "int get_range_value(const char* name, const char* property) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    int value = 0;",
+            "    if (control) sulang::dui::get_range_integer(*control, property, value);",
+            "    return value;",
+            "}",
+            "void set_range_value(const char* name, const char* property, int value) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control) sulang::dui::set_property_json(*control, property, std::to_string(value).c_str());",
+            "}",
+            "std::string get_property_text(const char* name, const char* prop) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (!control) return {};",
+            "    std::wstring value;",
+            "    if (auto* extended = dynamic_cast<sulang::dui::ExtendedControl*>(control)) {",
+            "        if (extended->extended_text(prop, value)) return sulang::dui::wide_to_utf8(value.c_str());",
+            "    }",
+            '    if (std::strcmp(prop, "text") == 0) return sulang::dui::wide_to_utf8(control->GetText().GetData());',
+            '    if (std::strcmp(prop, "font_family") == 0) return sulang::dui::component_font(*control).family;',
+            '    if (std::strcmp(prop, "image") == 0) return sulang::dui::wide_to_utf8(control->GetCustomAttribute(_T("su_image")));',
+            '    if (std::strcmp(prop, "group") == 0) {',
+            "        if (auto* option = dynamic_cast<COptionUI*>(control)) return sulang::dui::wide_to_utf8(option->GetGroup());",
+            "    }",
+            '    if (std::strcmp(prop, "alignment") == 0) {',
+            "        int value = 0;",
+            "        sulang::dui::get_range_integer(*control, prop, value);",
+            '        return value == 1 ? "center" : value == 2 ? "right" : "left";',
+            "    }",
+            '    if (control && std::strcmp(prop, "tag") == 0) return sulang::dui::wide_to_utf8(control->GetUserData().GetData());',
+            '    if (control && std::strcmp(prop, "name") == 0) {',
+            '        const auto* value = control->GetCustomAttribute(_T("su_component_name"));',
+            '        return value ? sulang::dui::wide_to_utf8(value) : name;',
+            '    }',
+            '    if (control && std::strcmp(prop, "remark") == 0) {',
+            '        return sulang::dui::wide_to_utf8(control->GetCustomAttribute(_T("su_remark")));',
+            '    }',
+            "    const auto color = sulang::dui::component_color(*control, prop);",
+            "    return color ? sulang::dui::wide_to_utf8(sulang::dui::color_text(color).c_str()) : std::string{};",
+            "}",
+            "void set_property_text(const char* name, const char* prop, const std::string& value) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control) {",
+            '        const std::string json = "\\"" + sulang::dui::json_escape(value) + "\\"";',
+            "        sulang::dui::set_property_json(*control, prop, json.c_str());",
+            "    }",
+            "}",
+            "std::vector<std::string> get_property_strings(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    std::vector<std::wstring> items;",
+            "    std::vector<std::string> values;",
+            "    if (control && sulang::dui::get_component_strings(*control, items)) {",
+            "        values.reserve(items.size());",
+            "        for (const auto& item : items) values.push_back(sulang::dui::wide_to_utf8(item.c_str()));",
+            "    }",
+            "    return values;",
+            "}",
+            "void set_property_strings(const char* name, const std::vector<std::string>& values) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (!control) return;",
+            '    std::string json = "[";',
+            "    for (const auto& value : values) {",
+            "        if (json.size() > 1) json += ',';",
+            "        json += sulang::dui::json_string_value(sulang::dui::utf8_to_wide(value.c_str()));",
+            "    }",
+            "    json += ']';",
+            '    sulang::dui::set_property_json(*control, "items", json.c_str());',
+            "}",
+            "std::vector<std::uint8_t> get_mouse_pointer(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    auto* source = dynamic_cast<sulang::dui::ComponentCursorSource*>(control);",
+            "    if (source) return source->component_cursor().bytes();",
+            "    return {};",
+            "}",
+            "void set_mouse_pointer(const char* name, const std::vector<std::uint8_t>& value) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (auto* source = dynamic_cast<sulang::dui::ComponentCursorSource*>(control)) {",
+            "        source->component_cursor().assign(value);",
+            "    }",
+            "}",
+            "std::chrono::system_clock::time_point get_property_date(const char* name, const char* prop) {",
+            "    const auto text = sulang::dui::utf8_to_wide(get_property_text(name, prop).c_str());",
+            "    SYSTEMTIME date{};",
+            "    if (!sulang::dui::component_date(text, date)) return {};",
+            "    using namespace std::chrono;",
+            "    return time_point_cast<system_clock::duration>(sys_days{year{date.wYear}/date.wMonth/date.wDay});",
+            "}",
+            "void set_property_date(const char* name, const char* prop, std::chrono::system_clock::time_point value) {",
+            "    using namespace std::chrono;",
+            "    const year_month_day date{floor<days>(value)};",
+            "    if (!date.ok()) return;",
+            "    char text[16]{};",
+            '    sprintf_s(text, "%04d-%02u-%02u", int(date.year()), unsigned(date.month()), unsigned(date.day()));',
+            "    set_property_text(name, prop, text);",
+            "}",
+            "bool get_property_bool(const char* name, const char* prop) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            '    if (control && std::strcmp(prop, "track_drag") == 0) {',
+            "        if (auto* range = dynamic_cast<sulang::dui::RangeState*>(control)) return range->track_drag;",
+            "    }",
+            '    if (control && std::strcmp(prop, "disabled") == 0) return !control->IsEnabled();',
+            '    if (control && std::strcmp(prop, "tab_stop") == 0) return (control->GetControlFlags() & UIFLAG_TABSTOP) != 0;',
+            '    if (std::strcmp(prop, "checked") == 0) {',
+            "        auto* option = dynamic_cast<COptionUI*>(control);",
+            "        return option && option->IsSelected();",
+            "    }",
+            '    if (control && std::strcmp(prop, "word_wrap") == 0) {',
+            "        const auto* label = dynamic_cast<DuiLib::CLabelUI*>(control);",
+            "        return label && (label->GetTextStyle() & DT_WORDBREAK) != 0;",
+            "    }",
+            "    bool value = false;",
+            "    if (auto* extended = dynamic_cast<sulang::dui::ExtendedControl*>(control)) {",
+            "        if (extended->extended_bool(prop, value)) return value;",
+            "    }",
+            "    if (control && sulang::dui::is_font_property(prop)) {",
+            "        const auto font = sulang::dui::component_font(*control);",
+            '        if (std::strcmp(prop, "font_bold") == 0) return font.bold;',
+            '        if (std::strcmp(prop, "font_italic") == 0) return font.italic;',
+            '        if (std::strcmp(prop, "font_underline") == 0) return font.underline;',
+            '        if (std::strcmp(prop, "font_strike_out") == 0) return font.strike_out;',
+            "    }",
+            "    return value;",
+            "}",
+            "void set_property_bool(const char* name, const char* prop, bool value) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            '    if (control) sulang::dui::set_property_json(*control, prop, value ? "true" : "false");',
+            "}",
+            "SuDuiFont get_property_font(const char* name) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    return control ? sulang::dui::component_font(*control) : SuDuiFont{};",
+            "}",
+            "void set_property_font(const char* name, const SuDuiFont& value) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control) sulang::dui::apply_font(*control, value);",
+            "}",
+            "std::string argument(const std::string& value) {",
+            '    return "\\"" + sulang::dui::json_escape(value) + "\\"";',
+            "}",
+            "static std::string invoke_method(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (!control) return {};",
+            '    std::string json = "[";',
+            "    for (const auto& value : args) {",
+            "        if (json.size() > 1) json += ',';",
+            "        json += value;",
+            "    }",
+            "    json += ']';",
+            "    std::string output;",
+            "    if (auto* extended = dynamic_cast<sulang::dui::ExtendedControl*>(control)) {",
+            "        if (extended->call_extended_method(method, json.c_str(), output) == sulang::dui::kSuccess) return output;",
+            "    }",
+            "    return {};",
+            "}",
+            "int call_integer(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            "    return std::atoi(invoke_method(name, method, args).c_str());",
+            "}",
+            "std::vector<int> call_integer_array(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            "    const auto json = invoke_method(name, method, args);",
+            "    std::vector<int> values;",
+            "    if (!sulang::dui::json_integer_array(json.c_str(), values)) values.clear();",
+            "    return values;",
+            "}",
+            "bool call_boolean(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            '    return invoke_method(name, method, args) == "true";',
+            "}",
+            "std::string call_text(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            "    std::wstring output;",
+            "    const auto json = invoke_method(name, method, args);",
+            "    if (sulang::dui::json_string(json.c_str(), output)) return sulang::dui::wide_to_utf8(output.c_str());",
+            "    return {};",
+            "}",
+            "void call_void(const char* name, const char* method, std::initializer_list<std::string> args) {",
+            "    invoke_method(name, method, args);",
+            "}",
+            "void call_method(const char* name, const char* method) {",
+            "    auto* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
+            "    if (control) {",
+            "        char result[8]{};",
+            "        sulang::dui::call_method_json(*control, method, \"[]\", result, sizeof(result));",
+            "    }",
+            "}",
             "void set_visible(const char* name, bool visible) {",
             "    DuiLib::CControlUI* control = sulang::dui::find_control(sulang::dui::utf8_to_wide(name));",
             "    if (control == nullptr) { return; }",
@@ -313,6 +539,8 @@ class DuiProjectGenerator:
             "        m_pm.AddNotifier(this);",
             "        InitializeComponents();",
         ])
+        if "window_idle" in calls:
+            lines.append("        ::SetTimer(m_hWnd, 0x5355, 50, nullptr);")
         if "window_create" in calls:
             lines.append(f"        {calls['window_create']}")
         lines += [
@@ -320,8 +548,9 @@ class DuiProjectGenerator:
             "    }",
             "    if (uMsg == WM_CLOSE) {",
         ]
-        if "window_close_query" in calls:
-            lines.append(f"        {calls['window_close_query']}")
+        for key in ("window_close_request", "window_close_query"):
+            if key in calls:
+                lines.append(f"        {calls[key]}")
         lines += [
             "        ::DestroyWindow(m_hWnd);",
             "        return 0;",
@@ -335,6 +564,32 @@ class DuiProjectGenerator:
             "        return 0;",
             "    }",
         ]
+        if "window_idle" in calls:
+            lines += [
+                "    if ((uMsg >= WM_KEYFIRST && uMsg <= WM_KEYLAST) || (uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST)) {",
+                "        m_idle_since = 0;",
+                "        m_idle_requested = true;",
+                "    }",
+                "    if (uMsg == WM_TIMER && wParam == 0x5355) {",
+                "        MSG pending{};",
+                "        if (m_idle_requested && !::PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE)) {",
+                "            const ULONGLONG now = ::GetTickCount64();",
+                "            if (m_idle_since == 0) m_idle_since = now;",
+                "            const int su_idle_ms = static_cast<int>((std::min)(now - m_idle_since, 2147483647ULL));",
+                f"            {calls['window_idle']}",
+                "        }",
+                "        return 0;",
+                "    }",
+            ]
+        if "window_tray" in calls:
+            lines += [
+                "    if (uMsg == WM_APP + 0x535) {",
+                "        const UINT su_event = LOWORD(lParam);",
+                "        const int su_tray_action = su_event == WM_LBUTTONUP ? 1 : su_event == WM_LBUTTONDBLCLK ? 2 : su_event == WM_RBUTTONUP ? 3 : 0;",
+                f"        if (su_tray_action != 0) {{ {calls['window_tray']} }}",
+                "        return 0;",
+                "    }",
+            ]
         if "window_move" in calls:
             lines += [
                 "    if (uMsg == WM_MOVE) {",
@@ -388,7 +643,7 @@ class DuiProjectGenerator:
                 lines.append(f"            {calls['window_hide']}")
             lines += ["        }", "    }"]
         if menu_items:
-            lines.append("    if (uMsg == WM_COMMAND) { return 0; }")
+            lines.append("    if (uMsg == WM_COMMAND && lParam == 0) { return 0; }")
         lines += [
             "    LRESULT lResult = 0;",
             "    if (m_pm.MessageHandler(uMsg, wParam, lParam, lResult)) { return lResult; }",
@@ -410,7 +665,19 @@ class DuiProjectGenerator:
         form_class = self._frame_class(program)
         sink_ids = sink_ids or set()
         lines = [f"void {form_class}::InitializeComponents() {{", "    CControlUI* control = nullptr;"]
+        positions = {item.id: index for index, item in enumerate(components)}
+        parents = self._component_parents(program, components)
+        ordered: list[WindowComponent] = []
+        children: dict[str, list[WindowComponent]] = {}
         for item in components:
+            parent = parents.get(item.id)
+            children.setdefault(parent.id if parent is not None else "", []).append(item)
+        branch = list(reversed(children.get("", ())))
+        while branch:
+            item = branch.pop()
+            ordered.append(item)
+            branch.extend(reversed(children.get(item.id, ())))
+        for item in ordered:
             name = self._control_name(item)
             definition = component_definition(item.kind)
             if item.id in dynamic_ids:
@@ -475,32 +742,70 @@ class DuiProjectGenerator:
                     f"sulang::dui::utf8_to_wide(\"{self._narrow(item.name)}\"));"
                 )
                 continue
+            parent = parents.get(item.id)
+            x = item.x - parent.x if parent is not None else item.x
+            y = item.y - parent.y if parent is not None else item.y
             lines.append(f"    control = m_pm.FindControl(_T(\"{name}\"));")
             lines.append("    if (control != nullptr) {")
             lines.append(
-                f"        control->SetPos(RECT{{ {item.x}, {item.y}, "
-                f"{item.x + item.width}, {item.y + item.height} }});"
+                f"        control->SetPos(RECT{{ {x}, {y}, {x + item.width}, {y + item.height} }});"
             )
             if definition is not None:
                 lines.extend(
                     f'        sulang::dui::set_property_json(*control, '
-                    f'"{self._narrow(property_name)}", "{self._json_literal(value)}");'
+                    f'"{self._narrow(property_name)}", {self._component_property_argument(property_name, value)});'
                     for property_name, value in self._component_property_values(
                         definition, item, project_root
                     )
                 )
+                if definition.module_id == BUNDLED_COMPONENT_MODULE_ID:
+                    if "tab_stop" in definition.properties:
+                        lines.append(
+                            f'        sulang::dui::set_property_json(*control, "tab_sequence", "{positions[item.id]}");'
+                        )
+                    if item.kind in COMPONENT_ARROW_FOCUS_KINDS:
+                        lines.append('        sulang::dui::set_property_json(*control, "arrow_focus", "true");')
+            if item.kind in NONVISUAL_COMPONENT_KINDS and not item.properties.get("enabled", True):
+                lines.append('        control->SetEnabled(false);')
             if item.id in sink_ids:
                 lines.append(
                     "        sulang::dui::attach_event_sink(control, "
-                    f"&{form_class}::OnComponentEvent, this);"
+                    f"&{form_class}::OnComponentEvent, this"
+                    + (", false);" if definition is not None and definition.module_id == BUNDLED_COMPONENT_MODULE_ID else ");")
                 )
             lines.append(
                 f"        sulang::dui::register_control(control, "
                 f"sulang::dui::utf8_to_wide(\"{self._narrow(item.name)}\"));"
             )
+            if parent is not None and parent.kind == "tabs":
+                try:
+                    page = max(0, min(2147483647, int(item.properties.get("tab_page", 0))))
+                except (ValueError, TypeError, OverflowError):
+                    page = 0
+                lines.extend([
+                    f'        if (auto* tabs = dynamic_cast<sulang::dui::ChoiceControl*>(m_pm.FindControl(L"{self._control_name(parent)}"))) {{',
+                    f"            tabs->bind_page(control, {page});",
+                    "        }",
+                ])
             lines.append("    }")
+        # 表格的数据源可能在当前组件之后创建。注册全部组件后再应用绑定和初始选区。
+        for item in ordered:
+            if item.kind != "grid" or not item.properties.get("data_source"):
+                continue
+            name = self._control_name(item)
+            source = self._json_literal(item.properties["data_source"])
+            index = self._json_literal(item.properties.get("current_index", -1))
+            lines.extend([
+                f'    if (auto* grid = m_pm.FindControl(L"{name}")) {{',
+                f'        sulang::dui::set_property_json(*grid, "data_source", "{source}");',
+                # 旧版「现行选中项」沿用从 0 开始的整行选择。
+                f'        sulang::dui::set_property_json(*grid, "current_index", "{index}");',
+                "    }",
+            ])
         if menu_items:
             lines.extend(self._menu_create_lines(menu_items))
+        if any(item.kind == "edit" and item.properties.get("data_source") for item in ordered):
+            lines.append("    sulang::dui::refresh_grid_bindings();")
         lines.append("}")
         return lines
 
@@ -508,7 +813,6 @@ class DuiProjectGenerator:
         self,
         calls: dict[str, EventCall],
         form_class: str,
-        dynamic_ids: set[str],
     ) -> list[str]:
         lines = [
             f"void {form_class}::Notify(TNotifyUI& msg) {{",
@@ -520,14 +824,18 @@ class DuiProjectGenerator:
             definition = component_definition(item.kind)
             route = definition.dui.event(event_name) if definition is not None and definition.dui is not None else None
             notify_type = route.notify_type if route is not None else event_name
-            arguments = route.arguments if route is not None else "sender"
+            arguments = route.arguments if route is not None else "none"
             if is_uievent_source(notify_type):
                 # 这些事件没有 Notify，由控件 DoEvent → OnComponentEvent 转发。
                 continue
+            metadata = event_definition(event_name)
+            call = f"{handler}(argumentsJson.c_str())"
+            if metadata is not None and metadata.return_type == "逻辑型":
+                call = f"if (msg.lParam != 0) *reinterpret_cast<bool*>(msg.lParam) = {call}"
             lines.extend([
                 f"        if (sender == _T(\"{self._control_name(item)}\") && type == _T(\"{notify_type}\")) {{",
                 f"            const std::string argumentsJson = sulang::dui::event_arguments_json(msg, \"{arguments}\");",
-                f"            {handler}(argumentsJson.c_str());",
+                f"            {call};",
                 "            return;",
                 "        }",
             ])
@@ -657,9 +965,30 @@ class DuiProjectGenerator:
         lines.append("")
         return "\n".join(lines)
 
+    def _component_parents(self, program: Program, components: list[WindowComponent]) -> dict[str, WindowComponent]:
+        """只挂接有真实容器实现的组件，并保留旧工程中的窗体绝对坐标。"""
+        by_id = {item.id: item for item in components}
+        parents: dict[str, WindowComponent] = {}
+        for child in components:
+            parent = by_id.get(child.parent_id)
+            if parent is None or parent.kind not in CONTAINER_COMPONENT_KINDS:
+                continue
+            if child.kind in NONVISUAL_COMPONENT_KINDS or self._is_dynamic_component(program, child):
+                continue
+            if self._is_code_component(program, child):
+                continue
+            seen = {child.id}
+            current: WindowComponent | None = parent
+            while current is not None and current.id not in seen:
+                seen.add(current.id)
+                current = by_id.get(current.parent_id)
+            if current is None:
+                parents[child.id] = parent
+        return parents
+
     def _render_window_xml(self, program: Program) -> str:
         form = program.forms[0]
-        components = sorted(form.components, key=lambda item: (item.z_order, item.id))
+        components = sorted(form.components, key=lambda item: item.z_order)
         # duilib 的 CDialogBuilder::_Parse 只把第一个子控件作为根返回；pParent 为空时其余子控件不会被
     # 挂载，因此必须用一个容器包住全部控件，再由 CPaintManagerUI 在 WM_SIZE 时把它铺满客户区。
         background = str(form.properties.get("background_color") or "#FFFFFFFF")
@@ -672,12 +1001,32 @@ class DuiProjectGenerator:
             ),
             f'  <Container name="{ROOT_CONTAINER_NAME}" bkcolor="{background}">',
         ]
+        parents = self._component_parents(program, components)
+        groups: dict[str, list[WindowComponent]] = {}
         for item in components:
-            lines.extend(self._xml_component(program, item))
+            parent = parents.get(item.id)
+            groups.setdefault(parent.id if parent is not None else "", []).append(item)
+
+        def append_components(parent_id: str, indent: str) -> None:
+            for child in groups.get(parent_id, ()):
+                xml = self._xml_component(program, child, parents.get(child.id))
+                if not xml:
+                    continue
+                tag = self._component_class_name(child)
+                if groups.get(child.id):
+                    lines.append(f"{indent}{xml[0][:-2]}>")
+                    append_components(child.id, indent + "  ")
+                    lines.append(f"{indent}</{tag}>")
+                else:
+                    lines.append(indent + xml[0])
+
+        append_components("", "    ")
         lines.extend(["  </Container>", "</Window>", ""])
         return "\n".join(lines)
 
-    def _xml_component(self, program: Program, item: WindowComponent) -> list[str]:
+    def _xml_component(
+        self, program: Program, item: WindowComponent, parent: WindowComponent | None = None,
+    ) -> list[str]:
         definition = component_definition(item.kind)
         dui = definition.dui if definition is not None else None
         if dui is None:
@@ -685,15 +1034,17 @@ class DuiProjectGenerator:
         if self._is_dynamic_component(program, item) or dui.create_mode == "code":
             # 动态/源码组件由支持库在 InitializeComponents 中创建并挂到客户区容器。
             return []
+        x = item.x - parent.x if parent is not None else item.x
+        y = item.y - parent.y if parent is not None else item.y
         attributes = [
             f'name="{self._control_name(item)}"',
             'float="true"',
-            f'pos="{item.x},{item.y},{item.x + item.width},{item.y + item.height}"',
+            f'pos="{x},{y},{x + item.width},{y + item.height}"',
             f'text="{self._xml_escape(item.text)}"',
         ]
         if dui.style:
             attributes.append(dui.style)
-        if item.kind == "button":
+        if item.kind in {"button", "image_button", "color_picker"}:
             attributes.extend([
                 'bkcolor="#FFF5F5F5"',
                 'hotbkcolor="#FFE3ECF7"',
@@ -702,7 +1053,7 @@ class DuiProjectGenerator:
                 'bordersize="1"',
                 'round="3,3"',
             ])
-        elif item.kind in {"edit", "multiline_edit"}:
+        elif item.kind == "edit":
             attributes.extend(['bkcolor="#FFFFFFFF"', 'bordercolor="#FF9AA5B1"', 'bordersize="1"', 'textpadding="4,2,4,2"'])
         elif item.kind == "combo":
             attributes.extend([
@@ -717,8 +1068,8 @@ class DuiProjectGenerator:
                 # 禁用态文字不能沿用 duilib 默认的 #CCCCCC（白底上几乎不可见）。
                 'itemdisabledtextcolor="#FF9AA5B1"',
             ])
-        tag = dui.class_name
-        return [f'    <{tag} {" ".join(attributes)}/>']
+        tag = "RichEdit" if item.kind == "edit" and item.properties.get("allow_multiline") else dui.class_name
+        return [f'<{tag} {" ".join(attributes)}/>']
 
     @staticmethod
     def _xml_escape(value: str) -> str:
@@ -822,7 +1173,6 @@ class DuiProjectGenerator:
                         subroutine,
                         "    ",
                         handler,
-                        dynamic=self._is_dynamic_component(program, component),
                     ),
                 )
         return declarations, calls
@@ -850,8 +1200,25 @@ class DuiProjectGenerator:
             if declaration not in declared:
                 declarations.append(declaration)
                 declared.add(declaration)
-            # 注入点是语句行，必须自带分号，否则 WM_CLOSE/WM_MOVE 等分支语法错误。
-            calls[event_key] = f"{self._subroutine_call(assembly, subroutine)};"
+            parameters = list(named_declarations(subroutine.parameters))
+            arguments = None
+            if event_key == "window_idle" and len(parameters) == 1 and parameters[0].type.name == "整数型":
+                arguments = ["su_idle_ms"]
+            if event_key == "window_tray" and len(parameters) == 1 and parameters[0].type.name == "整数型":
+                arguments = ["su_tray_action"]
+            call = self._subroutine_call(assembly, subroutine, arguments)
+            metadata = form_event_definition(event_key)
+            if subroutine.return_type.name == "逻辑型" and metadata is not None:
+                if event_key in {"window_close_query", "window_close_request"}:
+                    calls[event_key] = f"if (!{call}) return 0;"
+                elif event_key == "window_idle":
+                    calls[event_key] = f"m_idle_requested = {call};"
+                else:
+                    calls[event_key] = f"{call};"
+            elif event_key == "window_idle":
+                calls[event_key] = f"{call}; m_idle_requested = false;"
+            else:
+                calls[event_key] = f"{call};"
         return declarations, calls
 
     def _subroutine_declaration(self, assembly, subroutine: Subroutine) -> str:
@@ -909,35 +1276,32 @@ class DuiProjectGenerator:
         subroutine: Subroutine,
         indent: str,
         variable_prefix: str,
-        *,
-        dynamic: bool = False,
     ) -> list[str]:
-        del component, dynamic
+        del component
         expected = event_parameters(event_name)
-        argument_values: list[str | None] = [None] * len(named_declarations(subroutine.parameters))
+        parameters = list(named_declarations(subroutine.parameters))
+        argument_values: list[str | None] = [None] * len(parameters)
         prefix = f"su_{self._token(variable_prefix)}"
-        declarations = [
-            f"{indent}const sulang::dui::EventArguments {prefix}_arguments(argumentsJson);"
-        ]
-        for index, parameter in enumerate(named_declarations(subroutine.parameters)):
+        reader = f"{prefix}_arguments"
+        for index, parameter in enumerate(parameters):
             if index >= len(expected):
                 break
             definition = expected[index]
             if (
-                parameter.name != definition.name
-                or parameter.type.name != definition.type_name
-                or parameter.is_by_ref != definition.is_by_ref
-                or parameter.is_array != definition.is_array
+                parameter.type.name == definition.type_name
+                and parameter.is_by_ref == definition.is_by_ref
+                and parameter.is_array == definition.is_array
             ):
-                continue
-            argument_values[index] = self._event_argument_expression(
-                definition.type_name,
-                f"{prefix}_arguments",
-                index,
-            )
-        declarations.extend(
-            self._subroutine_invocation(assembly, subroutine, indent, variable_prefix, argument_values)
+                argument_values[index] = self._event_argument_expression(definition.type_name, reader, index)
+        declarations = (
+            [f"{indent}const sulang::dui::EventArguments {reader}(argumentsJson);"]
+            if any(value is not None for value in argument_values) else []
         )
+        invocation = self._subroutine_invocation(assembly, subroutine, indent, variable_prefix, argument_values)
+        metadata = event_definition(event_name)
+        if metadata is not None and metadata.return_type == "逻辑型" and subroutine.return_type.name == "逻辑型":
+            invocation[-1] = f"{indent}return {invocation[-1].strip()}"
+        declarations.extend(invocation)
         return declarations
 
     @staticmethod
@@ -971,26 +1335,48 @@ class DuiProjectGenerator:
         component: WindowComponent,
         project_root: Path | None = None,
     ) -> list[tuple[str, object]]:
-        defaults = dict(definition.property_defaults)
+        properties = component_preview_properties(component.kind, component.properties)
         # 图片框的 image 在项目里存相对路径；生成时换成 EXE 内的资源引用
         # （res='SU_PIC_x' restype='SUIMAGE'，见 compiler.picture_assets）。
         # 文件缺失时交给运行态按 EXE 旁边的相对路径兜底。
-        image_value = ""
-        if component.kind == "picture":
-            image_value = str(component.properties.get("image", "") or "").strip()
-        image_expression = picture_resource_expression(image_value, project_root)
-        image_property = image_expression or image_value
+        image_value = str(properties.get("image", "") or "").strip()
+        image_expression = picture_resource_expression(image_value, project_root) if component.kind == "picture" else ""
         values: list[tuple[str, object]] = []
+        font_interface = definition.property_interface("font")
+        font_keys = (
+            {key for _, key, _ in FONT_MEMBERS.values()}
+            if font_interface is not None and font_interface.type_name == FONT_TYPE_NAME else set()
+        )
+        value: object
         for property_name in definition.properties:
-            if property_name == "text":
+            if property_name in COMPONENT_GEOMETRY_PROPERTIES or property_name in {"name", "disabled"}:
+                continue
+            if component.kind == "edit":
+                # 多行标志已用于选取 XML 控件，旧布尔初值已折算为输入方式。
+                if property_name in {"allow_multiline", "read_only", "password"}:
+                    continue
+                if properties["allow_multiline"] and property_name in {"spin_mode", "spin_minimum", "spin_maximum", "password_char"}:
+                    continue
+            if component.kind == "grid" and property_name == "data_source":
+                continue
+            interface = definition.property_interface(property_name)
+            if interface is not None and interface.runtime_only:
+                continue
+            if property_name in font_keys:
+                continue
+            if property_name == "font" and font_keys:
+                value = [
+                    str(bool(properties[key])).lower() if field_type == "逻辑型" else str(properties[key])
+                    for _, key, field_type in FONT_MEMBERS.values()
+                ]
+            elif property_name == "text":
                 # 标签文字会画在背景图之上：图片框有图时必须清掉默认占位文字。
-                value = "" if image_value else component.text
-            elif property_name == "image":
-                value = image_property
-            elif property_name in component.properties:
-                value = component.properties[property_name]
-            elif property_name in defaults:
-                value = defaults[property_name]
+                value = "" if component.kind == "picture" and image_expression else component.text
+            elif property_name in PICTURE_PROPERTIES.get(component.kind, ()):
+                raw_image = properties.get(property_name, "")
+                value = picture_resource_expression(raw_image, project_root) or raw_image
+            elif property_name in properties:
+                value = properties[property_name]
             else:
                 continue
             if property_name in {"background_color", "text_color"} and str(value).strip().lower() in {
@@ -998,12 +1384,55 @@ class DuiProjectGenerator:
             }:
                 # 易语言“默认底色”透出窗体背景，不能写成实际颜色。
                 continue
+            if (
+                project_root is not None and component.kind in {"image_button", "animation"} and value
+                and (property_name == "file_path" or property_name.endswith("image"))
+            ):
+                path = Path(str(value))
+                if not path.is_absolute() and (project_root / path).is_file():
+                    value = str((project_root / path).resolve())
             values.append((property_name, value))
+        if definition.module_id == BUNDLED_COMPONENT_MODULE_ID:
+            if "tab_stop" not in definition.properties:
+                values.append(("tab_stop", False))
+            if "disabled" in definition.properties:
+                values.append(("enabled", bool(properties.get("enabled", True))))
+        if component.kind in {"file_box", "directory_box"}:
+            values = [
+                (key, resolve_component_directory(value, project_root) if key in {"directory", "selected_path"} else value)
+                for key, value in values
+            ]
+        if component.kind == "color_picker":
+            values.sort(key=lambda item: item[0] == "color")
+        elif component.kind in {"date_picker", "calendar"}:
+            values.sort(key=lambda item: item[0] == "date")
+        elif component.kind in {"combo", "listbox"}:
+            # 禁用列表后其子项拒绝被选中，先恢复初值再禁用。
+            values.sort(key=lambda item: {"multi_select": -1, "enabled": 1}.get(item[0], 0))
+        elif component.kind in {"edit", "slider"}:
+            # 设置内容后再恢复光标及选区，先定位起点再展开选区。
+            selection_order = {"input_mode": 1, "selection_start": 2, "selection_length": 3}
+            values.sort(key=lambda item: selection_order.get(item[0], 0))
+        elif component.kind == "animation":
+            # 先设置打开 AVI 时读取的样式，再提交文件和播放状态。
+            playback_order = {"file_path": 1, "repeat_count": 2, "playing": 3}
+            values.sort(key=lambda item: playback_order.get(item[0], 0))
+        elif component.kind == "grid":
+            values.sort(key=lambda item: item[0] == "current_index")
         return values
 
     @classmethod
     def _json_literal(cls, value: object) -> str:
         return cls._narrow(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+    @classmethod
+    def _component_property_argument(cls, key: str, value: object) -> str:
+        if key != CURSOR_PROPERTY or not isinstance(value, str) or len(value) <= 8192:
+            return f'"{cls._json_literal(value)}"'
+        # 大尺寸光标可超过 MSVC 的字符串字面量长度限制。
+        encoded = json.dumps(value, ensure_ascii=True)
+        chunks = [f'"{cls._narrow(encoded[start:start + 8192])}"' for start in range(0, len(encoded), 8192)]
+        return f'(std::string({chunks[0]})\n            + ' + "\n            + ".join(chunks[1:]) + ').c_str()'
 
     @staticmethod
     def _component_reference(program: Program, component: WindowComponent):

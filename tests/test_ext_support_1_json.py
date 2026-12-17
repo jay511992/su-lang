@@ -36,12 +36,12 @@ def _program() -> object:
 def test_manifest_exposes_json_category_without_diagnostics():
     symbols = _manifest().parse_symbols()
     assert not symbols.diagnostics
-    # 9 个程序集/JSON 分类 + 17 个类模块分类，共 614 个命令。
+    # 8 个程序集函数分类 + 18 个类模块分类，共 614 个命令。
     assert len(symbols.functions) == 614
     assert len(symbols.categories) == 26
-    assert "JSON操作" in symbols.categories
+    assert "类模块·类_json" in symbols.categories
     json_names = {item.display_name for item in symbols.functions
-                  if item.category == "JSON操作"}
+                  if item.category == "类模块·类_json"}
     # 22 个声明方法 + 创建/释放两个句柄生命周期命令。
     assert len(json_names) == 24
     assert {f"类_json.{method}" for method in DECLARED_METHODS} <= json_names

@@ -75,8 +75,10 @@ namespace DuiLib
 			Edit_SetSel(m_hWnd, 0, nSize);
 		}
 		else {
-			int nSize = GetWindowTextLength(m_hWnd);
-			Edit_SetSel(m_hWnd, nSize, nSize);
+			const long length = GetWindowTextLength(m_hWnd);
+			const long start = m_pOwner->m_selectionStart;
+			const long end = m_pOwner->m_selectionEnd;
+			Edit_SetSel(m_hWnd, start < 0 ? length : start, end < 0 ? length : end);
 		}
 
 		m_bInit = true;    
@@ -231,6 +233,8 @@ namespace DuiLib
 
 	LRESULT CEditWnd::OnKillFocus(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
 	{
+		// 原生编辑窗口会在失焦时销毁，提前保存选区。
+		m_pOwner->GetSel(m_pOwner->m_selectionStart, m_pOwner->m_selectionEnd);
 		LRESULT lRes = ::DefWindowProc(m_hWnd, uMsg, wParam, lParam);
 		if ((HWND)wParam != m_pOwner->GetManager()->GetPaintWindow()) {
 			::SendMessage(m_pOwner->GetManager()->GetPaintWindow(), WM_KILLFOCUS, wParam, lParam);
@@ -420,6 +424,7 @@ namespace DuiLib
 	void CEditUI::SetText(LPCTSTR pstrText)
 	{
 		m_sText = pstrText;
+		m_selectionStart = m_selectionEnd = -1;
 		if( m_pWindow != NULL ) Edit_SetText(*m_pWindow, m_sText);
 		Invalidate();
 	}
@@ -574,9 +579,36 @@ namespace DuiLib
 		return m_dwEditbkColor;
 	}
 
+	void CEditUI::GetSel(long& nStartChar, long& nEndChar) const
+	{
+		if( m_pWindow != NULL ) {
+			DWORD start = 0, end = 0;
+			::SendMessage(m_pWindow->GetHWND(), EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+			nStartChar = static_cast<long>(start);
+			nEndChar = static_cast<long>(end);
+		}
+		else {
+			const long length = m_sText.GetLength();
+			nStartChar = m_selectionStart < 0 ? length : m_selectionStart;
+			nEndChar = m_selectionEnd < 0 ? length : m_selectionEnd;
+		}
+	}
+
 	void CEditUI::SetSel(long nStartChar, long nEndChar)
 	{
-		if( m_pWindow != NULL ) Edit_SetSel(*m_pWindow, nStartChar,nEndChar);
+		if( m_pWindow != NULL ) {
+			Edit_SetSel(*m_pWindow, nStartChar, nEndChar);
+			GetSel(m_selectionStart, m_selectionEnd);
+		}
+		else {
+			const long length = m_sText.GetLength();
+			if( nStartChar < 0 ) nStartChar = length;
+			if( nEndChar < 0 ) nEndChar = length;
+			nStartChar = nStartChar < length ? nStartChar : length;
+			nEndChar = nEndChar < length ? nEndChar : length;
+			m_selectionStart = nStartChar < nEndChar ? nStartChar : nEndChar;
+			m_selectionEnd = nStartChar < nEndChar ? nEndChar : nStartChar;
+		}
 	}
 
 	void CEditUI::SetSelAll()

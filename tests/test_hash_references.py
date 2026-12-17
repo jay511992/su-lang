@@ -14,6 +14,7 @@ from modules.call_validation import (
     _infer_expression_type,
     _library_symbols,
 )
+from state.document import ProjectDocument
 from ui.code_editor import CodeEditor
 from ui.code_page import CodePage
 from ui.completion import (
@@ -87,6 +88,24 @@ def test_embedded_c_markers_are_not_resource_symbols():
     program = create_project("console", name="嵌入标记")
     program.resources = [ProjectResource(name="嵌入C开始", resource_id="2000")]
     assert collect_editor_symbols(program).resources == ("2000",)
+
+
+def test_project_constant_stays_colored_when_source_mode_loads(qtbot):
+    program = make_program()
+    routine = program.assemblies[0].subroutines[0]
+    routine.statements = [Statement(text="打印输出 (#最大数量)")]
+    page = CodePage(ProjectDocument(program), routine.id, defer_source_load=True)
+    qtbot.addWidget(page)
+    try:
+        page.set_mode("e_source")
+        editor = page.source_editor
+        block = editor.document().findBlock(editor.toPlainText().index("#最大数量"))
+        start = block.text().index("#最大数量")
+        assert any(item.start == start and item.length == len("#最大数量")
+                   and item.format.foreground() == editor.highlighter.constant_format.foreground()
+                   for item in block.layout().formats())
+    finally:
+        page.shutdown()
 
 
 def test_code_editor_hash_query_lists_only_constants_and_resources(qtbot):

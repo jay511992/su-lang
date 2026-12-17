@@ -23,9 +23,10 @@ lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
 
 ## 当前范围
 
-当前导出 26 个分类、614 个命令：前 8 个程序集分类 + `JSON操作` 共 307 个，
-另有 17 个「类模块·X」分类共 307 个（273 个成员方法 + 34 个生命周期命令）。
-前 8 个分类的名称全部能在 `程序集.txt` 中找到；`JSON操作` 分类按 `类_json.txt` 的类方法声明实现：
+当前导出 26 个分类、614 个命令：前 8 个程序集分类共 283 个，
+另有 18 个「类模块·X」分类共 331 个（295 个成员方法 + 36 个生命周期命令；
+`类_json` 的 24 个命令同样归入「类模块·类_json」分类，不再是独立的 `JSON操作` 函数分类）。
+前 8 个分类的名称全部能在 `程序集.txt` 中找到；`类_json` 分类按 `类_json.txt` 的类方法声明实现：
 
 | 分类 | 已实现 / 文档声明 |
 | --- | --- |
@@ -37,7 +38,7 @@ lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
 | 系统信息 | 22 / 213 |
 | 进程操作 | 24 / 80 |
 | 窗口操作 | 34 / 145 |
-| JSON操作 | 24 / 22（含 2 个生命周期补充命令） |
+| 类模块·类_json | 24 / 22（含 2 个生命周期补充命令） |
 
 本批次新增覆盖：
 
@@ -68,16 +69,16 @@ lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
 
 原始 `程序集.txt` 中的 1576 个声明没有实现体，且包含大量回调、自定义类型、COM、OCR、RAR、网页自动化等命令，无法从签名可靠还原语义。本库只导出已经实现并验证的命令，不导出伪实现；其余分类后续按批次补充。剩余部分主要以系统/窗口/网络/注册表类命令为主。
 
-### 类模块（17 个 `.类` 头声明，273 个成员方法）
+### 类模块（18 个 `.类` 头声明，295 个成员方法）
 
 `支持库/扩展支持库1/` 下凡文件头为 `.类 <名称>` 的都是易语言类模块，不是普通函数声明；
-`程序集.txt` 无 `.类` 头，属于程序集函数。本批次实现 `类_json.txt` 之外的 17 个类模块，
-每个类一个 `include/ext_support_1_class_<slug>.h` 与 `src/class_<slug>.cpp`。
+`程序集.txt` 无 `.类` 头，属于程序集函数。`类_json` 与其余 17 个类模块共用同一契约：
+每个类一个头文件与 `src/class_<slug>.cpp`（`类_json` 为 `ext_support_1_json.h` / `json.cpp`）。
 
 沿用 `类_json` 的契约：中文命令名为 `类_X.方法名` 点号限定形式，头文件以 `@class` /
 `@class_source` / `@class_handle` 标注类模块归属、来源与句柄别名，每个方法带 `@method` 标注；
 隐式 `this` 显式化为首个 `self` 句柄参数（`ExtSupport1<Class>Handle` = `std::intptr_t` 别名，
-IDE 侧按「长整数型」校验）。补充 `类_X.创建` / `类_X.释放` 生命周期命令；
+点号命令形态下按「长整数型」校验）。补充 `类_X.创建` / `类_X.释放` 生命周期命令；
 类中已有「创建」方法时（`类_时钟`、`类_托盘`）改用 `创建实例` 避免中文命令重名。
 公共基础设施在 `include/ext_support_1_class_internal.h`：`ClassInstanceTable<State>` 句柄表、
 FILETIME 与 `ExtSupport1DateTime` 互转、带 SEH 隔离的指针读写、URL 编解码与 JSON 转义。
@@ -87,6 +88,26 @@ FILETIME 与 `ExtSupport1DateTime` 互转、带 SEH 隔离的指针读写、URL 
 脚本表达式、API 钩子状态管理。除既有依赖外引入 `user32`、`shell32`、`advapi32`、
 `wininet`、`rasapi32`、`iphlpapi`、`winmm` 等系统库，均以 `#pragma comment(lib, ...)` 写入目标文件，
 只链接本静态库即可解析。
+
+**IDE 侧声明与使用**：类模块不只是点号命令。`HeaderParser` 把 `@class` / `@class_handle` / `@method`
+解析成 `LibraryClass` 节点，`modules/library_classes.py` 把中文类名接入类型候选，并生成只读虚拟类
+程序集复用既有的 `对象.方法` 解析链。在变量表里把类型选为 `类_时钟` 后即可直接调用，无需显式传句柄：
+
+```text
+.局部变量 时钟, 类_时钟
+时钟.置周期 (100)
+信息框 (时钟.取周期 ())
+时钟.释放 ()
+```
+
+生成 C++ 时声明自动写成 `ExtSupport1TimerHandle 时钟 = ExtSupport1TimerCreate();`，
+`时钟.置周期 (100)` 翻译为 `ExtSupport1TimerM04 (时钟, 100)`，并按实际用到的符号自动包含对应类头。
+声明即创建之外，生成器还为非数组类变量生成 `SuLangLibraryHandleGuard` RAII 守卫，模板定义由生成器随 C++ 文件输出。
+函数（或进程）退出时自动调用对应释放命令回收句柄，手动调用过「释放」的句柄由实例表 erase
+语义保证二次释放安全，因此示例中的 `时钟.释放 ()` 可省略。
+18 个类共 295 个声明方法，另把「释放」生命周期命令也暴露为对象方法，合计 313 个 `对象.方法` 调用；
+原有 614 个 `类_X.方法名` 点号命令保持兼容，旧工程无需改写。
+开发新的类模块支持库请遵循 [支持库类模块开发规范](../../docs/支持库类模块开发规范.md)。
 
 **受限实现**（语义安全降级，调用方应据此判断）：
 - `类_脚本组件`：不附带 JScript/VBScript COM 宿主，`运行` / `执行` 返回空文本 / 假并写入 `取错误`；`计算表达式` 由内置四则运算与括号解析器实现。
@@ -130,9 +151,9 @@ FILETIME 与 `ExtSupport1DateTime` 互转、带 SEH 隔离的指针读写、URL 
 系统默认库指令，不会因调用范围不同而出现 `LNK2019`。`HeaderParser` 解析 29 个头文件共 635 个函数 / 0 诊断；
 `tools/validate_support_library.py` 对清单返回 `[通过] ext-support-1`。
 
-清单（`ext_support_1.sulib`）版本 0.5.0 已接入这 17 个类模块头文件：`files` 32 项、
-`headers` 26 项、`header_categories` 26 项（分类名统一用「类模块·<类名>」前缀，与 9 个普通
-函数分类区分），`libraries` 补齐 `wininet`/`winmm`/`rasapi32`/`pdh`。
+清单（`ext_support_1.sulib`）版本 0.6.0 已接入 18 个类模块头文件（含 `类_json` 的类元数据）：`files` 32 项、
+`headers` 26 项、`header_categories` 26 项（分类名统一用「类模块·<类名>」前缀，与 8 个普通
+函数分类区分；原 `JSON操作` 分类并入「类模块·类_json」），`libraries` 补齐 `wininet`/`winmm`/`rasapi32`/`pdh`。
 `parse_symbols()` 得到 614 函数 / 26 分类 / 0 诊断；`CppGenerator._build_library_symbol_map`
 共 3106 项映射 / 0 诊断，例如 `类_时钟.创建实例` → `ExtSupport1TimerCreate`、
 `类_环境存取.取运行目录` → `ExtSupport1EnvM06`。IDE 生成的 C++ 调用类模块命令后，
@@ -141,6 +162,8 @@ x64/Win32 均只用 `include/` 与 `.lib` 即编译链接成功并运行通过�
 283 个原有导出名称全部存在于文档；按“参数数量 + 类型 + 返回类型”严格一致 222 个，剩余差异主要是句柄和
 文件大小从文档的 32 位整数加宽为 64 位安全的长整数，以及少数输出参数用值传递以保留默认参数。
 
-IDE 侧契约由 `tests/test_ext_support_1_json.py` 与 `tests/test_ext_support_1_classes.py` 覆盖：
-清单解析无诊断、26 个分类与 614 个命令、类模块分类与点号命令映射、参数与返回类型契约、
-`类_json.*` 到 C++ 导出符号的映射，以及项目调用校验。
+IDE 侧契约由 `tests/test_ext_support_1_json.py`、`tests/test_ext_support_1_classes.py` 与
+`tests/test_library_class_declarations.py` 覆盖：清单解析无诊断、26 个分类与 614 个命令、
+类模块分类与点号命令映射、参数与返回类型契约、`类_json.*` 到 C++ 导出符号的映射，
+以及**声明类类型变量后 `对象.方法` 的调用校验、代码生成与嵌套调用重写**。
+类声明使用形态另经 x64/Win32 MSVC 端到端编译链接运行验证（只用 `include/` 与 `.lib`）。

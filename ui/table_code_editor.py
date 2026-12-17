@@ -119,12 +119,13 @@ class TableCodeEditor(CodeEditor):
         syntax_registry: SyntaxRegistry | None = None,
         *,
         embedded: bool = True,
+        language: str = "sulang",
         parent=None,
     ) -> None:
         # 基类初始化会计算行号栏宽度，并通过虚方法读取表格显示策略；
         # 因此嵌入状态必须先于 ``CodeEditor.__init__`` 建立。
         self._embedded = bool(embedded)
-        super().__init__(syntax_registry, show_flow_guides=True, parent=parent)
+        super().__init__(syntax_registry, show_flow_guides=language == "sulang", language=language, parent=parent)
         self._flow_head_edit: _FlowHeadEdit | None = None
         self._flow_body_transaction_depth = 0
         self._validating_flow_head = False
@@ -319,15 +320,17 @@ class TableCodeEditor(CodeEditor):
         self._source_lines_cache_dirty.clear()
         if self.embedded:
             visible_text, logical_indents = self._split_logical_indents(text)
-            super().setPlainText(visible_text)
+            self._load_plain_text(visible_text)
             self._set_logical_indents(logical_indents)
             self._force_rebuild_flow_guides()
             self._ensure_terminal_exit_line(merge_previous=False)
         else:
-            super().setPlainText(text)
+            self._load_plain_text(text)
         self._ensure_flow_body_lines(merge_previous=False)
         if self.embedded:
             self._project_judge_head_labels()
+        # 逻辑缩进和判断标签投影会修改 QTextBlock，最终文本准备好后再着色。
+        self._rehighlight_loaded_text()
         # 逻辑缩进和正文占位都属于载入基线，不产生独立撤销记录。
         self.document().clearUndoRedoStacks()
         self.document().setModified(False)
@@ -400,6 +403,12 @@ class TableCodeEditor(CodeEditor):
             self.copy()
             return
         self.copy()
+        self.delete_selected_text()
+
+    def delete_selected_text(self) -> None:
+        """通过正常按键路径删除正文选区，保留流程和撤销规则。"""
+        if self.isReadOnly() or not self.textCursor().hasSelection():
+            return
         self.keyPressEvent(QKeyEvent(
             QKeyEvent.Type.KeyPress,
             Qt.Key.Key_Delete,
@@ -653,6 +662,10 @@ class TableCodeEditor(CodeEditor):
                 return
         if self._selection_key_handled(event):
             return
+        if self._is_selection_delete_shortcut(event):
+            self.delete_selected_text()
+            event.accept()
+            return
         if not self.isReadOnly() and event.key() in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}:
             self._flush_pending_flow_layout()
         if self._protect_terminal_exit_line_from_delete(event):
@@ -688,11 +701,22 @@ class TableCodeEditor(CodeEditor):
         return bool(callable(can_handle) and can_handle(self))
 
     def event(self, event):
-        """让组合编辑页在快捷键覆盖阶段优先消费局部变量插入。"""
-        if event.type() == QEvent.Type.ShortcutOverride and self._is_variable_shortcut(event):
+        """让表格正文优先接收局部变量插入和选区删除快捷键。"""
+        if event.type() == QEvent.Type.ShortcutOverride and (
+            self._is_variable_shortcut(event) or self._is_selection_delete_shortcut(event)
+        ):
             event.accept()
             return True
         return super().event(event)
+
+    def _is_selection_delete_shortcut(self, event) -> bool:
+        return (
+            event.key() == Qt.Key.Key_F10
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and self.embedded
+            and not self.isReadOnly()
+            and self.textCursor().hasSelection()
+        )
 
     def _input_body_indent(self, block) -> str | None:
         """输入前补齐表格正文缺失的逻辑缩进，避免后续行被解析到分支外。"""

@@ -37,24 +37,21 @@ from compiler.process_executor import (
     ProcessExecutor,
     decode_process_output,
 )
+from model import project_metadata
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from model.declarations import named_declarations
+from model.dll_commands import dll_platform_issues
 from model.module_fields import (
     is_library_path,
     normalize_compile_definition,
     validate_library_name,
     validate_package_name,
 )
-from model.project_metadata import (
-    KEY_AUTHOR,
-    KEY_MODULE_ASSEMBLY_IDS,
-    KEY_SUBSYSTEM,
-    KEY_TARGET_KIND,
-    KEY_UI_FRAMEWORK,
-)
+from model.project_metadata import KEY_AUTHOR, KEY_MODULE_ASSEMBLY_IDS
 from modules.call_validation import CallValidationIssue, validate_function_calls
 from modules.compatibility import compatibility_issues, detect_toolchain
+from modules.header_paths import resolve_reference_header
 from modules.reference_sync import refresh_references_from_paths
 from storage.atomic_file import atomic_write_text
 
@@ -107,6 +104,7 @@ def _excluded_module_assemblies(program: Program) -> set[str]:
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
     DIRECT_BUILD_RECIPE_VERSION = 8
+    _DUI_SDK_INCLUDE = Path(__file__).resolve().parents[1] / "lib" / "dui_sdk" / "include"
     _PE_MACHINES: ClassVar[dict[str, tuple[int, str]]] = {
         "Win32": (0x014C, "x86"),
         "x64": (0x8664, "x64"),
@@ -116,16 +114,17 @@ class BuildManager:
     def __init__(self, generator: CppGenerator | None = None, executor: ProcessExecutor | None = None):
         self.generator = generator or CppGenerator()
         self.executor = executor or ProcessExecutor()
-        # 函数调用校验缓存：调试链路的 UI 预检与 _compile 会对同一 program
-        # 各做一次全量校验。校验是 program + 磁盘依赖的纯函数，用完整输入
-        # 签名缓存可消除重复开销，且模块头文件变化会使缓存失效。
+        # 界面预检和实际构建共享调用校验，支持库签名变化会使结果失效。
         self._call_validation_cache: tuple[str, tuple[CallValidationIssue, ...]] | None = None
 
     def generate(self, program: Program, project_root: str | Path, configuration: BuildConfiguration | None = None,
                  *, debug_output: bool = False) -> tuple[CppProject, list[Path]]:
-        config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
+        issues = project_metadata.target_metadata_issues(program.metadata)
+        if issues:
+            raise ValueError(issues[0][1])
+        config = resolve_toolchain_configuration(configuration or project_metadata.build_configuration(program.metadata), project_root)
         root = Path(project_root).resolve()
-        source_dir, _build_dir = config.resolve_directories(root)
+        source_dir, _build_dir = config.resolve_directories(root, debug_build=debug_output)
         for code_file in program.code_files:
             source = (root / code_file.relative_path).resolve()
             if source.is_relative_to(source_dir):
@@ -134,7 +133,7 @@ class BuildManager:
         symbol_mode = "hashed" if config.hash_build_symbols else "readable"
         self.generator.debug_output = debug_output
         try:
-            if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
+            if project_metadata.ui_framework(program.metadata) == "dui":
                 self._ensure_dui_component_metadata()
                 project = DuiProjectGenerator(self.generator).generate(
                     program, root, source_dir, symbol_mode=symbol_mode,
@@ -144,7 +143,7 @@ class BuildManager:
         finally:
             self.generator.debug_output = False
         generated = project.write_to(source_dir, include_cmake=False)
-        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
+        if project_metadata.ui_framework(program.metadata) == "dui":
             # 图片框的图片要编入 EXE：先落到生成目录，rc.exe 才能以相对路径读取。
             generated.extend(materialize_picture_resources(program, root, source_dir))
         return project, generated
@@ -186,16 +185,16 @@ class BuildManager:
                 continue
 
     def executable_path(self, program: Program, project_root: str | Path,
-                        configuration: BuildConfiguration | None = None) -> Path | None:
+                        configuration: BuildConfiguration | None = None, *, debug_build: bool = False) -> Path | None:
         """在不创建文件的情况下返回生成后可执行程序的稳定路径。
 
         库目标没有自动启动入口；显式启动设置由 :meth:`launch_executable`
         单独解析。
         """
-        config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
-        if program.metadata.get(KEY_TARGET_KIND, "executable") != "executable":
+        config = resolve_toolchain_configuration(configuration or project_metadata.build_configuration(program.metadata), project_root)
+        if project_metadata.target_kind(program.metadata) != "executable":
             return None
-        _source_dir, build_dir = config.resolve_directories(project_root)
+        _source_dir, build_dir = config.resolve_directories(project_root, debug_build=debug_build)
         suffix = ".exe" if os.name == "nt" else ""
         target_name = self.generator.target_name(program)
         # 可执行目标直接发布到 build/<平台>/<配置>（或对应的 Debug 缓存目录），
@@ -203,14 +202,14 @@ class BuildManager:
         return build_dir / f"{target_name}{suffix}"
 
     def launch_executable(self, program: Program, project_root: str | Path,
-                          configuration: BuildConfiguration | None = None) -> str:
+                          configuration: BuildConfiguration | None = None, *, debug_build: bool = False) -> str:
         """解析显式启动目标，或返回当前平台和配置的精确构建产物。"""
-        config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
+        config = resolve_toolchain_configuration(configuration or project_metadata.build_configuration(program.metadata), project_root)
         config.validate()
         environment = tool_environment(project_root, process_environment(config.environment))
         if config.executable:
             return resolve_executable(config.executable, project_root, environment)
-        expected = self.executable_path(program, project_root, config)
+        expected = self.executable_path(program, project_root, config, debug_build=debug_build)
         if expected is None:
             return ""
         resolved = expected.resolve()
@@ -267,14 +266,14 @@ class BuildManager:
             包含命令、生成文件和输出目标的构建结果。
         """
         token = cancellation or CancellationToken()
-        config = resolve_toolchain_configuration(configuration or BuildConfiguration(), project_root)
+        config = resolve_toolchain_configuration(configuration or project_metadata.build_configuration(program.metadata), project_root)
         root = Path(project_root).resolve()
         if operation not in {"build", "rebuild", "clean", "debug", "check"}:
             raise ValueError(f"不支持的构建操作：{operation}")
         if dry_run:
             if token.requested:
                 return BuildResult(False, True, output="构建已取消。", cancelled=True)
-            plan = self.plan(root, config, "build" if operation == "check" else operation)
+            plan = self.plan(root, config, "build" if operation in {"check", "debug"} else operation)
             try:
                 token.seal()
             except BuildCancelled:
@@ -368,12 +367,17 @@ class BuildManager:
     def _clean(self, root: Path, config: BuildConfiguration) -> BuildResult:
         """清理构建产物目录和缓存目录。"""
         _source_dir, build_dir = config.resolve_directories(root)
-        if build_dir.exists():
-            shutil.rmtree(build_dir)
+        directories = [build_dir]
         if config.name != "Debug":
-            cache_dir = root / config.IDE_DIRECTORY / "build" / config.platform_directory() / config.name
-            if cache_dir.exists():
-                shutil.rmtree(cache_dir)
+            cache_dir = config.resolve_build_cache_directory(root)
+            for path in (_source_dir, (root / config.debug_dir).resolve()):
+                if cache_dir == path or cache_dir in path.parents or path in cache_dir.parents:
+                    raise ValueError("构建缓存目录与生成或运行目录发生重叠")
+            if cache_dir != build_dir:
+                directories.append(cache_dir)
+        for directory in directories:
+            if directory.exists():
+                shutil.rmtree(directory)
         return BuildResult(True, False, [], "", [], [], output_path=build_dir, source_files=[])
 
     def _compile(
@@ -393,6 +397,17 @@ class BuildManager:
         # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
         token = cancellation or CancellationToken()
         token.check()
+        metadata_issues = project_metadata.target_metadata_issues(program.metadata)
+        if metadata_issues:
+            return BuildResult(False, False, output="\n".join(message for _, message in metadata_issues))
+        dll_issues = dll_platform_issues(program, config.platform)
+        if dll_issues:
+            return BuildResult(False, False, output="\n".join(dll_issues))
+        source_dir, resolved_build_dir = config.resolve_directories(root, debug_build=debug_output)
+        build_dir = build_dir_override or resolved_build_dir
+        target_kind = project_metadata.target_kind(program.metadata)
+        target_name = self.generator.target_name(program)
+        output_path = self._output_path(target_kind, target_name, build_dir)
         program, reference_messages = refresh_references_from_paths(program, root)
         resource_error = self._resource_input_error(program, root)
         if resource_error:
@@ -403,10 +418,10 @@ class BuildManager:
                 resource_error,
                 [],
                 [],
-                output_path=self.executable_path(program, root, config),
+                output_path=output_path,
                 source_files=[],
             )
-        call_issues = self._validate_calls_cached(program, root)
+        call_issues = self.validate_calls(program, root)
         if call_issues:
             diagnostics = "\n".join(item.message for item in call_issues)
             return BuildResult(
@@ -416,7 +431,7 @@ class BuildManager:
                 f"函数调用检查失败：\n{diagnostics}",
                 [],
                 [],
-                output_path=self.executable_path(program, root, config),
+                output_path=output_path,
                 source_files=[],
                 diagnostics=tuple(call_issues),
             )
@@ -429,21 +444,19 @@ class BuildManager:
                 compatibility_error,
                 [],
                 [],
-                output_path=self.executable_path(program, root, config),
+                output_path=output_path,
                 source_files=[],
             )
         token.check()
         project, generated = self.generate(program, root, config, debug_output=debug_output)
         token.check()
-        source_dir, resolved_build_dir = config.resolve_directories(root)
-        build_dir = build_dir_override or resolved_build_dir
         if project.diagnostics:
             # 派生流程 AST 报告语法损坏或不支持的命令时不能发布二进制；否则把
             # 流程命令退化成注释会得到行为不同却显示成功的误导性构建结果。
             diagnostics = "\n".join(str(item) for item in project.diagnostics)
-            return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=self.executable_path(program, root, config), source_files=[])
+            return BuildResult(False, False, [], f"生成诊断：\n{diagnostics}", generated, [], output_path=output_path)
         runtime_files, runtime_error = self._module_runtime_files(program, root)
-        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
+        if project_metadata.ui_framework(program.metadata) == "dui":
             # 窗体 XML 以 RCDATA 编入 EXE；同目录仍发布一份，供设计期直接替换布局。
             runtime_files.extend(self._dui_runtime_files(program, root, generated))
         module_sources, source_error = self._module_source_files(program, root)
@@ -451,11 +464,11 @@ class BuildManager:
         if dependency_error:
             return BuildResult(
                 False, False, [], dependency_error, generated, [],
-                output_path=self.executable_path(program, root, config), source_files=[],
+                output_path=output_path, source_files=[],
             )
         environment = tool_environment(root, process_environment(config.environment))
         uses_msvc = (
-            program.metadata.get(KEY_UI_FRAMEWORK) == "dui"
+            project_metadata.ui_framework(program.metadata) == "dui"
             or Path(config.compiler).name.casefold() == "cl.exe"
             or (os.name == "nt" and config.auto_toolchain and config.platform in {"Win32", "x64"})
         )
@@ -469,7 +482,7 @@ class BuildManager:
         if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
             fallback = (
                 "DUI 项目必须使用安装了 C++ DUI 组件的 cl.exe。"
-                if program.metadata.get(KEY_UI_FRAMEWORK) == "dui"
+                if project_metadata.ui_framework(program.metadata) == "dui"
                 else "普通 MSVC 项目必须使用完整的 cl.exe、C++ 标准库和 Windows SDK 环境。"
             )
             return BuildResult(
@@ -479,7 +492,7 @@ class BuildManager:
                 msvc["error"] or fallback,
                 generated,
                 [],
-                output_path=self.executable_path(program, root, config),
+                output_path=output_path,
                 source_files=[],
             )
         platform_error = self._compiler_platform_error(
@@ -496,10 +509,9 @@ class BuildManager:
                 platform_error,
                 generated,
                 [],
-                output_path=self.executable_path(program, root, config),
+                output_path=output_path,
                 source_files=[],
             )
-        target_kind = str(program.metadata.get(KEY_TARGET_KIND, "executable"))
         toolchain_runtime_files, toolchain_runtime_error = self._toolchain_runtime_files(
             compiler,
             target_kind,
@@ -509,10 +521,8 @@ class BuildManager:
         if toolchain_runtime_error:
             return BuildResult(
                 False, False, [], toolchain_runtime_error, generated, [],
-                output_path=self.executable_path(program, root, config), source_files=[],
+                output_path=output_path, source_files=[],
             )
-        target_name = self.generator.target_name(program)
-        output_path = self._output_path(target_kind, target_name, build_dir)
         sources = [path for path in generated if path.suffix.lower() in {".cpp", ".cc", ".cxx"}]
         sources.extend(module_sources)
         definitions = self._module_build_flags(program, root)[3]
@@ -529,7 +539,12 @@ class BuildManager:
             debug_output=debug_output,
         )
         token.check()
-        if publish_output and not force_rebuild and self._can_reuse_build(
+        needs_debug_symbols = (
+            debug_output and msvc is not None and target_kind != "static"
+            and config.name in {"Debug", "RelWithDebInfo"}
+        )
+        has_debug_symbols = not needs_debug_symbols or output_path.with_suffix(".pdb").is_file()
+        if publish_output and not force_rebuild and has_debug_symbols and self._can_reuse_build(
             build_dir,
             output_path,
             runtime_files,
@@ -550,7 +565,7 @@ class BuildManager:
             if target_kind == "module":
                 try:
                     package_path = self._publish_module_package(
-                        program, root, output_path, generated, config, compiler,
+                        program, root, output_path, generated, config, compiler, source_dir=source_dir,
                     )
                 except (OSError, TypeError, ValueError) as error:
                     reused.success = False
@@ -560,6 +575,7 @@ class BuildManager:
             return reused
         compile_root, compile_sources = self._prepare_compile_workspace(
             program, config, root, build_dir, generated, sources,
+            source_dir=source_dir, isolated=debug_output or not publish_output,
         )
         try:
             compile_output = compile_root / output_path.name
@@ -567,6 +583,8 @@ class BuildManager:
                 program, root, config, source_dir, compiler, target_kind, compile_root,
                 compile_sources, compile_output, definitions, environment,
                 force_rebuild=force_rebuild,
+                object_root=build_dir,
+                duilib_cache_root=None if publish_output else build_dir,
             )
             if not compiler:
                 shutil.rmtree(compile_root, ignore_errors=True)
@@ -607,7 +625,7 @@ class BuildManager:
             if result.success and publish_output and target_kind == "module":
                 try:
                     package_path = self._publish_module_package(
-                        program, root, output_path, generated, config, compiler,
+                        program, root, output_path, generated, config, compiler, source_dir=source_dir,
                     )
                 except (OSError, TypeError, ValueError) as error:
                     result.success = False
@@ -661,16 +679,15 @@ class BuildManager:
         for reference in program.module_references:
             if not reference.enabled:
                 continue
-            base = Path(reference.path) if reference.path else root
-            if not base.is_absolute():
-                base = root / base
-            if base.is_file() or (not base.exists() and base.suffix):
-                base = base.parent
             for value in reference.headers:
-                header = Path(value) if Path(value).is_absolute() else base / value
-                header_signatures.append(cls._file_signature(header.resolve()))
+                header = resolve_reference_header(reference.path, value, root)
+                header_signatures.append(cls._file_signature(header) if header is not None else None)
+        program_data = program.to_dict()
+        for key in (project_metadata.KEY_WORKSPACE_SESSION, project_metadata.KEY_DEBUG_BREAKPOINTS,
+                    project_metadata.KEY_BUILD_CONFIGURATION):
+            program_data["metadata"].pop(key, None)
         payload = {
-            "program": program.to_dict(),
+            "program": program_data,
             "root": str(root.resolve()),
             "excluded": sorted(excluded_assembly_ids or ()),
             "headers": header_signatures,
@@ -680,8 +697,8 @@ class BuildManager:
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
 
-    def _validate_calls_cached(self, program: Program, root: Path) -> tuple[CallValidationIssue, ...]:
-        """带单人缓存的函数调用校验；输入未变化时直接复用上次诊断。"""
+    def validate_calls(self, program: Program, root: Path) -> tuple[CallValidationIssue, ...]:
+        """复用当前项目的调用诊断，并核对磁盘上的支持库签名。"""
         excluded = _excluded_module_assemblies(program)
         key = self._call_validation_key(program, root, excluded)
         cached = self._call_validation_cache
@@ -729,6 +746,11 @@ class BuildManager:
             for value in reference.headers:
                 header = Path(value) if Path(value).is_absolute() else base / value
                 header_inputs.append(cls._file_signature(header.resolve()))
+        if project_metadata.ui_framework(program.metadata) == "dui":
+            # DUI 项目即使没有显式 SDK 引用也会编译这个头文件。
+            header_inputs.extend(
+                cls._file_signature(path) for path in sorted(cls._DUI_SDK_INCLUDE.glob("*.h"))
+            )
         resource_inputs = [
             (resource.to_dict(), cls._file_signature(resource.source_path(root)))
             for resource in named_declarations(program.resources)
@@ -745,13 +767,22 @@ class BuildManager:
                     ))
             elif not value.startswith("-L"):
                 library_inputs.append(cls._file_signature(Path(value)))
+        ignored_metadata = {
+            project_metadata.KEY_WORKSPACE_SESSION,
+            project_metadata.KEY_DEBUG_BREAKPOINTS,
+            project_metadata.KEY_BUILD_CONFIGURATION,
+        }
+        build_config = config.to_dict()
+        for key in ("debugger", "executable", "arguments", "working_directory", "debug_dir",
+                    "process_timeout", "autosave_interval"):
+            build_config.pop(key, None)
         payload = {
             "build_recipe_version": cls.DIRECT_BUILD_RECIPE_VERSION,
             "debug_output": debug_output,
             "program": program.id,
-            "metadata": program.metadata,
+            "metadata": {key: value for key, value in program.metadata.items() if key not in ignored_metadata},
             "module_references": [reference.to_dict() for reference in program.module_references],
-            "configuration": config.to_dict(),
+            "configuration": build_config,
             "compiler": cls._file_signature(Path(compiler)) if Path(compiler).is_file() else compiler,
             "generated": generated_inputs,
             "sources": file_inputs,
@@ -827,7 +858,7 @@ class BuildManager:
         """构建前复核项目引用约束，防止切换配置后误用不兼容二进制库。"""
         toolchain = detect_toolchain(
             config.compiler,
-            uses_dui=program.metadata.get(KEY_UI_FRAMEWORK) == "dui",
+            uses_dui=project_metadata.ui_framework(program.metadata) == "dui",
         )
         issues: list[str] = []
         for reference in program.module_references:
@@ -865,6 +896,9 @@ class BuildManager:
         build_dir: Path,
         generated: list[Path],
         sources: list[Path],
+        *,
+        source_dir: Path | None = None,
+        isolated: bool = False,
     ) -> tuple[Path, list[Path]]:
         """准备 ASCII 编译工作区，并保留生成源码的相对路径身份。
 
@@ -872,17 +906,16 @@ class BuildManager:
         ASCII 临时工作区编译，成功后再发布到配置目录。生成源码必须保留
         相对于输出目录的路径，否则不同目录下的同名文件会失去断点身份。
         """
-        if config.name == "Debug":
+        if config.name == "Debug" or isolated:
             compile_root = build_dir / ".compile"
         else:
-            compile_root = (
-                root / config.IDE_DIRECTORY / "build" / config.platform_directory() / config.name / ".compile"
-            )
+            compile_root = config.resolve_build_cache_directory(root) / ".compile"
         if compile_root.exists():
             shutil.rmtree(compile_root, ignore_errors=True)
         compile_root.mkdir(parents=True, exist_ok=True)
         try:
-            source_dir, _resolved_build_dir = config.resolve_directories(root)
+            if source_dir is None:
+                source_dir, _resolved_build_dir = config.resolve_directories(root)
             compile_sources: list[Path] = []
             used_targets: set[str] = set()
             for source in sources:
@@ -939,14 +972,16 @@ class BuildManager:
                         compiler: str, target_kind: str, compile_root: Path, compile_sources: list[Path],
                         output_path: Path, definitions: list[str],
                         environment: dict[str, str] | None = None,
-                        *, force_rebuild: bool = False) -> list[list[str]]:
+                        *, force_rebuild: bool = False, object_root: Path | None = None,
+                        duilib_cache_root: Path | None = None) -> list[list[str]]:
         """组装 static/shared/executable 目标的直接编译命令。"""
         if not compiler:
             return [[config.compiler or "c++"]]
-        if program.metadata.get(KEY_UI_FRAMEWORK) == "dui":
+        if project_metadata.ui_framework(program.metadata) == "dui":
             return self._build_msvc_dui_commands(
                 program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
-                environment, force_rebuild=force_rebuild,
+                environment, force_rebuild=force_rebuild, source_dir=source_dir, object_root=object_root,
+                duilib_cache_root=duilib_cache_root,
             )
         # 共享库/模块通过 API 宏切换 dllimport 与 dllexport。直接编译不会收到
         # CMake 的目标定义，因此 MSVC/GNU 编译库时都必须显式加入 BUILDING 宏。
@@ -957,7 +992,7 @@ class BuildManager:
         if self._is_msvc_compiler(compiler):
             return self._build_msvc_commands(
                 program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
-                environment, force_rebuild=force_rebuild,
+                environment, force_rebuild=force_rebuild, source_dir=source_dir, object_root=object_root,
             )
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
         commands: list[list[str]] = []
@@ -1009,7 +1044,7 @@ class BuildManager:
                 # 导入库先落在编译工作区，成功发布时随 DLL 一起复制到构建目录。
                 command.append(f"-Wl,--out-implib,{output_path.with_suffix('.lib').name}")
             # 窗口项目的自动入口是 WinMain，直接编译时同步选择 Windows GUI 子系统。
-            if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
+            if target_kind == "executable" and project_metadata.subsystem(program.metadata) == "windows":
                 command.append("-mwindows")
                 if "-luser32" not in libraries:
                     command.append("-luser32")
@@ -1259,6 +1294,9 @@ class BuildManager:
         environment: dict[str, str] | None = None,
         *,
         force_rebuild: bool = False,
+        source_dir: Path | None = None,
+        object_root: Path | None = None,
+        duilib_cache_root: Path | None = None,
     ) -> list[list[str]]:
         """构造 duilib 静态链接的 MSVC 编译命令。
 
@@ -1288,13 +1326,14 @@ class BuildManager:
             *duilib_workspace.rglob("*.c"),  # stb_image.c 提供图片解码实现
         ])
         # 内置组件 SDK 是 DUI 项目的默认能力，不依赖项目显式添加模块引用。
-        sdk_include = Path(__file__).resolve().parents[1] / "lib" / "dui_sdk" / "include"
+        sdk_include = self._DUI_SDK_INCLUDE
         sdk_workspace = compile_root / "dui_sdk_include"
         if sdk_include.is_dir():
             shutil.copytree(sdk_include, sdk_workspace, dirs_exist_ok=True)
-        _source_dir, duilib_cache_root = config.resolve_directories(project_root)
+        normal_source_dir, normal_build_root = config.resolve_directories(project_root)
+        source_dir = source_dir or normal_source_dir
         duilib_object_dir = (
-            duilib_cache_root / "objects" / "dui"
+            (duilib_cache_root or normal_build_root) / "objects" / "dui"
             / config.platform_directory() / config.name
         )
         # 基础库对象放在持久目录：源码和编译参数不变时直接复用，避免每次
@@ -1389,7 +1428,7 @@ class BuildManager:
                 "/Gy",
                 "/Gw",
                 "/experimental:deterministic",
-                f"/pathmap:{compile_root.resolve()}={project_root.joinpath(config.output_dir).resolve()}",
+                f"/pathmap:{compile_root.resolve()}={source_dir}",
             ])
         else:
             optimization = "/O1" if config.name == "MinSizeRel" else "/O2"
@@ -1398,9 +1437,8 @@ class BuildManager:
             [*su_compile_base, "/c", source, f"/Fo{object_path.name}"]
             for source, object_path in zip(sources, su_objects, strict=True)
         ]
-        _source_dir, msvc_cache_root = config.resolve_directories(project_root)
         cache_dir = (
-            msvc_cache_root / "objects" / "msvc"
+            (object_root or normal_build_root) / "objects" / "msvc"
             / config.platform_directory() / config.name / f"dui_{output_path.stem}"
         )
         include_paths = [
@@ -1476,6 +1514,8 @@ class BuildManager:
         environment: dict[str, str] | None = None,
         *,
         force_rebuild: bool = False,
+        source_dir: Path | None = None,
+        object_root: Path | None = None,
     ) -> list[list[str]]:
         """构造普通控制台/窗口项目的 MSVC 直接编译命令。"""
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
@@ -1487,12 +1527,13 @@ class BuildManager:
             for item in libraries
         ]
         sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-        target_kind = str(program.metadata.get(KEY_TARGET_KIND, "executable"))
+        target_kind = project_metadata.target_kind(program.metadata)
         compile_flags, link_flags = self._msvc_configuration_flags(config, output_path)
         if config.name in {"Debug", "RelWithDebInfo"}:
+            source_dir = source_dir or project_root.joinpath(config.output_dir).resolve()
             compile_flags.extend([
                 "/experimental:deterministic",
-                f"/pathmap:{compile_root.resolve()}={project_root.joinpath(config.output_dir).resolve()}",
+                f"/pathmap:{compile_root.resolve()}={source_dir}",
             ])
         if target_kind == "static":
             objects = [f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
@@ -1522,9 +1563,10 @@ class BuildManager:
                 [*compile_base, "/c", source, f"/Fo{object_path.name}"]
                 for source, object_path in zip(sources, object_paths, strict=True)
             ]
-            _source_dir, msvc_cache_root = config.resolve_directories(project_root)
+            if object_root is None:
+                _source_dir, object_root = config.resolve_directories(project_root)
             cache_dir = (
-                msvc_cache_root / "objects" / "msvc"
+                object_root / "objects" / "msvc"
                 / config.platform_directory() / config.name / f"{target_kind}_{output_path.stem}"
             )
             cache = MsvcObjectBuildCache(
@@ -1549,7 +1591,7 @@ class BuildManager:
                 link_command.extend([
                     "/DLL", f"/IMPLIB:{output_path.with_suffix('.lib').name}",
                 ])
-            if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
+            if target_kind == "executable" and project_metadata.subsystem(program.metadata) == "windows":
                 link_command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
             elif target_kind == "executable":
                 link_command.append("/SUBSYSTEM:CONSOLE")
@@ -1566,7 +1608,7 @@ class BuildManager:
             # cl /LD 默认会把导入库写到当前目录；显式指定与 DLL 同名，
             # 发布阶段据此把 .lib 一起复制到 build/lib。
             command.append(f"/IMPLIB:{output_path.with_suffix('.lib').name}")
-        if target_kind == "executable" and program.metadata.get(KEY_SUBSYSTEM, "console") == "windows":
+        if target_kind == "executable" and project_metadata.subsystem(program.metadata) == "windows":
             command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
         elif target_kind == "executable":
             command.append("/SUBSYSTEM:CONSOLE")
@@ -1773,6 +1815,8 @@ class BuildManager:
         generated: list[Path],
         config: BuildConfiguration,
         compiler: str,
+        *,
+        source_dir: Path | None = None,
     ) -> Path:
         """把模块目标打包成可直接引用的 ``.sulib`` 目录。
 
@@ -1783,7 +1827,8 @@ class BuildManager:
         output_path = output_path.resolve()
         package_dir = output_path.parent
         package_dir.mkdir(parents=True, exist_ok=True)
-        source_dir, _build_dir = config.resolve_directories(project_root)
+        if source_dir is None:
+            source_dir, _build_dir = config.resolve_directories(project_root)
         include_dir = package_dir / "include"
         headers: list[str] = []
         copied_headers: set[Path] = set()

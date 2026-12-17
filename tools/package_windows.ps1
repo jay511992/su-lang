@@ -84,7 +84,7 @@ try {
     foreach ($Item in $Files) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $Item) -Destination $StagePath
     }
-    $Directories = "compiler", "converter", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "docs", "templates", "lib"
+    $Directories = "compiler", "debug", "model", "modules", "services", "state", "storage", "ui", "ide_api", "plugins", "docs", "templates", "lib"
     if ($IncludeToolchain) {
         $Directories += "tools"
     }
@@ -97,6 +97,10 @@ try {
             "/XD", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
             "/XF", "*.pyc", "*.pyo"
         )
+        if ($Item -eq "tools") {
+            # 安装档与已解压的 MSVC 内容重复，便携包只需要后者。
+            $CopyArguments += (Join-Path $ToolSource "msvc.zip")
+        }
         & robocopy @CopyArguments | Out-Null
         if ($LASTEXITCODE -gt 7) {
             throw "复制发布目录失败：$Item（robocopy $LASTEXITCODE）"

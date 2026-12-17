@@ -95,11 +95,14 @@ class MiDebuggerSession(DebugSession):
         self._breakpoint_numbers: dict[tuple[str, int], str] = {}
         self._breakpoint_errors: list[tuple[str, int, str]] = []
         self.working_directory: Path = Path.cwd()
+        # 保护 state 和 process 在主线程与读取线程之间的竞态。
+        self._lock = threading.Lock()
 
     def start(self, executable, arguments, working_directory, environment, breakpoints=()) -> None:
         if self.process is not None:
             raise ValueError("调试会话已经启动")
-        self.state = DebugState.STARTING
+        with self._lock:
+            self.state = DebugState.STARTING
         self.working_directory = Path(working_directory).resolve()
         # 断点来源可能是生成器；后续需要扫描目录并逐项下发，必须先物化，
         # 避免前一次遍历耗尽迭代器后实际没有安装任何断点。
@@ -110,7 +113,8 @@ class MiDebuggerSession(DebugSession):
                                             text=True, encoding="utf-8", errors="replace", bufsize=1)
         except OSError as error:
             self.process = None
-            self.state = DebugState.FAILED
+            with self._lock:
+                self.state = DebugState.FAILED
             raise ValueError(f"无法启动调试器：{error}") from error
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
@@ -165,7 +169,8 @@ class MiDebuggerSession(DebugSession):
         except (ValueError, TimeoutError):
             pass
         self._startup_command("-exec-run")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def _startup_command(self, command: str) -> list[str]:
         """启动阶段失败时立即关闭已创建的调试器进程，避免遗留子进程。"""
@@ -189,7 +194,8 @@ class MiDebuggerSession(DebugSession):
             self.process.stdin.write(f"{token}{command}\n")
             self.process.stdin.flush()
         except (OSError, BrokenPipeError) as error:
-            self.state = DebugState.FAILED
+            with self._lock:
+                self.state = DebugState.FAILED
             raise ValueError("调试器进程已断开") from error
         if not wait:
             return []
@@ -211,7 +217,8 @@ class MiDebuggerSession(DebugSession):
 
     def continue_execution(self) -> None:
         self._async("-exec-continue")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def poll_events(self) -> list[DebugEvent]:
         events: list[DebugEvent] = []
@@ -225,9 +232,13 @@ class MiDebuggerSession(DebugSession):
             except queue.Empty:
                 break
             self._parse_event_line(line, events)
-        if self.process is not None and self.process.poll() is not None and self.state not in {DebugState.EXITED, DebugState.FAILED}:
-            self.state = DebugState.EXITED
-            events.append(DebugEvent("exited", {"exit-code": str(self.process.returncode)}))
+        with self._lock:
+            process = self.process
+            state = self.state
+        if process is not None and process.poll() is not None and state not in {DebugState.EXITED, DebugState.FAILED}:
+            with self._lock:
+                self.state = DebugState.EXITED
+            events.append(DebugEvent("exited", {"exit-code": str(process.returncode)}))
         return events
 
     def _parse_event_line(self, line: str, events: list[DebugEvent]) -> None:
@@ -243,23 +254,27 @@ class MiDebuggerSession(DebugSession):
                         payload[key] = value
                 reason = payload.get("reason", "")
                 if reason.startswith("exited") or reason == "exited-normally":
-                    if self.state != DebugState.EXITED:
-                        self.state = DebugState.EXITED
-                        events.append(DebugEvent("exited", payload))
+                    with self._lock:
+                        if self.state != DebugState.EXITED:
+                            self.state = DebugState.EXITED
+                            events.append(DebugEvent("exited", payload))
                 else:
-                    self.state = DebugState.STOPPED
+                    with self._lock:
+                        self.state = DebugState.STOPPED
                     events.append(DebugEvent("stopped", payload))
             else:
-                if self.state == DebugState.EXITED:
-                    return
-                self.state = DebugState.EXITED
+                with self._lock:
+                    if self.state == DebugState.EXITED:
+                        return
+                    self.state = DebugState.EXITED
                 payload = {}
                 exit_code = self._mi_field(line, "exit-code")
                 if exit_code:
                     payload["exit-code"] = exit_code
                 events.append(DebugEvent("exited", payload))
         elif "*running" in line:
-            self.state = DebugState.RUNNING
+            with self._lock:
+                self.state = DebugState.RUNNING
             events.append(DebugEvent("running"))
         elif '~"' in line or '@"' in line:
             marker = '@"' if '@"' in line else '~"'
@@ -275,19 +290,23 @@ class MiDebuggerSession(DebugSession):
 
     def pause(self) -> None:
         self._async("-exec-interrupt")
-        self.state = DebugState.STOPPED
+        with self._lock:
+            self.state = DebugState.STOPPED
 
     def step_over(self) -> None:
         self._async("-exec-next")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def step_into(self) -> None:
         self._async("-exec-step")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def step_out(self) -> None:
         self._async("-exec-finish")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def evaluate(self, expression: str) -> str:
         response = self._command(f"-data-evaluate-expression {self._quote(expression)}")
@@ -360,16 +379,21 @@ class MiDebuggerSession(DebugSession):
 
     def restart(self) -> None:
         """重新运行程序，保留已设置的断点。"""
-        if self.state == DebugState.RUNNING:
+        with self._lock:
+            running = self.state == DebugState.RUNNING
+        if running:
             self._async("-exec-interrupt")
         self._command("-exec-run")
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def close(self) -> None:
-        if self.process is None:
-            return
-        process = self.process
-        self.process = None
+        with self._lock:
+            if self.process is None:
+                self.state = DebugState.EXITED
+                return
+            process = self.process
+            self.process = None
         try:
             if process.stdin:
                 process.stdin.write("-gdb-exit\n")
@@ -398,7 +422,12 @@ class MiDebuggerSession(DebugSession):
                     stream.close()
                 except OSError:
                     pass
-        self.state = DebugState.EXITED
+        # 等待读取线程退出，避免 close 后 reader 仍访问已关闭的 stdout。
+        reader = self._reader
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=0.5)
+        with self._lock:
+            self.state = DebugState.EXITED
 
     @staticmethod
     def terminate_process_tree(pid: int, timeout: float = 0.8) -> None:

@@ -128,6 +128,8 @@ public:
     LRESULT HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam);
 
     void EnsureVisible(int iIndex);
+    int GetTopIndex() const;
+    void SetTopIndex(int index);
     void Scroll(int dx, int dy);
 
 #if(_WIN32_WINNT >= 0x0501)
@@ -160,11 +162,14 @@ void CComboWnd::Init(CComboUI* pOwner)
 
     SIZE szAvailable = { rc.right - rc.left, rc.bottom - rc.top };
     int cyFixed = 0;
+    bool hasVisibleItem = false;
     for( int it = 0; it < pOwner->GetCount(); it++ ) {
         CControlUI* pControl = static_cast<CControlUI*>(pOwner->GetItemAt(it));
         if( !pControl->IsVisible() ) continue;
         SIZE sz = pControl->EstimateSize(szAvailable);
+        if( hasVisibleItem ) cyFixed += pOwner->GetChildPadding();
         cyFixed += sz.cy;
+        hasVisibleItem = true;
     }
     cyFixed += 4; // CVerticalLayoutUI 默认的Inset 调整
     rc.bottom = rc.top + MIN(cyFixed, szDrop.cy);
@@ -202,6 +207,8 @@ void CComboWnd::OnFinalMessage(HWND hWnd)
     m_pOwner->m_pWindow = NULL;
     m_pOwner->m_uButtonState &= ~ UISTATE_PUSHED;
     m_pOwner->Invalidate();
+    if( auto* manager = m_pOwner->GetManager(); manager && ::IsWindow(manager->GetPaintWindow()) )
+        manager->SendNotify(m_pOwner, _T("dropclosed"));
     delete this;
 }
 
@@ -226,14 +233,17 @@ LRESULT CComboWnd::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
         m_pLayout->SetAutoDestroy(false);
         m_pLayout->EnableScrollBar();
         m_pLayout->SetAttributeList(m_pOwner->GetDropBoxAttributeList());
+        if( m_pOwner->GetChildPadding() > 0 ) m_pLayout->SetChildPadding(m_pOwner->GetChildPadding());
         for( int i = 0; i < m_pOwner->GetCount(); i++ ) {
             m_pLayout->Add(static_cast<CControlUI*>(m_pOwner->GetItemAt(i)));
         }
         m_pm.AttachDialog(m_pLayout);
-        
+        SetTopIndex(m_pOwner->m_topIndex);
         return 0;
     }
     else if( uMsg == WM_CLOSE ) {
+        const int top = GetTopIndex();
+        if( top >= 0 ) m_pOwner->m_topIndex = top;
         m_pOwner->SetManager(m_pOwner->GetManager(), m_pOwner->GetParent(), false);
 		if( !m_pOwner->IsFloat() ) m_pOwner->SetPos(m_pOwner->GetPos(), false);
 		else m_pOwner->SetPos(m_pOwner->GetRelativePos(), false);
@@ -315,9 +325,9 @@ LRESULT CComboWnd::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
 
 void CComboWnd::EnsureVisible(int iIndex)
 {
-    if( m_pOwner->GetCurSel() < 0 ) return;
-    m_pLayout->FindSelectable(m_pOwner->GetCurSel(), false);
-    RECT rcItem = m_pLayout->GetItemAt(iIndex)->GetPos();
+    auto* item = m_pLayout ? m_pLayout->GetItemAt(iIndex) : nullptr;
+    if( !item ) return;
+    RECT rcItem = item->GetPos();
     RECT rcList = m_pLayout->GetPos();
     CScrollBarUI* pHorizontalScrollBar = m_pLayout->GetHorizontalScrollBar();
     if( pHorizontalScrollBar && pHorizontalScrollBar->IsVisible() ) rcList.bottom -= pHorizontalScrollBar->GetFixedHeight();
@@ -327,6 +337,36 @@ void CComboWnd::EnsureVisible(int iIndex)
     if( rcItem.top < rcList.top ) dx = rcItem.top - rcList.top;
     if( rcItem.bottom > rcList.bottom ) dx = rcItem.bottom - rcList.bottom;
     Scroll(0, dx);
+}
+
+int CComboWnd::GetTopIndex() const
+{
+    if( !m_pLayout ) return -1;
+    const RECT viewport = m_pLayout->GetClientPos();
+    if( ::IsRectEmpty(&viewport) ) return -1;
+    for( int index = 0; index < m_pLayout->GetCount(); ++index ) {
+        const auto* item = m_pLayout->GetItemAt(index);
+        if( !item->IsVisible() ) continue;
+        const RECT row = item->GetPos();
+        if( row.top >= viewport.bottom ) break;
+        if( row.bottom > viewport.top ) return index;
+    }
+    return -1;
+}
+
+void CComboWnd::SetTopIndex(int index)
+{
+    if( !m_pLayout ) return;
+    const auto* item = m_pLayout->GetItemAt(index);
+    if( !item || !item->IsVisible() ) return;
+    RECT client{};
+    ::GetClientRect(m_hWnd, &client);
+    const RECT current = m_pLayout->GetPos();
+    if( m_pLayout->IsUpdateNeeded() || ::IsRectEmpty(&current) ) m_pLayout->SetPos(client, false);
+    const RECT viewport = m_pLayout->GetClientPos();
+    SIZE scroll = m_pLayout->GetScrollPos();
+    scroll.cy += item->GetPos().top - viewport.top;
+    m_pLayout->SetScrollPos(scroll);
 }
 
 void CComboWnd::Scroll(int dx, int dy)
@@ -576,6 +616,7 @@ bool CComboUI::RemoveAt(int iIndex, bool bDoNotDestroy)
 
 void CComboUI::RemoveAll()
 {
+    m_topIndex = 0;
     m_iCurSel = -1;
     CContainerUI::RemoveAll();
 }
@@ -703,11 +744,14 @@ SIZE CComboUI::EstimateSize(SIZE szAvailable)
 bool CComboUI::Activate()
 {
     if( !CControlUI::Activate() ) return false;
-    if( m_pWindow ) return true;
+    if( m_pWindow || m_openingPopup ) return true;
+    m_openingPopup = true;
+    if( m_pManager != NULL ) m_pManager->SendNotify(this, DUI_MSGTYPE_DROPDOWN);
+    m_openingPopup = false;
+    if( !CControlUI::Activate() ) return false;
     m_pWindow = new CComboWnd();
     ASSERT(m_pWindow);
     m_pWindow->Init(this);
-    if( m_pManager != NULL ) m_pManager->SendNotify(this, DUI_MSGTYPE_DROPDOWN);
     Invalidate();
     return true;
 }
@@ -733,6 +777,31 @@ CDuiString CComboUI::GetDropBoxAttributeList()
 void CComboUI::SetDropBoxAttributeList(LPCTSTR pstrList)
 {
     m_sDropBoxAttributes = pstrList;
+}
+
+void CComboUI::SetChildPadding(int iPadding)
+{
+    CContainerUI::SetChildPadding(iPadding);
+    if( m_pWindow && m_pWindow->m_pLayout ) m_pWindow->m_pLayout->SetChildPadding(GetChildPadding());
+}
+
+int CComboUI::GetTopIndex() const
+{
+    if( GetCount() == 0 ) return -1;
+    if( m_pWindow ) {
+        const int top = m_pWindow->GetTopIndex();
+        if( top >= 0 ) return top;
+    }
+    return min(m_topIndex, GetCount() - 1);
+}
+
+bool CComboUI::SetTopIndex(int index)
+{
+    const auto* item = GetItemAt(index);
+    if( !item || !item->IsVisible() ) return false;
+    m_topIndex = index;
+    if( m_pWindow ) m_pWindow->SetTopIndex(index);
+    return true;
 }
 
 SIZE CComboUI::GetDropBoxSize() const

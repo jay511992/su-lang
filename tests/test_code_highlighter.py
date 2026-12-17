@@ -3,6 +3,51 @@
 from PySide6.QtWidgets import QApplication
 
 
+def test_large_project_symbol_groups_color_before_event_loop(qtbot):
+    from model.editor_symbols import EditorSymbolSet
+    from ui.code_editor import CodeEditor
+
+    names = tuple(f"项目函数{index:05d}用于验证大型符号集" for index in range(5000))
+    editor = CodeEditor()
+    qtbot.addWidget(editor)
+    editor.setPlainText(names[-1] + " ()")
+    editor.set_project_symbols(EditorSymbolSet(user_functions=names))
+    expected = editor.highlighter.user_function_format.foreground()
+
+    def check(name):
+        formats = editor.document().firstBlock().layout().formats()
+        assert any(item.start == 0 and item.length == len(name) and item.format.foreground() == expected
+                   for item in formats)
+
+    check(names[-1])
+    editor.setPlainText(names[0] + " ()")
+    check(names[0])
+
+
+def test_urls_and_remarks_keep_distinct_colors_after_emoji(qtbot):
+    from ui.code_editor import CodeEditor
+    from ui.text_ranges import qt_character_offset
+
+    widget = CodeEditor()
+    qtbot.addWidget(widget)
+    text = '打印输出 ("😀https://example") // 备注\n/* 第一行\n结束 */ 123\n打印输出 (“甲//乙”) \' 注释'
+    widget.setPlainText(text)
+    highlighter = widget.highlighter
+
+    def color(row, fragment):
+        block = widget.document().findBlockByNumber(row)
+        column = qt_character_offset(block.text(), block.text().index(fragment) + 1)
+        return next(item.format.foreground().color() for item in block.layout().formats()
+                    if item.start <= column < item.start + item.length)
+
+    assert color(0, "//example") == highlighter.string_format.foreground().color()
+    assert color(0, "// 备注") == highlighter.comment_format.foreground().color()
+    assert color(2, "结束") == highlighter.comment_format.foreground().color()
+    assert color(2, "123") == highlighter.number_format.foreground().color()
+    assert color(3, "//乙") == highlighter.string_format.foreground().color()
+    assert color(3, "注释") == highlighter.comment_format.foreground().color()
+
+
 def test_sulang_operator_pattern_is_valid_and_matches_without_warning(qtbot):
     """运算符高亮不能使用 Qt 不支持的 Python Unicode 转义。"""
     # 通过真实编辑器创建高亮器，覆盖初始化、重建模式和逐行匹配路径。

@@ -1,6 +1,9 @@
 #include "StdAfx.h"
 #include <zmouse.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <tuple>
+#include <vector>
 
 DECLARE_HANDLE(HZIP);	// An HZIP identifies a zip file that has been opened
 typedef DWORD ZRESULT;
@@ -26,13 +29,48 @@ static UINT MapKeyState()
     return uState;
 }
 
-typedef struct tagFINDTABINFO
+// 按组件配置排列焦点，未配置顺序的第三方控件沿用树形遍历顺序。
+static CControlUI* CALLBACK CollectTabControls(CControlUI* control, LPVOID data)
 {
-    CControlUI* pFocus;
-    CControlUI* pLast;
-    bool bForward;
-    bool bNextIsIt;
-} FINDTABINFO;
+    static_cast<std::vector<CControlUI*>*>(data)->push_back(control);
+    return nullptr;
+}
+
+static std::vector<CControlUI*> FindTabControls(CControlUI* root, CControlUI* focus)
+{
+    std::vector<CControlUI*> controls;
+    if (!root) return controls;
+    root->FindControl(CollectTabControls, &controls, UIFIND_VISIBLE | UIFIND_ENABLED | UIFIND_ME_FIRST);
+    controls.erase(std::remove_if(controls.begin(), controls.end(), [focus](CControlUI* control) {
+        return control != focus && ((control->GetControlFlags() & UIFLAG_TABSTOP) == 0
+            || !control->IsKeyboardEnabled());
+    }), controls.end());
+    auto sort_key = [](CControlUI* control) {
+        const auto order = control->GetCustomAttribute(_T("su_tab_order"));
+        const auto sequence = control->GetCustomAttribute(_T("su_tab_sequence"));
+        return std::make_tuple(order ? _ttoi(order) : 0, sequence ? _ttoi(sequence) : 0);
+    };
+    std::stable_sort(controls.begin(), controls.end(), [&](CControlUI* left, CControlUI* right) {
+        return sort_key(left) < sort_key(right);
+    });
+    return controls;
+}
+
+static CControlUI* AdjacentTabControl(CControlUI* root, CControlUI* focus, bool forward)
+{
+    const auto controls = FindTabControls(root, focus);
+    if (controls.empty()) return nullptr;
+    const auto current = std::find(controls.begin(), controls.end(), focus);
+    const auto count = controls.size();
+    size_t position = current == controls.end()
+        ? (forward ? count - 1 : 0) : static_cast<size_t>(current - controls.begin());
+    for (size_t step = 0; step < count; ++step) {
+        position = (position + (forward ? 1 : count - 1)) % count;
+        auto* control = controls[position];
+        if ((control->GetControlFlags() & UIFLAG_TABSTOP) != 0 && control->IsKeyboardEnabled()) return control;
+    }
+    return nullptr;
+}
 
 typedef struct tagFINDSHORTCUT
 {
@@ -673,6 +711,12 @@ bool CPaintManagerUI::PreMessageHandler(UINT uMsg, WPARAM wParam, LPARAM lParam,
                    if( static_cast<CRichEditUI*>(m_pFocus)->IsWantTab() ) return false;
                }
                SetNextTabControl(::GetKeyState(VK_SHIFT) >= 0);
+               return true;
+           }
+           if (m_pFocus && (m_pFocus->GetControlFlags() & UIFLAG_ARROWFOCUS)
+               && ::GetKeyState(VK_SHIFT) >= 0 && ::GetKeyState(VK_CONTROL) >= 0
+               && wParam >= VK_LEFT && wParam <= VK_DOWN) {
+               SetNextTabControl(wParam == VK_RIGHT || wParam == VK_DOWN);
                return true;
            }
         }
@@ -1813,10 +1857,8 @@ void CPaintManagerUI::SetFocusNeeded(CControlUI* pControl)
         SendNotify(m_pFocus, DUI_MSGTYPE_KILLFOCUS);
         m_pFocus = NULL;
     }
-    FINDTABINFO info = { 0 };
-    info.pFocus = pControl;
-    info.bForward = false;
-    m_pFocus = m_pRoot->FindControl(__FindControlFromTab, &info, UIFIND_VISIBLE | UIFIND_ENABLED | UIFIND_ME_FIRST);
+    // 下一次重绘恢复原焦点时使用同一停留顺序。
+    m_pFocus = AdjacentTabControl(m_pRoot, pControl, false);
     m_bFocusNeeded = true;
     if( m_pRoot != NULL ) m_pRoot->NeedUpdate();
 }
@@ -1939,24 +1981,7 @@ bool CPaintManagerUI::SetNextTabControl(bool bForward)
         ::InvalidateRect(m_hWndPaint, NULL, FALSE);
         return true;
     }
-    // Find next/previous tabbable control
-    FINDTABINFO info1 = { 0 };
-    info1.pFocus = m_pFocus;
-    info1.bForward = bForward;
-    CControlUI* pControl = m_pRoot->FindControl(__FindControlFromTab, &info1, UIFIND_VISIBLE | UIFIND_ENABLED | UIFIND_ME_FIRST);
-    if( pControl == NULL ) {  
-        if( bForward ) {
-            // Wrap around
-            FINDTABINFO info2 = { 0 };
-            info2.pFocus = bForward ? NULL : info1.pLast;
-            info2.bForward = bForward;
-            pControl = m_pRoot->FindControl(__FindControlFromTab, &info2, UIFIND_VISIBLE | UIFIND_ENABLED | UIFIND_ME_FIRST);
-        }
-        else {
-            pControl = info1.pLast;
-        }
-    }
-    if( pControl != NULL ) SetFocus(pControl);
+    if (auto* control = AdjacentTabControl(m_pRoot, m_pFocus, bForward)) SetFocus(control);
     m_bFocusNeeded = false;
     return true;
 }
@@ -2364,24 +2389,27 @@ HFONT CPaintManagerUI::AddFont(int id, LPCTSTR pStrFontName, int nSize, bool bBo
 {
     LOGFONT lf = { 0 };
     ::GetObject(::GetStockObject(DEFAULT_GUI_FONT), sizeof(LOGFONT), &lf);
-    _tcsncpy(lf.lfFaceName, pStrFontName, LF_FACESIZE);
+    _tcsncpy_s(lf.lfFaceName, pStrFontName, _TRUNCATE);
     lf.lfCharSet = DEFAULT_CHARSET;
     lf.lfHeight = -nSize;
-    if( bBold ) lf.lfWeight += FW_BOLD;
-    if( bUnderline ) lf.lfUnderline = TRUE;
-    if( bItalic ) lf.lfItalic = TRUE;
+    lf.lfWeight = bBold ? FW_BOLD : FW_NORMAL;
+    lf.lfUnderline = bUnderline ? TRUE : FALSE;
+    lf.lfItalic = bItalic ? TRUE : FALSE;
+    return AddFont(id, lf, bShared);
+}
+
+HFONT CPaintManagerUI::AddFont(int id, const LOGFONT& lf, bool bShared)
+{
     HFONT hFont = ::CreateFontIndirect(&lf);
     if( hFont == NULL ) return NULL;
 
-    TFontInfo* pFontInfo = new TFontInfo;
-    if( !pFontInfo ) return false;
-    ::ZeroMemory(pFontInfo, sizeof(TFontInfo));
+    TFontInfo* pFontInfo = new TFontInfo{};
     pFontInfo->hFont = hFont;
-    pFontInfo->sFontName = pStrFontName;
-    pFontInfo->iSize = nSize;
-    pFontInfo->bBold = bBold;
-    pFontInfo->bUnderline = bUnderline;
-    pFontInfo->bItalic = bItalic;
+    pFontInfo->sFontName = lf.lfFaceName;
+    pFontInfo->iSize = -lf.lfHeight;
+    pFontInfo->bBold = lf.lfWeight >= FW_BOLD;
+    pFontInfo->bUnderline = lf.lfUnderline != FALSE;
+    pFontInfo->bItalic = lf.lfItalic != FALSE;
     if( m_hDcPaint ) {
         HFONT hOldFont = (HFONT) ::SelectObject(m_hDcPaint, hFont);
         ::GetTextMetrics(m_hDcPaint, &pFontInfo->tm);
@@ -3425,20 +3453,6 @@ CControlUI* CALLBACK CPaintManagerUI::__FindControlFromPoint(CControlUI* pThis, 
     return ::PtInRect(&pThis->GetPos(), *pPoint) ? pThis : NULL;
 }
 
-CControlUI* CALLBACK CPaintManagerUI::__FindControlFromTab(CControlUI* pThis, LPVOID pData)
-{
-    FINDTABINFO* pInfo = static_cast<FINDTABINFO*>(pData);
-    if( pInfo->pFocus == pThis ) {
-        if( pInfo->bForward ) pInfo->bNextIsIt = true;
-        return pInfo->bForward ? NULL : pInfo->pLast;
-    }
-    if( (pThis->GetControlFlags() & UIFLAG_TABSTOP) == 0 ) return NULL;
-    pInfo->pLast = pThis;
-    if( pInfo->bNextIsIt ) return pThis;
-    if( pInfo->pFocus == NULL ) return pThis;
-    return NULL;  // Examine all controls
-}
-
 CControlUI* CALLBACK CPaintManagerUI::__FindControlFromShortcut(CControlUI* pThis, LPVOID pData)
 {
     if( !pThis->IsVisible() ) return NULL; 
@@ -3523,7 +3537,8 @@ bool CPaintManagerUI::TranslateMessage(const LPMSG pMsg)
 					if (pT->TranslateAccelerator(pMsg))
 						return true;
 
-					pT->PreMessageHandler(pMsg->message, pMsg->wParam, pMsg->lParam, lRes);
+					// 已用于切换焦点的按键不再转给原生子控件输入。
+					if (pT->PreMessageHandler(pMsg->message, pMsg->wParam, pMsg->lParam, lRes)) return true;
 					// 					if( pT->PreMessageHandler(pMsg->message, pMsg->wParam, pMsg->lParam, lRes) ) 
 					// 						return true;
 					// 

@@ -99,6 +99,8 @@ class DebugService:
         source_positions: dict[str, tuple[str, int]],
         generated_project: Any | None = None,
         source_map: SourceMap | None = None,
+        *,
+        debug_build: bool = False,
     ) -> DebugTarget:
         """准备调试目标并完成环境、路径、源码映射和断点转换。
 
@@ -130,7 +132,7 @@ class DebugService:
         else:
             environment = tool_environment(root, process_environment(configuration.environment))
             debugger = resolve_executable(configuration.debugger, root, environment)
-        executable = self.build_service.launch_executable(program, root, configuration)
+        executable = self.build_service.launch_executable(program, root, configuration, debug_build=debug_build)
         if not debugger:
             label = "CDB" if uses_msvc else "GDB/LLDB"
             raise ValueError(f"未检测到 {label}，未启动进程；请打开“项目环境 → 环境变量”检查 IDE 工具目录。")
@@ -139,10 +141,11 @@ class DebugService:
         directory = self._prepare_working_directory(configuration, root, "调试")
         if source_map is None:
             if generated_project is None:
-                generated_project, _generated = self.build_service.generate(program, root, configuration)
+                generated_project, _generated = self.build_service.generate(program, root, configuration,
+                                                                            debug_output=debug_build)
             source_map = SourceMap.from_generated(generated_project.files, source_positions)
         symbols = self._project_symbols(generated_project) if generated_project is not None else dict(self.symbols)
-        output_root = (root / configuration.output_dir).resolve()
+        output_root, _build_root = configuration.resolve_directories(root, debug_build=debug_build)
         pairs: list[tuple[str, int]] = []
         breakpoint_errors: list[tuple[str, int, str]] = []
         generated_root = output_root
@@ -189,7 +192,7 @@ class DebugService:
     def build_source_map(
         self,
         generated_project: Any,
-        source_positions: dict[str, tuple[str, int]],
+        source_positions: dict[str, tuple[str, int]] | None = None,
     ) -> SourceMap:
         """根据生成工程和源位置构造调试源码映射。
 

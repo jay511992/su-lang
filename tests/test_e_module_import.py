@@ -13,6 +13,7 @@ from model.ast import (
     Constant,
     DataType,
     Program,
+    Statement,
     Subroutine,
     TypeDefinition,
     Variable,
@@ -104,19 +105,9 @@ def test_module_assemblies_are_grouped_under_reference_not_class_modules(tmp_pat
     assert all(module_id not in {item.node_id for item in classes.children} for module_id in imported_ids)
 
     modules = next(node for node in tree.children if node.kind == "modules_root")
-    reference = next(
-        node
-        for group in modules.children
-        for node in group.children
-        if node.node_id == result.reference.id
-    )
-    # 模块引用只展开程序集、类模块和函数名称，不展开变量和参数。
-    groups = {group.kind: group for group in reference.children}
-    assert set(groups) == {"module_assemblies"}
-    assert [item.label for item in groups["module_assemblies"].children] == ["模块程序集"]
-    functions = groups["module_assemblies"].children[0].children
-    assert [item.label for item in functions] == ["取模块文本"]
-    assert all(item.kind == "module_subroutine" and not item.children for item in functions)
+    reference = next(node for node in modules.children if node.node_id == result.reference.id)
+    assert reference.label == result.reference.name
+    assert reference.children == []
 
 
 def test_module_constants_stay_under_module_reference(tmp_path: Path) -> None:
@@ -138,15 +129,9 @@ def test_module_constants_stay_under_module_reference(tmp_path: Path) -> None:
     constants_root = next(node for node in tree.children if node.kind == "constants_root")
     assert constants_root.children == []
     modules = next(node for node in tree.children if node.kind == "modules_root")
-    reference = next(
-        node
-        for group in modules.children
-        for node in group.children
-        if node.node_id == result.reference.id
-    )
-    constant_group = next(group for group in reference.children if group.kind == "module_constants")
-    assert constant_group.label == "常量表 (1)"
-    assert constant_group.children == []
+    reference = next(node for node in modules.children if node.node_id == result.reference.id)
+    assert reference.children == []
+    assert [item.name for item in result.program.constants if item.id in constant_ids] == ["模块常量"]
 
 
 def test_constant_table_nodes_open_lists_without_tree_children(qtbot, tmp_path: Path) -> None:
@@ -185,15 +170,44 @@ def test_constant_table_nodes_open_lists_without_tree_children(qtbot, tmp_path: 
     assert "支持库信息" in page.browser.toPlainText()
 
     window._on_node_selected("module_constants", result.reference.id)
-    text = page.browser.toPlainText()
-    assert "模块常量" in text
-    assert "工程常量" not in text
+    model = page.detail_tables.currentWidget().model()
+    assert model.rowCount() == 1
+    assert model.index(0, 0).data() == "模块常量"
     assert "模块常量" in window.code_tabs.tabText(window.code_tabs.currentIndex())
     assert not any(
         isinstance(window.code_tabs.widget(index), CodePage)
         for index in range(window.code_tabs.count())
     )
     window.close()
+
+
+def test_constant_name_enter_is_single_local_transaction(qtbot, monkeypatch) -> None:
+    from ui.constant_table_page import ConstantTablePage
+
+    document = ProjectDocument.create_default()
+    document.program.constants = [Constant(name="常量甲", value="1")]
+    page = ConstantTablePage(document)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.waitExposed(page)
+
+    def fail(*_args, **_kwargs):
+        pytest.fail("常量单元格不应提交整个项目")
+
+    monkeypatch.setattr(document, "commit", fail)
+    assert page.model.setData(page.model.index(0, 1), "2")
+    assert page.table.edit_from_end(page.model.index(0, 0))
+    editor = page.table.cell_delegate.active_editor
+    editor.setText("新常量")
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+
+    assert [(item.name, item.value) for item in document.program.constants] == [("新常量", "2"), ("", "")]
+    assert len(document.history.past) == 2
+    assert page.table.currentIndex().row() == 1
+    assert page.table.cell_delegate.active_editor is not None
+    assert page.table.submit()
+    assert document.undo()
+    assert [(item.name, item.value) for item in document.program.constants] == [("常量甲", "2")]
 
 
 def test_project_constant_table_edits_only_project_constants(qtbot, tmp_path: Path) -> None:
@@ -318,51 +332,28 @@ def test_module_function_selection_shows_declarations_without_code(qtbot, tmp_pa
         if isinstance(window.code_tabs.widget(index), CodePage)
     ]
     assert after == before
-    text = window.support_library_page.browser.toPlainText()
-    assert "取模块文本" in text
-    assert "参数" in text
-    assert "function" not in text
+    tabs = window.support_library_page.detail_tables
+    assert tabs.tabText(1) == "参数"
+    model = tabs.widget(0).model()
+    values = [model.index(row, 0).data() for row in range(model.rowCount())]
+    assert "取模块文本" in values
     window.close()
 
 
-def test_module_reference_shows_overview_without_source_files(qtbot, tmp_path: Path) -> None:
-    """模块引用根节点只展示函数与常量概览，不展示源码文件。"""
-    from ui.code_page import CodePage
+def test_module_double_click_opens_structure_and_readonly_code(qtbot, tmp_path: Path, monkeypatch) -> None:
     from ui.main_window import MainWindow
-
-    result = merge_e_module(
-        create_project("blank", "主项目"),
-        EProjectConversion(program=_module_program()),
-        "文本模块",
-        tmp_path,
-    )
-    window = MainWindow()
-    qtbot.addWidget(window)
-    window.autosave_timer.stop()
-    window.document.replace_program(result.program, "test")
-
-    window._on_node_selected("module_reference", result.reference.id)
-
-    assert window.code_tabs.currentWidget() is window.support_library_page
-    assert window.code_tabs.tabText(window.code_tabs.currentIndex()) == "模块声明"
-    assert not any(
-        isinstance(window.code_tabs.widget(index), CodePage)
-        for index in range(window.code_tabs.count())
-    )
-    text = window.support_library_page.browser.toPlainText()
-    assert "函数 (" in text
-    assert "取模块文本" in text
-    assert "头文件" not in text
-    assert ".版本" not in text
-    window.close()
-
-
-def test_module_reference_filters_public_and_internal_functions(qtbot, tmp_path: Path) -> None:
-    """模块声明页可按关键词和公开范围筛选函数。"""
-    from ui.main_window import MainWindow
+    from ui.module_code_view_dialog import ModuleCodeViewDialog
+    from ui.structured_editor import StructuredCodeEditor
 
     program = _module_program()
-    program.assemblies[0].subroutines.append(Subroutine(name="内部函数"))
+    program.assemblies[0].subroutines[0].variables.append(Variable(name="模块局部变量"))
+    program.assemblies[0].subroutines[0].statements.append(Statement(text='返回 ("模块")'))
+    program.assemblies[0].subroutines.append(Subroutine(name="其他函数"))
+    program.constants.append(Constant(name="模块常量", value="42"))
+    program.constants.append(Constant(name="另一个常量", value="43"))
+    program.metadata["dll_commands"] = [
+        {"name": "模块DLL命令", "library": "test.dll", "function": "Test"},
+    ]
     result = merge_e_module(
         create_project("blank", "主项目"),
         EProjectConversion(program=program),
@@ -372,31 +363,68 @@ def test_module_reference_filters_public_and_internal_functions(qtbot, tmp_path:
     window = MainWindow()
     qtbot.addWidget(window)
     window.autosave_timer.stop()
-    window.document.replace_program(result.program, "test")
+    window.document = ProjectDocument(result.program)
+    window.refresh_project_tree()
+    before = window.code_tabs.currentWidget()
+    monkeypatch.setattr(window, "_manifest_for_reference", lambda _reference: pytest.fail("不应读取源码模块清单"))
 
-    window._on_node_selected("module_reference", result.reference.id)
-    page = window.support_library_page
-    assert not page.module_filter_bar.isHidden()
-    assert "公开函数 (1)" in page.browser.toPlainText()
+    project_item = window.project_panel._nodes[("module_reference", result.reference.id)]
+    window.project_tree.setCurrentItem(project_item)
+    assert not window.findChildren(ModuleCodeViewDialog)
+    window.project_tree.itemDoubleClicked.emit(project_item, 0)
 
-    page.module_filter_edit.setText("内部")
-    page._render_module_overview()
-    assert page.module_filter_count.text() == "显示 0 / 2"
+    viewer, = window.findChildren(ModuleCodeViewDialog)
+    assert window.code_tabs.currentWidget() is before
+    assert viewer.windowTitle() == "模块查看"
+    module_item = viewer.tree.topLevelItem(0)
+    assembly_item = module_item.child(0)
+    assert module_item.text(0) == "文本模块"
+    assert assembly_item.text(0) == "模块程序集"
+    assert assembly_item.icon(0).cacheKey() == viewer.tree.icons.icon("assembly").cacheKey()
+    assert viewer.tree.currentItem() is module_item
+    assert "程序集 1 项" in viewer._header.text()
+    assert "常量 2 项" in viewer._header.text()
+    assert viewer._structured is None
+    viewer.tree.setCurrentItem(assembly_item)
+    assert viewer._structured is None
+    assert "函数 2 项" in viewer._header.text()
+    assert viewer.tables.count() == 0
 
-    page.module_scope_combo.setCurrentIndex(2)
-    page._render_module_overview()
-    text = page.browser.toPlainText()
-    assert "内部函数" in text
-    assert "取模块文本" not in text
-    assert page.module_filter_count.text() == "显示 1 / 2"
-
-    page.module_filter_edit.clear()
-    page.module_scope_combo.setCurrentIndex(1)
-    page._render_module_overview()
-    assert page.module_filter_count.text() == "显示 2 / 2"
-
-    window._on_node_selected("module_assembly", result.program.assemblies[0].id)
-    assert page.module_filter_bar.isHidden()
+    assert assembly_item.childCount() == 0
+    viewer.tree.itemActivated.emit(assembly_item, 0)
+    assert assembly_item.childCount() == 2
+    routine_item = assembly_item.child(0)
+    assert routine_item.text(0) == "取模块文本"
+    assert routine_item.icon(0).cacheKey() == viewer.tree.icons.icon("subroutine").cacheKey()
+    viewer.tree.setCurrentItem(routine_item)
+    preview = viewer._views.currentWidget()
+    assert isinstance(preview, StructuredCodeEditor)
+    block, = preview.blocks.values()
+    assert preview.shared_line_number_area.isHidden()
+    assert not block.body.flow_folding_enabled()
+    declaration = block.tables["declaration"].model().index(0, 0)
+    assert declaration.data() == "取模块文本"
+    assert not declaration.flags() & Qt.ItemFlag.ItemIsEditable
+    assert not declaration.model().setData(declaration, "修改模块")
+    qtbot.keyClick(block.tables["declaration"], Qt.Key.Key_Delete)
+    assert declaration.data() == "取模块文本"
+    assert block.tables["variables"].model().index(0, 0).data() == "模块局部变量"
+    assert block.body.table_mode_enabled and block.body.isReadOnly()
+    assert block.body.document().firstBlock().layout().formats()
+    assert not preview.grab().isNull()
+    viewer.tree.setCurrentItem(module_item.child(1))
+    assert viewer.tables.tabText(0) == "常量"
+    constants_table = viewer.tables.widget(0)
+    assert constants_table.model().index(0, 1).data() == "42"
+    assert constants_table.model().rowCount() == 2
+    dll_item = module_item.child(2)
+    assert dll_item.text(0) == "DLL命令"
+    viewer.tree.setCurrentItem(dll_item)
+    assert viewer.tables.widget(0) is constants_table
+    assert viewer.tables.widget(0).model().index(0, 2).data() == "test.dll"
+    viewer.tree.setCurrentItem(assembly_item)
+    assert viewer._structured is None and viewer.tables.count() == 0
+    viewer.close()
     window.close()
 
 

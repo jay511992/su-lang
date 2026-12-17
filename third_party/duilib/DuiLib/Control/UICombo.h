@@ -26,6 +26,9 @@ public:
 
     CDuiString GetDropBoxAttributeList();
     void SetDropBoxAttributeList(LPCTSTR pstrList);
+    void SetChildPadding(int iPadding) override;
+    int GetTopIndex() const;
+    bool SetTopIndex(int index);
     SIZE GetDropBoxSize() const;
     void SetDropBoxSize(SIZE szDropBox);
 
@@ -119,6 +122,8 @@ public:
 
 protected:
     CComboWnd* m_pWindow;
+    bool m_openingPopup = false;
+    int m_topIndex = 0;
 
     int m_iCurSel;
 	bool m_bShowText;

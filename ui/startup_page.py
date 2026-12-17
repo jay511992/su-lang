@@ -129,7 +129,7 @@ class StartupPage(QWidget):
         actions.setSpacing(10)
         new_card = _ActionCard("新建项目", "空白、控制台、窗口、静态库、动态库或模块库", True, self)
         new_card.setObjectName("StartupNewProjectCard")
-        open_card = _ActionCard("打开项目", "打开 .suproj、.su 或兼容的旧版项目", False, self)
+        open_card = _ActionCard("打开项目", "打开 .suproj 项目或 .su 源码", False, self)
         open_card.setObjectName("StartupOpenProjectCard")
         new_card.clicked.connect(self.new_project_requested)
         open_card.clicked.connect(self._open_from_dialog)
@@ -237,15 +237,10 @@ class StartupPage(QWidget):
     def _open_from_dialog(self) -> None:
         file_name, _ = QFileDialog.getOpenFileName(
             self, "打开项目或源码", "",
-            "SuLang 项目/源码 (*.suproj *.su *.eproj *.e);;所有文件 (*.*)",
+            "SuLang 项目/源码 (*.suproj *.su);;所有文件 (*.*)",
         )
         if file_name:
             self.open_project_requested.emit(file_name)
-
-    def _open_selected(self) -> None:
-        item = self.projects.currentItem()
-        if item and self.selected_path():
-            self._open_item(item)
 
     def _open_item(self, item: QListWidgetItem) -> None:
         path = str(item.data(Qt.ItemDataRole.UserRole) or "")

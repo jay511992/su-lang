@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import platform as platform_module
 import re
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -17,8 +18,13 @@ from modules.header_parser import HeaderParser
 from modules.symbols import LibrarySymbolSet
 
 
+def _operating_system() -> str:
+    """Windows 的清单匹配只需要系统名称，无需查询 WMI。"""
+    return "Windows" if sys.platform == "win32" else platform_module.system()
+
+
 def _header_declares_component(path: Path) -> bool:
-    """返回头文件是否声明了 @component 组件元数据。
+    """返回头文件是否声明了组件或组件接口基类。
 
     组件声明头里的 `class CSuXxx` 只是组件元数据载体，组件本身已由组件清单
     暴露，不能再被解析成公开数据类型（否则支持库树会多出一批同名「数据类型」）。
@@ -34,12 +40,13 @@ def _parse_header_cached(
     path_text: str,
     modified_ns: int,
     size: int,
-) -> tuple[tuple, tuple, tuple, tuple[str, ...]]:
+) -> tuple[tuple, tuple, tuple, tuple, tuple[str, ...]]:
     """保留清单内部接口，缓存由 HeaderParser 统一负责。"""
     del modified_ns, size
     parsed = HeaderParser().parse_file(Path(path_text))
     return (
         tuple(parsed.functions),
+        tuple(parsed.classes),
         tuple(parsed.types),
         tuple(parsed.constants),
         tuple(parsed.diagnostics),
@@ -239,6 +246,11 @@ class ModuleManifest:
         return target in {item.casefold() for item in self.capabilities}
 
     @property
+    def declares_library_classes(self) -> bool:
+        """支持库是否显式声明提供可声明的易语言类模块。"""
+        return self.supports_capability("library_classes")
+
+    @property
     def is_component_library(self) -> bool:
         """支持库是否声明了组件扩展能力。"""
         return self.kind.casefold() in {"component", "dui_component"} or any(self.supports_capability(value) for value in (
@@ -252,7 +264,7 @@ class ModuleManifest:
     ) -> bool:
         """判断清单系统声明是否兼容 IDE 的目标平台名称。"""
         requested = target_platform.strip().casefold()
-        system_name = (operating_system or platform_module.system()).strip().casefold()
+        system_name = (operating_system or _operating_system()).strip().casefold()
         system_aliases = {
             "windows": "windows",
             "win32": "windows",
@@ -301,7 +313,7 @@ class ModuleManifest:
             target_platform=target_platform,
             configuration=configuration,
             toolchain=toolchain,
-            operating_system=operating_system or platform_module.system(),
+            operating_system=operating_system or _operating_system(),
         )
 
     def diagnostics(self, available_module_ids: set[str] | None = None) -> list[str]:
@@ -389,6 +401,7 @@ class ModuleManifest:
             "component_extension",
             "symbol_categories",
             "development_sdk",
+            "library_classes",
         }
         if any(value.casefold() not in valid_capabilities for value in self.capabilities):
             raise ValueError(f"SuLang 支持库 capabilities 包含未知能力：{self.id}")
@@ -540,7 +553,7 @@ class ModuleManifest:
                 continue
             try:
                 stat = header_path.stat()
-                functions, types, constants, diagnostics = _parse_header_cached(
+                functions, classes, types, constants, diagnostics = _parse_header_cached(
                     str(header_path),
                     stat.st_mtime_ns,
                     stat.st_size,
@@ -560,9 +573,11 @@ class ModuleManifest:
                         )
                 if category:
                     functions = tuple(replace(item, category=category) for item in functions)
+                    classes = tuple(replace(item, category=category, source=str(header_path)) for item in classes)
                     types = tuple(replace(item, category=category) for item in types)
                     constants = tuple(replace(item, category=category) for item in constants)
                 symbols.functions.extend(functions)
+                symbols.classes.extend(classes)
                 symbols.types.extend(types)
                 symbols.constants.extend(constants)
                 symbols.diagnostics.extend(diagnostics)

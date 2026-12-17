@@ -11,6 +11,7 @@ from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from state.structure_editor import ResourceEditor
 from storage.project_assets import copy_into_resources, relative_resource_path
+from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.table_code_page import TableCodePage
 from ui.table_editor import create_table_editor
 from ui.table_models import StructureTableModel
@@ -27,7 +28,7 @@ class ResourceEditorPage(TableCodePage):
         *,
         syntax_registry: SyntaxRegistry | None = None,
         editor_settings: EditorSettings | None = None,
-        defer_source_load: bool = False,
+        defer_source_load: bool = True,
     ):
         resource_file = document.code_file_for_kind("resources")
         if resource_file is None:
@@ -50,7 +51,7 @@ class ResourceEditorPage(TableCodePage):
         )
         self.table = create_table_editor(
             self.model, self.content, self.syntax_registry,
-            self.editor_settings, None,
+            self.editor_settings, None, fit_content=False,
         )
         self.table.set_context_menu_registrar(self._register_context_menu_widget)
         self.table.set_context_add_callback(self.add_resource, handles_row_insertion=True)
@@ -67,14 +68,16 @@ class ResourceEditorPage(TableCodePage):
         hint = QLabel("资源文件保存在项目 resources 目录；DUI 构建时自动写入资源脚本。")
         hint.setObjectName("PanelHint")
         layout.addWidget(hint)
+        empty_hint = DeclarationEmptyHint(self.content)
+        empty_hint.watch_model(self.model)
+        layout.addWidget(empty_hint, 1)
         self._install_content(self.content)
         # 资源文件没有 C++ 声明预览，保留易源码查看并隐藏无效模式按钮。
         self.cpp_source_button.hide()
-        self.refresh_from_document()
         self._register_context_menu_descendants(self)
 
     def _table_changed(self) -> None:
-        self.document_changed.emit()
+        self._invalidate_cpp_source()
         self.navigation_changed.emit(self.model.navigation_changed)
 
     def _selection_changed(self, index) -> None:
@@ -82,14 +85,9 @@ class ResourceEditorPage(TableCodePage):
             return
         resource_id = self.model.node_id(index.row())
         self.selection_changed.emit("resource", resource_id)
-        window = self.window()
-        callback = getattr(window, "_on_editor_selection", None)
-        if callable(callback):
-            callback("resource", resource_id)
 
     def _refresh_table_content(self) -> None:
-        self.model.refresh()
-        self.table.fit_height()
+        self.table.refresh_from_document()
 
     @property
     def has_pending(self) -> bool:
@@ -137,7 +135,8 @@ class ResourceEditorPage(TableCodePage):
         for row in range(self.model.rowCount()):
             if self.model.node_id(row) == resource_id:
                 index = self.model.index(row, 0)
-                self.table.select_node_ids([resource_id], 0, current_node_id=resource_id)
+                self.table.setCurrentIndex(index)
+                self.table.selectRow(row)
                 self.table.scrollTo(index)
                 self.table.setFocus()
                 return
@@ -188,6 +187,8 @@ class ResourceEditorPage(TableCodePage):
         if self.document.path is None:
             QMessageBox.information(self, "添加资源", "请先保存项目，再添加资源文件。")
             return
+        if not self.table.submit():
+            return
         current = self.table.currentIndex()
         insertion = current.row() + 1 if current.isValid() else len(self.document.program.resources)
         selected, _filter = QFileDialog.getOpenFileName(
@@ -208,9 +209,11 @@ class ResourceEditorPage(TableCodePage):
             path=relative_resource_path(target, self.document.path.parent),
             resource_id=str(numeric_id),
         )
-        self.document.commit("添加资源", lambda program: program.resources.insert(insertion, resource))
-        self.refresh_from_document()
-        self.edit_resource_name_at_end(resource.id)
+        rows = list(self.document.program.resources)
+        rows.insert(insertion, resource)
+        self.document.commit_declarations("添加资源", project_rows=("resources", rows))
+        self.model.refresh_after_insert(insertion, resource.id)
+        self.table.edit_from_end(self.model.index(insertion, 0))
         self.document_changed.emit()
 
     def remove_selected_rows(self, node_ids: list[str]) -> None:

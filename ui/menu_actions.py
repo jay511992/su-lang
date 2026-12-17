@@ -20,3 +20,11 @@ def add_menu_action(
         action.triggered.connect(lambda _checked=False: callback())
     menu.addAction(action)
     return action
+
+
+def add_menu_groups(menu: QMenu, *groups: tuple[QAction, ...]) -> None:
+    """按功能组加入动作，组间使用单条分隔线。"""
+    for index, group in enumerate(groups):
+        if index:
+            menu.addSeparator()
+        menu.addActions(group)

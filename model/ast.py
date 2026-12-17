@@ -530,12 +530,9 @@ class Program:
         from model.window_form import WindowForm
 
         data = _mapping(data, "项目")
-        try:
-            version = int(data.get("schema_version", 1))
-        except (TypeError, ValueError) as error:
-            raise ValueError("项目 schema_version 必须是整数") from error
-        if version > SCHEMA_VERSION:
-            raise ValueError(f"项目版本 {version} 高于当前支持版本 {SCHEMA_VERSION}")
+        version = data.get("schema_version")
+        if type(version) is not int or version != SCHEMA_VERSION:
+            raise ValueError(f"不支持的项目快照版本：{version}（当前版本 {SCHEMA_VERSION}）")
         metadata = data.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("项目 metadata 必须是对象")  # noqa: TRY004
@@ -546,8 +543,7 @@ class Program:
             description=str(data.get("description", "")),
             assemblies=[Assembly.from_dict(item) for item in _mapping_list(data, "assemblies", "程序集")],
             metadata=deepcopy(metadata),
-            code_files=[CodeFile.from_dict(item) for item in _mapping_list(
-                {"items": data.get("code_files", data.get("files", []))}, "items", "代码文件")],
+            code_files=[CodeFile.from_dict(item) for item in _mapping_list(data, "code_files", "代码文件")],
             module_references=[ModuleReference.from_dict(item) for item in _mapping_list(data, "module_references", "模块引用")],
             forms=[WindowForm.from_dict(item) for item in _mapping_list(data, "forms", "窗体")],
             resources=[ProjectResource.from_dict(item) for item in _mapping_list(data, "resources", "资源")],

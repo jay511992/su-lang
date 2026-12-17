@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from model.component_events import (
@@ -16,6 +16,7 @@ from model.component_events import (
     register_event_definition,
 )
 from model.window_form import (
+    BUNDLED_COMPONENT_MODULE_ID,
     ComponentDefinition,
     ComponentDuiDefinition,
     ComponentDuiEventDefinition,
@@ -84,13 +85,19 @@ def _validate_component(component: LibraryComponent, source: Path) -> None:
                 raise ValueError(f"组件 {component.key} 的{kind} key 重复：{interface.key}")
             seen.add(interface.key)
     declared_events = {item.key for item in component.events}
+    if component.default_event and component.default_event not in declared_events:
+        raise ValueError(f"组件 {component.key} 的默认事件未声明：{component.default_event}")
+    routed_events: set[str] = set()
     for event_key, notify_type, arguments in component.dui_events:
         if event_key not in declared_events:
             raise ValueError(f"组件 {component.key} 的 @dui_event 引用了未声明事件：{event_key}")
         if not re.fullmatch(r"[a-z][a-z0-9_]*", notify_type):
             raise ValueError(f"组件 {component.key} 的 duilib Notify 类型无效：{notify_type}")
-        if arguments not in {"sender", "text", "selection", "none"}:
+        if arguments not in {"sender", "text", "selection", "none", "integer", "rectangle"}:
             raise ValueError(f"组件 {component.key} 的事件参数生成器无效：{arguments}")
+        if event_key in routed_events:
+            raise ValueError(f"组件 {component.key} 的事件路由重复：{event_key}")
+        routed_events.add(event_key)
     del source
 
 
@@ -108,9 +115,14 @@ def _build_definition(
             description=item.description,
             type_name=item.type_name,
             group_name=item.group_name,
+            runtime_only=item.runtime_only,
         )
         for item in component.properties
     )
+    property_defaults = {item.key: item.default_value for item in component.properties if item.has_default}
+    if manifest.id == BUNDLED_COMPONENT_MODULE_ID:
+        # 工程仍用 enabled 保存「禁止」的反向值，兼容旧工程与生成器。
+        property_defaults.setdefault("enabled", True)
     method_interfaces = tuple(
         ComponentInterfaceDefinition(
             key=item.key,
@@ -124,12 +136,14 @@ def _build_definition(
                     parameter.is_array,
                     parameter.remark,
                     parameter.key,
+                    parameter.is_optional,
                 )
                 for parameter in item.parameters
             ),
             return_display_name=item.return_display_name,
             return_display_type=item.return_display_type,
             group_name=item.group_name,
+            repeat_last_parameter=item.repeat_last_parameter,
         )
         for item in component.methods
     )
@@ -145,11 +159,13 @@ def _build_definition(
                     parameter.is_array,
                     parameter.remark,
                     parameter.key,
+                    parameter.is_optional,
                 )
                 for parameter in item.parameters
             ),
             item.description,
             item.group_name,
+            item.return_display_type or "无返回值",
         )
         for item in component.events
     )
@@ -181,19 +197,63 @@ def _build_definition(
         default_height=component.default_height,
         events=tuple(item.key for item in component.events),
         methods=tuple(item.key for item in component.methods),
-        properties=tuple(item.key for item in component.properties),
+        properties=tuple(item.key for item in property_interfaces),
         preview=preview,
         dui=dui,
         module_id=manifest.id,
-        property_defaults=tuple(
-            (item.key, item.default_value)
-            for item in component.properties
-            if item.has_default
-        ),
+        property_defaults=tuple(property_defaults.items()),
         property_interfaces=property_interfaces,
         method_interfaces=method_interfaces,
     )
     return definition, event_definitions
+
+
+def _inherit_component_interfaces(
+    component: LibraryComponent,
+    bases: dict[str, LibraryComponent],
+    *,
+    require_declared_bases: bool,
+) -> LibraryComponent:
+    """展开元数据基类。接口冲突由统一校验捕获，共同祖先只访问一次。"""
+    ancestors: list[LibraryComponent] = []
+    visited: set[str] = set()
+    visiting: set[str] = {component.class_name}
+
+    def visit(base_name: str) -> None:
+        if base_name in visiting:
+            raise ValueError(f"组件基类循环引用：{base_name}")
+        if base_name in visited:
+            return
+        base = bases.get(base_name)
+        if base is None:
+            if require_declared_bases:
+                raise ValueError(f"找不到组件接口基类：{base_name}")
+            return
+        visiting.add(base_name)
+        for parent_name in base.base_classes:
+            visit(parent_name)
+        visiting.remove(base_name)
+        visited.add(base_name)
+        ancestors.append(base)
+
+    for base_name in component.base_classes:
+        visit(base_name)
+    if not ancestors and not component.default_event:
+        return component
+    # 本类事件优先。个别组件指定继承事件作为默认项，保持双击入口及首项顺序。
+    event_owners = (component, *reversed(ancestors))
+    events = tuple(item for owner in event_owners for item in owner.events)
+    routes = tuple(item for owner in event_owners for item in owner.dui_events)
+    if component.default_event:
+        events = tuple(sorted(events, key=lambda item: item.key != component.default_event))
+        routes = tuple(sorted(routes, key=lambda item: item[0] != component.default_event))
+    return replace(
+        component,
+        properties=tuple(item for owner in (*ancestors, component) for item in owner.properties),
+        methods=tuple(item for owner in (*ancestors, component) for item in owner.methods),
+        events=events,
+        dui_events=routes,
+    )
 
 
 def load_component_headers(manifest: ModuleManifest) -> ComponentHeaderResult:
@@ -203,6 +263,8 @@ def load_component_headers(manifest: ModuleManifest) -> ComponentHeaderResult:
     diagnostics: list[str] = []
     seen: set[str] = set()
     parser = HeaderParser()
+    concrete: list[tuple[Path, LibraryComponent]] = []
+    bases: dict[str, LibraryComponent] = {}
     for header in manifest.resolved_headers():
         try:
             components = parser.parse_component_file(header)
@@ -210,19 +272,30 @@ def load_component_headers(manifest: ModuleManifest) -> ComponentHeaderResult:
             diagnostics.append(f"读取组件头文件失败：{header}：{error}")
             continue
         for component in components:
-            try:
-                if component.key in seen:
-                    raise ValueError(f"组件 key 重复：{component.key}")
-                definition, component_events = _build_definition(component, manifest, header)
-            except (TypeError, ValueError) as error:
-                diagnostics.append(f"组件头文件 {header}：{error}")
-                continue
-            seen.add(component.key)
-            definitions.append(definition)
-            events.extend(component_events)
+            if not component.is_base:
+                concrete.append((header, component))
+            elif component.class_name in bases:
+                diagnostics.append(f"组件头文件 {header}：接口基类重复：{component.class_name}")
+            else:
+                bases[component.class_name] = component
+    for header, component in concrete:
+        try:
+            if component.key in seen:
+                raise ValueError(f"组件 key 重复：{component.key}")
+            inherited = _inherit_component_interfaces(
+                component, bases, require_declared_bases=manifest.id == BUNDLED_COMPONENT_MODULE_ID,
+            )
+            definition, component_events = _build_definition(inherited, manifest, header)
+        except (TypeError, ValueError) as error:
+            diagnostics.append(f"组件头文件 {header}：{error}")
+            continue
+        seen.add(component.key)
+        definitions.append(definition)
+        events.extend(component_events)
     if not definitions:
         diagnostics.append(f"支持库 {manifest.id} 的 headers 中未找到 @component 声明")
-    return ComponentHeaderResult(tuple(definitions), tuple(events), tuple(diagnostics))
+    # 同一基类事件会出现在多张组件接口表中，注册表只需接收一次相同定义。
+    return ComponentHeaderResult(tuple(definitions), tuple(dict.fromkeys(events)), tuple(diagnostics))
 
 
 def register_component_events(events: tuple[ComponentEventDefinition, ...]) -> list[str]:

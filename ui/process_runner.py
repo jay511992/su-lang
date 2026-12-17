@@ -121,10 +121,12 @@ class ProcessRunner(QObject):
             return
         self._cancelled = True
         self._commands.clear()
-        if sys.platform == "win32" and self.process.processId():
+        # 进程尚未启动或已退出时 processId() 返回 0，不应尝试终止。
+        process_id = self.process.processId()
+        if sys.platform == "win32" and process_id:
             try:
                 subprocess.run(
-                    ["taskkill", "/PID", str(self.process.processId()), "/T", "/F"],
+                    ["taskkill", "/PID", str(process_id), "/T", "/F"],
                     capture_output=True,
                     timeout=0.5,
                     check=False,
@@ -133,7 +135,7 @@ class ProcessRunner(QObject):
                 # 终止进程树失败后仍保留 QProcess 的计时器兜底，
                 # 不让 taskkill 异常或无限等待阻断停止操作。
                 pass
-        else:
+        elif self.process.state() != QProcess.ProcessState.NotRunning:
             self.process.terminate()
         self.stop_timer.start()
 

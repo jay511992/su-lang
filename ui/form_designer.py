@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from itertools import chain, pairwise
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QMimeData, QPoint, QRect, QSize, Qt, Signal
@@ -8,6 +10,7 @@ from PySide6.QtGui import (
     QAction,
     QColor,
     QContextMenuEvent,
+    QCursor,
     QDrag,
     QFont,
     QFontMetrics,
@@ -17,14 +20,19 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QPen,
+    QPixmap,
+    QRegion,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractScrollArea,
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -33,15 +41,20 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QRubberBand,
     QScrollArea,
+    QScrollBar,
     QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
+    QStyle,
+    QStyleOptionSlider,
     QTableWidget,
+    QTabWidget,
     QToolBar,
     QToolButton,
     QTreeWidget,
@@ -49,11 +62,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from model.component_cursor import CURSOR_PROPERTY, cursor_preview_image, decode_cursor_data, system_cursor_index
 from model.window_form import (
+    BUILTIN_COMPONENT_KEYS,
+    COMPONENT_ARROW_FOCUS_KINDS,
     COMPONENT_DEFINITION_BY_KEY,
+    CONTAINER_COMPONENT_KINDS,
+    NONVISUAL_COMPONENT_KINDS,
+    RANGE_COMPONENT_KINDS,
+    TAB_HEADER_HEIGHT,
     WindowComponent,
     WindowForm,
+    component_alignment,
+    component_color_text,
     component_definitions,
+    component_preview_properties,
+    component_tab_order,
+    normalize_range_component_properties,
     resolve_component_image_path,
 )
 from state.document import ProjectDocument
@@ -61,11 +86,20 @@ from state.form_editor import FormEditor
 from ui.designer_controls import (
     DesignerCheckBox,
     DesignerComboBox,
+    DesignerLineEdit,
+    DesignerMultilineEdit,
     DesignerPicture,
     DesignerRadioButton,
 )
+from ui.extended_component_preview import (
+    AnimationPreview,
+    CanvasPreview,
+    GridPreview,
+    apply_extended_preview,
+    create_extended_preview,
+)
 from ui.form_menu_editor import FormMenuEditorDialog
-from ui.icons import SolutionIcons
+from ui.icons import SolutionIcons, component_icon_name
 
 COMPONENT_MIME = "application/x-sulang-form-component"
 COMPONENT_CLIPBOARD_MIME = "application/x-sulang-form-components"
@@ -82,19 +116,6 @@ FRAME_RESIZE_EDGE = 4
 FRAME_RESIZE_CORNER = 10
 # 设计画板：窗体外框放在固定宿主里，留白给边框缩放热区，也避免滚动区居中重排。
 DESIGNER_CANVAS_PADDING = 48
-# 组件类型与图标名称保持独立映射，后续增加专用图标时只需修改这里。
-COMPONENT_ICON_BY_KIND = {
-    "label": "component_label",
-    "button": "component_button",
-    "edit": "component_edit",
-    "multiline_edit": "component_multiline_edit",
-    "checkbox": "component_checkbox",
-    "radio": "component_radio",
-    "combo": "component_combo",
-    "listbox": "component_listbox",
-    "picture": "component_picture",
-}
-
 # 八个缩放点使用与调整方向一致的系统鼠标指针。
 RESIZE_CURSOR_BY_HANDLE = {
     "lt": Qt.CursorShape.SizeFDiagCursor,
@@ -106,6 +127,72 @@ RESIZE_CURSOR_BY_HANDLE = {
     "b": Qt.CursorShape.SizeVerCursor,
     "rb": Qt.CursorShape.SizeFDiagCursor,
 }
+
+
+class DesignerScrollBar(QScrollBar):
+    """绘制和命中测试使用 DUI 滑块比例，翻页继续使用组件的页步长。"""
+
+    def initStyleOption(self, option: QStyleOptionSlider) -> None:
+        super().initStyleOption(option)
+        option.pageStep = self.width() if self.orientation() == Qt.Orientation.Horizontal else self.height()
+
+
+class DesignerSlider(QSlider):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.tick_style = 0
+        self.selection_enabled = False
+        self.selection_start = 0
+        self.selection_length = 0
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.tick_style and not self.selection_enabled:
+            return
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        handle = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self)
+        groove = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, self)
+        horizontal = self.orientation() == Qt.Orientation.Horizontal
+        travel = max(0, (groove.width() - handle.width()) if horizontal else (groove.height() - handle.height()))
+        first = groove.left() + handle.width() // 2 if horizontal else groove.top() + handle.height() // 2
+        minimum, maximum = self.minimum(), self.maximum()
+        span = maximum - minimum
+
+        def pixel(value: int) -> int:
+            offset = (value - minimum) * travel // span if span else 0
+            return first + (travel - offset if option.upsideDown else offset)
+
+        painter = QPainter(self)
+        if self.selection_enabled and self.selection_length > 0:
+            low, high = sorted((pixel(self.selection_start), pixel(self.selection_start + self.selection_length)))
+            # 用两段填色绕过滑块，保留滑块本身的焦点和禁用状态。
+            start, end = (handle.left(), handle.right() + 1) if horizontal else (handle.top(), handle.bottom() + 1)
+            color = QColor("#3478bc" if self.isEnabled() else "#9ba9b8")
+            for begin, finish in ((low, min(high, start)), (max(low, end), high)):
+                if finish > begin:
+                    selection = QRect(begin, groove.center().y() - 1, finish - begin, 4) if horizontal else QRect(
+                        groove.center().x() - 1, begin, 4, finish - begin,
+                    )
+                    painter.fillRect(selection, color)
+        if self.tick_style and travel:
+            step = max(1, self.tickInterval())
+            pixel_step = (span + travel - 1) // travel
+            stride = max(1, (pixel_step + step - 1) // step) * step
+            painter.setPen(QColor("#64748b"))
+            for value in chain(range(minimum, maximum, stride), (maximum,)):
+                position = pixel(value)
+                if self.tick_style & 1:
+                    if horizontal:
+                        painter.drawLine(position, handle.top() - 4, position, handle.top() - 2)
+                    else:
+                        painter.drawLine(handle.left() - 4, position, handle.left() - 2, position)
+                if self.tick_style & 2:
+                    if horizontal:
+                        painter.drawLine(position, handle.bottom() + 2, position, handle.bottom() + 4)
+                    else:
+                        painter.drawLine(handle.right() + 2, position, handle.right() + 4, position)
 
 
 def create_component_preview(
@@ -133,17 +220,22 @@ def create_component_preview(
         "QTreeWidget": QTreeWidget,
         "QTableWidget": QTableWidget,
         "QSpinBox": QSpinBox,
-        "QSlider": QSlider,
+        "QSlider": DesignerSlider,
+        "QProgressBar": QProgressBar,
+        "QScrollBar": QScrollBar,
+        "QGroupBox": QGroupBox,
     }
-    if component.kind == "label":
-        widget: QWidget = QLabel(parent)
+    widget: QWidget
+    extended = create_extended_preview(component, parent)
+    if extended is not None:
+        widget = extended
+    elif component.kind == "label":
+        widget = QLabel(parent)
         widget.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
     elif component.kind == "button":
         widget = QPushButton(parent)
     elif component.kind == "edit":
-        widget = QLineEdit(parent)
-    elif component.kind == "multiline_edit":
-        widget = QPlainTextEdit(parent)
+        widget = DesignerMultilineEdit(parent) if component.properties.get("allow_multiline") else DesignerLineEdit(parent)
     elif component.kind == "checkbox":
         # 自绘预览：外观与运行态 OptionSkinControl 一致，点击行为仍是 QCheckBox。
         widget = DesignerCheckBox(parent)
@@ -154,6 +246,8 @@ def create_component_preview(
         widget = DesignerComboBox(parent)
     elif component.kind == "listbox":
         widget = QListWidget(parent)
+    elif component.kind in {"hscrollbar", "vscrollbar"}:
+        widget = DesignerScrollBar(parent)
     elif component.kind == "picture":
         # 与运行态 bkimage 一致：有图片时铺满控件，没有图片时显示占位文本。
         widget = DesignerPicture(parent)
@@ -181,7 +275,7 @@ def _apply_component_preview(
     """把模型内容同步到真实预览控件。"""
     text = component.text or ""
     alignment_style = ""
-    properties = component.properties
+    properties = component_preview_properties(component.kind, component.properties)
     flags = {
         "left": Qt.AlignmentFlag.AlignLeft,
         "center": Qt.AlignmentFlag.AlignCenter,
@@ -189,40 +283,58 @@ def _apply_component_preview(
     }
     family = str(properties.get("font_family", "Segoe UI")).strip() or "Segoe UI"
     try:
-        point_size = max(6, min(72, int(properties.get("font_size", 9))))
+        point_size = max(1, min(1638, int(properties.get("font_size", 9))))
     except (TypeError, ValueError):
         point_size = 9
     font = QFont(family, point_size)
     font.setBold(bool(properties.get("font_bold", False)))
     font.setItalic(bool(properties.get("font_italic", False)))
     font.setUnderline(bool(properties.get("font_underline", False)))
+    font.setStrikeOut(bool(properties.get("font_strike_out", False)))
     widget.setFont(font)
-    if isinstance(widget, (QLabel, QPushButton, QCheckBox, QRadioButton)):
-        widget.setText(text or component.name)
+    if apply_extended_preview(widget, component, project_root, properties):
+        pass
+    elif isinstance(widget, (QLabel, QPushButton, QCheckBox, QRadioButton)):
+        widget.setText(text)
+    elif isinstance(widget, QGroupBox):
+        widget.setTitle(text)
+        widget.setAlignment(int(flags.get(component_alignment(properties.get("alignment")), flags["left"]).value))
+    elif isinstance(widget, (QProgressBar, QSlider, QScrollBar)) and component.kind in RANGE_COMPONENT_KINDS:
+        _apply_range_preview(widget, component)
+    elif isinstance(widget, DesignerLineEdit):
+        widget.apply_preview_text(text, properties["max_length"])
     elif isinstance(widget, QLineEdit):
         widget.setText(text)
+    elif isinstance(widget, DesignerMultilineEdit):
+        widget.apply_preview_text(text, properties["max_length"])
     elif isinstance(widget, QPlainTextEdit):
         widget.setPlainText(text)
     elif isinstance(widget, QComboBox):
         items = properties.get("items", [])
         if isinstance(items, (list, tuple)):
             current = properties.get("current_index", 0)
-            widget.blockSignals(True)
+            old_block = widget.blockSignals(True)
             widget.clear()
             widget.addItems([str(item) for item in items])
             try:
                 current_index = int(current)
             except (TypeError, ValueError):
                 current_index = -1
-            widget.setCurrentIndex(max(0, min(current_index, widget.count() - 1)) if widget.count() else -1)
-            widget.blockSignals(False)
+            widget.setCurrentIndex(current_index)
+            widget.blockSignals(old_block)
     elif isinstance(widget, QListWidget):
         items = properties.get("items", [])
+        multi_select = component.kind == "listbox" and bool(properties.get("multi_select", False))
+        if component.kind == "listbox":
+            widget.setSelectionMode(
+                QAbstractItemView.SelectionMode.ExtendedSelection
+                if multi_select else QAbstractItemView.SelectionMode.SingleSelection
+            )
         if isinstance(items, (list, tuple)):
             widget.clear()
             widget.addItems([str(item) for item in items])
             current = properties.get("current_index", -1)
-            if widget.count() and isinstance(current, int) and 0 <= current < widget.count():
+            if not multi_select and widget.count() and isinstance(current, int) and 0 <= current < widget.count():
                 widget.setCurrentRow(current)
     if isinstance(widget, QPlainTextEdit):
         widget.setReadOnly(bool(properties.get("read_only", False)))
@@ -233,39 +345,146 @@ def _apply_component_preview(
             if properties.get("password", False)
             else QLineEdit.EchoMode.Normal
         )
+    if isinstance(widget, (DesignerLineEdit, DesignerMultilineEdit)):
+        widget.configure_input(properties["input_mode"], properties["convert_mode"])
+        if isinstance(widget, DesignerLineEdit):
+            widget.configure_spin(properties["spin_mode"], properties["spin_minimum"], properties["spin_maximum"])
+        else:
+            scrollbars = properties["scrollbars"]
+            off = Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            on = Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            widget.setHorizontalScrollBarPolicy(on if scrollbars & 1 else off)
+            widget.setVerticalScrollBarPolicy(on if scrollbars & 2 else off)
+            widget.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap if scrollbars & 1 else QPlainTextEdit.LineWrapMode.WidgetWidth)
+            text_alignment = flags.get(component_alignment(properties.get("alignment")), flags["left"])
+            widget.apply_alignment(text_alignment)
+        widget.apply_preview_selection(properties.get("selection_start"), properties.get("selection_length"))
     if isinstance(widget, (QCheckBox, QRadioButton)):
         widget.setChecked(bool(properties.get("checked", False)))
     if isinstance(widget, (QLabel, QPushButton, QCheckBox, QRadioButton)):
-        alignment = str(properties.get("alignment", "left"))
-        if isinstance(widget, QLabel):
-            widget.setAlignment(Qt.AlignmentFlag.AlignVCenter | flags.get(alignment, flags["left"]))
-        elif isinstance(widget, QPushButton):
-            alignment_style = f" QPushButton#FormPreviewWidget {{ text-align: {alignment}; }}"
+        alignment = component_alignment(properties.get("alignment"))
+        vertical = {0: "top", 1: "center", 2: "bottom"}.get(properties.get("vertical_alignment", 1), "center")
+        vertical_flags = {
+            "top": Qt.AlignmentFlag.AlignTop, "center": Qt.AlignmentFlag.AlignVCenter, "bottom": Qt.AlignmentFlag.AlignBottom,
+        }
+        if isinstance(widget, QLabel) and not isinstance(widget, AnimationPreview):
+            default = "center" if component.kind == "hyperlink" else "left"
+            horizontal = flags.get(component_alignment(properties.get("alignment", default)), flags[default])
+            wrap = component.kind == "label" and bool(properties.get("word_wrap", False))
+            if component.kind == "label":
+                widget.setWordWrap(wrap)
+            vertical_flag = vertical_flags["top" if wrap else vertical]
+            widget.setAlignment(vertical_flag | horizontal)
+        elif isinstance(widget, QPushButton) and component.kind not in {"image_button", "color_picker"}:
+            alignment_style = f" QPushButton#FormPreviewWidget {{ text-align: {alignment} {vertical}; }}"
+        elif isinstance(widget, (DesignerCheckBox, DesignerRadioButton)):
+            widget.set_preview_alignment(flags.get(alignment, flags["left"]), vertical_flags[vertical])
     if isinstance(widget, QLineEdit):
-        widget.setAlignment(flags.get(str(properties.get("alignment", "left")), flags["left"]))
+        widget.setAlignment(flags.get(component_alignment(properties.get("alignment")), flags["left"]))
     if isinstance(widget, DesignerPicture):
         # 有图片就按运行态“整幅拉伸”显示，没有图片时回落到占位文本。
         widget.set_image(
             resolve_component_image_path(properties.get("image"), project_root),
-            text or component.name or "图片",
+            text,
         )
     widget.setEnabled(bool(properties.get("enabled", True)))
-    widget.setVisible(bool(properties.get("visible", True)))
-    if isinstance(widget, (DesignerCheckBox, DesignerRadioButton, DesignerComboBox)):
+    widget.setVisible(component.kind in NONVISUAL_COMPONENT_KINDS or bool(properties.get("visible", True)))
+    if isinstance(widget, DesignerComboBox):
+        widget.apply_preview_colors(
+            component_color_text(properties.get("text_color", "#202124")),
+            component_color_text(properties.get("background_color", "#ffffff")),
+            properties["row_spacing"],
+        )
+        widget.setStyleSheet("")
+    elif isinstance(widget, (DesignerCheckBox, DesignerRadioButton)):
         # 自绘预览自己处理底色/文字色，再用 QSS 会和自绘打架。
         widget.apply_preview_colors(
-            properties.get("text_color", "#202124"),
-            properties.get("background_color", "#ffffff"),
+            component_color_text(properties.get("text_color", "#202124")),
+            component_color_text(properties.get("background_color", "#ffffff")),
         )
         widget.setStyleSheet("")
     else:
         widget.setStyleSheet(_preview_style(component.kind, properties) + alignment_style)
+    _apply_cursor_preview(widget, properties.get(CURSOR_PROPERTY) if widget.isEnabled() else None)
+
+
+_SYSTEM_CURSOR_SHAPES = (
+    Qt.CursorShape.ArrowCursor, Qt.CursorShape.CrossCursor, Qt.CursorShape.IBeamCursor,
+    Qt.CursorShape.WaitCursor, Qt.CursorShape.WhatsThisCursor, Qt.CursorShape.BusyCursor,
+    Qt.CursorShape.ForbiddenCursor, Qt.CursorShape.SizeAllCursor, Qt.CursorShape.SizeBDiagCursor,
+    Qt.CursorShape.SizeVerCursor, Qt.CursorShape.SizeFDiagCursor, Qt.CursorShape.SizeHorCursor,
+    Qt.CursorShape.UpArrowCursor, Qt.CursorShape.PointingHandCursor,
+)
+
+
+def _apply_cursor_preview(widget: QWidget, value: object) -> None:
+    previous = widget.property("componentCursorData")
+    if value == previous:
+        return
+    data = decode_cursor_data(value)
+    index = system_cursor_index(data)
+    cursor = QCursor(_SYSTEM_CURSOR_SHAPES[index - 1]) if index else None
+    if index is None and (image := cursor_preview_image(data)):
+        payload, x, y = image
+        pixmap = QPixmap()
+        if pixmap.loadFromData(payload):
+            cursor = QCursor(pixmap, x, y)
+    targets = [widget, *widget.findChildren(QLineEdit)]
+    if isinstance(widget, QAbstractScrollArea):
+        targets.append(widget.viewport())
+    elif isinstance(widget, QComboBox):
+        targets.extend((widget.view(), widget.view().viewport()))
+    for target in targets:
+        # 编辑区有自己的 I 形光标，清除资源时恢复控件原有设置。
+        saved = target.property("componentDefaultCursor")
+        if cursor is not None:
+            if saved is None:
+                explicit = target.testAttribute(Qt.WidgetAttribute.WA_SetCursor)
+                target.setProperty("componentDefaultCursor", target.cursor() if explicit else False)
+            target.setCursor(cursor)
+        elif saved is not None:
+            if isinstance(saved, QCursor):
+                target.setCursor(saved)
+            else:
+                target.unsetCursor()
+            target.setProperty("componentDefaultCursor", None)
+    widget.setProperty("componentCursorData", value)
+
+
+def _apply_range_preview(widget: QProgressBar | QSlider | QScrollBar, component: WindowComponent) -> None:
+    properties = dict(component.properties)
+    normalize_range_component_properties(component.kind, properties)
+    widget.setRange(properties["minimum"], properties["maximum"])
+    widget.setValue(properties["value"])
+    vertical = component.kind == "vscrollbar" or properties.get("orientation") == 1
+    widget.setOrientation(Qt.Orientation.Vertical if vertical else Qt.Orientation.Horizontal)
+    if isinstance(widget, QProgressBar):
+        widget.setTextVisible(False)
+    else:
+        widget.setSingleStep(properties["line_step"])
+        widget.setPageStep(properties["page_step"])
+        if isinstance(widget, QScrollBar):
+            widget.setTracking(properties["track_drag"])
+        elif isinstance(widget, DesignerSlider):
+            widget.tick_style = properties.get("tick_style", 0)
+            widget.setTickInterval(properties["tick_frequency"])
+            widget.selection_enabled = bool(properties.get("allow_selection", False))
+            widget.selection_start = properties["selection_start"]
+            widget.selection_length = properties["selection_length"]
 
 
 PREVIEW_BORDER_COLOR = "#9AA5B1"
 PREVIEW_SELECTION_BG = "#C1E3FF"
 PREVIEW_SELECTION_TEXT = "#000000"
 PREVIEW_DISABLED_TEXT = "#A7A6AA"
+RANGE_BORDER_STYLES = (
+    "border: 0;",
+    "border: 2px inset #a0a0a0;",
+    "border: 2px outset #a0a0a0;",
+    "border: 1px inset #a0a0a0;",
+    "border: 2px groove #a0a0a0;",
+    "border: 1px solid #a0a0a0;",
+)
 
 
 def _preview_style(kind: str, properties: dict | None = None) -> str:
@@ -275,16 +494,85 @@ def _preview_style(kind: str, properties: dict | None = None) -> str:
     ``all_v7.png``（九组件探针）逐像素采样得到的；改 SDK 主题时要同步这里。
     """
     properties = properties or {}
-    text_color = QColor(str(properties.get("text_color", "#202124")))
-    background_color = QColor(str(properties.get("background_color", "#ffffff")))
+    text_color = QColor(component_color_text(properties.get("text_color", "#202124")))
+    background_color = QColor(component_color_text(properties.get("background_color", "#ffffff")))
     if not text_color.isValid():
         text_color = QColor("#202124")
     if not background_color.isValid():
         background_color = QColor("#ffffff")
-    common = f"color: {text_color.name()}; background: {background_color.name()};"
-    if kind == "label":
-        return f"QLabel#FormPreviewWidget {{ {common} border: 0; }}"
-    if kind == "button":
+    background = (
+        "transparent" if component_color_text(properties.get("background_color", "")).strip().lower() in {"", "transparent", "none"}
+        else background_color.name()
+    )
+    common = f"color: {text_color.name()}; background: {background};"
+    if kind == "progress":
+        fill = QColor(str(properties.get("fill_color", "#2d7dd2")))
+        color = fill.name() if fill.isValid() else "#2d7dd2"
+        gap = "margin: 1px; width: 8px; height: 8px;" if str(properties.get("draw_mode")) == "0" else ""
+        border = RANGE_BORDER_STYLES[properties.get("border_style", 5)]
+        return (f"QProgressBar#FormPreviewWidget {{ {common} {border} }}"
+                f" QProgressBar#FormPreviewWidget::chunk {{ background: {color}; {gap} }}")
+    if kind == "groupbox":
+        align = {"left": "left", "center": "center", "right": "right"}.get(component_alignment(properties.get("alignment")), "left")
+        background = "transparent" if str(properties.get("background_color")) in {"transparent", ""} else background_color.name()
+        return (f"QGroupBox#FormPreviewWidget {{ color: {text_color.name()}; background: {background};"
+                f" border: 1px solid {PREVIEW_BORDER_COLOR}; margin-top: 0.6em; }}"
+                " QGroupBox#FormPreviewWidget::title { subcontrol-origin: margin;"
+                f" subcontrol-position: top {align}; padding: 0 5px; }}")
+    if kind == "slider":
+        border = RANGE_BORDER_STYLES[properties.get("border_style", 0)]
+        return (f"QSlider#FormPreviewWidget {{ background: {background_color.name()}; {border} }}"
+                " QSlider::groove:horizontal { height: 4px; background: #bbc7d4; }"
+                " QSlider::groove:vertical { width: 4px; background: #bbc7d4; }"
+                " QSlider::handle:horizontal { width: 10px; margin: -3px 0; background: #3478bc; }"
+                " QSlider::handle:vertical { height: 10px; margin: 0 -3px; background: #3478bc; }"
+                " QSlider::handle:disabled { background: #9ba9b8; }")
+    if kind == "spin":
+        return (
+            "QToolButton { background: #f0f0f0; color: black; border: 1px solid #888;"
+            " border-top-color: #fff; border-left-color: #fff; border-radius: 0; }"
+            "QToolButton:pressed { background: #d6d6d6; border: 1px inset #888; }"
+            "QToolButton:disabled { background: #ededed; color: #8f8f8f; }"
+        )
+    if kind == "checked_list":
+        return (
+            "QListWidget { background: white; color: #202124; border: 1px inset #9aa5b1; }"
+            "QListWidget::item { padding: 0 2px; }"
+            "QListWidget::item:selected:!active { background: #eee; color: #202124; }"
+            "QListWidget::indicator { width: 11px; height: 11px; }"
+        )
+    if kind == "grid":
+        return ""
+    if kind == "tabs":
+        return (
+            "QTabWidget::pane { border: 1px solid #9aa5b1; background: white; }"
+            "QTabBar::tab { background: #eee; color: #202124; border: 1px solid #a7a7a7;"
+            " border-radius: 0; padding: 3px 6px; }"
+            "QTabBar::tab:selected { background: #fafafa; }"
+        )
+    if kind == "calendar":
+        return (
+            "QCalendarWidget QTableView { background: white; alternate-background-color: white; color: #202124; }"
+            "QCalendarWidget QWidget#qt_calendar_navigationbar { background: #a6bfd6; }"
+            "QCalendarWidget QToolButton { color: #202124; background: #a6bfd6; }"
+        )
+    if kind in {"hscrollbar", "vscrollbar"}:
+        axis = "horizontal" if kind == "hscrollbar" else "vertical"
+        dimension = "width" if axis == "horizontal" else "height"
+        lead, tail = ("left", "right") if axis == "horizontal" else ("top", "bottom")
+        return (
+            f"QScrollBar:{axis} {{ background: {background_color.name()}; margin: "
+            + ("0 20px;" if axis == "horizontal" else "20px 0;")
+            + " }"
+            + f"QScrollBar::handle:{axis} {{ background: #7d92a8; min-{dimension}: 20px; }}"
+            + f"QScrollBar::sub-line:{axis} {{ background: #adbac7; {dimension}: 20px; subcontrol-position: {lead}; subcontrol-origin: margin; }}"
+            + f"QScrollBar::add-line:{axis} {{ background: #adbac7; {dimension}: 20px; subcontrol-position: {tail}; subcontrol-origin: margin; }}"
+            + f"QScrollBar::add-page:{axis}, QScrollBar::sub-page:{axis} {{ background: none; }}"
+        )
+    if kind in {"label", "canvas", "hyperlink"}:
+        foreground = "color: #1559a5;" if kind == "hyperlink" else ""
+        return f"QLabel#FormPreviewWidget {{ {common} {foreground} border: 0; }}"
+    if kind in {"button", "image_button", "color_picker"}:
         return (
             f"QPushButton#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
             "border-radius: 0; padding: 2px 8px; }"
@@ -297,19 +585,30 @@ def _preview_style(kind: str, properties: dict | None = None) -> str:
             f"QCheckBox#FormPreviewWidget, QRadioButton#FormPreviewWidget {{ {common} spacing: 5px; }}"
             f"QCheckBox#FormPreviewWidget:disabled, QRadioButton#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
-    if kind == "edit":
-        return (
-            f"QLineEdit#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
-            f"border-radius: 0; padding: 2px 4px; selection-background-color: {PREVIEW_SELECTION_BG}; "
-            f"selection-color: {PREVIEW_SELECTION_TEXT}; }}"
-            f"QLineEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
+    if kind == "edit" and not properties.get("allow_multiline"):
+        password_char = ord(str(properties.get("password_char") or "*")[0])
+        border = RANGE_BORDER_STYLES[properties.get("border_style", 5)]
+        inactive = (
+            f"QLineEdit#FormPreviewWidget:!focus {{ selection-background-color: {background}; selection-color: {text_color.name()}; }}"
+            if properties.get("hide_selection", True) else ""
         )
-    if kind == "multiline_edit":
         return (
-            f"QPlainTextEdit#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
+            f"QLineEdit#FormPreviewWidget {{ {common} {border} "
+            f"border-radius: 0; padding: 2px 4px; selection-background-color: {PREVIEW_SELECTION_BG}; "
+            f"selection-color: {PREVIEW_SELECTION_TEXT}; lineedit-password-character: {password_char}; }}"
+            f"QLineEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}" + inactive
+        )
+    if kind == "edit":
+        border = RANGE_BORDER_STYLES[properties.get("border_style", 5)]
+        inactive = (
+            f"QPlainTextEdit#FormPreviewWidget:!focus {{ selection-background-color: {background}; selection-color: {text_color.name()}; }}"
+            if properties.get("hide_selection", True) else ""
+        )
+        return (
+            f"QPlainTextEdit#FormPreviewWidget {{ {common} {border} "
             f"border-radius: 0; padding: 3px; selection-background-color: {PREVIEW_SELECTION_BG}; "
             f"selection-color: {PREVIEW_SELECTION_TEXT}; }}"
-            f"QPlainTextEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
+            f"QPlainTextEdit#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}" + inactive
         )
     if kind == "combo":
         return (
@@ -327,9 +626,9 @@ def _preview_style(kind: str, properties: dict | None = None) -> str:
         return (
             f"QListWidget#FormPreviewWidget {{ {common} border: 1px solid {PREVIEW_BORDER_COLOR}; "
             "outline: none; padding: 1px; }"
-            "QListWidget#FormPreviewWidget::item { padding: 2px 4px; }"
+            f"QListWidget#FormPreviewWidget::item {{ padding: 2px 4px; margin-bottom: {properties.get('row_spacing', 0)}px; }}"
             f"QListWidget#FormPreviewWidget::item:selected {{ background: {PREVIEW_SELECTION_BG}; "
-            f"color: {PREVIEW_SELECTION_TEXT}; }}"
+            f"color: {text_color.name()}; }}"
             f"QListWidget#FormPreviewWidget:disabled {{ color: {PREVIEW_DISABLED_TEXT}; }}"
         )
     if kind == "picture":
@@ -368,52 +667,86 @@ def _preview_palette() -> QPalette:
 
 
 class ComponentToolbox(QListWidget):
-    """提供基础组件并输出稳定组件 key 的拖拽数据。"""
+    """组件列表和图标网格共用同一组条目与拖拽数据。"""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("FormComponentToolbox")
+        self.setAccessibleName("窗体组件")
         self.setDragEnabled(True)
-        self.setMinimumWidth(140)
-        self.setMaximumWidth(210)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._icons = SolutionIcons()
         self.display_mode = "list"
-        self.reload_components()
         self.set_display_mode("list")
+        self.reload_components()
 
     def reload_components(self) -> None:
-        """按当前组件注册表重建工具箱，支持支持库热加载。"""
-        previous_mode = self.display_mode
+        """刷新支持库时按组件 key 恢复选择。"""
+        current = self.currentItem()
+        selected = current.data(Qt.ItemDataRole.UserRole) if current is not None and current.isSelected() else None
+        scroll = self.verticalScrollBar().value()
         self.clear()
         for definition in component_definitions():
-            icon_name = COMPONENT_ICON_BY_KIND.get(definition.key, "component")
-            item = QListWidgetItem(self._icons.icon(icon_name), definition.display_name)
+            item = QListWidgetItem(self._icons.icon(component_icon_name(definition.key)), definition.display_name)
             item.setData(Qt.ItemDataRole.UserRole, definition.key)
-            item.setToolTip(f"单击后在窗体中单击或拖动创建{definition.display_name}")
+            item.setToolTip(definition.display_name)
+            self._format_item(item)
             self.addItem(item)
-        self.set_display_mode(previous_mode)
+            if definition.key == selected:
+                self.setCurrentItem(item)
+        self.doItemsLayout()
+        self.verticalScrollBar().setValue(scroll)
+
+    def _format_item(self, item: QListWidgetItem) -> None:
+        if self.display_mode == "icon":
+            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
+            item.setSizeHint(QSize())
+        else:
+            item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            item.setSizeHint(QSize(0, max(26, self.fontMetrics().height() + 8)))
+
+    def _update_icon_grid(self) -> None:
+        # 提前为垂直滚动条留位，防止出现后把末列挤到下一行。
+        width = self.contentsRect().width() - self.verticalScrollBar().sizeHint().width() - 2
+        columns = max(1, width // 68)
+        height = 34 + 2 * self.fontMetrics().lineSpacing()
+        size = QSize(max(1, width // columns), height)
+        if self.gridSize() != size:
+            self.setGridSize(size)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.display_mode == "icon":
+            self._update_icon_grid()
 
     def set_display_mode(self, mode: str) -> None:
-        """在同一组件数据源上切换列表或图标布局。"""
+        """切换布局并保留当前条目。"""
         if mode not in {"list", "icon"}:
             raise ValueError(f"不支持的组件显示方式：{mode}")
         self.display_mode = mode
-        if mode == "list":
-            self.setViewMode(QListView.ViewMode.ListMode)
-            self.setFlow(QListView.Flow.TopToBottom)
-            self.setWrapping(False)
-            self.setResizeMode(QListView.ResizeMode.Fixed)
-            self.setIconSize(QSize(18, 18))
-            self.setGridSize(QSize())
-            self.setSpacing(1)
+        icons = mode == "icon"
+        self.setViewMode(QListView.ViewMode.IconMode if icons else QListView.ViewMode.ListMode)
+        self.setMovement(QListView.Movement.Static)
+        self.setFlow(QListView.Flow.LeftToRight if icons else QListView.Flow.TopToBottom)
+        self.setWrapping(icons)
+        self.setWordWrap(icons)
+        self.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setSpacing(0)
+        self.setIconSize(QSize(26, 26) if icons else QSize(18, 18))
+        if icons:
+            self._update_icon_grid()
         else:
-            self.setViewMode(QListView.ViewMode.IconMode)
-            self.setFlow(QListView.Flow.LeftToRight)
-            self.setWrapping(True)
-            self.setResizeMode(QListView.ResizeMode.Adjust)
-            self.setIconSize(QSize(32, 32))
-            self.setGridSize(QSize(78, 62))
-            self.setSpacing(3)
+            self.setGridSize(QSize())
+        for row in range(self.count()):
+            item = self.item(row)
+            if item is not None:
+                self._format_item(item)
+        self.doItemsLayout()
+        current = self.currentItem()
+        if current is not None and current.isSelected():
+            self.scrollToItem(current)
 
     def startDrag(self, _supported_actions) -> None:
         item = self.currentItem()
@@ -424,6 +757,27 @@ class ComponentToolbox(QListWidget):
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.CopyAction)
+
+
+class ComponentGeometryPreview(QWidget):
+    """在拖动期间只绘制虚线轮廓。"""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def show_rect(self, rect: QRect) -> None:
+        if not self.isHidden() and self.geometry() == rect:
+            return
+        self.setGeometry(rect)
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setPen(QPen(QColor("#20874c"), 1, Qt.PenStyle.DashLine))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
 
 class DesignerOverlay(QFrame):
@@ -544,12 +898,14 @@ class DesignerItem(QFrame):
     interaction_started = Signal(str, str)
     move_previewed = Signal(str, int, int)
     move_committed = Signal(str)
+    resize_previewed = Signal(object)
     geometry_committed = Signal(str, int, int, int, int)
     event_requested = Signal(str, str)
     context_menu_requested = Signal(str, object)
 
     def __init__(self, component: WindowComponent, parent: QWidget):
         super().__init__(parent)
+        self.component = component
         self.component_id = component.id
         self.kind = component.kind
         self.text = component.text
@@ -567,8 +923,8 @@ class DesignerItem(QFrame):
         self.setStyleSheet("background: transparent; border: 0;")
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.preview = create_component_preview(component, self, self._project_root())
+        self._preview_signature = deepcopy(self._appearance(component))
         self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.preview.setCursor(Qt.CursorShape.SizeAllCursor)
         self.overlay = DesignerOverlay(self, parent)
         self.update_component(component)
 
@@ -577,19 +933,32 @@ class DesignerItem(QFrame):
         canvas = self.parent()
         return getattr(canvas, "project_root", None) if isinstance(canvas, FormCanvas) else None
 
+    def _appearance(self, component: WindowComponent) -> tuple:
+        return component.kind, component.name, component.text, component.properties, self._project_root()
+
     def update_component(self, component: WindowComponent) -> None:
         previous_kind = self.kind
         self.kind = component.kind
         self.text = component.text
+        self.component = component
         self.component_name = component.name
         self.locked = bool(component.locked)
         self.setGeometry(component.x, component.y, component.width, component.height)
         self.setToolTip(f"{COMPONENT_DEFINITION_BY_KEY[component.kind].display_name} · {component.name}")
-        if previous_kind != component.kind:
+        appearance = self._appearance(component)
+        edit_mode_changed = component.kind == "edit" and (
+            isinstance(self.preview, DesignerMultilineEdit) != bool(component.properties.get("allow_multiline"))
+        )
+        if previous_kind != component.kind or edit_mode_changed:
+            self.preview.hide()
             self.preview.deleteLater()
             self.preview = create_component_preview(component, self, self._project_root())
-            self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not self.preview_mode)
-        _apply_component_preview(self.preview, component, self._project_root())
+            self.set_preview_mode(self.preview_mode)
+            self.preview.show()
+        elif appearance != self._preview_signature:
+            _apply_component_preview(self.preview, component, self._project_root())
+        if appearance != self._preview_signature:
+            self._preview_signature = deepcopy(appearance)
         self.preview.setGeometry(self.rect())
         self.preview.lower()
         self._sync_overlay_geometry()
@@ -598,7 +967,6 @@ class DesignerItem(QFrame):
         if not self.preview_mode:
             cursor = Qt.CursorShape.ArrowCursor if self.locked else Qt.CursorShape.SizeAllCursor
             self.setCursor(cursor)
-            self.preview.setCursor(cursor)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -622,15 +990,37 @@ class DesignerItem(QFrame):
     def set_preview_mode(self, enabled: bool) -> None:
         """切换设计态和预览态，预览态允许真实控件接收鼠标和键盘输入。"""
         self.preview_mode = bool(enabled)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus if self.preview_mode else Qt.FocusPolicy.StrongFocus)
         self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not self.preview_mode)
+        if self.component.kind in BUILTIN_COMPONENT_KEYS:
+            definition = COMPONENT_DEFINITION_BY_KEY[self.component.kind]
+            if not self.preview_mode or "tab_stop" not in definition.properties:
+                focus = Qt.FocusPolicy.NoFocus
+            elif self.component.properties.get("tab_stop", True):
+                focus = Qt.FocusPolicy.StrongFocus
+            else:
+                focus = Qt.FocusPolicy.ClickFocus
+            self.preview.setFocusPolicy(focus)
+            # 日期框、调节器和月历含子控件，也要遵守整项的焦点设置。
+            for child in self.preview.findChildren(QWidget):
+                saved = child.property("componentTabFocusPolicy")
+                if isinstance(saved, Qt.FocusPolicy):
+                    if focus & Qt.FocusPolicy.TabFocus:
+                        child.setFocusPolicy(saved)
+                        child.setProperty("componentTabFocusPolicy", None)
+                    else:
+                        child.setFocusPolicy(focus)
+                elif not focus & Qt.FocusPolicy.TabFocus and child.focusPolicy() & Qt.FocusPolicy.TabFocus:
+                    child.setProperty("componentTabFocusPolicy", child.focusPolicy())
+                    child.setFocusPolicy(focus)
+        if isinstance(self.preview, AnimationPreview):
+            self.preview.set_interactive(self.preview_mode)
         if self.preview_mode:
             self.unsetCursor()
-            self.preview.unsetCursor()
             self.overlay.unsetCursor()
         else:
             cursor = Qt.CursorShape.ArrowCursor if self.locked else Qt.CursorShape.SizeAllCursor
             self.setCursor(cursor)
-            self.preview.setCursor(cursor)
             self.overlay.setCursor(cursor)
         self.overlay.setVisible(not self.preview_mode and self.is_selected)
         if not self.preview_mode and self.is_active:
@@ -684,6 +1074,7 @@ class DesignerItem(QFrame):
         ):
             # 易语言双击按钮进入“被单击”，而不是“被双击”；默认事件取
             # 支持库声明的第一个事件，其余事件仍在属性栏选择。
+            self._operation = ""
             self.event_requested.emit(self.component_id, definition.events[0])
             event.accept()
             return
@@ -708,7 +1099,13 @@ class DesignerItem(QFrame):
             self.move_previewed.emit(self.component_id, delta.x(), delta.y())
             event.accept()
             return
+        self.resize_previewed.emit(self._resize_rect(delta))
+        event.accept()
+
+    def _resize_rect(self, delta: QPoint) -> QRect:
         rect = QRect(self._start_geometry)
+        if delta.isNull():
+            return rect
         if "l" in self._operation:
             rect.setLeft(min(rect.right() - 15, rect.left() + delta.x()))
         if "r" in self._operation:
@@ -717,18 +1114,19 @@ class DesignerItem(QFrame):
             rect.setTop(min(rect.bottom() - 15, rect.top() + delta.y()))
         if "b" in self._operation:
             rect.setBottom(max(rect.top() + 15, rect.bottom() + delta.y()))
-        self.setGeometry(self._bounded(rect))
-        event.accept()
+        return self._bounded(self._snap(rect))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._operation:
             if self._operation == "move":
+                delta = event.globalPosition().toPoint() - self._press_global
+                self.move_previewed.emit(self.component_id, delta.x(), delta.y())
                 self._operation = ""
                 self.move_committed.emit(self.component_id)
                 event.accept()
                 return
-            rect = self._snap(self._bounded(self.geometry()))
-            self.setGeometry(rect)
+            delta = event.globalPosition().toPoint() - self._press_global
+            rect = self._resize_rect(delta)
             self._operation = ""
             self.geometry_committed.emit(self.component_id, rect.x(), rect.y(), rect.width(), rect.height())
             event.accept()
@@ -832,7 +1230,6 @@ class SelectionBoundsOverlay(QFrame):
 class FormCanvas(QFrame):
     """承载设计期组件，处理网格、选中和工具箱拖放。"""
 
-    component_dropped = Signal(str, int, int)
     component_placed = Signal(str, int, int, int, int)
     component_placement_cancelled = Signal()
     component_selected = Signal(str, int)
@@ -855,6 +1252,7 @@ class FormCanvas(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("#FormDesignCanvas { background: #f0f0f0; border: 0; }")
+        self._radio_groups: list[QButtonGroup] = []
         self.items: dict[str, DesignerItem] = {}
         self.selected_ids: set[str] = set()
         self.active_id = ""
@@ -862,6 +1260,7 @@ class FormCanvas(QFrame):
         self.project_root: Path | None = None
         self._interaction_source = ""
         self._interaction_mode = ""
+        self._move_delta = QPoint()
         self._interaction_geometries: dict[str, QRect] = {}
         self._selection_origin = QPoint()
         self._selection_modifiers = 0
@@ -880,14 +1279,7 @@ class FormCanvas(QFrame):
         self._placement_origin = QPoint()
         self._placing_component = False
         self._placement_dragging = False
-        self._placement_band = QRubberBand(QRubberBand.Shape.Rectangle, self)
-        self._placement_band.setObjectName("FormComponentPlacementBand")
-        self._placement_band.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._placement_band.setStyleSheet(
-            "#FormComponentPlacementBand { background: rgba(32, 135, 76, 35); "
-            "border: 1px solid #20874c; }"
-        )
-        self._placement_band.hide()
+        self._placement_band = ComponentGeometryPreview(self)
         self.selection_overlay = SelectionBoundsOverlay(self)
         self.selection_overlay.setGeometry(self.rect())
         self.selection_overlay.hide()
@@ -922,15 +1314,7 @@ class FormCanvas(QFrame):
         for component in ordered_components:
             item = self.items.get(component.id)
             if item is None:
-                item = DesignerItem(component, self)
-                item.selected.connect(self.component_selected)
-                item.interaction_started.connect(self._begin_interaction)
-                item.move_previewed.connect(self._preview_group_move)
-                item.move_committed.connect(self._commit_group_move)
-                item.geometry_committed.connect(self._commit_single_geometry)
-                item.event_requested.connect(self.component_event_requested)
-                item.context_menu_requested.connect(self.context_menu_requested)
-                self.items[component.id] = item
+                item = self.add_component_item(component, sync_radio=False)
             else:
                 item.update_component(component)
             item.set_selected(
@@ -944,18 +1328,211 @@ class FormCanvas(QFrame):
             item.show()
             item.raise_()
             item.overlay.raise_()
+        self._sync_radio_groups()
+        self._sync_grid_sources()
+        self._update_container_visibility()
+        self._update_preview_tab_order()
         self.selection_overlay.setGeometry(self.rect())
         self.selection_overlay.update_bounds()
         self.update()
 
+    def add_component_item(self, component: WindowComponent, *, sync_radio: bool = True) -> DesignerItem:
+        """挂接单个组件。新放置的组件位于现有控件之上。"""
+        item = DesignerItem(component, self)
+        item.selected.connect(self.component_selected)
+        item.interaction_started.connect(self._begin_interaction)
+        item.move_previewed.connect(self._preview_group_move)
+        item.move_committed.connect(self._commit_group_move)
+        item.resize_previewed.connect(self._placement_band.show_rect)
+        item.geometry_committed.connect(self._commit_single_geometry)
+        item.event_requested.connect(self.component_event_requested)
+        item.context_menu_requested.connect(self.context_menu_requested)
+        self.items[component.id] = item
+        if sync_radio and isinstance(item.preview, QRadioButton):
+            self._sync_radio_groups()
+        if isinstance(item.preview, QTabWidget):
+            item.preview.currentChanged.connect(self._update_container_visibility)
+        elif isinstance(item.preview, GridPreview):
+            item.preview.currentCellChanged.connect(self._sync_grid_edits)
+            item.preview.itemChanged.connect(self._sync_grid_edits)
+        item.show()
+        if sync_radio:
+            item.set_preview_mode(self.preview_mode)
+        self._update_container_visibility()
+        if sync_radio:
+            self._update_preview_tab_order()
+        return item
+
+    def _sync_radio_groups(self) -> None:
+        for group in self._radio_groups:
+            for button in group.buttons():
+                group.removeButton(button)
+            group.deleteLater()
+        groups: dict[str, QButtonGroup] = {}
+        for item in sorted(self.items.values(), key=lambda entry: entry.component.z_order):
+            if not isinstance(item.preview, QRadioButton):
+                continue
+            radio = item.preview
+            radio.setAutoExclusive(False)
+            radio.setChecked(bool(item.component.properties.get("checked", False)))
+            name = str(item.component.properties.get("group") or "")
+            if not name:
+                continue
+            if name not in groups:
+                groups[name] = QButtonGroup(self)
+            group = groups[name]
+            checked = group.checkedButton()
+            if checked is not None and radio.isChecked():
+                radio.setChecked(False)
+                group.addButton(radio)
+                radio.setChecked(True)
+            else:
+                group.addButton(radio)
+        self._radio_groups = list(groups.values())
+
+    def _sync_grid_sources(self) -> None:
+        grids = {item.component.name: item for item in self.items.values() if isinstance(item.preview, GridPreview)}
+        for item in grids.values():
+            source_name = item.component.properties.get("data_source")
+            source = grids.get(source_name) if isinstance(source_name, str) else None
+            props = component_preview_properties("grid", item.component.properties)
+            if source is not None and source is not item:
+                source_props = component_preview_properties("grid", source.component.properties)
+                props.update({key: source_props.get(key, "") for key in ("columns", "rows")})
+            if props.get("data_source") or item.preview.has_bound_source:
+                item.preview.configure(props)
+                item.preview.has_bound_source = source is not None and source is not item
+        self._sync_grid_edits()
+
+    def _sync_grid_edits(self, *_args: object) -> None:
+        if not self.preview_mode:
+            return
+        grids = {item.component.name: item.preview for item in self.items.values() if isinstance(item.preview, GridPreview)}
+        for item in self.items.values():
+            widget = item.preview
+            if not isinstance(widget, (DesignerLineEdit, DesignerMultilineEdit)):
+                continue
+            source = str(item.component.properties.get("data_source") or "")
+            column_name = str(item.component.properties.get("data_column") or "")
+            grid = grids.get(source)
+            if grid is None or not column_name:
+                continue
+            names = [
+                header.text() if (header := grid.horizontalHeaderItem(index)) is not None else str(index + 1)
+                for index in range(grid.columnCount())
+            ]
+            if column_name in names:
+                column = names.index(column_name)
+            elif column_name.isascii() and column_name.isdecimal() and len(column_name.lstrip("0")) <= 5:
+                column = int(column_name.lstrip("0") or "0") - 1
+            else:
+                continue
+            if not 0 <= column < len(names):
+                continue
+            cell = grid.item(max(0, grid.currentRow()), column)
+            text = cell.text() if cell is not None else ""
+            current = widget.text() if isinstance(widget, DesignerLineEdit) else widget.toPlainText()
+            if text != current:
+                properties = component_preview_properties(item.component.kind, item.component.properties)
+                widget.apply_preview_text(text, properties["max_length"])
+
+    def _update_container_visibility(self, _index: int = -1) -> None:
+        for item in self.items.values():
+            component = item.component
+            nonvisual = component.kind in NONVISUAL_COMPONENT_KINDS
+            visible = not (self.preview_mode and nonvisual)
+            bounds = item.geometry()
+            clipped = bounds
+            seen = {component.id}
+            child = component
+            while visible and child.parent_id and child.parent_id not in seen:
+                parent = self.items.get(child.parent_id)
+                if parent is None or parent.component.kind not in CONTAINER_COMPONENT_KINDS or nonvisual:
+                    break
+                seen.add(child.parent_id)
+                if self.preview_mode:
+                    visible = bool(parent.component.properties.get("visible", True))
+                    frame = parent.geometry()
+                    if isinstance(parent.preview, QTabWidget):
+                        frame.setTop(frame.top() + parent.preview.tabBar().height())
+                    clipped = clipped.intersected(frame)
+                    visible = visible and not clipped.isEmpty()
+                if isinstance(parent.preview, QTabWidget):
+                    try:
+                        page = int(child.properties.get("tab_page", 0))
+                    except (TypeError, ValueError, OverflowError):
+                        page = 0
+                    visible = visible and parent.preview.currentIndex() == page
+                child = parent.component
+            if self.preview_mode and visible and clipped != bounds:
+                item.setMask(QRegion(clipped.translated(-bounds.topLeft())))
+            elif not item.mask().isEmpty():
+                item.clearMask()
+            item.setVisible(visible)
+            if not visible:
+                item.overlay.hide()
+            elif not self.preview_mode and item.is_selected:
+                item.overlay.show()
+
+    def _preview_focus_items(self) -> list[DesignerItem]:
+        return sorted(self.items.values(), key=lambda item: (
+            component_tab_order(item.component.properties.get("tab_order")), item.component.z_order,
+        ))
+
+    def _update_preview_tab_order(self) -> None:
+        if self.preview_mode:
+            widgets = [item.preview for item in self._preview_focus_items()
+                       if item.preview.focusPolicy() & Qt.FocusPolicy.TabFocus]
+            for before, after in pairwise(widgets):
+                QWidget.setTabOrder(before, after)
+
+    def focusNextPrevChild(self, next: bool) -> bool:
+        if self.preview_mode and self._move_preview_focus(next):
+            return True
+        return super().focusNextPrevChild(next)
+
+    def _move_preview_focus(self, forward: bool, *, with_arrows: bool = False) -> bool:
+        items = [item for item in self._preview_focus_items() if item.preview.isVisible() and item.preview.isEnabled()]
+        widget = QApplication.focusWidget()
+        if widget is None:
+            return False
+        current = next((index for index, item in enumerate(items)
+                        if item.preview is widget or item.preview.isAncestorOf(widget)), None)
+        if current is None or (with_arrows and items[current].component.kind not in COMPONENT_ARROW_FOCUS_KINDS):
+            return False
+        step = 1 if forward else -1
+        reason = Qt.FocusReason.TabFocusReason if forward else Qt.FocusReason.BacktabFocusReason
+        for offset in range(1, len(items) + 1):
+            target = items[(current + step * offset) % len(items)].preview
+            if target.focusPolicy() & Qt.FocusPolicy.TabFocus:
+                target.setFocus(reason)
+                return True
+        return False
+
     def set_preview_mode(self, enabled: bool) -> None:
         """切换画布的真实控件预览模式。"""
-        self.preview_mode = bool(enabled)
+        enabled = bool(enabled)
+        if enabled == self.preview_mode:
+            return
+        self.preview_mode = enabled
         if self.preview_mode:
             self._finish_box_selection(cancel=True)
             self.cancel_component_placement()
         for item in self.items.values():
+            old_block = item.preview.blockSignals(True)
+            try:
+                _apply_component_preview(item.preview, item.component, item._project_root())
+                if isinstance(item.preview, CanvasPreview):
+                    item.preview.reset()
+                elif isinstance(item.preview, AnimationPreview):
+                    item.preview.reset_preview()
+            finally:
+                item.preview.blockSignals(old_block)
             item.set_preview_mode(self.preview_mode)
+        self._sync_radio_groups()
+        self._sync_grid_sources()
+        self._update_container_visibility()
+        self._update_preview_tab_order()
         self.selection_overlay.setVisible(not self.preview_mode and bool(self.selected_ids))
         self.selection_overlay.update_bounds()
         self.setFocusPolicy(
@@ -1005,31 +1582,43 @@ class FormCanvas(QFrame):
             item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
             item.overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
 
-    def _component_placement_rect(self, current: QPoint) -> QRect:
-        """生成最终放置矩形，并逐项补足组件默认宽高。"""
-        default_width = self._pending_component_size.width()
-        default_height = self._pending_component_size.height()
+    def _component_placement_rect(self, current: QPoint, *, dragged: bool) -> QRect:
+        """单击使用默认尺寸，拖绘使用鼠标划出的尺寸。"""
+        if not dragged:
+            return self._placement_geometry(
+                self._placement_origin.x(), self._placement_origin.y(),
+                self._pending_component_size.width(), self._pending_component_size.height(),
+            )
         delta_x = current.x() - self._placement_origin.x()
         delta_y = current.y() - self._placement_origin.y()
-        width = max(default_width, abs(delta_x))
-        height = max(default_height, abs(delta_y))
-        left = self._placement_origin.x() if delta_x >= 0 else self._placement_origin.x() - width
-        top = self._placement_origin.y() if delta_y >= 0 else self._placement_origin.y() - height
-        width = min(width, self.width())
-        height = min(height, self.height())
-        left = max(0, min(left, max(0, self.width() - width)))
-        top = max(0, min(top, max(0, self.height() - height)))
+        width = self._placement_extent(abs(delta_x))
+        height = self._placement_extent(abs(delta_y))
+        # 反向拖动时，按最终尺寸从按下的位置往回放置。
+        left = self._placement_origin.x() - width if delta_x < 0 else self._placement_origin.x()
+        top = self._placement_origin.y() - height if delta_y < 0 else self._placement_origin.y()
+        return self._placement_geometry(left, top, width, height)
+
+    @staticmethod
+    def _placement_extent(value: int) -> int:
+        return max(WindowComponent.MIN_DESIGN_SIZE, round(value / GRID_SIZE) * GRID_SIZE)
+
+    def _placement_geometry(self, x: float, y: float, width: int, height: int) -> QRect:
+        width, height = min(width, self.width()), min(height, self.height())
+        left = max(0, min(round(x / GRID_SIZE) * GRID_SIZE, self.width() - width))
+        top = max(0, min(round(y / GRID_SIZE) * GRID_SIZE, self.height() - height))
         return QRect(left, top, width, height)
 
-    def _component_drag_preview_rect(self, current: QPoint) -> QRect:
-        """按鼠标当前位置生成预览矩形，不提前套用组件默认尺寸。"""
-        current_x = max(0, min(current.x(), self.width()))
-        current_y = max(0, min(current.y(), self.height()))
-        delta_x = current_x - self._placement_origin.x()
-        delta_y = current_y - self._placement_origin.y()
-        left = min(self._placement_origin.x(), current_x)
-        top = min(self._placement_origin.y(), current_y)
-        return QRect(left, top, max(1, abs(delta_x)), max(1, abs(delta_y)))
+    def _drop_placement(self, event) -> tuple[str, QRect] | None:
+        mime = event.mimeData()
+        if self.preview_mode or not mime.hasFormat(COMPONENT_MIME):
+            return None
+        kind = bytes(mime.data(COMPONENT_MIME)).decode("utf-8", "replace")
+        definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+        if definition is None:
+            return None
+        point = event.position().toPoint()
+        width, height = definition.default_width, definition.default_height
+        return kind, self._placement_geometry(point.x() - width / 2, point.y() - height / 2, width, height)
 
     def _has_placement_dragged(self, current: QPoint) -> bool:
         """判断鼠标移动量是否达到组件拖动创建阈值。"""
@@ -1068,31 +1657,24 @@ class FormCanvas(QFrame):
     def _preview_group_move(self, component_id: str, delta_x: int, delta_y: int) -> None:
         if component_id != self._interaction_source or self._interaction_mode != "move":
             return
-        delta_x, delta_y = self._clamped_group_delta(delta_x, delta_y)
-        for item_id, start_rect in self._interaction_geometries.items():
-            rect = QRect(start_rect)
-            rect.translate(delta_x, delta_y)
-            self.items[item_id].setGeometry(rect)
-        self.selection_overlay.update_bounds()
+        delta_x, delta_y = self._clamped_group_delta(round(delta_x / GRID_SIZE) * GRID_SIZE,
+                                                     round(delta_y / GRID_SIZE) * GRID_SIZE)
+        self._move_delta = QPoint(delta_x, delta_y)
+        if not self._move_delta.isNull() or not self._placement_band.isHidden():
+            bounds = QRect()
+            for rect in self._interaction_geometries.values():
+                bounds = bounds.united(rect)
+            self._placement_band.show_rect(bounds.translated(self._move_delta))
 
     def _commit_group_move(self, component_id: str) -> None:
         if component_id != self._interaction_source or self._interaction_mode != "move":
             return
-        source_start = self._interaction_geometries.get(component_id)
-        source_item = self.items.get(component_id)
-        if source_start is None or source_item is None:
+        if self._move_delta.isNull():
             self._clear_interaction()
             return
-        delta_x = source_item.x() - source_start.x()
-        delta_y = source_item.y() - source_start.y()
-        delta_x = int(round(delta_x / GRID_SIZE) * GRID_SIZE)
-        delta_y = int(round(delta_y / GRID_SIZE) * GRID_SIZE)
-        delta_x, delta_y = self._clamped_group_delta(delta_x, delta_y)
         changes: dict[str, dict[str, int]] = {}
         for item_id, start_rect in self._interaction_geometries.items():
-            rect = QRect(start_rect)
-            rect.translate(delta_x, delta_y)
-            self.items[item_id].setGeometry(rect)
+            rect = start_rect.translated(self._move_delta)
             changes[item_id] = {
                 "x": rect.x(),
                 "y": rect.y(),
@@ -1113,6 +1695,9 @@ class FormCanvas(QFrame):
     ) -> None:
         self.selection_overlay.update_bounds()
         self._clear_interaction()
+        item = self.items.get(component_id)
+        if item is not None and item.geometry() == QRect(x, y, width, height):
+            return
         self.geometry_changes_committed.emit({
             component_id: {
                 "x": x,
@@ -1144,6 +1729,8 @@ class FormCanvas(QFrame):
         self._interaction_source = ""
         self._interaction_mode = ""
         self._interaction_geometries = {}
+        self._move_delta = QPoint()
+        self._placement_band.hide()
 
     def _finish_box_selection(self, *, cancel: bool = False) -> None:
         """结束框选并清理临时选择框。"""
@@ -1172,9 +1759,14 @@ class FormCanvas(QFrame):
             return
         painter = QPainter(self)
         painter.setPen(QColor("#d4d4d4"))
-        for x in range(GRID_SIZE, self.width(), GRID_SIZE):
-            for y in range(GRID_SIZE, self.height(), GRID_SIZE):
-                painter.drawPoint(x, y)
+        region = event.region()
+        dirty = event.rect().intersected(self.rect())
+        start_x = max(GRID_SIZE, ((dirty.left() + GRID_SIZE - 1) // GRID_SIZE) * GRID_SIZE)
+        start_y = max(GRID_SIZE, ((dirty.top() + GRID_SIZE - 1) // GRID_SIZE) * GRID_SIZE)
+        for x in range(start_x, dirty.right() + 1, GRID_SIZE):
+            for y in range(start_y, dirty.bottom() + 1, GRID_SIZE):
+                if region.contains(QPoint(x, y)):
+                    painter.drawPoint(x, y)
         # 右下角画三条斜线，提示窗体外框可以拖动缩放。
         if self.width() > 24 and self.height() > 24:
             painter.setPen(QColor("#9AA5B1"))
@@ -1191,7 +1783,9 @@ class FormCanvas(QFrame):
                 self._placement_origin = event.position().toPoint()
                 self._placing_component = True
                 self._placement_dragging = False
-                self._placement_band.hide()
+                self._placement_band.show_rect(
+                    self._component_placement_rect(self._placement_origin, dragged=False),
+                )
                 event.accept()
                 return
             self._selection_origin = event.position().toPoint()
@@ -1212,11 +1806,7 @@ class FormCanvas(QFrame):
                     event.accept()
                     return
                 self._placement_dragging = True
-            self._placement_band.setGeometry(
-                self._component_drag_preview_rect(current)
-            )
-            self._placement_band.show()
-            self._placement_band.raise_()
+            self._placement_band.show_rect(self._component_placement_rect(current, dragged=True))
             event.accept()
             return
         if not self._selection_pressed:
@@ -1237,8 +1827,7 @@ class FormCanvas(QFrame):
                 kind = self._pending_component_kind
                 release_point = event.position().toPoint()
                 dragged = self._placement_dragging or self._has_placement_dragged(release_point)
-                target_point = release_point if dragged else self._placement_origin
-                rect = self._component_placement_rect(target_point)
+                rect = self._component_placement_rect(release_point, dragged=dragged)
                 self.cancel_component_placement(notify=False)
                 self.component_placed.emit(
                     kind,
@@ -1263,23 +1852,36 @@ class FormCanvas(QFrame):
         super().mouseReleaseEvent(event)
 
     def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasFormat(COMPONENT_MIME):
-            event.acceptProposedAction()
+        self.dragMoveEvent(event)
 
     def dragMoveEvent(self, event) -> None:
-        if event.mimeData().hasFormat(COMPONENT_MIME):
+        placement = self._drop_placement(event)
+        if placement is not None:
+            self._placement_band.show_rect(placement[1])
             event.acceptProposedAction()
+            # 预览位置随光标变化，只接受当前像素，避免平台跳过后续移动通知。
+            event.accept(QRect(event.position().toPoint(), QSize(1, 1)))
+
+    def dragLeaveEvent(self, event) -> None:
+        self._placement_band.hide()
+        event.accept()
 
     def dropEvent(self, event) -> None:
-        if not event.mimeData().hasFormat(COMPONENT_MIME):
+        self._placement_band.hide()
+        placement = self._drop_placement(event)
+        if placement is None:
             return
-        kind = bytes(event.mimeData().data(COMPONENT_MIME)).decode("utf-8", "replace")
-        point = event.position().toPoint()
-        self.component_dropped.emit(kind, point.x(), point.y())
+        kind, rect = placement
+        self.component_placed.emit(kind, rect.x(), rect.y(), rect.width(), rect.height())
         event.acceptProposedAction()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if self.preview_mode:
+            arrows = (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down)
+            if (event.key() in arrows and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                    and self._move_preview_focus(event.key() in arrows[2:], with_arrows=True)):
+                event.accept()
+                return
             return super().keyPressEvent(event)
         if event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}:
             self.delete_requested.emit()
@@ -1611,10 +2213,13 @@ class FormDesignerPage(QWidget):
     """组合工具箱和画布的 DUI 窗体设计页。"""
 
     document_changed = Signal()
+    component_added = Signal()
+    geometry_changed = Signal()
     selection_changed = Signal(str, str)
     history_requested = Signal(bool)
     event_handler_requested = Signal(str, str, str)
     support_library_requested = Signal(str)
+    placed_component_library_requested = Signal(str)
     support_library_detail_requested = Signal(str, str, object)
     code_page_requested = Signal(str)
     previous_location_requested = Signal()
@@ -1638,7 +2243,6 @@ class FormDesignerPage(QWidget):
         self.window_frame.context_menu_requested.connect(
             lambda position: self.show_context_menu("", position)
         )
-        self.canvas.component_dropped.connect(self._add_component)
         self.canvas.component_placed.connect(self._add_component_rect)
         self.canvas.component_placement_cancelled.connect(self._clear_toolbox_component)
         self.toolbox.itemClicked.connect(self._select_toolbox_component)
@@ -1779,8 +2383,8 @@ class FormDesignerPage(QWidget):
     def _toolbox_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("FormToolboxPanel")
-        panel.setMinimumWidth(156)
-        panel.setMaximumWidth(230)
+        panel.setMinimumWidth(174)
+        panel.setMaximumWidth(286)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -1799,23 +2403,30 @@ class FormDesignerPage(QWidget):
         display_row = QHBoxLayout()
         display_row.setContentsMargins(0, 0, 0, 0)
         display_row.setSpacing(2)
-        display_label = QLabel("显示")
-        display_label.setObjectName("MutedLabel")
-        display_row.addWidget(display_label)
-        display_row.addStretch(1)
         self.toolbox_mode_group = QButtonGroup(self)
         self.toolbox_mode_group.setExclusive(True)
-        for text, mode in (("列表", "list"), ("图标", "icon")):
+        icons = SolutionIcons()
+        for text, mode, icon in (
+            ("列表", "list", "toolbox_list"),
+            ("图标", "icon", "toolbox_grid"),
+        ):
             button = QToolButton()
+            button.setObjectName(f"FormToolbox{mode.title()}Mode")
             button.setText(text)
+            button.setIcon(icons.icon(icon))
+            button.setIconSize(QSize(14, 14))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setCheckable(True)
             button.setChecked(mode == self.toolbox.display_mode)
+            button.setAccessibleName(f"{text}模式")
             button.setToolTip(f"以{text}方式显示组件")
             button.clicked.connect(lambda _checked=False, value=mode: self.toolbox.set_display_mode(value))
             self.toolbox_mode_group.addButton(button)
             display_row.addWidget(button)
         hint = QLabel("单击组件后，在窗体中单击或拖动创建")
         hint.setObjectName("PanelHint")
+        hint.setWordWrap(True)
         layout.addLayout(header_row)
         layout.addLayout(display_row)
         layout.addWidget(hint)
@@ -1847,6 +2458,8 @@ class FormDesignerPage(QWidget):
     def reload_components(self) -> None:
         """支持库重新扫描后刷新当前设计页工具箱。"""
         self.toolbox.reload_components()
+        if self.canvas.pending_component_kind and self.toolbox.currentItem() is None:
+            self._clear_toolbox_component()
         self.refresh_from_document()
 
     def load_selected_component_support_library(self) -> None:
@@ -1890,7 +2503,7 @@ class FormDesignerPage(QWidget):
 
     def open_form_assembly(self) -> None:
         """打开当前窗体默认事件所属程序集。"""
-        assembly = next(iter(self.document.program.assemblies), None)
+        assembly = self.editor.event_assembly()
         if assembly is not None:
             self.code_page_requested.emit(assembly.id)
 
@@ -2002,7 +2615,7 @@ class FormDesignerPage(QWidget):
         action("菜单编辑器", self.open_menu_editor, icon="menu_editor", shortcut="Ctrl+E", enabled=available)
         action("预览", lambda: self.set_preview_mode(not self.preview_mode), icon="preview", shortcut="Ctrl+Enter", checkable=True, checked=self.preview_mode)
         action("跳回先前位置", self.previous_location_requested.emit, icon="locate", shortcut="Ctrl+J")
-        action("到对应窗口程序集", self.open_form_assembly, icon="assembly", shortcut="Ctrl+U", enabled=bool(self.document.program.assemblies))
+        action("到对应窗口程序集", self.open_form_assembly, icon="assembly", shortcut="Ctrl+U", enabled=self.editor.event_assembly() is not None)
         return menu
 
     def show_context_menu(self, component_id: str, global_position: object) -> None:
@@ -2118,14 +2731,17 @@ class FormDesignerPage(QWidget):
             item for item in dict.fromkeys(component_ids)
             if item in valid_ids
         ]
-        self.selected_component_ids = selected
-        self.active_component_id = active_id if active_id in selected else (
+        active_id = active_id if active_id in selected else (
             selected[-1] if selected else ""
         )
         if anchor is not None:
             self.selection_anchor_id = anchor if anchor in valid_ids else ""
         elif self.selection_anchor_id not in valid_ids:
-            self.selection_anchor_id = self.active_component_id
+            self.selection_anchor_id = active_id
+        if selected == self.selected_component_ids and active_id == self.active_component_id:
+            return
+        self.selected_component_ids = selected
+        self.active_component_id = active_id
         self.canvas.set_selected(set(selected), self.active_component_id)
         self._update_action_states()
         self._emit_selection()
@@ -2146,7 +2762,8 @@ class FormDesignerPage(QWidget):
     def duplicate_selected(self) -> None:
         if self.preview_mode or not self.selected_component_ids:
             return
-        history_start = len(self.document.history.past)
+        history = self.document.history.past
+        previous = history[-1] if history else None
         duplicated_ids = self.editor.duplicate_components(self.selected_component_ids)
         if duplicated_ids:
             self.selected_component_ids = duplicated_ids
@@ -2154,7 +2771,7 @@ class FormDesignerPage(QWidget):
             self.selection_anchor_id = duplicated_ids[0]
             self._changed()
             self._request_component_support_libraries(duplicated_ids)
-            self.document.coalesce_history_from(history_start, "复制窗体组件并加载支持库")
+            self.document.coalesce_history_after(previous, "复制窗体组件并加载支持库")
 
     def copy_selected(self) -> bool:
         if self.preview_mode or not self.selected_component_ids:
@@ -2191,7 +2808,8 @@ class FormDesignerPage(QWidget):
         payloads = self._clipboard_payloads()
         if not payloads:
             return
-        history_start = len(self.document.history.past)
+        history = self.document.history.past
+        previous = history[-1] if history else None
         try:
             pasted_ids = self.editor.paste_components(payloads)
         except (KeyError, TypeError, ValueError):
@@ -2202,7 +2820,7 @@ class FormDesignerPage(QWidget):
             self.selection_anchor_id = pasted_ids[0]
             self._changed()
             self._request_component_support_libraries(pasted_ids)
-            self.document.coalesce_history_from(history_start, "粘贴窗体组件并加载支持库")
+            self.document.coalesce_history_after(previous, "粘贴窗体组件并加载支持库")
 
     def clipboard_action(self, action: str) -> None:
         """供主窗口的剪切、复制和粘贴命令统一调用。"""
@@ -2333,25 +2951,17 @@ class FormDesignerPage(QWidget):
             if component_id not in locked_ids
         }
         if editable_changes and self.editor.update_component_geometries(editable_changes):
-            self._changed()
-
-    def _add_component(self, kind: str, x: int, y: int) -> None:
-        definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
-        if definition is None:
-            return
-        history_start = len(self.document.history.past)
-        component_id = self.editor.add_component(
-            kind,
-            int(round((x - definition.default_width / 2) / GRID_SIZE) * GRID_SIZE),
-            int(round((y - definition.default_height / 2) / GRID_SIZE) * GRID_SIZE),
-        )
-        self.selected_component_ids = [component_id]
-        self.active_component_id = component_id
-        self.selection_anchor_id = component_id
-        self._changed()
-        self._request_component_support_libraries((component_id,))
-        self.document.coalesce_history_from(history_start, "添加窗体组件并加载支持库")
-        self._clear_toolbox_component()
+            form = self.editor.form
+            for component in form.components:
+                item = self.canvas.items.get(component.id)
+                if item is not None:
+                    item.component = component
+                    bounds = QRect(component.x, component.y, component.width, component.height)
+                    if item.geometry() != bounds:
+                        item.setGeometry(bounds)
+            self.canvas.selection_overlay.update_bounds()
+            self.geometry_changed.emit()
+            self._emit_selection()
 
     def _select_toolbox_component(self, item: QListWidgetItem) -> None:
         """选择一个组件并让画布进入一次性放置模式。"""
@@ -2382,50 +2992,49 @@ class FormDesignerPage(QWidget):
         width: int,
         height: int,
     ) -> None:
-        """按画布拖动矩形创建组件，并保证尺寸不小于支持库默认值。"""
+        """提交画布已经吸附并限制边界的预览矩形。"""
         definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
         if definition is None:
             self._clear_toolbox_component()
             return
-        snap = lambda value: int(round(value / GRID_SIZE) * GRID_SIZE)
-        snapped_width = (
-            definition.default_width
-            if width <= definition.default_width
-            else int((width + GRID_SIZE - 1) // GRID_SIZE * GRID_SIZE)
-        )
-        snapped_height = (
-            definition.default_height
-            if height <= definition.default_height
-            else int((height + GRID_SIZE - 1) // GRID_SIZE * GRID_SIZE)
-        )
-        history_start = len(self.document.history.past)
+        history = self.document.history.past
+        previous = history[-1] if history else None
+        containing = [
+            item for item in self.editor.form.components
+            if item.kind in CONTAINER_COMPONENT_KINDS
+            and item.x <= x and item.y + (TAB_HEADER_HEIGHT if item.kind == "tabs" else 0) <= y
+            and x + width <= item.x + item.width and y + height <= item.y + item.height
+            and (view := self.canvas.items.get(item.id)) is not None and not view.isHidden()
+        ]
+        parent = max(containing, key=lambda item: item.z_order, default=None)
         component_id = self.editor.add_component(
-            kind,
-            snap(x),
-            snap(y),
-            snapped_width,
-            snapped_height,
+            kind, x, y, width, height, parent_id=parent.id if parent is not None else "",
         )
-        self.selected_component_ids = [component_id]
-        self.active_component_id = component_id
-        self.selection_anchor_id = component_id
-        self._changed()
-        self._request_component_support_libraries((component_id,))
-        self.document.coalesce_history_from(history_start, "添加窗体组件并加载支持库")
+        component = self.editor.form.find_component(component_id)
+        if component is not None:
+            self.canvas.add_component_item(component)
         self._clear_toolbox_component()
+        self._set_selection([component_id], component_id, anchor=component_id)
+        self._request_component_support_libraries((component_id,), from_placement=True)
+        self.document.coalesce_history_after(previous, "添加窗体组件并加载支持库")
+        self.component_added.emit()
 
-    def _request_component_support_libraries(self, component_ids: tuple[str, ...] | list[str]) -> None:
+    def _request_component_support_libraries(
+        self, component_ids: tuple[str, ...] | list[str], *, from_placement: bool = False,
+    ) -> None:
         """为新增组件请求其所属支持库；同一事务只发送一次模块 ID。"""
         requested: set[str] = set()
+        enabled = {reference.module_id for reference in self.document.program.module_references if reference.enabled}
         for component_id in component_ids:
             component = self.editor.form.find_component(str(component_id))
             if component is None:
                 continue
             definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
             module_id = definition.module_id if definition is not None else ""
-            if module_id and module_id not in requested:
+            if module_id and module_id not in enabled and module_id not in requested:
                 requested.add(module_id)
-                self.support_library_requested.emit(module_id)
+                signal = self.placed_component_library_requested if from_placement else self.support_library_requested
+                signal.emit(module_id)
 
     def _preview_form_size(self, width: int, height: int) -> None:
         """拖动窗体边框的实时预览：只改外框，并让被拖的边跟住鼠标。"""

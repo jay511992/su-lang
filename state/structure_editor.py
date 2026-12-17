@@ -3,8 +3,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any, cast
 
+from model import project_metadata
 from model.ast import (
     Assembly,
     Constant,
@@ -34,6 +36,8 @@ SECTION_FIELDS = {
     "constants": ("name", "value", "is_public", "remark"),
     "statements": ("text",),
     "resources": ("name", "kind", "resource_id", "path", "is_public", "remark"),
+    "dll_commands": ("name", "return_type", "library", "function", "is_public", "remark"),
+    "dll_parameters": ("name", "type", "by_ref", "is_array", "remark"),
 }
 DECLARATION_DIRECTIVES = {
     ".版本", ".项目", ".说明", ".程序集", ".程序集变量", ".类模块", ".类成员",
@@ -139,6 +143,45 @@ class StructureEditor(ABC):
         ):
                 raise ValueError(f"名称只能包含汉字、英文字母、数字和半角下划线，且不能以数字开头：{value}")
 
+        scope = self._existing_scope(self.document.program) if isinstance(self, DeclarationFileEditor) else None
+        if scope is not None and section in {"global_variables", "type_definitions"}:
+            return AssemblyEditor(self.document, scope.id).update_field(section, node_id, field, value)
+        if self._uses_local_declaration_rows(section) and field in {
+            "name", "remark", "type", "is_public", "is_by_ref", "is_nullable", "is_array", "is_static",
+        }:
+            program = self.document.program
+            scope = self._scope(program)
+            rows = list(self._rows(scope, section))
+            node = next((item for item in rows if item.id == node_id), None)
+            if node is None:
+                raise KeyError(f"找不到表格行：{node_id}")
+            updated_node = replace(node)
+            self._assign(program, updated_node, section, field, value)
+            if node == updated_node:
+                return False
+            if field == "name":
+                self._validate_unique_name(rows, updated_node.name, node_id)
+            if scope is node:
+                updated = updated_node
+            else:
+                rows[rows.index(node)] = updated_node
+                updated = replace(scope, **{section: rows})
+            if isinstance(updated, Assembly) and updated.is_class and section == "assembly_variables" and field in {"type", "is_static"}:
+                from model.class_symbols import class_dependency_order
+
+                class_dependency_order(replace(program, assemblies=[
+                    updated if item is scope else item for item in program.assemblies
+                ]))
+            if isinstance(updated, Subroutine) and section == "parameters" and field != "name":
+                found = program.find_subroutine(updated.id)
+                if found is not None and found[0].is_class:
+                    from model.class_symbols import LIFECYCLE_METHODS
+
+                    if updated.name in LIFECYCLE_METHODS and named_declarations(updated.parameters):
+                        raise ValueError("生命周期方法不能声明参数或返回值")
+            self._commit_declaration_scope(scope, updated, "修改表格单元格")
+            return True
+
         def operation(program: Program) -> None:
             rows = self._rows(self._scope(program), section)
             node = next((item for item in rows if item.id == node_id), None)
@@ -162,6 +205,15 @@ class StructureEditor(ABC):
             return self.document.commit("修改表格单元格", operation)
         return self._commit("修改表格单元格", operation)
 
+    @staticmethod
+    def _validate_unique_name(rows: Sequence, name: str, node_id: str) -> None:
+        normalized = name.strip().casefold()
+        if normalized and any(
+            item.id != node_id and isinstance(item.name, str) and item.name.strip().casefold() == normalized
+            for item in rows
+        ):
+            raise ValueError(f"名称重复：{name.strip()}")
+
     def _new_row(
         self,
         routine: Subroutine | Assembly | TypeDefinition | Program,
@@ -172,9 +224,9 @@ class StructureEditor(ABC):
         if section == "constants":
             if not isinstance(routine, Program):
                 raise ValueError("常量表必须属于项目")
-            used = {node.name for node in routine.constants}
+            used = {node.name.casefold() for node in routine.constants}
             suffix = 1
-            while f"常量{suffix}" in used:
+            while f"常量{suffix}".casefold() in used:
                 suffix += 1
             return Constant(name="" if blank_name else f"常量{suffix}")
         if section == "resources":
@@ -184,9 +236,9 @@ class StructureEditor(ABC):
         if section == "type_definitions":
             if not isinstance(routine, Assembly):
                 raise ValueError("数据类型表必须属于程序集")
-            used = {node.name for node in routine.type_definitions}
+            used = {node.name.casefold() for node in routine.type_definitions}
             suffix = 1
-            while f"数据类型{suffix}" in used:
+            while f"数据类型{suffix}".casefold() in used:
                 suffix += 1
             return TypeDefinition(
                 name="" if blank_name else f"数据类型{suffix}",
@@ -194,6 +246,9 @@ class StructureEditor(ABC):
             )
         if section not in {"parameters", "variables", "assembly_variables", "global_variables", "members"}:
             raise ValueError("不能插入子程序声明行")
+        factory = Parameter if section == "parameters" else Variable
+        if blank_name:
+            return factory(name="", type=DataType(""))
         name_nodes: Sequence[Parameter | Variable]
         if section == "members":
             if not isinstance(routine, TypeDefinition):
@@ -205,7 +260,10 @@ class StructureEditor(ABC):
             name_nodes = (*routine.parameters, *routine.variables)
         else:
             raise ValueError("参数和变量表必须属于子程序")
-        used = {node.name for node in name_nodes}
+        used = {node.name.casefold() for node in name_nodes}
+        if section == "assembly_variables" and isinstance(routine, Assembly) and routine.is_class:
+            used.add(routine.name.casefold())
+            used.update(method.name.casefold() for method in routine.subroutines)
         prefix = {
             "parameters": "参数",
             "members": "成员",
@@ -213,12 +271,10 @@ class StructureEditor(ABC):
             "global_variables": "全局变量",
         }.get(section, "变量")
         suffix = 1
-        while f"{prefix}{suffix}" in used:
+        while f"{prefix}{suffix}".casefold() in used:
             suffix += 1
-        factory = Parameter if section == "parameters" else Variable
         return factory(
-            name="" if blank_name else f"{prefix}{suffix}",
-            type=DataType("" if blank_name else "整数型"),
+            name=f"{prefix}{suffix}", type=DataType("整数型"),
         )
 
     def insert_row(
@@ -228,6 +284,14 @@ class StructureEditor(ABC):
         *,
         blank_name: bool = False,
     ) -> str:
+        if isinstance(self, DeclarationFileEditor) and section in {"global_variables", "type_definitions"}:
+            assembly = self._existing_scope(self.document.program)
+            if assembly is not None:
+                return AssemblyEditor(self.document, assembly.id).insert_row(section, position, blank_name=blank_name)
+        if self._uses_local_declaration_rows(section) and section != "declaration" and not (
+            isinstance(self, TypeDefinitionEditor) and section == "type_definitions"
+        ):
+            return self._edit_declaration_rows(section, position, blank_name=blank_name)
         inserted_id = ""
 
         def operation(program: Program) -> None:
@@ -264,6 +328,24 @@ class StructureEditor(ABC):
             raise TypeError("名称必须是文本")
         if not is_blank_name(name) and not is_identifier(name.strip()):
             raise ValueError(f"名称不符合标识符规则：{name}")
+        if isinstance(self, DeclarationFileEditor) and section == target_section == "global_variables":
+            assembly = self._existing_scope(self.document.program)
+            if assembly is not None:
+                return AssemblyEditor(self.document, assembly.id).update_name_and_insert(
+                    section, node_id, name, target_section, position,
+                )
+        if (
+            isinstance(self, AssemblyEditor) and section == target_section
+            and section in {"global_variables", "assembly_variables"}
+        ) or (
+            isinstance(self, TypeDefinitionEditor) and target_section == "members"
+            and section in {"type_definitions", "members"}
+        ) or (
+            isinstance(self, SubroutineEditor) and section == target_section and section in {"parameters", "variables"}
+        ):
+            return self._edit_declaration_rows(
+                target_section, position, blank_name=True, renamed=(section, node_id, name),
+            )
         inserted_id = ""
 
         def operation(program: Program) -> None:
@@ -290,6 +372,62 @@ class StructureEditor(ABC):
 
         self.document.commit("回车修改名称并插入表格行", operation)
         return inserted_id
+
+    def _uses_local_declaration_rows(self, section: str) -> bool:
+        return (
+            isinstance(self, AssemblyEditor) and section in {"global_variables", "assembly_variables", "type_definitions"}
+        ) or (isinstance(self, TypeDefinitionEditor) and section in {"type_definitions", "members"}) or (
+            isinstance(self, SubroutineEditor) and section in {"declaration", "parameters", "variables"}
+        )
+
+    def _edit_declaration_rows(
+        self, section: str, position: int | None, *, blank_name: bool,
+        renamed: tuple[str, str, str] | None = None,
+    ) -> str:
+        """只复制受影响的声明列表，回车改名和新增仍是一笔事务。"""
+        program = self.document.program
+        scope = self._scope(program)
+        rows = list(self._rows(scope, section))
+        updated = replace(scope, **{section: rows})
+        if renamed is not None:
+            source_section, node_id, name = renamed
+            if source_section == section:
+                row = next((index for index, item in enumerate(rows) if item.id == node_id), None)
+                if row is None:
+                    raise KeyError(f"找不到表格行：{node_id}")
+                self._validate_unique_name(rows, name, node_id)
+                rows[row] = replace(rows[row])
+                node = rows[row]
+            else:
+                if updated.id != node_id:
+                    raise KeyError(f"找不到表格行：{node_id}")
+                node = updated
+            self._assign(program, node, source_section, "name", name)
+        offset = len(rows) if position is None else position
+        if not 0 <= offset <= len(rows):
+            raise ValueError("插入位置超出表格范围")
+        node = self._new_row(updated, section, blank_name=blank_name)
+        rows.insert(offset, node)
+        description = "回车修改名称并插入表格行" if renamed is not None else "插入表格行"
+        self._commit_declaration_scope(scope, updated, description)
+        return node.id
+
+    def _commit_declaration_scope(self, scope, updated, description: str) -> None:
+        program = self.document.program
+        if isinstance(updated, Subroutine):
+            found = program.find_subroutine(updated.id)
+            assert found is not None
+            assembly, routine = found
+            self.document.replace_subroutine_declaration(
+                assembly.id, updated, assembly.subroutines.index(routine), description,
+            )
+            return
+        if isinstance(updated, TypeDefinition):
+            assembly = next(item for item in program.assemblies if any(item_type is scope for item_type in item.type_definitions))
+            updated = replace(assembly, type_definitions=[
+                updated if item is scope else item for item in assembly.type_definitions
+            ])
+        self.document.commit_declarations(description, assembly=updated)
 
     def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
         if section in {"assembly", "declaration"}:
@@ -512,6 +650,32 @@ class ResourceEditor(StructureEditor):
     def _scope(self, program: Program) -> Program:
         return program
 
+    def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
+        if section != "resources":
+            return super().update_field(section, node_id, field, value)
+        program = self.document.program
+        rows = list(program.resources)
+        position = next((index for index, item in enumerate(rows) if item.id == node_id), None)
+        if position is None:
+            raise KeyError(f"找不到表格行：{node_id}")
+        updated = replace(rows[position])
+        self._assign(program, updated, section, field, value)
+        if updated == rows[position]:
+            return False
+        if field == "name":
+            if not is_blank_name(updated.name) and not is_identifier(updated.name):
+                raise ValueError(f"资源名称不符合标识符规则：{updated.name}")
+            self._validate_unique_name(rows, updated.name, node_id)
+        elif field in {"kind", "path", "resource_id"}:
+            root = self.document.path.parent if self.document.path is not None else None
+            errors = [item.message for item in self.document.validator.validate_resource_edit(program, updated, root)
+                      if item.level == "error"]
+            if errors:
+                raise ValueError("\n".join(errors))
+        rows[position] = updated
+        self.document.commit_declarations("修改表格单元格", project_rows=("resources", rows))
+        return True
+
     def serialize_rows(self, section: str, node_ids: Sequence[str]) -> str:
         if section != "resources":
             return super().serialize_rows(section, node_ids)
@@ -545,14 +709,24 @@ class ProjectConstantEditor(StructureEditor):
         return [item for item in rows if item.id not in hidden]
 
     def update_field(self, section: str, node_id: str, field: str, value: Any) -> bool:
-        if section == "constants" and field == "name" and isinstance(value, str):
-            normalized = value.strip().casefold()
-            if normalized and any(
-                item.id != node_id and item.name.strip().casefold() == normalized
-                for item in self.document.program.constants
-            ):
-                raise ValueError(f"名称重复：{value.strip()}")
-        return super().update_field(section, node_id, field, value)
+        if section != "constants":
+            return super().update_field(section, node_id, field, value)
+        program = self.document.program
+        rows = list(program.constants)
+        position = next((index for index, item in enumerate(rows) if item.id == node_id), None)
+        if position is None or node_id in self._module_constant_ids(program):
+            raise KeyError(f"找不到表格行：{node_id}")
+        updated = replace(rows[position])
+        self._assign(program, updated, section, field, value)
+        if field == "name":
+            if not is_blank_name(updated.name) and not is_identifier(updated.name):
+                raise ValueError(f"常量名称不符合标识符规则：{updated.name}")
+            self._validate_unique_name(rows, updated.name, node_id)
+        if updated == rows[position]:
+            return False
+        rows[position] = updated
+        self.document.commit_declarations("修改表格单元格", project_rows=("constants", rows))
+        return True
 
     def insert_row(
         self,
@@ -563,27 +737,43 @@ class ProjectConstantEditor(StructureEditor):
     ) -> str:
         if section != "constants":
             return super().insert_row(section, position, blank_name=blank_name)
-        inserted_id = ""
+        program = self.document.program
+        visible = self._rows(program, section)
+        offset = len(visible) if position is None else position
+        if not 0 <= offset <= len(visible):
+            raise ValueError("插入位置超出表格范围")
+        node = cast(Constant, self._new_row(program, section, blank_name=blank_name))
+        rows = list(program.constants)
+        rows.insert(rows.index(visible[offset]) if offset < len(visible) else len(rows), node)
+        self.document.commit_declarations("插入表格行", project_rows=("constants", rows))
+        return node.id
 
-        def operation(program: Program) -> None:
-            nonlocal inserted_id
-            visible = self._rows(program, section)
-            offset = len(visible) if position is None else position
-            if not 0 <= offset <= len(visible):
-                raise ValueError("插入位置超出表格范围")
-            node = cast(Constant, self._new_row(program, section, blank_name=blank_name))
-            if offset >= len(visible):
-                program.constants.append(node)
-            else:
-                anchor = visible[offset]
-                program.constants.insert(program.constants.index(anchor), node)
-            inserted_id = node.id
-
-        if blank_name:
-            self.document.commit("插入表格行", operation)
-        else:
-            self._commit("插入表格行", operation)
-        return inserted_id
+    def update_name_and_insert(
+        self, section: str, node_id: str, name: str, target_section: str, position: int,
+    ) -> str:
+        if section != "constants" or target_section != section:
+            return super().update_name_and_insert(section, node_id, name, target_section, position)
+        if not isinstance(name, str):
+            raise TypeError("名称必须是文本")
+        if not is_blank_name(name) and not is_identifier(name.strip()):
+            raise ValueError(f"常量名称不符合标识符规则：{name}")
+        program = self.document.program
+        visible = self._rows(program, section)
+        if not 0 <= position <= len(visible):
+            raise ValueError("插入位置超出表格范围")
+        current = next((item for item in visible if item.id == node_id), None)
+        if current is None:
+            raise KeyError(f"找不到表格行：{node_id}")
+        self._validate_unique_name(program.constants, name, node_id)
+        updated = replace(current)
+        self._assign(program, updated, section, "name", name)
+        rows = list(program.constants)
+        offset = rows.index(visible[position]) if position < len(visible) else len(rows)
+        rows[rows.index(current)] = updated
+        added = Constant(name="")
+        rows.insert(offset, added)
+        self.document.commit_declarations("回车修改名称并插入表格行", project_rows=("constants", rows))
+        return added.id
 
     def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
         if section != "constants":
@@ -666,6 +856,19 @@ class SubroutineEditor(StructureEditor):
             raise KeyError(f"找不到子程序：{self.node_id}")
         return found[1]
 
+    def update_name_and_insert(
+        self, section: str, node_id: str, name: str, target_section: str, position: int,
+    ) -> str:
+        if section != "declaration" or target_section != "parameters" or self.node_id != node_id:
+            return super().update_name_and_insert(section, node_id, name, target_section, position)
+        if not isinstance(name, str):
+            raise TypeError("名称必须是文本")
+        if not is_blank_name(name) and not is_identifier(name.strip()):
+            raise ValueError(f"名称不符合标识符规则：{name}")
+        return self._edit_declaration_rows(
+            target_section, position, blank_name=True, renamed=(section, node_id, name),
+        )
+
     def read_body(self) -> str:
         # 正文读取只做序列化，不会修改 AST；直接读取当前作用域，
         # 避免每次创建正文编辑器都深拷贝整个子程序。
@@ -707,39 +910,34 @@ class AssemblyEditor(StructureEditor):
         position: int | None = None,
     ) -> str:
         routine = Subroutine()
-
-        def operation(program: Program) -> None:
-            assembly = self._scope(program)
-            used = {node.name for node in assembly.subroutines}
-            offset = len(assembly.subroutines) if position is None else position
-            if not 0 <= offset <= len(assembly.subroutines):
-                raise ValueError("子程序插入位置超出范围")
-            requested_name = name.strip() if name is not None else ""
-            if (
-                name is None
-                and program.metadata.get("project_template") == "blank"
-                and program.metadata.get("target_kind", "executable") == "executable"
-                and not any(program.all_subroutines())
-            ):
-                requested_name = "_startup"
-            if name is not None or requested_name:
-                if requested_name and requested_name in used:
-                    raise ValueError(f"子程序名称重复：{requested_name}")
-                routine.name = requested_name
-                assembly.subroutines.insert(offset, routine)
-                return
-            suffix = 1
-            # 易语言把类模块里的子程序称作“方法”，默认名也按方法编号。
+        assembly = self._scope(self.document.program)
+        used = {node.name for node in assembly.subroutines}
+        offset = len(assembly.subroutines) if position is None else position
+        requested_name = name.strip() if name is not None else ""
+        if (
+            name is None
+            and self.document.program.metadata.get("project_template") == "blank"
+            and project_metadata.target_kind(self.document.program.metadata) == "executable"
+            and not any(self.document.program.all_subroutines())
+        ):
+            requested_name = "_startup"
+        if name is not None or requested_name:
+            if requested_name and requested_name in used:
+                raise ValueError(f"子程序名称重复：{requested_name}")
+            routine.name = requested_name
+        else:
             prefix = "方法" if assembly.is_class else "子程序"
+            suffix = 1
             while f"{prefix}{suffix}" in used:
                 suffix += 1
             routine.name = f"{prefix}{suffix}"
-            assembly.subroutines.insert(offset, routine)
 
-        if is_blank_name(name):
-            self.document.commit("新建子程序", operation)
+        if not 0 <= offset <= len(assembly.subroutines):
+            raise ValueError("子程序插入位置超出范围")
+        if name is None or is_blank_name(name):
+            self.document.insert_subroutine(assembly.id, routine, offset)
         else:
-            self._commit("新建子程序", operation)
+            self._commit("新建子程序", lambda program: self._scope(program).subroutines.insert(offset, routine))
         return routine.id
 
     def add_type_definition(
@@ -748,30 +946,24 @@ class AssemblyEditor(StructureEditor):
         *,
         position: int | None = None,
     ) -> str:
-        definition = TypeDefinition()
-
-        def operation(program: Program) -> None:
-            assembly = self._scope(program)
-            used = {item.name for item in assembly.type_definitions}
-            offset = len(assembly.type_definitions) if position is None else position
-            if not 0 <= offset <= len(assembly.type_definitions):
-                raise ValueError("数据类型插入位置超出范围")
-            if name is not None:
-                requested = name.strip()
-                if requested and requested in used:
-                    raise ValueError(f"数据类型名称重复：{requested}")
-                definition.name = requested
-            else:
-                suffix = 1
-                while f"数据类型{suffix}" in used:
-                    suffix += 1
-                definition.name = f"数据类型{suffix}"
-            assembly.type_definitions.insert(offset, definition)
-
-        if is_blank_name(name):
-            self.document.commit("新建数据类型", operation)
+        assembly = self._scope(self.document.program)
+        definitions = list(assembly.type_definitions)
+        offset = len(definitions) if position is None else position
+        if not 0 <= offset <= len(definitions):
+            raise ValueError("数据类型插入位置超出范围")
+        if name is None:
+            definition = cast(TypeDefinition, self._new_row(assembly, "type_definitions"))
         else:
-            self._commit("新建数据类型", operation)
+            requested = name.strip()
+            if requested and not is_identifier(requested):
+                raise ValueError(f"数据类型名称不符合标识符规则：{name}")
+            if requested and any(item.name.casefold() == requested.casefold() for item in definitions):
+                raise ValueError(f"数据类型名称重复：{requested}")
+            definition = TypeDefinition(name=requested)
+        definitions.insert(offset, definition)
+        self.document.commit_declarations(
+            "新建数据类型", assembly=replace(assembly, type_definitions=definitions),
+        )
         return definition.id
 
     def delete_type_definition(self, definition_id: str) -> bool:

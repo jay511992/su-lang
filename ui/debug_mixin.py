@@ -117,13 +117,19 @@ class DebugMixin:
         self._refresh_breakpoint_list()
 
     def _refresh_breakpoint_list(self: DebugHostProtocol) -> None:
+        breakpoints = self.breakpoints.all()
+        if not breakpoints:
+            self.output_panel.breakpoints.set_breakpoints([])
+            return
+        target_ids = {item.statement_id for item in breakpoints if item.statement_id}
         statements = {
             statement.id: (f"{assembly.name}.{routine.name}", statement)
             for assembly in self.document.program.assemblies
             for routine in assembly.subroutines for statement in routine.statements
+            if statement.id in target_ids
         }
         rows = []
-        for breakpoint in self.breakpoints.all():
+        for breakpoint in breakpoints:
             code_file = self.document.program.find_code_file(breakpoint.file_id)
             if code_file is None:
                 continue
@@ -196,11 +202,10 @@ class DebugMixin:
         self.show_output_tab("输出")
         self.output_panel.clear_execution_records()
         try:
-            # 调试与编译使用同一套表格预检，不能遗漏仍处于编辑状态的单元格。
-            self.sync_all_pages(force=True)
+            self.sync_all_pages()
             # 调试启动前完整校验易代码，包含函数参数数量和类型，
             # 预检失败时不再把可识别的问题交给 C++ 编译器兜底。
-            errors = self._project_validation_errors()
+            errors = self._project_validation_errors(reuse_call_checks=True)
             if errors:
                 self._report_execution_error("调试前检查失败：", diagnostics=errors)
                 return
@@ -216,6 +221,7 @@ class DebugMixin:
             ):
                 return
             self.output.appendPlainText("[调试] 正在检查构建输入并编译当前配置…")
+            self._pending_debug_configuration = configuration
             self._launch_after_build = True
             self._start_build_worker(
                 self.document.program, root, configuration, "debug",
@@ -242,6 +248,11 @@ class DebugMixin:
             self.output_message("[调试] 已停止自动启动。")
             return
         diagnostics = self._build_diagnostic_lines(result)
+        generated_project = getattr(result, "generated_project", None)
+        if generated_project is not None:
+            self._pending_debug_source_map = self.debug_service.build_source_map(generated_project)
+            self._diagnostic_source_map = self._pending_debug_source_map
+            self.output_panel.errors.refresh_locations()
         if diagnostics:
             self.output.appendPlainText("函数调用检查失败：")
             self.output.appendPlainText("\n".join(diagnostics))
@@ -251,6 +262,7 @@ class DebugMixin:
         if not result.success:
             self._launch_after_build = False
             self._start_debug_after_build = False
+            self._clear_pending_debug()
             if diagnostics:
                 self.output_panel.errors.appendPlainText(
                     "\n".join(f"[错误] {line}" for line in diagnostics)
@@ -260,24 +272,6 @@ class DebugMixin:
             self._report_execution_error("调试前自动编译失败。")
             self._update_debug_actions()
             return
-        configuration = self._pending_debug_configuration or self._effective_build_configuration()
-        generated_project = getattr(result, "generated_project", None)
-        if generated_project is None:
-            generated_project, _generated = self.build_service.generate(
-                self.document.program,
-                self._project_root(),
-                configuration,
-            )
-        source_positions = {}
-        for code_file in self.document.program.code_files:
-            for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
-                source_positions[statement_id] = (code_file.id, line)
-        self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
-        self._pending_debug_source_map = self.debug_service.build_source_map(
-            generated_project,
-            source_positions,
-        )
-        self._pending_debug_configuration = configuration
         self._launch_after_build = False
         self._start_debug_after_build = True
         self._update_debug_actions()
@@ -299,17 +293,11 @@ class DebugMixin:
                 return
             self._terminate_debug_residue("")
             source_map = self._pending_debug_source_map
-            source_positions = {}
-            if source_map is None:
-                for current_code_file in self.document.program.code_files:
-                    for statement_id, (line, _end) in self.document.get_statement_line_ranges(
-                        current_code_file.id
-                    ).items():
-                        source_positions[statement_id] = (current_code_file.id, line)
             target = self.debug_service.prepare_target(
-                self.document.program, self._project_root(), configuration, self.breakpoints.all(), source_positions,
+                self.document.program, self._project_root(), configuration, self.breakpoints.all(), {},
                 generated_project=None,
                 source_map=source_map,
+                debug_build=True,
             )
             self.debug_session = self.debug_service.start(target)
             self.debug_source_map = self.debug_service.source_map
@@ -641,7 +629,8 @@ class DebugMixin:
             self.output_message(f"[调试] 工作目录：{directory}")
             self.output_message(f"[调试] 参数：{' '.join(configuration.arguments) if configuration.arguments else '（无）'}")
             self.output_message(f"[调试] 断点：{sum(1 for item in self.breakpoints.all() if item.enabled)} 个")
-            if any(self.code_tabs.widget(index).has_pending for index in range(self.code_tabs.count())) or self.document.dirty:
+            pending = any(getattr(self.code_tabs.widget(index), "has_pending", False) for index in range(self.code_tabs.count()))
+            if pending or self.document.dirty:
                 self.output_message("[警告] 项目有未保存修改，本次运行已有程序，未自动保存或重新构建。")
             self.output_message(f"[运行] {executable}")
             self._restart_requested = False

@@ -165,8 +165,7 @@ class BuildMixin:
             return False
         self.show_output_tab("输出")
         try:
-            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
-            self.sync_all_pages(force=True)
+            self.sync_all_pages()
             errors = self._project_validation_errors()
             if errors:
                 self._report_execution_error(
@@ -187,8 +186,7 @@ class BuildMixin:
         if not self.has_open_project or self._execution_active():
             return
         try:
-            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
-            self.sync_all_pages(force=True)
+            self.sync_all_pages()
             errors = self._project_validation_errors()
             if errors:
                 self._report_execution_error(
@@ -216,11 +214,10 @@ class BuildMixin:
         self.show_output_tab("输出")
         self.output_panel.clear_execution_records()
         try:
-            # 编译前强制提交所有表格页面，确保未失焦的单元格也参与预检。
-            self.sync_all_pages(force=True)
+            self.sync_all_pages()
             # 编译前完整校验易代码，包含函数参数数量和类型，
             # 预检失败时不启动后台 C++ 编译。
-            errors = self._project_validation_errors()
+            errors = self._project_validation_errors(reuse_call_checks=True)
             if errors:
                 self._report_execution_error("C++ 构建失败：", diagnostics=errors)
                 return
@@ -326,11 +323,7 @@ class BuildMixin:
             return
         generated_project = getattr(result, "generated_project", None)
         if generated_project is not None:
-            source_positions = {}
-            for code_file in self.document.program.code_files:
-                for statement_id, (line, _end) in self.document.get_statement_line_ranges(code_file.id).items():
-                    source_positions[statement_id] = (code_file.id, line)
-            self._diagnostic_source_map = SourceMap.from_generated(generated_project.files, source_positions)
+            self._diagnostic_source_map = SourceMap.from_generated(generated_project.files)
             self.output_panel.errors.refresh_locations()
         diagnostics = self._build_diagnostic_lines(result)
         if diagnostics:
@@ -360,6 +353,8 @@ class BuildMixin:
         self._report_execution_error(f"C++ 构建失败：{message}")
         self.output.appendPlainText(f"[构建] 任务异常 · {operation}")
         self._launch_after_build = False
+        if operation == "debug":
+            self._clear_pending_debug()
         self._update_debug_actions()
 
     def _ensure_managed_tool_directory(self: BuildHostProtocol, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:

@@ -47,11 +47,13 @@ class TypeBlockViewport(QObject):
     def wanted(self, desired, existing) -> set[tuple]:
         """使用当前布局坐标计算预加载区，并固定编辑/选区所属块。"""
         self.enabled = self.page.file_kind == "types" and len(desired) > self.THRESHOLD
-        self._member_counts = {definition.id: len(definition.members)
-                               for assembly in self.page.document.program.assemblies
-                               for definition in assembly.type_definitions}
-        for key, placeholder in self.placeholders.items():
-            placeholder.setFixedHeight(self.estimate_height(key))
+        if self.enabled:
+            self._member_counts = {
+                definition.id: len(definition.members)
+                for assembly in self.page.document.program.assemblies
+                if assembly.id in self.page.code_file.assembly_ids
+                for definition in assembly.type_definitions
+            }
         valid = {key for key, _members in desired}
         for key in list(self.placeholders):
             if key not in valid:
@@ -68,13 +70,16 @@ class TypeBlockViewport(QObject):
             group = existing.get(key, [])
             widget = group[0].parentWidget() if group and key[2] else self.placeholders.get(key)
             top = widget.y() if widget is not None else estimated_top
-            block_height = widget.height() if widget is not None else self.estimate_height(key)
+            block_height = widget.height() if group and widget is not None else self.estimate_height(key)
             pinned = key[1] in self.forced or any(
                 table is self.page._active_table or table.cell_delegate.pending
-                or table.cell_delegate.active_editor is not None or table.selectedIndexes()
+                or table.cell_delegate.active_editor is not None or table.selectionModel().hasSelection()
                 for table in group
             )
-            if pinned or top + block_height >= scroll - height and top <= scroll + 2 * height:
+            # 已创建的表格在视口附近保留，未创建的块只在真正进入视口时构建。
+            # 新建引起的滚动位置微调因此不会顺手创建屏外一批表格。
+            buffer = height if group else 0
+            if pinned or top + block_height >= scroll - buffer and top <= scroll + height + buffer:
                 wanted.add(key)
             estimated_top = top + block_height + 8
         return wanted
@@ -92,7 +97,9 @@ class TypeBlockViewport(QObject):
             widget = QWidget(self.page.content)
             widget.setObjectName("TypeDefinitionPlaceholder")
             self.placeholders[key] = widget
-        widget.setFixedHeight(height if height is not None else self.estimate_height(key))
+        target_height = height if height is not None else self.estimate_height(key)
+        if widget.minimumHeight() != target_height:
+            widget.setFixedHeight(target_height)
         if width is not None:
             widget.setMinimumWidth(width)
         widget.show()

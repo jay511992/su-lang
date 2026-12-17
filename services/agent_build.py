@@ -9,7 +9,7 @@ from threading import Event
 from compiler.process_executor import CancellationToken
 from ide_api import BuildCheckResult
 from model.ast import Program
-from model.build_configuration import BuildConfiguration
+from model.project_metadata import build_configuration
 from services.build_service import BuildService
 
 MAX_BUILD_FEEDBACK_CHARS = 20_000
@@ -52,7 +52,7 @@ class AgentBuildChecker:
     def __call__(self, program: Program, cancellation: Event) -> BuildCheckResult:
         token = CancellationToken(cancellation)
         try:
-            configuration = BuildConfiguration.from_dict(program.metadata.get("build_configuration"))
+            configuration = build_configuration(program.metadata)
             result = self._service.check(
                 program,
                 self._project_root,

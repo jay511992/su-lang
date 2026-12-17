@@ -164,11 +164,15 @@ def test_preview_style_matches_runtime_theme() -> None:
     ``#C1E3FF`` + 黑字、禁用文字 ``#A7A6AA``。历史上用的是更深的 ``#7a7a7a``
     边框和 Windows 深蓝 ``#0078d7`` 选中行，和运行态差得很明显。
     """
-    for kind in ("button", "edit", "multiline_edit", "listbox", "picture"):
+    for kind in ("button", "listbox", "picture"):
         style = _preview_style(kind, {})
         assert PREVIEW_BORDER_COLOR in style, kind
         assert "#7a7a7a" not in style.lower(), kind
         assert "#0078d7" not in style.lower(), kind
+    for multiline, selector in ((False, "QLineEdit"), (True, "QPlainTextEdit")):
+        style = _preview_style("edit", {"allow_multiline": multiline})
+        assert style.startswith(f"{selector}#FormPreviewWidget")
+        assert "border: 1px solid #a0a0a0" in style
     listbox_style = _preview_style("listbox", {})
     assert PREVIEW_SELECTION_BG in listbox_style
     assert "::item:selected" in listbox_style

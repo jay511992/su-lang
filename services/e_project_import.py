@@ -24,10 +24,27 @@ from pathlib import Path
 from typing import Any
 
 from model.ast import Assembly, Constant, DataType, Program, Subroutine, TypeDefinition, Variable
+from model.component_cursor import (
+    CURSOR_CHOICES,
+    CURSOR_PROPERTY,
+    CUSTOM_CURSOR_INDEX,
+    decode_cursor_data,
+    encode_system_cursor,
+)
 from model.component_events import event_definition
+from model.component_font import FONT_MEMBERS, FONT_TYPE_NAME
 from model.form_events import FORM_EVENT_DEFINITIONS
+from model.project_metadata import KEY_SUBSYSTEM, KEY_TARGET_KIND, KEY_UI_FRAMEWORK
 from model.resources import ProjectResource
-from model.window_form import WindowComponent, WindowForm, component_definition
+from model.window_form import (
+    COMPONENT_GEOMETRY_PROPERTIES,
+    NONVISUAL_COMPONENT_KINDS,
+    RANGE_COMPONENT_KINDS,
+    WindowComponent,
+    WindowForm,
+    component_definition,
+    normalize_range_component_properties,
+)
 from storage.source_serializer import SourceSerializer
 
 # e-packager 只接受 .e 工程和 .ec 模块；这里沿用同一范围。
@@ -62,14 +79,36 @@ CONTROL_TAG_KINDS = {
     "按钮": "button",
     "标签": "label",
     "编辑框": "edit",
-    "单行编辑框": "edit",
-    "多行编辑框": "multiline_edit",
     "组合框": "combo",
     "列表框": "listbox",
     "图片框": "picture",
     "复选框": "checkbox",
     "选择框": "checkbox",
     "单选框": "radio",
+    "进度条": "progress",
+    "滑块条": "slider",
+    "横向滚动条": "hscrollbar",
+    "纵向滚动条": "vscrollbar",
+    "分组框": "groupbox",
+    "图形按钮": "image_button",
+    "外形框": "shape",
+    "影像框": "animation",
+    "文件框": "file_box",
+    "日期框": "date_picker",
+    "月历": "calendar",
+    "画板": "canvas",
+    "目录框": "directory_box",
+    "表格": "grid",
+    "调节器": "spin",
+    "超级链接框": "hyperlink",
+    "选择列表框": "checked_list",
+    "选择夹": "tabs",
+    "颜色选择器": "color_picker",
+    "驱动器选择框": "drive_box",
+    "驱动器框": "drive_box",
+    "影响框": "animation",
+    "时钟": "timer",
+    "通用对话框": "common_dialog",
 }
 FORM_TAGS = frozenset({"窗口", "对话框"})
 
@@ -88,7 +127,9 @@ E_COMPONENT_EVENT_KEYS = {
     "放开某键": "key_up",
     "内容被改变": "text_changed",
     "条目被选择": "selection_changed",
+    "位置被改变": "position_changed",
 }
+E_RANGE_PROPERTIES = {"最小位置": "minimum", "最大位置": "maximum", "位置": "value"}
 E_FORM_EVENT_KEYS = {
     "创建完毕": "window_create",
     "可否被关闭": "window_close_query",
@@ -395,7 +436,7 @@ def _is_default_color(value: str | None) -> bool:
 
 def _component_text(element: ET.Element, kind: str) -> str:
     """编辑框的正文存放在“内容”，其余控件沿用“标题”。"""
-    attribute = "内容" if kind in {"edit", "multiline_edit"} else "标题"
+    attribute = "内容" if kind == "edit" else "标题"
     return str(element.get(attribute, "")).strip()
 
 
@@ -410,9 +451,97 @@ def _component_style(element: ET.Element) -> dict[str, object]:
         color = _colorref(element.get(attribute))
         if color is not None:
             properties[key] = color
-    alignment = E_ALIGNMENT_KEYS.get(str(element.get("横向对齐方式", "")).strip())
+    alignment = E_ALIGNMENT_KEYS.get(str(element.get("横向对齐方式", element.get("对齐方式", ""))).strip())
     if alignment is not None:
         properties["alignment"] = alignment
+    return properties
+
+
+def _component_legacy_properties(element: ET.Element, kind: str) -> dict[str, object]:
+    properties = _component_style(element)
+    if kind == "grid" and "背景颜色" in element.attrib:
+        try:
+            properties["background_color"] = int(element.attrib["背景颜色"])
+        except ValueError:
+            pass
+    cursor = element.get("鼠标指针", "").strip()
+    if cursor:
+        number, dot, _ = cursor.partition(".")
+        if number.isascii() and number.isdecimal() and len(number) <= 2:
+            index = int(number)
+        elif cursor in CURSOR_CHOICES:
+            index = CURSOR_CHOICES.index(cursor)
+        else:
+            index = -1
+        encoded = "".join(cursor.split())
+        if 0 <= index < CUSTOM_CURSOR_INDEX:
+            properties[CURSOR_PROPERTY] = encode_system_cursor(index)
+        elif not dot and decode_cursor_data(encoded):
+            properties[CURSOR_PROPERTY] = encoded
+    if kind == "edit":
+        input_mode = _int_attr(element, "输入方式", 0)
+        if input_mode == 1:
+            properties["read_only"] = True
+        elif input_mode == 2:
+            properties["password"] = True
+    if kind not in NONVISUAL_COMPONENT_KINDS and ("可视" in element.attrib or "可见" in element.attrib):
+        properties["visible"] = _bool_attr(element, "可视", _bool_attr(element, "可见", True))
+    if "禁止" in element.attrib:
+        properties["enabled"] = not _bool_attr(element, "禁止", False)
+    definition = component_definition(kind)
+    if definition is not None:
+        font_interface = definition.property_interface("font")
+        if font_interface is not None and font_interface.type_name == FONT_TYPE_NAME:
+            for label, (_, key, type_name) in FONT_MEMBERS.items():
+                attribute = "斜体" if label == "倾斜" and label not in element.attrib else label
+                if attribute not in element.attrib:
+                    continue
+                if type_name == "逻辑型":
+                    properties[key] = _bool_attr(element, attribute, False)
+                elif type_name == "整数型":
+                    properties[key] = _int_attr(element, attribute, 9 if key == "font_size" else 0)
+                else:
+                    properties[key] = element.attrib[attribute]
+        labels = {"名称", "可见", "可视", "启用", "禁止", "鼠标指针", "标题", "背景颜色", "文本颜色"}
+        for item in definition.property_interfaces:
+            if (
+                item.runtime_only or item.key in COMPONENT_GEOMETRY_PROPERTIES or item.key in properties
+                or item.display_name in labels or item.display_name not in element.attrib
+            ):
+                continue
+            raw = element.attrib[item.display_name]
+            if item.type_name == "文本型":
+                properties[item.key] = raw
+            elif item.type_name == "逻辑型":
+                properties[item.key] = _bool_attr(element, item.display_name, False)
+            elif item.type_name == "整数型":
+                try:
+                    properties[item.key] = int(raw.strip())
+                except ValueError:
+                    continue
+            elif item.type_name == "日期时间型":
+                properties[item.key] = raw.strip()
+            elif item.type_name == "颜色型" and not _is_default_color(raw) and (color := _colorref(raw)) is not None:
+                properties[item.key] = color
+    if kind not in RANGE_COMPONENT_KINDS:
+        return properties
+    keys = dict(E_RANGE_PROPERTIES)
+    if kind in {"progress", "slider"}:
+        keys["方向"] = "orientation"
+    if kind == "progress":
+        keys["显示方式"] = "draw_mode"
+    else:
+        keys["行改变值"] = "line_step"
+    if kind in {"hscrollbar", "vscrollbar"}:
+        keys["页改变值"] = "page_step"
+        if "允许拖动跟踪" in element.attrib:
+            properties["track_drag"] = _bool_attr(element, "允许拖动跟踪", True)
+    for label, key in keys.items():
+        if label in element.attrib:
+            try:
+                properties[key] = int(element.attrib[label].strip())
+            except ValueError:
+                continue
     return properties
 
 
@@ -475,6 +604,9 @@ def _parse_form(
         if kind is None:
             warnings.append(f"{xml_path.name}：暂不支持控件 <{base}>，已保留原窗体文件")
             continue
+        properties = _component_legacy_properties(child, kind)
+        if kind == "edit":
+            properties["allow_multiline"] = _bool_attr(child, "是否允许多行", False)
         component = WindowComponent(
             kind=kind,
             name=str(child.get("名称", "")).strip() or base,
@@ -485,7 +617,7 @@ def _parse_form(
             height=max(1, _int_attr(child, "高度", 24)),
             z_order=len(form.components),
             properties={
-                **_component_style(child),
+                **properties,
                 # 保留完整设计期属性，供属性栏、后续转换和排查使用。
                 "e_attributes": dict(child.attrib),
             },
@@ -642,6 +774,13 @@ def convert_unpacked_project(work_dir: str | Path, project_name: str) -> EProjec
         form_name = str(binding.get("formName", "")).strip()
         if class_name and form_name:
             bindings[form_name] = class_name
+    assemblies_by_name = {assembly.name: assembly for assembly in program.assemblies}
+    linked_assemblies: set[str] = set()
+    for form in program.forms:
+        assembly = assemblies_by_name.get(bindings.get(form.name, ""))
+        if assembly is not None and assembly.id not in linked_assemblies:
+            form.assembly_id = assembly.id
+            linked_assemblies.add(assembly.id)
 
     programs_subroutines = sum(len(item.subroutines) for item in program.assemblies)
     stats["assemblies"] = len(program.assemblies)
@@ -658,9 +797,9 @@ def convert_unpacked_project(work_dir: str | Path, project_name: str) -> EProjec
     subsystem = str(meta.get("projectSubsystem", "")).strip() or ("windows" if program.forms else "console")
     program.metadata.update({
         "project_template": "e_project",
-        "target_kind": "executable",
-        "subsystem": subsystem,
-        "ui_framework": "dui" if program.forms else "",
+        KEY_TARGET_KIND: "executable",
+        KEY_SUBSYSTEM: subsystem,
+        KEY_UI_FRAMEWORK: "dui" if program.forms else "",
         "split_declaration_files": True,
         "dll_commands": dll_commands,
         "e_project": {
@@ -762,6 +901,8 @@ def _absorb_startup_component_literals(program: Program, warnings: list[str]) ->
                     continue
                 component = components.get(match.group("name"))
                 target = STARTUP_LITERAL_PROPERTIES.get(match.group("prop"))
+                if component is not None and component.kind in RANGE_COMPONENT_KINDS and target is None:
+                    target = E_RANGE_PROPERTIES.get(match.group("prop"))
                 if component is None or target is None:
                     continue
                 value = _literal_value(match.group("value"))
@@ -773,6 +914,8 @@ def _absorb_startup_component_literals(program: Program, warnings: list[str]) ->
                     component.properties[target] = value
                 absorbed += 1
     if absorbed:
+        for component in components.values():
+            normalize_range_component_properties(component.kind, component.properties)
         warnings.append(
             f"{absorbed} 行创建完毕阶段的组件赋值已同步为设计期初始值（源码保持原语句）"
         )
@@ -786,13 +929,23 @@ def _flag_component_access(program: Program, warnings: list[str]) -> None:
         key=len,
         reverse=True,
     )
-    component_names = {
-        component.name for form in program.forms for component in form.components
+    component_kinds = {
+        component.name: component.kind for form in program.forms for component in form.components
     }
+    supported: dict[str, set[str]] = {}
+    for name, kind in component_kinds.items():
+        definition = component_definition(kind)
+        if definition is None:
+            continue
+        supported[name] = {
+            item.display_name for item in definition.property_interfaces
+        } | {item.display_name for item in definition.method_interfaces}
+        if kind == "edit":
+            supported[name].add("文字颜色")
     if not names:
         return
     pattern = re.compile(
-        r"(?<![\w.])(" + "|".join(re.escape(name) for name in names) + r")\s*\."
+        r"(?<![\w.])(" + "|".join(re.escape(name) for name in names) + r")\s*\.\s*([^\W\d]\w*)"
     )
     flagged = 0
     for assembly in program.assemblies:
@@ -801,16 +954,27 @@ def _flag_component_access(program: Program, warnings: list[str]) -> None:
                 if statement.kind != "raw":
                     continue
                 text = statement.text.strip()
-                if not text or text.startswith("//") or not pattern.search(text):
+                if not text or text.startswith("//"):
+                    continue
+                accesses = pattern.findall(text)
+                if not accesses:
+                    continue
+                if all(
+                    prop in supported.get(name, ())
+                    or (component_kinds.get(name) in RANGE_COMPONENT_KINDS and prop in E_RANGE_PROPERTIES)
+                    for name, prop in accesses
+                ):
                     continue
                 match = COMPONENT_LITERAL_PATTERN.match(text)
                 # 可转换的赋值保持易语言原句，由代码生成器在编译时翻译。
                 if (
                     match is not None
-                    and match.group("name") in component_names
-                    and _bridge_statement(
-                        match.group("name"), match.group("prop"), match.group("value")
-                    ) is not None
+                    and match.group("name") in component_kinds
+                    and (
+                        _bridge_statement(match.group("name"), match.group("prop"), match.group("value")) is not None
+                        or (component_kinds[match.group("name")] in RANGE_COMPONENT_KINDS
+                            and match.group("prop") in E_RANGE_PROPERTIES)
+                    )
                 ):
                     continue
                 statement.text = f"{COMPONENT_ACCESS_NOTE}{text}"
@@ -1049,7 +1213,7 @@ def _read_dll_commands(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
     current: dict[str, Any] | None = None
     for index, line in enumerate(_table_lines(path), 1):
         if line.startswith(".DLL命令 "):
-            slots = _split_slots(line[len(".DLL命令 "):], 4)
+            slots = _split_slots(line[len(".DLL命令 "):], 5)
             name = slots[0].strip() if slots else ""
             if not name:
                 warnings.append(f"{path.name}：第 {index} 行 DLL 命令缺少名称，已忽略")
@@ -1060,6 +1224,8 @@ def _read_dll_commands(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
                 "return_type": slots[1].strip() if len(slots) > 1 else "",
                 "library": _constant_value(slots[2]) if len(slots) > 2 else "",
                 "function": _constant_value(slots[3]) if len(slots) > 3 else "",
+                "is_public": len(slots) > 4 and slots[4].strip() == "公开",
+                "remark": slots[5].strip() if len(slots) > 5 else "",
                 "parameters": [],
             }
             commands.append(current)
@@ -1072,6 +1238,8 @@ def _read_dll_commands(path: Path, warnings: list[str]) -> list[dict[str, Any]]:
                     "name": parameter_name,
                     "type": slots[1].strip() if len(slots) > 1 else "整数型",
                     "by_ref": "传址" in (slots[2] if len(slots) > 2 else ""),
+                    "is_array": "数组" in (slots[2] if len(slots) > 2 else ""),
+                    "remark": slots[3].strip() if len(slots) > 3 else "",
                 })
     return commands
 

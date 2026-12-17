@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from difflib import SequenceMatcher
 
@@ -24,10 +24,12 @@ from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, SubroutineEditor
 from ui.code_editor import CodeEditor
+from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.editor_geometry import LINE_NUMBER_TRAILING_PADDING
 from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_background_selection import BackgroundTableGesture
 from ui.table_editor import create_section_editor
+from ui.table_models import TABLE_COLUMNS
 from ui.table_view import StructureTableView
 from ui.text_ranges import qt_character_offset
 
@@ -80,24 +82,11 @@ class StructuredLineNumberArea(QWidget):
         """返回表格数据区左上角在共享栏中的坐标。"""
         return self.mapFromGlobal(table.viewport().mapToGlobal(QPoint(0, 0)))
 
-    def routine_for_declaration_table(
-        self,
-        table: StructureTableView,
-    ) -> RoutineBlock | None:
-        """返回声明表格所属函数，非函数声明表返回空。"""
-        if table.model().section != "declaration":
-            return None
-        return next(
-            (
-                block
-                for block in self.owner._ordered_routine_blocks()
-                if block.tables.get("declaration") is table
-            ),
-            None,
-        )
-
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
+        ordered_blocks = self.owner._ordered_routine_blocks()
+        declaration_blocks = {block.tables["declaration"]: block for block in ordered_blocks}
+        first_body = ordered_blocks[0].body if ordered_blocks else None
         # 共享栏和正文使用同一套调色板；不能直接读取外层内容页的颜色，
         # 否则用户切换编辑器配色后，行号栏会出现一条独立的背景色带。
         body_palette = next(
@@ -138,17 +127,20 @@ class StructuredLineNumberArea(QWidget):
                     )
                     painter.restore()
             else:
-                self._paint_table_numbers(painter, event.rect(), widget, first_line, width)
+                origin = self.table_viewport_origin(widget)
+                if origin.y() <= event.rect().bottom() and origin.y() + widget.viewport().height() >= event.rect().top():
+                    self._paint_table_numbers(
+                        painter, event.rect(), widget, first_line, width,
+                        origin, declaration_blocks.get(widget), first_body,
+                    )
         painter.end()
 
     def _paint_table_numbers(self, painter: QPainter, clip: QRect,
-                             table, first_line: int, width: int) -> None:
+                             table, first_line: int, width: int, origin: QPoint,
+                             routine: RoutineBlock | None, first_body: CodeEditor | None) -> None:
         """在共享栏中绘制声明表格的行号，与正文行号右对齐。"""
-        origin = self.table_viewport_origin(table)
         row_height = table.verticalHeader().defaultSectionSize()
-        routine = self.routine_for_declaration_table(table)
-        bodies = self.owner._ordered_routine_blocks()
-        body = routine.body if routine is not None else (bodies[0].body if bodies else None)
+        body = routine.body if routine is not None else first_body
         # 声明表与正文复用同一数字区域，确保新增宽度位于折叠图标右侧，
         # 不会把表格行号和函数折叠箭头一起向右推移。
         text_left, text_width = (
@@ -271,9 +263,10 @@ def remap_line_numbers(original: str, current: str, lines: set[int]) -> set[int]
 
 
 class RoutineBlock(QWidget):
-    def __init__(self, owner: StructuredCodeEditor, subroutine_id: str, syntax_registry: SyntaxRegistry | None = None):
+    def __init__(self, owner: StructuredCodeEditor, routine: Subroutine):
         super().__init__(owner.content)
         self.owner = owner
+        subroutine_id = routine.id
         self.subroutine_id = subroutine_id
         self.commands = SubroutineEditor(owner.document, subroutine_id)
         self.setObjectName("RoutineBlock")
@@ -298,35 +291,23 @@ class RoutineBlock(QWidget):
             QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Fixed,
         )
-        for section in owner.table_sections:
-            if section == "variables":
-                declarations_layout.addSpacerItem(self._variable_spacing)
-            table = create_section_editor(
-                section, self.commands, declarations, owner.syntax_registry,
-                owner.editor_settings, owner, model_parent=self,
-            )
-            model = table.model()
-            model.before_edit = owner.try_sync_bodies
-            table.focused.connect(lambda table_ref, node_id=subroutine_id: owner.table_focused(table_ref, node_id))
-            table.draft_changed.connect(owner.draft_changed)
-            table.position_changed.connect(lambda table_ref=table: self._selected(table_ref))
-            table.dimensions_changed.connect(self._synchronize_table_widths)
-            model.changed.connect(self._table_changed)
-            model.validation_failed.connect(owner.validation_failed)
-            self.tables[section] = table
-            declarations_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
-        # 每张函数表都必须保留完整外框，尤其是函数代码表底边不能缺失。
-        # 边框宽度统一由表格样式控制，避免在编辑或选中状态下被移除。
-        self._synchronize_table_widths()
-        self.tables["declaration"].set_enter_add_callback(
+        self._empty_declarations: DeclarationEmptyHint | None = None
+        declarations_layout.addSpacerItem(self._variable_spacing)
+        declaration = self.ensure_table("declaration")
+        self._ensure_populated_tables(routine)
+        declaration.set_enter_add_callback(
             lambda _target, _row, owner=owner, routine_id=subroutine_id:
             owner.add_row_for_routine(routine_id, "parameters", blank_name=True)
+        )
+        declaration.set_enter_insert_target(
+            "parameters", self._reveal_parameter, target_position=self._parameter_count,
         )
         layout.addWidget(declarations)
         self.body = create_section_editor(
             "statements", self.commands, self, owner.syntax_registry,
             owner.editor_settings, owner,
             source_file_id=owner.source_file_id,
+            read_only=owner.read_only,
         )
         self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.body.activated.connect(lambda: owner.body_focused(subroutine_id))
@@ -347,7 +328,44 @@ class RoutineBlock(QWidget):
         self.body.committed.connect(owner.document_changed)
         self.body.validation_failed.connect(owner.validation_failed)
         layout.addWidget(self.body)
+        owner._register_context_menu_descendants(self.body)
         self.update_visibility()
+
+    def ensure_table(self, section: str) -> StructureTableView:
+        """首次需要该声明区段时创建表格，并保持现有布局和事件规则。"""
+        table = self.tables.get(section)
+        if table is not None:
+            return table
+        owner = self.owner
+        table = create_section_editor(
+            section, self.commands, self.declarations_layout.parentWidget(), owner.syntax_registry,
+            owner.editor_settings, owner, model_parent=self, read_only=owner.read_only,
+        )
+        table.setVisible(section == "declaration")
+        model = table.model()
+        model.before_edit = owner.try_sync_bodies
+        table.focused.connect(lambda target: owner.table_focused(target, self.subroutine_id))
+        table.draft_changed.connect(owner.draft_changed)
+        table.position_changed.connect(lambda: self._selected(table))
+        table.dimensions_changed.connect(self._synchronize_table_widths)
+        model.changed.connect(self._table_changed)
+        model.validation_failed.connect(owner.validation_failed)
+        self.tables[section] = table
+        index = {"declaration": 0, "parameters": 1, "variables": -1}[section]
+        self.declarations_layout.insertWidget(index, table, 0, Qt.AlignmentFlag.AlignLeft)
+        table.set_project_symbols(owner._table_project_symbols)
+        owner._register_context_menu_descendants(table)
+        self._synchronize_table_widths()
+        return table
+
+    def _ensure_populated_tables(self, routine: Subroutine) -> None:
+        if routine.parameters:
+            self.ensure_table("parameters")
+        if routine.variables:
+            self.ensure_table("variables")
+
+    def _parameter_count(self) -> int:
+        return len(self.commands._scope(self.owner.document.program).parameters)
 
     def _selected(self, table: StructureTableView) -> None:
         if not table.currentIndex().isValid():
@@ -356,6 +374,14 @@ class RoutineBlock(QWidget):
         kind = {"declaration": "subroutine", "parameters": "parameter", "variables": "variable"}[table.model().section]
         self.owner.node_selected.emit(kind, table.model().node_id(table.currentIndex().row()))
         self.owner.cursor_changed.emit()
+
+    def _reveal_parameter(self, _node_id: str, row: int) -> None:
+        self.owner.set_routine_collapsed(self.subroutine_id, False)
+        table = self.ensure_table("parameters")
+        table.refresh_from_document()
+        self.update_visibility()
+        table.edit_from_end(table.model().index(row, 0))
+        self.owner.ensureWidgetVisible(table, 20, 30)
 
     def _table_changed(self) -> None:
         self.update_visibility()
@@ -380,39 +406,49 @@ class RoutineBlock(QWidget):
         # 收起后只剩函数声明表；在函数块内部保留底部空白，使下一函数
         # 不会紧贴当前声明，同时继续作为同一次原子布局提交的一部分。
         self.update_layout_margins(self.owner._gutter_width)
-        parameters_visible = (
-            not self._collapsed and self.tables["parameters"].model().rowCount() > 0
-        )
-        variables_visible = (
-            not self._collapsed and self.tables["variables"].model().rowCount() > 0
-        )
-        self.tables["parameters"].setVisible(parameters_visible)
-        self.tables["variables"].setVisible(variables_visible)
+        parameters = self.tables.get("parameters")
+        variables = self.tables.get("variables")
+        parameters_visible = not self._collapsed and parameters is not None and parameters.model().rowCount() > 0
+        variables_visible = not self._collapsed and variables is not None and variables.model().rowCount() > 0
+        if parameters is not None:
+            parameters.setVisible(parameters_visible)
+        if variables is not None:
+            variables.setVisible(variables_visible)
         self._variable_spacing.changeSize(
             0,
             ROUTINE_VARIABLE_TOP_SPACING if variables_visible else 0,
             QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Fixed,
         )
+        self._update_empty_declarations(parameters_visible, variables_visible)
         self.declarations_layout.invalidate()
-        self._update_table_seams(parameters_visible, variables_visible)
-        self.body.setVisible(not self._collapsed)
+        self.tables["declaration"].set_outer_border_sides(bottom=not parameters_visible)
+        self.body.setVisible(not self._collapsed and not self.owner.declaration_only)
 
-    def _update_table_seams(
-        self,
-        parameters_visible: bool,
-        variables_visible: bool,
-    ) -> None:
-        """函数名与参数共享接缝，变量表在间距后保留完整外框。"""
-        del variables_visible
-        self.tables["declaration"].set_outer_border_sides(
-            top=True,
-            bottom=not parameters_visible,
-        )
-        self.tables["parameters"].set_outer_border_sides(top=True, bottom=True)
-        self.tables["variables"].set_outer_border_sides(top=True, bottom=True)
+    def _update_empty_declarations(self, parameters_visible: bool, variables_visible: bool) -> None:
+        if self.owner.read_only or self._collapsed or (parameters_visible and variables_visible):
+            if self._empty_declarations is not None:
+                self._empty_declarations.hide()
+            return
+        if self._empty_declarations is None:
+            self._empty_declarations = DeclarationEmptyHint(self.declarations_layout.parentWidget())
+            self._empty_declarations.setContentsMargins(0, 4, 0, 4)
+            self.declarations_layout.addWidget(self._empty_declarations)
+            self.owner.register_context_menu_widget(self._empty_declarations)
+        missing = [
+            (section, label) for section, label, visible in (
+                ("parameters", "参数", parameters_visible), ("variables", "局部变量", variables_visible),
+            ) if not visible
+        ]
+        self._empty_declarations.set_empty(True, label="、".join(label for _section, label in missing))
+        self._empty_declarations.set_add_actions(*(
+            (f"新建{label}", lambda target=section: self.owner.add_row_for_routine(self.subroutine_id, target))
+            for section, label in missing
+        ))
+        self._empty_declarations.show()
 
-    def refresh(self) -> None:
+    def refresh(self, routine: Subroutine) -> None:
+        self._ensure_populated_tables(routine)
         for table in self.tables.values():
             table.refresh_from_document()
         self._synchronize_table_widths()
@@ -423,9 +459,10 @@ class RoutineBlock(QWidget):
         """让函数声明、参数和局部变量表共用参数组宽度。"""
         if self._synchronizing_table_widths:
             return
-        width = max((table.width() for table in self.tables.values()), default=0)
-        if width <= 0:
-            return
+        # 空参数表尚未创建时，仍为声明组保留参数列的默认宽度。
+        minimum_width = sum(column.width for column in TABLE_COLUMNS["parameters"])
+        minimum_width += 2 * self.tables["declaration"].frameWidth()
+        width = max(minimum_width, *(table.width() for table in self.tables.values()))
         self._synchronizing_table_widths = True
         try:
             for table in self.tables.values():
@@ -458,12 +495,14 @@ class StructuredCodeEditor(QScrollArea):
                  lazy_routines: bool = False,
                  sections: tuple[str, ...] = (
                      "assembly", "declaration", "parameters", "variables", "statements",
-                 )):
+                 ), *, read_only: bool = False, declaration_only: bool = False):
         super().__init__(parent)
         required_sections = ("assembly", "declaration", "parameters", "variables", "statements")
         if sections != required_sections:
             raise ValueError("代码文件缺少必需的程序集、函数声明或正文区段")
         self.document = document
+        self.read_only = read_only
+        self.declaration_only = declaration_only
         self.syntax_registry = syntax_registry or build_syntax_registry()
         # 统一使用已解析的注册表，避免传入可选类型继续向表格工厂传播。
         syntax_registry = self.syntax_registry
@@ -471,9 +510,6 @@ class StructuredCodeEditor(QScrollArea):
         self.assembly_id = assembly_id
         self.source_file_id = str(source_file_id)
         self.commands = AssemblyEditor(document, assembly_id)
-        self.table_sections = tuple(section for section in sections if section in {
-            "declaration", "parameters", "variables",
-        })
         self.active_id = str(active_subroutine_id)
         self._lazy_routines = bool(lazy_routines)
         self._show_all_routines = False
@@ -487,7 +523,7 @@ class StructuredCodeEditor(QScrollArea):
             self.syntax_registry.completion_entries(flow_source_prefix=False)
         )
         self._completion_entries_by_routine: dict[str, tuple] = {}
-        self._project_symbols_by_routine: dict[str, EditorSymbolSet] = {}
+        self._table_project_symbols: EditorSymbolSet | None = None
         self._completion_provider: Callable[[str], tuple[EditorSymbolSet, tuple]] | None = None
         self._committing_body_layout = False
         # 连续提交声明时只通知页面一次，避免失焦路径同步刷新整页导航。
@@ -507,7 +543,9 @@ class StructuredCodeEditor(QScrollArea):
         self.setFrameShape(QScrollArea.Shape.NoFrame)
         # 表格模式正文在自身区域内完成布局，外层只保留纵向滚动，避免
         # 流程线或固定表格列把整个代码页撑出横向滚动条。
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if declaration_only else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.content = QWidget()
         self.content.setObjectName("StructuredCodeContent")
         # 内容页必须随滚动视口伸展；最小宽度仍由表格列宽决定，避免窄窗口下
@@ -551,34 +589,55 @@ class StructuredCodeEditor(QScrollArea):
         header_layout.setContentsMargins(36, 0, 0, 14)
         header_layout.setSpacing(ASSEMBLY_TABLE_SPACING)
         self.tables: dict[str, StructureTableView] = {}
-        header_sections = [item for item in sections if item == "assembly"]
-        header_sections.append("assembly_variables")
+        header_sections = () if self.declaration_only else ("assembly", "assembly_variables")
         for section in header_sections:
             table = create_section_editor(
                 section, self.commands, assembly_header, self.syntax_registry,
                 self.editor_settings, self, model_parent=self,
+                read_only=self.read_only,
             )
             model = table.model()
             model.before_edit = self.try_sync_bodies
-            if section == "assembly_variables" and self.commands.snapshot().is_class:
+            if section == "assembly_variables" and self.commands._scope(self.document.program).is_class:
                 table.setAccessibleName("类成员表")
             table.draft_changed.connect(self.draft_changed)
             table.focused.connect(lambda table_ref: self.table_focused(table_ref))
             model.changed.connect(self._assembly_changed)
             model.validation_failed.connect(self.validation_failed)
             table.position_changed.connect(lambda table_ref=table: self._assembly_selected(table_ref))
+            if section == "assembly_variables":
+                table.set_enter_insert_target(section, self._reveal_assembly_variable)
             self.tables[section] = table
             header_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         assembly_table = self.tables.get("assembly")
+        self._empty_assembly_variables: DeclarationEmptyHint | None = None
         if assembly_table is not None:
             assembly_table.set_enter_add_callback(
                 lambda _target, _row: self._add_assembly_variable()
             )
+            if not self.read_only:
+                label = "类成员" if self.tables["assembly_variables"].model().columns[0].title == "类成员" else "程序集变量"
+                self._empty_assembly_variables = DeclarationEmptyHint(assembly_header, label=label)
+                self._empty_assembly_variables.setContentsMargins(0, 4, 0, 4)
+                self._empty_assembly_variables.set_empty(True)
+                self._empty_assembly_variables.set_add_actions((
+                    f"新建{label}", lambda: self.add_row("assembly_variables"),
+                ))
+                header_layout.addWidget(self._empty_assembly_variables)
         self._update_header_table_seams()
         self.content_layout.addWidget(assembly_header)
+        if self.declaration_only:
+            assembly_header.hide()
         # 末尾的弹性空间吸收外层视口的多余高度，避免 RoutineBlock 被拉伸后
         # 其声明表格在块内居中，导致正文首尾出现不对称的空白行。
-        self.content_layout.addStretch(1)
+        self._empty_routines: DeclarationEmptyHint | None = None
+        if not self.read_only:
+            self._empty_routines = DeclarationEmptyHint(self.content, label="子程序")
+            self._empty_routines.set_add_actions(("新建子程序", self.add_subroutine))
+            self.content_layout.addWidget(self._empty_routines, 1)
+            self._register_background_selection_widget(self._empty_routines)
+        else:
+            self.content_layout.addStretch(1)
         self.setWidget(self.content)
         self._register_context_menu_descendants(self)
         self.refresh()
@@ -618,19 +677,20 @@ class StructuredCodeEditor(QScrollArea):
         to_point = getattr(position, "toPoint", None)
         return to_point() if callable(to_point) else QPoint(position)
 
-    def _context_menu_position(self, widget: QWidget, event) -> QPoint:
-        """把任意子控件的右键位置转换到组合编辑器坐标。"""
-        return self.mapFromGlobal(self._event_global_position(event))
-
     def build_context_menu_for_widget(
         self, widget: QWidget, global_position: QPoint
     ) -> QMenu | None:
         """根据右键来源构造统一菜单，不直接进入模态菜单循环。"""
+        if isinstance(widget, DeclarationEmptyHint) and widget.text():
+            return widget.build_context_menu()
         table = self._table_for_any_widget(widget)
+        body = None
         if table is None:
             block = self._routine_block_for_any_widget(widget)
             if block is not None:
                 table = block.tables.get("declaration")
+                if widget is block.body or block.body.isAncestorOf(widget):
+                    body = block.body
         if table is None:
             focused = self.focusWidget()
             while focused is not None and focused is not self:
@@ -642,7 +702,7 @@ class StructuredCodeEditor(QScrollArea):
             table = self.last_table
         if table is not None:
             local = table.viewport().mapFromGlobal(global_position)
-            return table.build_context_menu(local)
+            return table.build_context_menu(local, body=body)
         else:
             fallback = self.tables.get("assembly")
             if fallback is None:
@@ -661,10 +721,13 @@ class StructuredCodeEditor(QScrollArea):
 
     def _show_context_menu(self, widget: QWidget, event) -> None:
         """在整个组合编辑页显示统一表格/代码菜单。"""
+        if self.read_only:
+            return
         global_position = self._event_global_position(event)
         menu = self.build_context_menu_for_widget(widget, global_position)
         if menu is not None:
             menu.exec(global_position)
+            menu.deleteLater()
 
     def _routine_block_for_any_widget(self, widget: QWidget) -> RoutineBlock | None:
         """按父级链查找右键所在的函数块。"""
@@ -729,9 +792,8 @@ class StructuredCodeEditor(QScrollArea):
             # 已从正文或表格开始的拖选仍使用最近段，保留拖到边界的行为。
             self.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
-        # 清掉正文焦点，避免开始表格/行号栏选择后正文继续显示当前行背景。
-        for block in self.blocks.values():
-            block.body.clearFocus()
+        # 让页面持有空白区拖选的键盘焦点，后续删除直接作用于页面选区。
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
         self._background_gesture.begin(watched, global_position, modifiers, segment)
         point = self._selection_point_from_global(segment, global_position)
         self.selection_mouse_press(segment, global_position, modifiers)
@@ -819,6 +881,24 @@ class StructuredCodeEditor(QScrollArea):
         self._show_context_menu(self, event)
         event.accept()
 
+    def event(self, event):
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and event.key() == Qt.Key.Key_F10
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and not getattr(self, "read_only", False)
+            and getattr(self, "_composite_selection_active", False)
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        if self.has_composite_selection() and self.handle_selection_key(self, event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event) -> None:
         super().mousePressEvent(event)
 
@@ -847,8 +927,8 @@ class StructuredCodeEditor(QScrollArea):
             segments.append(members)
         for block in self._ordered_routine_blocks():
             for section in ("declaration", "parameters", "variables"):
-                table = block.tables[section]
-                if table.isVisible() and table.model().rowCount():
+                table = block.tables.get(section)
+                if table is not None and table.isVisible() and table.model().rowCount():
                     segments.append(table)
             if block.body.isVisible():
                 segments.append(block.body)
@@ -985,13 +1065,7 @@ class StructuredCodeEditor(QScrollArea):
             last_block = widget.document().findBlockByNumber(last)
             cursor = QTextCursor(first_block)
             cursor.setPosition(first_block.position())
-            end_position = (
-                last_block.next().position()
-                if last_block.next().isValid()
-                else last_block.position() + len(last_block.text())
-            )
-            if last_block.next().isValid():
-                end_position -= 1
+            end_position = last_block.position() + last_block.length() - 1
             expected_start = first_block.position()
             expected_end = end_position
             current = widget.textCursor()
@@ -1009,7 +1083,9 @@ class StructuredCodeEditor(QScrollArea):
             with QSignalBlocker(widget):
                 widget.setTextCursor(cursor)
         self._selection_anchor = anchor
-        self._composite_selection_active = start_index != end_index
+        self._composite_selection_active = start_index != end_index or (
+            self._background_gesture.dragged and isinstance(start[0], PlainBodyEditor)
+        )
         self._composite_selection_range = selection_range if self._composite_selection_active else None
 
     def selection_mouse_press(
@@ -1114,7 +1190,7 @@ class StructuredCodeEditor(QScrollArea):
 
     def handle_selection_key(
         self,
-        _widget: StructureTableView | PlainBodyEditor,
+        _widget: QWidget,
         event,
     ) -> bool:
         """统一处理组合页中的全选、复制、剪切、粘贴与删除快捷键。"""
@@ -1126,6 +1202,8 @@ class StructuredCodeEditor(QScrollArea):
         if event.matches(QKeySequence.StandardKey.Copy):
             self.copy_composite_selection()
             return True
+        if self.read_only:
+            return False
         if event.matches(QKeySequence.StandardKey.Cut):
             self.cut_composite_selection()
             return True
@@ -1133,6 +1211,9 @@ class StructuredCodeEditor(QScrollArea):
             self.paste_composite_selection()
             return True
         if event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}:
+            self.delete_composite_selection()
+            return True
+        if event.key() == Qt.Key.Key_F10 and event.modifiers() == Qt.KeyboardModifier.NoModifier:
             self.delete_composite_selection()
             return True
         return False
@@ -1214,7 +1295,8 @@ class StructuredCodeEditor(QScrollArea):
         if start is None:
             return
         replacing_selection = self.has_composite_selection()
-        history_start = len(self.document.history.past)
+        history = self.document.history.past
+        previous = history[-1] if history else None
         previous_program = self.document.snapshot() if replacing_selection else None
         previous_history = (
             deepcopy(self.document.history.past),
@@ -1225,8 +1307,8 @@ class StructuredCodeEditor(QScrollArea):
         try:
             if self._paste_composite_source(start, text):
                 if replacing_selection:
-                    self.document.coalesce_history_from(
-                        history_start,
+                    self.document.coalesce_history_after(
+                        previous,
                         "替换表格与代码选区",
                     )
                 self.refresh()
@@ -1264,6 +1346,8 @@ class StructuredCodeEditor(QScrollArea):
         widget: StructureTableView | PlainBodyEditor,
     ) -> bool:
         """判断控件是否属于支持插入局部变量的函数编辑区域。"""
+        if self.read_only:
+            return False
         block = self._routine_block_for_widget(widget)
         if block is None:
             return False
@@ -1280,7 +1364,7 @@ class StructuredCodeEditor(QScrollArea):
         block = self._routine_block_for_widget(widget)
         if block is None:
             return False
-        table = block.tables["variables"]
+        table = block.tables.get("variables")
         if widget is block.body:
             # 正文可能仍有草稿，先提交后再修改声明模型，避免新增变量覆盖正文修改。
             try:
@@ -1289,14 +1373,14 @@ class StructuredCodeEditor(QScrollArea):
             except (ValueError, KeyError) as error:
                 self.validation_failed.emit(str(error))
                 return True
-            position = table.model().rowCount()
-        elif widget is table:
+            position = None
+        elif table is not None and widget is table:
             index = table.currentIndex()
             position = index.row() + 1 if index.isValid() else table.model().rowCount()
         else:
             if not widget.submit():
                 return True
-            position = table.model().rowCount()
+            position = None
         self.add_row_for_routine(
             block.subroutine_id,
             "variables",
@@ -1446,6 +1530,8 @@ class StructuredCodeEditor(QScrollArea):
 
     def delete_composite_selection(self) -> bool:
         """一次文档事务删除声明、函数和正文组成的组合选区。"""
+        if self.read_only:
+            return False
         selected_tables = [
             (table, table.selected_rows())
             for table in self._all_tables()
@@ -1462,7 +1548,10 @@ class StructuredCodeEditor(QScrollArea):
         selection_range = self._composite_selection_range
         for block in self.blocks.values():
             cursor = block.body.textCursor()
-            if not cursor.hasSelection():
+            if not cursor.hasSelection() and not (
+                selection_range is not None
+                and any(block.body is point[0] for point in selection_range)
+            ):
                 continue
             first_row = block.body.document().findBlock(
                 cursor.selectionStart()
@@ -1543,6 +1632,8 @@ class StructuredCodeEditor(QScrollArea):
             return False
         if changed:
             self._clear_composite_selection()
+            for routine_id in body_ranges.keys() - routine_ids_to_delete:
+                self.blocks[routine_id].body.reload_from_document()
             self.refresh()
             self.document_changed.emit()
         return changed
@@ -1614,11 +1705,11 @@ class StructuredCodeEditor(QScrollArea):
         if self._completion_provider is not None:
             symbols, entries = self._completion_provider(routine_id)
         else:
-            symbols = self._project_symbols_by_routine.get(routine_id)
+            symbols = None
             entries = self._completion_entries_by_routine.get(
                 routine_id, self._completion_entries,
             )
-        block.body.set_completion_entries(entries)
+        block.body._completer.defer_completion_entries(entries)
         block.body.set_project_symbols(symbols)
 
     def set_syntax_registry(self, registry: SyntaxRegistry) -> None:
@@ -1632,11 +1723,11 @@ class StructuredCodeEditor(QScrollArea):
         for block in self.blocks.values():
             block.body.set_syntax_registry(registry)
 
-    def set_project_symbols(self, symbols_by_routine: dict[str, EditorSymbolSet]) -> None:
-        """按子程序作用域同步参数、局部变量和其余项目符号。"""
-        self._project_symbols_by_routine = dict(symbols_by_routine)
-        for routine_id, block in self.blocks.items():
-            self._apply_completion_to_block(routine_id, block)
+    def set_table_project_symbols(self, symbols: EditorSymbolSet) -> None:
+        """为声明表共享项目符号，正文继续按子程序作用域装配。"""
+        self._table_project_symbols = symbols
+        for table in self._all_tables():
+            table.set_project_symbols(symbols)
 
     def apply_editor_settings(self, settings: EditorSettings) -> None:
         """把全局编辑器设置同步到正文、行号和所有声明表格。"""
@@ -1663,7 +1754,7 @@ class StructuredCodeEditor(QScrollArea):
 
     def _assembly_changed(self) -> None:
         self._update_header_table_seams()
-        self.document_changed.emit()
+        self._schedule_document_changed()
 
     def _update_header_table_seams(self) -> None:
         """按内容显示变量/成员表，并保持与程序集表的单线接缝。"""
@@ -1673,6 +1764,8 @@ class StructuredCodeEditor(QScrollArea):
             return
         variables_visible = variables.model().rowCount() > 0
         variables.setVisible(variables_visible)
+        if self._empty_assembly_variables is not None:
+            self._empty_assembly_variables.setVisible(not variables_visible)
         # 没有类成员或程序集变量时连同表头隐藏；存在数据时只由后一张
         # 表的顶边绘制接缝，与函数名和参数表的布局规则一致。
         assembly.set_outer_border_sides(bottom=not variables_visible)
@@ -1692,6 +1785,11 @@ class StructuredCodeEditor(QScrollArea):
         table.add_row(blank_name=True)
         if table.model().rowCount() == 0:
             self._update_header_table_seams()
+        self.ensureWidgetVisible(table, 20, 30)
+
+    def _reveal_assembly_variable(self, _node_id: str, row: int) -> None:
+        table = self.tables["assembly_variables"]
+        table.edit_from_end(table.model().index(row, 0))
         self.ensureWidgetVisible(table, 20, 30)
 
     def table_focused(self, table: StructureTableView, subroutine_id: str = "") -> None:
@@ -1737,10 +1835,12 @@ class StructuredCodeEditor(QScrollArea):
         block = self._ensure_routine_block(subroutine_id)
         if block is None:
             return
-        self._show_routine_block(subroutine_id)
-        if self.active_id == subroutine_id:
+        if self.active_id == subroutine_id and not block.isHidden():
             # 正文编辑区会在获得焦点和光标移动时重复请求激活；
             # 当前子程序未改变时无需重建导航和补全候选，避免点击造成卡顿。
+            return
+        self._show_routine_block(subroutine_id)
+        if self.active_id == subroutine_id:
             return
         self.active_id = subroutine_id
         self.active_changed.emit(subroutine_id)
@@ -1783,7 +1883,7 @@ class StructuredCodeEditor(QScrollArea):
         并在下一轮事件循环按最终几何再校正一次。
         """
         self._scroll_block_to_top_now(block)
-        QTimer.singleShot(0, lambda: self._scroll_block_to_top_now(block))
+        QTimer.singleShot(0, self, lambda: self._scroll_block_to_top_now(block) if not block.body.hasFocus() else None)
 
     def _scroll_block_to_top_now(self, block: RoutineBlock | None) -> None:
         if block is None:
@@ -1797,7 +1897,7 @@ class StructuredCodeEditor(QScrollArea):
 
     def show_all_subroutines(self) -> None:
         """显示当前代码文件的全部函数；仅在用户明确打开文件节点时创建。"""
-        assembly = self.commands.snapshot()
+        assembly = self.commands._scope(self.document.program)
         self._show_all_routines = True
         for routine in assembly.subroutines:
             self._ensure_routine_block(routine.id, assembly=assembly, place=False)
@@ -1833,16 +1933,15 @@ class StructuredCodeEditor(QScrollArea):
         block = self.blocks.get(subroutine_id)
         if block is not None:
             return block
-        assembly = assembly if assembly is not None else self.commands.snapshot()
+        assembly = assembly if assembly is not None else self.commands._scope(self.document.program)
         routine = next(
             (node for node in assembly.subroutines if node.id == subroutine_id),
             None,
         )
         if routine is None:
             return None
-        block = RoutineBlock(self, routine.id, self.syntax_registry)
+        block = RoutineBlock(self, routine)
         self._register_background_selection_widget(block)
-        self._register_context_menu_descendants(block)
         self._apply_completion_to_block(routine.id, block)
         block.hide()
         self.blocks[routine.id] = block
@@ -1852,7 +1951,9 @@ class StructuredCodeEditor(QScrollArea):
 
     def _place_cached_blocks(self, assembly=None) -> None:
         """让已访问的缓存块保持模型顺序，未访问子程序不创建控件。"""
-        assembly = assembly or self.commands.snapshot()
+        assembly = assembly if assembly is not None else self.commands._scope(self.document.program)
+        if self._empty_routines is not None:
+            self._empty_routines.set_empty(not assembly.subroutines)
         position = 1
         for routine in assembly.subroutines:
             block = self.blocks.get(routine.id)
@@ -1887,7 +1988,7 @@ class StructuredCodeEditor(QScrollArea):
             # 暂停绘制直到这些几何信息全部稳定，避免中间空白帧闪现。
             self.setUpdatesEnabled(False)
         try:
-            self._activate_content_layout()
+            self._activate_content_layout((block,))
             self._update_line_number_layout(refresh_breakpoints=False)
         finally:
             if updates_enabled:
@@ -1896,9 +1997,9 @@ class StructuredCodeEditor(QScrollArea):
         self.viewport().update()
         self.content.update()
 
-    def _activate_content_layout(self) -> None:
+    def _activate_content_layout(self, blocks: Iterable[RoutineBlock] | None = None) -> None:
         """立即提交正文高度和表格间距变化，避免首尾出现旧空白。"""
-        for block in self.blocks.values():
+        for block in self.blocks.values() if blocks is None else blocks:
             block.declarations_layout.invalidate()
             block.declarations_layout.activate()
             block.block_layout.invalidate()
@@ -1923,25 +2024,26 @@ class StructuredCodeEditor(QScrollArea):
         # 全局变量由独立声明文件维护，普通函数代码页只显示程序集信息。
         for section in ("assembly", "assembly_variables"):
             table = self.tables.get(section)
-            if table is None:
+            if table is None or self.declaration_only:
                 continue
             if table.model().rowCount() > 0:
                 count = table.model().rowCount()
                 segments.append(("table", table, count, count))
         for block in ordered_blocks:
             for section in ("declaration", "parameters", "variables"):
-                table = block.tables[section]
-                if table.model().rowCount() > 0:
+                table = block.tables.get(section)
+                if table is not None and table.model().rowCount() > 0:
                     count = table.model().rowCount()
                     segments.append(("table", table, count, count))
-            segments.append(
-                (
-                    "body",
-                    block.body,
-                    block.body.source_line_span(),
-                    block.body.line_number_span(),
+            if not self.declaration_only:
+                segments.append(
+                    (
+                        "body",
+                        block.body,
+                        block.body.source_line_span(),
+                        block.body.line_number_span(),
+                    )
                 )
-            )
         return segments
 
     def refresh_line_numbers(self) -> None:
@@ -1993,6 +2095,13 @@ class StructuredCodeEditor(QScrollArea):
             # 避免正文再次叠加一段行号空白。
             block.update_layout_margins(gutter_width)
             block.declarations_layout.setContentsMargins(0, 0, 0, 0)
+        if self.declaration_only:
+            table_width = max(
+                (table.width() for block in ordered_blocks for table in block.tables.values() if not table.isHidden()),
+                default=0,
+            )
+            margins = self.content_layout.contentsMargins()
+            self.content.setMinimumWidth(table_width + gutter_width + margins.left() + margins.right())
         self.refresh_shared_line_numbers()
         if refresh_breakpoints:
             self._refresh_breakpoint_markers()
@@ -2056,9 +2165,17 @@ class StructuredCodeEditor(QScrollArea):
         cursor.setPosition(text_block.position() + qt_character_offset(text_block.text(), int(column)))
         editor.setTextCursor(cursor)
         editor.setFocus(Qt.FocusReason.OtherFocusReason)
-        editor.ensureCursorVisible()
-        position = editor.viewport().mapTo(self.content, editor.cursorRect().center())
-        self.ensureVisible(position.x(), position.y(), 30, 45)
+
+        def reveal_cursor() -> None:
+            if not editor.hasFocus():
+                return
+            editor.ensureCursorVisible()
+            position = editor.viewport().mapTo(self.content, editor.cursorRect().center())
+            self.ensureVisible(position.x(), position.y(), 30, 45)
+
+        reveal_cursor()
+        # 新增或展开函数时，外层滚动范围要等布局完成后才覆盖正文位置。
+        QTimer.singleShot(0, editor, reveal_cursor)
         return True
 
     def focus_statement(self, statement_id: str, source_line: int = 0) -> None:
@@ -2130,7 +2247,7 @@ class StructuredCodeEditor(QScrollArea):
                     raise ValueError(table.model().last_error or "请修正未完成的单元格编辑")
 
     def refresh(self) -> None:
-        assembly = self.commands.snapshot()
+        assembly = self.commands._scope(self.document.program)
         existing_ids = {node.id for node in assembly.subroutines}
         for node_id in list(self.blocks):
             if node_id not in existing_ids:
@@ -2155,7 +2272,7 @@ class StructuredCodeEditor(QScrollArea):
             if block is None:
                 continue
             self._apply_completion_to_block(routine.id, block)
-            block.refresh()
+            block.refresh(routine)
         self._place_cached_blocks(assembly)
         if active_block is not None:
             self._show_routine_block(active_block.subroutine_id)
@@ -2168,8 +2285,9 @@ class StructuredCodeEditor(QScrollArea):
         table = self.tables.get(section)
         if table is None and self.active_id:
             block = self._ensure_routine_block(self.active_id)
-            self.set_routine_collapsed(self.active_id, False)
-            table = block.tables.get(section) if block is not None else None
+            if block is not None and section in {"parameters", "variables", "declaration"}:
+                self.set_routine_collapsed(self.active_id, False)
+                table = block.ensure_table(section)
         if table is None:
             raise ValueError("请先选择或新建一个子程序")
         if position is None and table.currentIndex().isValid():
@@ -2189,18 +2307,18 @@ class StructuredCodeEditor(QScrollArea):
         block = self.blocks.get(subroutine_id) or self._ensure_routine_block(subroutine_id)
         if block is None:
             raise ValueError("请先选择一个子程序")
-        self.set_routine_collapsed(subroutine_id, False)
-        table = block.tables.get(section)
-        if table is None:
+        if section not in {"parameters", "variables", "declaration"}:
             raise ValueError(f"不支持的函数表格区域：{section}")
+        self.set_routine_collapsed(subroutine_id, False)
+        table = block.ensure_table(section)
         table.add_row(position, blank_name=blank_name)
         self.ensureWidgetVisible(table, 20, 30)
 
     def add_subroutine(self, after_subroutine_id: str = "") -> str:
         """在当前函数之后插入；没有函数光标时追加到程序集末尾。"""
         self.submit()
-        assembly = self.commands.snapshot()
         anchor_id = after_subroutine_id or self.active_id
+        assembly = self.commands._scope(self.document.program)
         position = next((
             index + 1
             for index, routine in enumerate(assembly.subroutines)
@@ -2210,11 +2328,11 @@ class StructuredCodeEditor(QScrollArea):
         # 新增子程序只会影响新块和内容布局；逐个刷新已有函数的表格、正文
         # 和流程缓存会把右键新建放大成整页同步，函数较多时会明显卡顿。
         # 直接按新快照创建目标块并重排已缓存块，既保留懒加载，也避免无关重建。
-        assembly = self.commands.snapshot()
+        assembly = self.commands._scope(self.document.program)
         self._ensure_routine_block(node_id, assembly=assembly, place=False)
         self._place_cached_blocks(assembly)
-        self.document_changed.emit()
         self.focus_subroutine(node_id, cursor_at_name_end=True)
+        self.document_changed.emit()
         return node_id
 
     def delete_subroutine(self, subroutine_id: str) -> None:

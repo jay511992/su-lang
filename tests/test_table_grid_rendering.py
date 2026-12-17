@@ -1,18 +1,148 @@
 """检查真实表格像素，防止原生网格与委托重复绘制。"""
 
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QImage, QTextLayout
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
 
-from model.ast import DataType, Parameter, TypeDefinition, Variable
+from model.ast import Constant, DataType, Parameter, TypeDefinition, Variable
 from model.editor_settings import EditorSettings
+from model.editor_symbols import EditorSymbolSet
+from model.resources import ProjectResource
+from modules.syntax_registry import build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinitionEditor
+from ui import themes
+from ui.constant_table_page import ConstantTablePage
 from ui.declaration_file_page import DeclarationFilePage
+from ui.resource_editor import ResourceEditorPage
 from ui.structured_editor import StructuredCodeEditor
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
+
+
+@pytest.mark.parametrize("page_type", [ConstantTablePage, ResourceEditorPage])
+@pytest.mark.parametrize("rows", [0, 1, 80])
+def test_project_list_border_stays_with_rows(qtbot, page_type, rows):
+    document = ProjectDocument.create_default()
+    document.program.constants = [Constant(name=f"常量{i}") for i in range(rows)]
+    document.program.resources = [ProjectResource(name=f"资源{i}") for i in range(rows)]
+    page = page_type(document, editor_settings=EditorSettings(table_grid="#ed176a"))
+    qtbot.addWidget(page)
+    page.resize(1100, 520)
+    page.show()
+    QApplication.processEvents()
+    table = page.table
+    image = table.grab().toImage()
+    ratio = image.devicePixelRatio()
+    assert image.pixelColor(image.width() // 2, image.height() - 1) == QColor("#ed176a")
+    if rows > 1:
+        assert table.verticalScrollBar().maximum() > 0
+        return
+    assert table.verticalScrollBar().maximum() == 0
+    if rows:
+        last_row = table.visualRect(table.model().index(0, 0)).bottom()
+        footer = table.viewport().mapTo(table, QPoint(0, last_row)).y() + 1
+        assert footer == table.height() - 1
+        assert image.pixelColor(round(12 * ratio), round(footer * ratio)) == QColor("#ed176a")
+    assert table.height() < page.height() // 2
+
+
+def test_table_highlighting_matches_whole_names_and_uses_editor_color(qtbot):
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    routine.parameters = [Parameter(name="按钮1"), Parameter(name="前按钮1后")]
+    table = StructureTableView(StructureTableModel(SubroutineEditor(document, routine.id), "parameters"),
+                               syntax_registry=build_syntax_registry())
+    qtbot.addWidget(table)
+    table.apply_editor_settings(EditorSettings(component_color="#fc10ed"))
+    table.resize(750, 120)
+    table.show()
+    table.clearSelection()
+    table.set_project_symbols(EditorSymbolSet(components=("按钮1",)))
+    QApplication.processEvents()
+    image = table.viewport().grab().toImage()
+
+    def has_component_color(row):
+        area = table.visualRect(table.model().index(row, 0))
+        ratio = image.devicePixelRatio()
+        for x in range(round(area.left() * ratio), round((area.right() + 1) * ratio)):
+            for y in range(round(area.top() * ratio), round((area.bottom() + 1) * ratio)):
+                color = image.pixelColor(x, y)
+                if color.red() > 210 and color.blue() > 190 and color.green() < 90:
+                    return True
+        return False
+
+    assert has_component_color(0)
+    assert not has_component_color(1)
+
+
+@pytest.mark.parametrize("section,column", [
+    ("declaration", 0), ("parameters", 0), ("parameters", 1), ("constants", 0), ("resources", 1),
+])
+@pytest.mark.parametrize("font_size", [10, 22])
+def test_cell_text_stays_in_place_during_edit(qtbot, section, column, font_size):
+    """用实际绘制的文字像素核对单击进入编辑和失焦前后的垂直位置。"""
+    document = ProjectDocument.create_default()
+    settings = EditorSettings(
+        font_size=font_size, table_background="#ffffff", table_foreground="#000000",
+        table_selection_background="#ffffff", table_selection_foreground="#000000",
+        component_color="#000000", builtin_type_color="#000000",
+    )
+    if section == "constants":
+        document.program.constants = [Constant(name="常量示例")]
+        page = ConstantTablePage(document, editor_settings=settings)
+        table = page.table
+    elif section == "resources":
+        document.program.resources = [ProjectResource(name="资源示例", kind="rcdata")]
+        page = ResourceEditorPage(document, editor_settings=settings)
+        table = page.table
+    else:
+        assembly = document.program.assemblies[0]
+        routine_id = AssemblyEditor(document, assembly.id).add_subroutine("HgjABC")
+        document.get_subroutine(routine_id).parameters = [Parameter(name="混排ABC", type=DataType("整数型"))]
+        page = StructuredCodeEditor(document, assembly.id, editor_settings=settings,
+                                    syntax_registry=build_syntax_registry())
+        page.show_all_subroutines()
+        table = page.blocks[routine_id].tables[section]
+        table.set_project_symbols(EditorSymbolSet(components=("混排ABC",)))
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.setStyleSheet(themes.render_stylesheet(themes.DARK_PALETTE))
+    layout = QVBoxLayout(host)
+    layout.addWidget(page)
+    focus_target = QPushButton("切换焦点")
+    layout.addWidget(focus_target)
+    host.resize(1200, 500)
+    host.show()
+    host.activateWindow()
+    QApplication.processEvents()
+    index = table.model().index(0, column)
+    area = table.visualRect(index)
+
+    def text_center_y():
+        image = table.viewport().grab().toImage()
+        ratio = image.devicePixelRatio()
+        # 跳过网格、位于起始字符左侧的光标和资源下拉箭头。
+        left = round((area.left() + 12) * ratio)
+        right = round((area.right() - 22) * ratio)
+        rows = range(round((area.top() + 1) * ratio), round(area.bottom() * ratio))
+        weights = [sum(255 - image.pixelColor(x, y).lightness() for x in range(left, right)) for y in rows]
+        assert sum(weights) > 0
+        return sum(y * weight for y, weight in zip(rows, weights)) / sum(weights) / ratio
+
+    table.clearSelection()
+    normal_y = text_center_y()
+    table.select_rows([0])
+    assert text_center_y() == pytest.approx(normal_y, abs=0.45)
+    qtbot.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(area.left() + 4, area.center().y()))
+    QApplication.processEvents()
+    assert table.cell_delegate.active_editor is not None
+    assert text_center_y() == pytest.approx(normal_y, abs=0.45)
+    qtbot.mouseClick(focus_target, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: table.cell_delegate.active_editor is None)
+    assert text_center_y() == pytest.approx(normal_y, abs=0.45)
 
 
 @pytest.mark.parametrize("font_size", [10, 22, 36])
@@ -440,7 +570,6 @@ def test_empty_type_member_table_has_no_virtual_data_row(qtbot):
     table.show()
     QApplication.processEvents()
     assert table.model().rowCount() == 0
-    assert not table._show_empty_row
     assert table.height() == table.horizontalHeader().height() + table.frameWidth()
 
 
@@ -462,8 +591,8 @@ def test_empty_variable_tables_only_render_header(qtbot, section):
     assert table.viewport().height() == 0
 
 
-def test_empty_routine_variable_table_is_hidden_without_extra_gap(qtbot):
-    """函数未声明参数或局部变量时，表格隐藏且函数名表保持连续布局。"""
+def test_empty_routine_declarations_offer_context_actions(qtbot):
+    """空参数和局部变量使用提示，函数声明保留底边。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     routine_id = AssemblyEditor(document, assembly.id).add_subroutine("EmptyRoutine")
@@ -475,9 +604,34 @@ def test_empty_routine_variable_table_is_hidden_without_extra_gap(qtbot):
     block = editor.blocks[routine_id]
     declaration = block.tables["declaration"]
     assert declaration.isVisible()
-    assert not block.tables["parameters"].isVisible()
-    assert not block.tables["variables"].isVisible()
+    assert set(block.tables) == {"declaration"}
     assert declaration._show_bottom_border
+    hint = block._empty_declarations
+    assert hint is not None and hint.isVisible()
+    menu = editor.build_context_menu_for_widget(hint, hint.mapToGlobal(hint.rect().center()))
+    assert [action.text() for action in menu.actions()] == ["新建参数", "新建局部变量"]
+    menu.actions()[0].trigger()
+    assert block.tables["parameters"].model().rowCount() == 1
+    assert hint.text() == "局部变量 · 右键添加"
+    menu = hint.build_context_menu()
+    menu.actions()[0].trigger()
+    assert block.tables["variables"].model().rowCount() == 1
+    assert hint.isHidden()
+
+
+def test_empty_assembly_offers_new_subroutine(qtbot):
+    document = ProjectDocument.create_default()
+    assembly = document.program.assemblies[0]
+    assembly.subroutines.clear()
+    editor = StructuredCodeEditor(document, assembly.id)
+    qtbot.addWidget(editor)
+    editor.show()
+    hint = editor._empty_routines
+    assert hint is not None and hint.text() == "子程序 · 右键添加"
+    menu = editor.build_context_menu_for_widget(hint, hint.mapToGlobal(hint.rect().center()))
+    menu.actions()[0].trigger()
+    assert len(editor.blocks) == 1
+    assert not hint.text()
 
 
 @pytest.mark.parametrize("is_class", [False, True])
@@ -494,6 +648,13 @@ def test_structured_header_hides_empty_assembly_variable_table(qtbot, is_class):
     variables = editor.tables["assembly_variables"]
     assert not variables.isVisible()
     assert declaration._show_bottom_border
+    hint = editor._empty_assembly_variables
+    assert hint is not None and hint.isVisible()
+    menu = hint.build_context_menu()
+    assert menu.actions()[0].text() == ("新建类成员" if is_class else "新建程序集变量")
+    menu.actions()[0].trigger()
+    assert variables.model().rowCount() == 1
+    assert hint.isHidden()
 
 
 def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
@@ -518,8 +679,11 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
     )
     initial_height = block.height()
 
-    TypeDefinitionEditor(document, definition_id).insert_row("members")
-    page.refresh_from_document()
+    hint = page._member_empty_hint(declaration)
+    assert hint.isVisible()
+    menu = page.build_context_menu(hint.mapToGlobal(hint.rect().center()), hint)
+    assert menu.actions()[0].text() == "新建成员"
+    menu.actions()[0].trigger()
     QApplication.processEvents()
     declaration = next(item for item in page.tables if item.model().section == "type_definitions")
     members = next(
@@ -527,6 +691,7 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
         if item.model().section == "members" and item.model().commands.node_id == definition_id
     )
     assert members.model().rowCount() == 1
+    assert hint.isHidden()
     assert members.geometry().top() == declaration.geometry().bottom() + 1
     assert declaration.parentWidget().height() > initial_height
 
@@ -544,6 +709,7 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
         item for item in page.tables if item.model().section == "type_definitions"
     )
     assert final_declaration.parentWidget().height() == initial_height
+    assert hint.isVisible()
 
 
 def test_member_table_uses_shared_seam_border(qtbot):

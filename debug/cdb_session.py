@@ -37,6 +37,8 @@ class CdbDebuggerSession(DebugSession):
         self._debuggee_pid = 0
         self._pending_breakpoint_number = ""
         self._reported_exit = False
+        # 保护 state、process 和 _debuggee_pid 在主线程与读取线程之间的竞态。
+        self._lock = threading.Lock()
 
     def start(
         self,
@@ -48,7 +50,8 @@ class CdbDebuggerSession(DebugSession):
     ) -> None:
         if self.process is not None:
             raise ValueError("调试会话已经启动")
-        self.state = DebugState.STARTING
+        with self._lock:
+            self.state = DebugState.STARTING
         self.working_directory = Path(working_directory).resolve()
         executable_path = Path(executable).resolve()
         breakpoint_list = list(breakpoints)
@@ -105,19 +108,23 @@ class CdbDebuggerSession(DebugSession):
             )
         except OSError as error:
             self.process = None
-            self.state = DebugState.FAILED
+            with self._lock:
+                self.state = DebugState.FAILED
             raise ValueError(f"无法启动 CDB 调试器：{error}") from error
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
-        self.state = DebugState.RUNNING
+        with self._lock:
+            self.state = DebugState.RUNNING
 
     def _read_output(self) -> None:
         assert self.process is not None and self.process.stdout is not None
         for line in self.process.stdout:
             text = line.rstrip("\r\n")
             pid_match = re.search(r"\(([0-9a-fA-F]+)\.[0-9a-fA-F]+\):", text)
-            if pid_match and not self._debuggee_pid:
-                self._debuggee_pid = int(pid_match.group(1), 16)
+            if pid_match:
+                with self._lock:
+                    if not self._debuggee_pid:
+                        self._debuggee_pid = int(pid_match.group(1), 16)
             self._events.put(text)
 
     def poll_events(self) -> list[DebugEvent]:
@@ -131,15 +138,19 @@ class CdbDebuggerSession(DebugSession):
             except queue.Empty:
                 break
             self._parse_event_line(line, events)
-        process = self.process
+        with self._lock:
+            process = self.process
+            reported_exit = self._reported_exit
+            state = self.state
         if (
             process is not None
             and process.poll() is not None
-            and not self._reported_exit
-            and self.state != DebugState.FAILED
+            and not reported_exit
+            and state != DebugState.FAILED
         ):
-            self._reported_exit = True
-            self.state = DebugState.EXITED
+            with self._lock:
+                self._reported_exit = True
+                self.state = DebugState.EXITED
             events.append(DebugEvent("exited", {"exit-code": str(process.returncode or 0)}))
         return events
 
@@ -158,28 +169,31 @@ class CdbDebuggerSession(DebugSession):
             return
         breakpoint_match = re.fullmatch(r"Breakpoint\s+(\d+)\s+hit", text)
         if breakpoint_match:
-            self._pending_breakpoint_number = breakpoint_match.group(1)
+            with self._lock:
+                self._pending_breakpoint_number = breakpoint_match.group(1)
             return
         # 启动命令回显也包含标记文本，只接受 CDB 真正执行 `.echo` 后产生的
         # 独立标记行。暂停状态下查询变量/调用栈会再次触发提示命令，此时
         # 已经处于 STOPPED，不应重复生成暂停事件。
         if text == self._STOP_MARKER:
-            if self.state == DebugState.STOPPED:
-                return
+            with self._lock:
+                if self.state == DebugState.STOPPED:
+                    return
+                self.state = DebugState.STOPPED
             payload = {"reason": "breakpoint-or-step"}
-            source = next(
-                (
-                    location
-                    for location, number in self._breakpoint_numbers.items()
-                    if number == self._pending_breakpoint_number
-                ),
-                None,
-            )
+            with self._lock:
+                source = next(
+                    (
+                        location
+                        for location, number in self._breakpoint_numbers.items()
+                        if number == self._pending_breakpoint_number
+                    ),
+                    None,
+                )
+                self._pending_breakpoint_number = ""
             if source is not None:
                 payload["fullname"] = source[0]
                 payload["line"] = str(source[1])
-            self._pending_breakpoint_number = ""
-            self.state = DebugState.STOPPED
             events.append(DebugEvent("stopped", payload))
             return
         if "*** ERROR:" in text or "^ No runnable debuggees" in text:
@@ -187,18 +201,19 @@ class CdbDebuggerSession(DebugSession):
 
     def continue_execution(self) -> None:
         self._async("g")
-        self.state = DebugState.RUNNING
 
     def pause(self) -> None:
         if self.process is None or self.state != DebugState.RUNNING:
             return
-        if not self._debuggee_pid:
+        with self._lock:
+            debuggee_pid = self._debuggee_pid
+        if not debuggee_pid:
             raise ValueError("CDB 尚未报告被调试进程编号，暂时无法中断")
         breakin = Path(self.debugger).resolve().with_name("breakin.exe")
         if not breakin.is_file():
             raise ValueError(f"CDB 环境缺少 breakin.exe：{breakin}")
         completed = subprocess.run(
-            [str(breakin), str(self._debuggee_pid)],
+            [str(breakin), str(debuggee_pid)],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -212,19 +227,15 @@ class CdbDebuggerSession(DebugSession):
 
     def step_over(self) -> None:
         self._async("p")
-        self.state = DebugState.RUNNING
 
     def step_into(self) -> None:
         self._async("t")
-        self.state = DebugState.RUNNING
 
     def step_out(self) -> None:
         self._async("gu")
-        self.state = DebugState.RUNNING
 
     def restart(self) -> None:
         self._async(".restart; g")
-        self.state = DebugState.RUNNING
 
     def evaluate(self, expression: str) -> str:
         lines = self._command(f"?? {expression}")
@@ -272,9 +283,11 @@ class CdbDebuggerSession(DebugSession):
         self._command(f"bc {breakpoint_number}")
 
     def close(self) -> None:
-        process, self.process = self.process, None
-        if process is None:
+        with self._lock:
+            process = self.process
+            self.process = None
             self.state = DebugState.EXITED
+        if process is None:
             return
         try:
             if process.stdin is not None:
@@ -292,17 +305,21 @@ class CdbDebuggerSession(DebugSession):
                     stream.close()
                 except OSError:
                     pass
-        self.state = DebugState.EXITED
+        # 等待读取线程退出，避免 close 后 reader 仍访问已关闭的 stdout。
+        reader = self._reader
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=0.5)
 
     def _async(self, command: str) -> None:
         self._write(command)
-        self.state = DebugState.RUNNING
 
     def _command(self, command: str) -> list[str]:
-        if self.state != DebugState.STOPPED:
-            raise ValueError("CDB 命令只能在程序暂停时执行")
-        self._command_token += 1
-        marker = f"__SULANG_CDB_COMMAND_{self._command_token}__"
+        with self._lock:
+            if self.state != DebugState.STOPPED:
+                raise ValueError("CDB 命令只能在程序暂停时执行")
+            self._command_token += 1
+            token = self._command_token
+        marker = f"__SULANG_CDB_COMMAND_{token}__"
         self._write(f"{command}; .echo {marker}")
         response: list[str] = []
         while True:
@@ -321,7 +338,8 @@ class CdbDebuggerSession(DebugSession):
             self.process.stdin.write(command + "\n")
             self.process.stdin.flush()
         except (OSError, BrokenPipeError) as error:
-            self.state = DebugState.FAILED
+            with self._lock:
+                self.state = DebugState.FAILED
             raise ValueError("CDB 调试器进程已断开") from error
 
     @classmethod

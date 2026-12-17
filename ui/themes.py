@@ -501,6 +501,8 @@ def render_stylesheet(palette: ThemePalette, assets_dir: Path | str | None = Non
     table_file = "table_dropdown.svg" if dark else "table_dropdown_light.svg"
     chevron = f'url("{assets}/{chevron_file}")'
     table_arrow = f'url("{assets}/{table_file}")'
+    close_file = "tab_close.svg" if dark else "tab_close_light.svg"
+    tab_close = f'url("{assets}/{close_file}")'
     sections = [
         f"""/* 顶层窗口与通用文字 */
 QMainWindow {{ background: {p.window_bg}; }}
@@ -517,7 +519,13 @@ QMenu {{ background: {p.panel_bg}; border: 1px solid {p.border_light}; padding: 
 QMenu::item {{ padding: 6px 24px; border-radius: 3px; }}
 QMenu::item:selected {{ background: {p.accent}; color: {p.selection_fg}; }}
 QMenu::item:disabled {{ color: {p.text_disabled}; }}
-QMenu::separator {{ height: 1px; background: {p.border}; margin: 4px; }}""",
+QMenu::separator {{ height: 1px; background: {p.border}; margin: 4px; }}
+QMenuBar#MainMenuBar::item {{ padding: 3px 8px; }}
+QMenu#MainCommandMenu {{ padding: 2px; icon-size: 14px; }}
+QMenu#MainCommandMenu::item {{ padding: 2px 14px 2px 4px; border-radius: 2px; }}
+QMenu#MainCommandMenu::icon {{ width: 14px; height: 14px; margin: 0; }}
+QMenu#MainCommandMenu::separator {{ margin: 2px 5px; }}
+QMenu#MainCommandMenu::right-arrow {{ subcontrol-origin: padding; subcontrol-position: center right; margin-right: 3px; }}""",
         f"""/* 工具栏与工具按钮 */
 QToolBar {{ background: {p.toolbar_bg}; border: 0; border-bottom: 1px solid {p.border}; spacing: 3px; padding: 4px; }}
 QToolBar::separator {{ background: {p.border_light}; width: 1px; margin: 4px 6px; }}
@@ -602,7 +610,11 @@ QTabBar::tab:hover:!selected {{ background: {p.tab_hover_bg}; }}
 QTabBar::tab:top:selected {{ border-top: 1px solid {p.tab_selected_bg}; }}
 QTabBar::tab:bottom:selected {{ border-bottom: 1px solid {p.tab_selected_bg}; }}
 QTabWidget#WorkspaceTabs QTabBar::tab {{ min-width: 0; padding-left: 4px; padding-right: 4px; }}
-QToolButton#HomeTabButton {{ background: {p.tab_bg}; border: 0; border-right: 1px solid {p.panel_bg}; padding: 5px 9px; }}
+QTabWidget#CodeTabs QTabBar::tab {{ padding: 2px 7px; min-height: 16px; }}
+QTabWidget#CodeTabs QTabBar::close-button,
+QTabWidget#CodeTabs QTabBar::close-button:hover,
+QTabWidget#CodeTabs QTabBar::close-button:pressed {{ image: {tab_close}; width: 12px; height: 12px; border: 0; background: transparent; }}
+QToolButton#HomeTabButton {{ background: {p.tab_bg}; border: 0; border-right: 1px solid {p.panel_bg}; padding: 2px 7px; }}
 QToolButton#HomeTabButton:hover {{ background: {p.tab_hover_bg}; }}
 QToolButton#HomeTabButton:pressed {{ background: {p.accent}; color: {p.selection_fg}; }}""",
         f"""/* 滚动条 */
@@ -619,7 +631,7 @@ QStatusBar {{ border-top: 1px solid {p.border}; }}
 QStatusBar::item {{ border: none; }}
 QStatusBar QLabel {{ padding: 2px 10px; color: {p.text_subtle}; }}
 QToolTip {{ background: {p.tooltip_bg}; color: {p.tooltip_text}; border: 1px solid {p.tooltip_border}; padding: 4px; }}
-QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel {{ color: {p.text_muted}; }}
+QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel, QLabel#DeclarationEmptyHint {{ color: {p.text_muted}; }}
 QLabel#PanelHint {{ padding: 4px 0; }}
 QLabel#PendingNotice {{ color: {p.pending_text}; }}
 QLabel#DiagnosticCount {{ color: {p.text_subtle}; padding: 0 4px; }}

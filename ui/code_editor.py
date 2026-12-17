@@ -87,7 +87,7 @@ from ui.source_line_map import (
 )
 from ui.text_input import normalize_paste_text, protected_indent_characters
 from ui.text_metrics import mixed_text_height
-from ui.text_ranges import identifier_at
+from ui.text_ranges import identifier_at, python_character_offset, qt_character_offset
 
 KEYWORDS = [
     "调用",
@@ -188,6 +188,8 @@ class _SpacedPlainTextDocumentLayout(QPlainTextDocumentLayout):
 class CodeHighlighter(QSyntaxHighlighter):
     """按语言模式高亮源码；SuLang 符号来自 IDE 统一注册表。"""
 
+    BLOCK_COMMENT_STATE = 1
+
     def __init__(
         self,
         document,
@@ -232,9 +234,13 @@ class CodeHighlighter(QSyntaxHighlighter):
         self._number_pattern = QRegularExpression(
             r"(?<![\p{L}\p{N}_])\d+(?:\.\d+)?(?![\p{L}\p{N}_])"
         )
-        self._string_pattern = QRegularExpression(r'"(?:\\.|[^"\\])*"|“[^”]*”')
+        quotes = r'"(?:\\.|[^"\\])*(?:"|$)'
+        quotes += (r"|(?<![\p{L}\p{N}_])(?:u8|[uUL])?'(?:\\.|[^'\\])*(?:'|$)"
+                   if language == "cpp" else r"|“[^”]*(?:”|$)")
+        line_comment = r"//.*" if language == "cpp" else r"(?://|').*"
+        self._literal_or_comment = QRegularExpression(rf"({line_comment})|(/\*)|(?:{quotes})")
+        self._block_comment_end = QRegularExpression(r"\*/")
         self.apply_editor_settings(EditorSettings.defaults())
-        self._rebuild_patterns()
 
     @staticmethod
     def _set_color(text_format: QTextCharFormat, color: str) -> None:
@@ -328,13 +334,7 @@ class CodeHighlighter(QSyntaxHighlighter):
             unique_names = sorted({str(name) for name in names if name}, key=len, reverse=True)
             if not unique_names:
                 continue
-            expression = QRegularExpression(
-                rf"(?<![\p{{L}}\p{{N}}_])"
-                rf"({'|'.join(re.escape(name) for name in unique_names)})"
-                rf"(?![\p{{L}}\p{{N}}_])"
-            )
-            if expression.isValid():
-                self._patterns.append((expression, {name: text_format for name in unique_names}))
+            self._append_name_patterns(unique_names, text_format)
         if self.language == "sulang":
             # QRegularExpression 使用 PCRE2 语法，不支持 Python 的 ``\uXXXX``
             # 转义；使用 Unicode 字符类别也能覆盖中文和其他字母数字。
@@ -358,32 +358,26 @@ class CodeHighlighter(QSyntaxHighlighter):
         if constant_names:
             # 井号属于常量引用语法本身。只有完整的“#常量名称”使用常量
             # 配色，裸名称仍按普通标识符显示，避免误导用户可以省略井号。
-            expression = QRegularExpression(
-                rf"(?<![\p{{L}}\p{{N}}_#])"
-                rf"(#{'|#'.join(re.escape(name) for name in constant_names)})"
-                rf"(?![\p{{L}}\p{{N}}_])"
-            )
-            if expression.isValid():
-                self._patterns.append((
-                    expression,
-                    {f"#{name}": self.constant_format for name in constant_names},
-                ))
+            self._append_name_patterns([f"#{name}" for name in constant_names], self.constant_format, hash_reference=True)
         resource_names = sorted(
             {str(name) for name in self.project_symbols.resources if name},
             key=len,
             reverse=True,
         ) if self.language == "sulang" else []
         if resource_names:
-            expression = QRegularExpression(
-                rf"(?<![\p{{L}}\p{{N}}_#])"
-                rf"(#{'|#'.join(re.escape(name) for name in resource_names)})"
-                rf"(?![\p{{L}}\p{{N}}_])"
-            )
-            if expression.isValid():
-                self._patterns.append((
-                    expression,
-                    {f"#{name}": self.constant_format for name in resource_names},
-                ))
+            self._append_name_patterns([f"#{name}" for name in resource_names], self.constant_format, hash_reference=True)
+
+    def _append_name_patterns(self, names: list[str], color: QTextCharFormat, *, hash_reference: bool = False) -> None:
+        """拆分超出 Qt 正则容量的名称组，保留整类符号着色。"""
+        left_boundary = r"[\p{L}\p{N}_#]" if hash_reference else r"[\p{L}\p{N}_]"
+        alternatives = "|".join(map(re.escape, names))
+        expression = QRegularExpression(rf"(?<!{left_boundary})({alternatives})(?![\p{{L}}\p{{N}}_])")
+        if expression.isValid():
+            self._patterns.append((expression, dict.fromkeys(names, color)))
+        elif len(names) > 1:
+            midpoint = len(names) // 2
+            self._append_name_patterns(names[:midpoint], color, hash_reference=hash_reference)
+            self._append_name_patterns(names[midpoint:], color, hash_reference=hash_reference)
 
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
         registry = registry or (
@@ -391,9 +385,18 @@ class CodeHighlighter(QSyntaxHighlighter):
         )
         if registry is self.syntax_registry:
             return
+        previous = self.syntax_registry
         self.syntax_registry = registry
-        self._rebuild_patterns()
-        self.rehighlight()
+        if self.language == "cpp":
+            return
+        changed_names: set[str] = set()
+        for category in ("system_keyword", "builtin_type", "library_function", "library_type", "library_constant"):
+            changed_names.update(set(previous.names(category)) ^ set(registry.names(category)))
+        for filters in ({"source_prefix": "system:流程控制"}, {"exclude_source_prefix": "system:流程控制"}):
+            changed_names.update(set(previous.names("system_command", **filters))
+                                 ^ set(registry.names("system_command", **filters)))
+        self._project_patterns_stale = True
+        self._rehighlight_names(changed_names)
 
     def set_project_symbols(self, symbols: EditorSymbolSet | None) -> None:
         """替换当前编辑器可见的项目符号分类。"""
@@ -409,12 +412,21 @@ class CodeHighlighter(QSyntaxHighlighter):
             )
         self.project_symbols = symbols
         self._project_patterns_stale = True
+        self._rehighlight_names(changed_names)
+
+    def _rehighlight_names(self, changed_names: set[str]) -> None:
         if not changed_names:
             return
-        affected = QRegularExpression("|".join(re.escape(name) for name in changed_names))
-        block = self.document().firstBlock()
+        # Python 正则不受 Qt 合并表达式的体积上限约束，此处只判断是否命中。
+        affected = re.compile("|".join(map(re.escape, changed_names)))
+        document = self.document()
+        # 新建函数通常没有调用方。先检查整段原文，命中后再逐块处理，
+        # 避免经过 Qt 逐行读取所有未受影响的正文。
+        if not affected.search(document.toRawText()):
+            return
+        block = document.firstBlock()
         while block.isValid():
-            if affected.match(block.text()).hasMatch():
+            if affected.search(block.text()):
                 self.rehighlightBlock(block)
             block = block.next()
 
@@ -436,13 +448,35 @@ class CodeHighlighter(QSyntaxHighlighter):
         while match.hasMatch():
             self.setFormat(match.capturedStart(), match.capturedLength(), self.number_format)
             match = self._number_pattern.match(text, match.capturedEnd())
-        match = self._string_pattern.match(text)
+        self._highlight_literals_and_comments(text)
+
+    def _highlight_literals_and_comments(self, text: str) -> None:
+        """按词法顺序覆盖字符串和备注，Qt 匹配范围使用 UTF-16。"""
+        self.setCurrentBlockState(0)
+        offset = 0
+        if self.previousBlockState() == self.BLOCK_COMMENT_STATE:
+            offset = self._highlight_block_comment(text, 0, 0)
+            if offset < 0:
+                return
+        match = self._literal_or_comment.match(text, offset)
         while match.hasMatch():
-            self.setFormat(match.capturedStart(), match.capturedLength(), self.string_format)
-            match = self._string_pattern.match(text, match.capturedEnd())
-        comment_index = text.find("//")
-        if comment_index >= 0:
-            self.setFormat(comment_index, len(text) - comment_index, self.comment_format)
+            start, end = match.capturedStart(), match.capturedEnd()
+            if match.captured(2):
+                end = self._highlight_block_comment(text, start, end)
+                if end < 0:
+                    return
+            else:
+                color = self.comment_format if match.captured(1) else self.string_format
+                self.setFormat(start, end - start, color)
+            match = self._literal_or_comment.match(text, end)
+
+    def _highlight_block_comment(self, text: str, start: int, offset: int) -> int:
+        end = self._block_comment_end.match(text, offset).capturedEnd()
+        if end < 0:
+            self.setCurrentBlockState(self.BLOCK_COMMENT_STATE)
+        length = qt_character_offset(text, len(text) + 1) if end < 0 else end
+        self.setFormat(start, length - start, self.comment_format)
+        return end
 
 
 class LineNumberArea(QWidget):
@@ -586,7 +620,6 @@ class CodeEditor(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
-        #self.setPlaceholderText("C++ 源码预览" if language == "cpp" else "在此输入 SuLang 源码…")
         self.highlighter = CodeHighlighter(
             self.document(),
             syntax_registry,
@@ -721,7 +754,9 @@ class CodeEditor(QPlainTextEdit):
         self.document().markContentsDirty(0, max(1, self.document().characterCount()))
 
     def set_syntax_registry(self, registry: SyntaxRegistry | None) -> None:
-        self.highlighter.set_syntax_registry(registry)
+        # 更新语法颜色不产生正文草稿或撤销记录。
+        with QSignalBlocker(self):
+            self.highlighter.set_syntax_registry(registry)
 
     def set_project_symbols(self, symbols: EditorSymbolSet | None) -> None:
         # Qt 重新高亮也会发出编辑框的 textChanged；符号着色不是正文编辑，
@@ -735,6 +770,11 @@ class CodeEditor(QPlainTextEdit):
 
     def setPlainText(self, text: str) -> None:
         """批量载入文本并清理非空行尾，保持程序化载入的同步语义。"""
+        self._load_plain_text(text)
+        self._rehighlight_loaded_text()
+
+    def _load_plain_text(self, text: str) -> None:
+        """载入文字和基础布局，子类可在投影完成后统一着色。"""
         self._collapsed_flow_starts.clear()
         self._fold_hidden_flow_rows.clear()
         self._structural_hidden_flow_rows.clear()
@@ -756,6 +796,11 @@ class CodeEditor(QPlainTextEdit):
         # 即使关闭流程线，自动缩进和删除边界仍依赖同一份布局；批量载入
         # 后立即同步一次，后续按键只读取缓存，不在热路径重复解析全文。
         self._refresh_flow_guides(immediate=True)
+
+    def _rehighlight_loaded_text(self) -> None:
+        """同步着色，避免首帧等待 Qt 的延迟高亮。"""
+        with QSignalBlocker(self):
+            self.highlighter.rehighlight()
 
     def _readonly_preview_without_flow_guides(self) -> bool:
         """判断是否为无需流程布局的只读源码预览。"""
@@ -1656,10 +1701,11 @@ class CodeEditor(QPlainTextEdit):
             self._minimum_line_number_width,
         ):
             return
+        offset = first_line_number - self._first_line_number
         self._first_line_number = first_line_number
         self._first_display_line_number = display_first
         self._minimum_line_number_width = minimum_width
-        self._rebuild_source_line_map()
+        self._source_line_map = self._source_line_map.shifted(offset)
         self.update_line_number_width(0)
         if self.line_number_area is not None:
             self.line_number_area.update()
@@ -2464,23 +2510,27 @@ class CodeEditor(QPlainTextEdit):
         """返回光标所在位置的单词及其起始光标位置。"""
         cursor = self.textCursor()
         text = cursor.block().text()
-        match = identifier_at(text, cursor.positionInBlock())
+        match = identifier_at(text, python_character_offset(text, cursor.positionInBlock()))
         if match is None:
             return "", cursor.position()
         word = text[match.start:match.start + match.length]
-        start = cursor.block().position() + match.start
+        start = cursor.block().position() + qt_character_offset(text, match.start + 1)
         return word, start
 
     def _completion_context(self) -> tuple[str, int, int, bool]:
         """返回补全查询、替换范围及是否为井号引用查询。"""
         cursor = self.textCursor()
         block = cursor.block()
-        context = constant_completion_context(block.text(), cursor.positionInBlock())
+        text = block.text()
+        context = constant_completion_context(text, python_character_offset(text, cursor.positionInBlock()))
         if context is not None:
             word, start, end = context
-            return word, block.position() + start, block.position() + end, True
+            return (
+                word, block.position() + qt_character_offset(text, start + 1),
+                block.position() + qt_character_offset(text, end + 1), True,
+            )
         word, start = self._word_under_cursor()
-        return word, start, start + len(word), False
+        return word, start, start + qt_character_offset(word, len(word) + 1), False
 
     def _hide_completion_on_cursor_move(self) -> None:
         """光标脱离原输入位置时收起旧候选，避免候选范围过期。"""
@@ -2503,7 +2553,7 @@ class CodeEditor(QPlainTextEdit):
         """返回光标左侧已经输入的查询文本，不把右侧旧文本当作新输入。"""
         position = self.textCursor().position()
         length = max(0, min(end, position) - start)
-        return word[:length]
+        return word[:python_character_offset(word, length)]
 
     def _update_completion(self, force: bool = False) -> None:
         """根据当前光标位置的单词更新补全弹出。"""
@@ -2516,14 +2566,11 @@ class CodeEditor(QPlainTextEdit):
             return
         cursor = self.textCursor()
         block = cursor.block()
-        row = block.blockNumber()
-        in_block_comment = (
-            0 <= row < len(self._flow_layout.rows)
-            and self._flow_layout.rows[row].in_block_comment
-        )
-        if in_protected_code(
-            block.text(), cursor.positionInBlock(), block_comment=in_block_comment,
-        ):
+        previous = block.previous()
+        in_block_comment = previous.isValid() and previous.userState() == CodeHighlighter.BLOCK_COMMENT_STATE
+        text = block.text()
+        if in_protected_code(text, python_character_offset(text, cursor.positionInBlock()),
+                             block_comment=in_block_comment):
             self._clear_automatic_completion_query()
             return
         word, start, end, constant_mode = self._completion_context()
@@ -2578,7 +2625,7 @@ class CodeEditor(QPlainTextEdit):
         cursor = self.textCursor()
         block_text = cursor.block().text()
         position = cursor.positionInBlock()
-        prefix = block_text.encode("utf-16-le")[:position * 2].decode("utf-16-le")
+        prefix = block_text[:python_character_offset(block_text, position)]
         match = re.search(
             r"(?P<owner>[^\W\d]\w*(?:\.[^\W\d]\w*)*)\.(?P<member>[^\W\d]\w*)?$",
             prefix,
@@ -2622,14 +2669,17 @@ class CodeEditor(QPlainTextEdit):
         completion_block = cursor.blockNumber()
         word, start, end, constant_mode = self._completion_context()
         block = cursor.block()
-        right_text = block.text()[max(0, end - block.position()):]
+        block_text = block.text()
+        start_column = python_character_offset(block_text, start - block.position())
+        end_column = python_character_offset(block_text, end - block.position())
+        right_text = block_text[end_column:]
         insertion, cursor_offset = avoid_duplicate_call_parentheses(
             insertion,
             right_text,
             cursor_offset,
         )
         if category in {"局部变量", "全局变量", "成员变量"} and " = " in insertion:
-            prefix = block.text()[: max(0, start - block.position())]
+            prefix = block_text[:start_column]
             if prefix.strip():
                 # 函数参数和表达式中只插入变量名；行首选择变量时才展开赋值模板。
                 insertion = insertion.split(" = ", 1)[0]
@@ -2654,7 +2704,7 @@ class CodeEditor(QPlainTextEdit):
         if word:
             if flow_command:
                 block = cursor.block()
-                column = start - block.position()
+                column = start_column
                 if (
                     column > 0
                     and block.text()[column - 1] == "."
@@ -2670,7 +2720,7 @@ class CodeEditor(QPlainTextEdit):
         else:
             if flow_command:
                 block = cursor.block()
-                column = cursor.positionInBlock()
+                column = python_character_offset(block.text(), cursor.positionInBlock())
                 if (
                     column > 0
                     and block.text()[column - 1] == "."
@@ -3251,15 +3301,12 @@ class CodeEditor(QPlainTextEdit):
             return
         if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not popup.isVisible() and not self.isReadOnly() and self._auto_indent):
-            self._completion_input = True
-            try:
-                self._insert_indented_newline(event)
-                after_start, after_end = self._cursor_row_span()
-                self._post_edit_cursor_sync(
-                    event, first_row=min(before_start, after_start),
-                    last_row=max(before_end, after_end))
-            finally:
-                self._completion_input = False
+            # 换行没有输入候选字符，避免 textChanged 从旧行光标位置触发查询。
+            self._insert_indented_newline(event)
+            after_start, after_end = self._cursor_row_span()
+            self._post_edit_cursor_sync(
+                event, first_row=min(before_start, after_start),
+                last_row=max(before_end, after_end))
             return
         if event.key() == Qt.Key.Key_Space and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self._update_completion(force=True)

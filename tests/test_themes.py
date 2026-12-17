@@ -222,6 +222,78 @@ def test_completion_category_colors_theme_aware():
     assert _HEX_COLOR.match(fallback)
 
 
+def test_main_menu_is_compact_and_groups_commands(qtbot):
+    from PySide6.QtWidgets import QMenu, QStyle
+
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    bar = window.menuBar()
+    menus = {action.text().split("(")[0]: action.menu() for action in bar.actions()}
+    assert tuple(menus) == ("文件", "编辑", "视图", "项目", "构建", "调试", "工具", "帮助")
+
+    def commands(menu):
+        for action in menu.actions():
+            if not action.isSeparator():
+                assert not action.icon().isNull()
+                if action.menu() is not None:
+                    yield from commands(action.menu())
+                else:
+                    yield action
+
+    actions = [action for menu in menus.values() for action in commands(menu)]
+    assert len(set(actions)) == len(actions)
+    assert all(action.text() != "全部保存" for action in actions)
+    assert window.environment_action in menus["项目"].actions()
+    assert window.export_cpp_action in menus["文件"].actions()
+    assert window.cancel_build_action in menus["构建"].actions()
+    assert window.save_as_action.shortcut().toString() == "Ctrl+Shift+S"
+
+    file_menu = menus["文件"]
+    comparison = QMenu(window)
+    comparison.addAction(window.save_action)
+    file_menu.ensurePolished()
+    comparison.ensurePolished()
+    icon_metric = QStyle.PixelMetric.PM_SmallIconSize
+    assert file_menu.style().pixelMetric(icon_metric, None, file_menu) == 14
+    row = file_menu.actionGeometry(window.save_action)
+    assert 16 <= row.height() <= 22
+    assert row.height() < comparison.actionGeometry(window.save_action).height()
+
+
+def test_main_menu_actions_follow_project_and_debug_state(qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    from debug.session import DebugState
+    from model.project_templates import create_project
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    assert not window.save_action.isEnabled() and not window.evaluate_action.isEnabled()
+    window._activate_project_document(window.project_service.create(create_project("window", "菜单测试")))
+    assert window.new_form_action.isEnabled()
+    assert window.close_page_action.isEnabled()
+    window.open_dll_declarations()
+    assert window.close_page_action.isEnabled() and window.next_page_action.isEnabled()
+    window.show_startup_page()
+    assert not window.close_page_action.isEnabled()
+    with monkeypatch.context() as patch:
+        patch.setattr(window, "_build_task_active", True)
+        window._update_debug_actions()
+        assert window.cancel_build_action.isEnabled() and not window.build_action.isEnabled()
+    with monkeypatch.context() as patch:
+        patch.setattr(window, "debug_session", SimpleNamespace(state=DebugState.STOPPED))
+        window._update_debug_actions()
+        assert all(action.isEnabled() for action in (window.continue_debug_action, window.evaluate_action, window.set_value_action))
+        assert not window.run_action.isEnabled()
+    window._update_debug_actions()
+    assert not window.cancel_build_action.isEnabled() and not window.set_value_action.isEnabled()
+
+
 def test_stylesheet_uses_theme_specific_arrow_assets():
     dark_qss = themes.render_stylesheet(themes.DARK_PALETTE)
     light_qss = themes.render_stylesheet(themes.LIGHT_PALETTE)

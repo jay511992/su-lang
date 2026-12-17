@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from compiler.cpp_generator import CppGenerator
-from model.ast import Statement, Subroutine, Variable
+from model.ast import Constant, Parameter, Statement, Subroutine, Variable
 from state.document import ProjectDocument
 from ui.main_window import MainWindow
 from ui.table_view import CellLineEdit
@@ -45,6 +45,7 @@ def test_context_new_keeps_existing_blocks_and_skips_cpp(code_window, monkeypatc
     page = window.current_page()
     assembly_id = page.assembly_id
     original_ids = list(page.structured.blocks)
+    originals = tuple(window.document.program.assemblies[0].subroutines)
     bodies = {key: block.body for key, block in page.structured.blocks.items()}
     refresh = Mock(wraps=page.refresh_from_document)
     monkeypatch.setattr(page, "refresh_from_document", refresh)
@@ -64,10 +65,13 @@ def test_context_new_keeps_existing_blocks_and_skips_cpp(code_window, monkeypatc
     new_id = assembly.subroutines[1].id
     assert [item.id for item in assembly.subroutines] == [original_ids[0], new_id, *original_ids[1:]]
     assert new_id not in original_ids
+    assert assembly.subroutines[0] is originals[0]
+    assert assembly.subroutines[2] is originals[1]
     assert not drafts
     refresh.assert_not_called()
     cpp.assert_not_called()
     assert all(page.structured.blocks[key].body is body for key, body in bodies.items())
+    assert set(page.structured.blocks[new_id].tables) == {"declaration"}
     editor = QApplication.focusWidget()
     assert isinstance(editor, CellLineEdit)
     assert editor.cursorPosition() == len(editor.text())
@@ -84,6 +88,36 @@ def test_context_new_keeps_existing_blocks_and_skips_cpp(code_window, monkeypatc
     window._on_document_changed()
     assert new_id in page.structured.blocks
     assert refresh.call_count == 2
+
+
+def test_new_subroutine_creates_declaration_tables_only_when_used(code_window, qtbot):
+    window = code_window
+    page = window.current_page()
+    anchor = page.structured.blocks[page.subroutine_id].tables["declaration"]
+    menu = anchor.build_context_menu(QPoint(5, 5))
+    menu.actions()[0].trigger()
+    block = page.structured.blocks[page.subroutine_id]
+    declaration = block.tables["declaration"]
+    assert set(block.tables) == {"declaration"}
+
+    qtbot.keyClick(declaration.cell_delegate.active_editor, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
+    variables = block.tables["variables"]
+    assert variables.isVisible()
+    assert variables.model().rowCount() == 1
+    assert "parameters" not in block.tables
+    assert QApplication.focusWidget() is variables.cell_delegate.active_editor
+    assert variables.submit()
+
+    assert declaration.edit_from_end(declaration.model().index(0, 0))
+    qtbot.keyClick(declaration.cell_delegate.active_editor, Qt.Key.Key_Return)
+    parameters = block.tables["parameters"]
+    assert parameters.isVisible()
+    assert parameters.model().rowCount() == 1
+    assert QApplication.focusWidget() is parameters.cell_delegate.active_editor
+    assert block.declarations_layout.indexOf(parameters) < block.declarations_layout.indexOf(variables)
+    assert parameters in page.structured._context_menu_widgets
+    assert parameters.viewport() in page.structured._context_menu_widgets
+    assert all(table.width() == declaration.width() for table in block.tables.values())
 
 
 def test_large_project_open_keeps_initial_code_page_lazy(qapp):
@@ -110,6 +144,71 @@ def test_large_project_open_keeps_initial_code_page_lazy(qapp):
         window.hide()
         window.deleteLater()
         qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_declaration_enter_commits_name_and_parameter_together(code_window, qtbot, monkeypatch):
+    document = code_window.document
+    page = code_window.current_page()
+    routine = document.get_subroutine(page.subroutine_id)
+    block = page.structured.blocks[routine.id]
+    routine.parameters = [Parameter(name="已有参数")]
+    page.structured.refresh()
+    parameters = block.tables["parameters"]
+    declaration = block.tables["declaration"]
+    assert declaration.edit_from_end(declaration.model().index(0, 0))
+    editor = declaration.cell_delegate.active_editor
+    editor.setText("重命名函数")
+    commit = Mock(side_effect=AssertionError("函数声明回车不应提交整个项目"))
+    monkeypatch.setattr(document, "commit", commit)
+    history_size = len(document.history.past)
+
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    QApplication.processEvents()
+
+    updated = document.get_subroutine(routine.id)
+    assert updated.name == "重命名函数"
+    assert [item.name for item in updated.parameters] == ["已有参数", ""]
+    assert updated.statements is routine.statements
+    assert len(document.history.past) == history_size + 1
+    assert QApplication.focusWidget() is parameters.cell_delegate.active_editor
+    assert parameters.currentIndex().row() == 1
+    commit.assert_not_called()
+    assert document.undo()
+    restored = document.get_subroutine(routine.id)
+    assert restored.name == routine.name
+    assert restored.parameters == routine.parameters
+    assert restored.statements == routine.statements
+
+
+@pytest.mark.parametrize("mode", ["table", "e_source"])
+def test_open_saved_project_colors_code_before_first_event(qtbot, monkeypatch, tmp_path, mode):
+    document = ProjectDocument.create_default()
+    routine = next(document.program.all_subroutines())
+    routine.variables = [Variable(name="当前变量")]
+    routine.statements = [Statement(text='当前变量 = #项目常量'), Statement(text='输出调试文本 ("中文")')]
+    document.program.constants = [Constant(name="项目常量", value="2")]
+    tab = {"kind": "code_file", "id": document.program.code_files[0].id, "mode": mode}
+    document.set_workspace_session({"tabs": [tab], "active": tab})
+    path = document.save(tmp_path / "着色回归.suproj", validate=False)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window.recent_projects, "add", lambda _path: None)
+    try:
+        assert window._load_project_path(path)
+        page = window.current_page()
+        assert page.mode == mode
+        editor = page.source_editor if mode == "e_source" else page.structured.blocks[routine.id].body
+        highlighter = editor.highlighter
+        for fragment, expected in (("#项目常量", highlighter.constant_format), ('"中文"', highlighter.string_format)):
+            block = editor.document().findBlock(editor.toPlainText().index(fragment))
+            start = block.text().index(fragment)
+            assert any(item.start == start and item.length == len(fragment)
+                       and item.format.foreground() == expected.foreground() for item in block.layout().formats())
+    finally:
+        for index in range(window.code_tabs.count()):
+            page = window.code_tabs.widget(index)
+            if hasattr(page, "shutdown"):
+                page.shutdown()
 
 
 def test_source_preview_is_generated_on_read_and_stays_current(code_window, monkeypatch):
@@ -280,6 +379,8 @@ def test_ctrl_l_in_other_routine_tables_appends_variable(code_window, qtbot, sec
     page = code_window.current_page()
     routine = code_window.document.program.assemblies[0].subroutines[0]
     routine.variables = [Variable(name="原变量")]
+    if section == "parameters":
+        routine.parameters = [Parameter(name="原参数")]
     page.structured.refresh()
     block = page.structured.blocks[routine.id]
     table = block.tables[section]
@@ -297,7 +398,7 @@ def test_ctrl_l_in_other_routine_tables_appends_variable(code_window, qtbot, sec
 
 @pytest.mark.parametrize("section", ["declaration", "parameters"])
 def test_cell_loading_is_not_editing_but_typing_is(code_window, section):
-    """文本及类型下拉框载入值时不产生草稿，真实输入仍发通知。"""
+    """声明名称和类型输入框载入值时不产生草稿，真实输入仍发通知。"""
     page = code_window.current_page()
     node_id = next(iter(page.structured.blocks))
     if section == "parameters":

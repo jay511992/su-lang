@@ -39,6 +39,40 @@ def test_line_completion_enters_empty_or_existing_call(qtbot, suffix):
     assert line.cursorPosition() == line.text().index("(") + 1
 
 
+@pytest.mark.parametrize("kind", ["source", "table_body", "line_edit"])
+def test_completion_after_emoji_preserves_existing_arguments(qtbot, kind):
+    from modules.code_punctuation import empty_call_completion
+    from ui.completion import _replace_line_edit_completion
+    from ui.table_code_editor import TableCodeEditor
+    from ui.text_ranges import qt_character_offset
+
+    prefix = '"😀" + '
+    text = prefix + "函 (123)"
+    position = qt_character_offset(text, len(prefix) + 2)
+    insertion, offset = empty_call_completion("函数", 0)
+    if kind == "line_edit":
+        widget = QLineEdit()
+        qtbot.addWidget(widget)
+        widget.setText(text)
+        widget.setCursorPosition(position)
+        completer = SmartCompleter(widget)
+        completer.set_completion_entries([("函数", "函数", "函数", "", ("函数",), True, "函数", insertion, offset)])
+        _replace_line_edit_completion(widget, completer.completionModel().index(0, 0))
+        result, caret = widget.text(), widget.cursorPosition()
+    else:
+        widget = CodeEditor() if kind == "source" else TableCodeEditor(embedded=True)
+        qtbot.addWidget(widget)
+        widget.setPlainText(text)
+        cursor = widget.textCursor()
+        cursor.setPosition(position)
+        widget.setTextCursor(cursor)
+        widget._insert_completion(insertion, offset)
+        result, caret = widget.toPlainText(), widget.textCursor().position()
+        widget.stop_deferred_updates()
+    assert result == prefix + "函数 (123)"
+    assert caret == qt_character_offset(result, result.index("(") + 2)
+
+
 @pytest.mark.parametrize("background", ["#1e1e1e", "#394550"])
 def test_type_cell_click_and_edit_keep_table_colors(qtbot, background):
     """真实主题下点击和编辑类型，背景与文字选区不应回退到平台白色。"""
@@ -63,16 +97,11 @@ def test_type_cell_click_and_edit_keep_table_colors(qtbot, background):
     QApplication.processEvents()
     image = table.viewport().grab().toImage()
     assert image.pixelColor(rect.left() + 2, rect.top() + 2) == QColor(background)
-    # 三角形内部必须着色；半透明灰色与背景混合后的像素应落在两色之间。
-    arrow = image.pixelColor(rect.right() - 10, rect.center().y())
-    expected = QColor(background)
-    for actual, base in zip(arrow.getRgb()[:3], expected.getRgb()[:3], strict=True):
-        assert abs(actual - round(160 * 0.6 + base * 0.4)) <= 2
+    assert image.pixelColor(rect.right() - 10, rect.center().y()) == QColor(background)
     qtbot.mouseDClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
     QApplication.processEvents()
-    combo = table.cell_delegate.active_editor
-    assert isinstance(combo, QComboBox)
-    line = combo.lineEdit()
+    line = table.cell_delegate.active_editor
+    assert isinstance(line, QLineEdit)
     line.selectAll()
     QApplication.processEvents()
     assert line.palette().color(QPalette.ColorRole.Base) == QColor(background)
@@ -80,9 +109,8 @@ def test_type_cell_click_and_edit_keep_table_colors(qtbot, background):
     type_color = index.data(Qt.ItemDataRole.ForegroundRole)
     assert line.palette().color(QPalette.ColorRole.Text) == type_color
     assert line.palette().color(QPalette.ColorRole.HighlightedText) == type_color
-    image = combo.grab().toImage()
-    point = line.mapTo(combo, QPoint(1, 1))
-    assert image.pixelColor(point) == QColor(background)
+    image = line.grab().toImage()
+    assert image.pixelColor(QPoint(1, 1)) == QColor(background)
     # 检查实际选中文字像素，防止调色板正确但仍被祖先样式覆盖。
     text_image = line.grab().toImage()
     distance = min(
@@ -91,25 +119,13 @@ def test_type_cell_click_and_edit_keep_table_colors(qtbot, background):
         )) for x in range(text_image.width()) for y in range(text_image.height())
     )
     assert distance < 35
-    assert combo.lineEdit() is line
-    combo.showPopup()
-    QApplication.processEvents()
-    assert combo.view().palette().color(QPalette.ColorRole.Text) == type_color
-    assert combo.view().palette().color(QPalette.ColorRole.HighlightedText) == type_color
-    item = combo.model().index(combo.findText("文本型"), 0)
-    combo.view().scrollTo(item)
-    qtbot.mouseClick(combo.view().viewport(), Qt.MouseButton.LeftButton,
-                     pos=combo.view().visualRect(item).center())
-    QApplication.processEvents()
-    assert combo.currentText() == "文本型"
-    assert combo.lineEdit() is line
     assert line.palette().color(QPalette.ColorRole.Text) == type_color
     assert line.palette().color(QPalette.ColorRole.Base) == QColor(background)
 
 
 @pytest.mark.parametrize("font_size", [10, 22])
-def test_type_combo_popup_fits_longest_name(qtbot, font_size):
-    """实际展开窄列下拉框，验证大字号和自定义长类型不会被截断。"""
+def test_type_input_preserves_text_input_for_candidates(qtbot, font_size):
+    """输入自定义类型首拼后，以编辑框字号显示候选。"""
     from state.structure_editor import SubroutineEditor
 
     document = ProjectDocument.create_default()
@@ -125,24 +141,15 @@ def test_type_combo_popup_fits_longest_name(qtbot, font_size):
     column = next(index for index, item in enumerate(table.model().columns) if item.kind == "type")
     assert table.edit_from_end(table.model().index(0, column))
     combo = table.cell_delegate.active_editor
-    assert isinstance(combo, QComboBox)
-    combo.showPopup()
-    QApplication.processEvents()
-    view = combo.view()
-    assert view.isVisible()
-    assert view.font().pointSize() == font_size
-    for row in range(combo.count()):
-        item = combo.model().index(row, 0)
-        rect = view.visualRect(item)
-        assert rect.width() >= view.fontMetrics().horizontalAdvance(combo.itemText(row)) + 16
-        layout = QTextLayout(combo.itemText(row), view.font())
-        layout.beginLayout()
-        line = layout.createLine()
-        line.setLeadingIncluded(True)
-        line.setLineWidth(10000)
-        assert rect.height() >= line.height() + 6
-        layout.endLayout()
-    combo.hidePopup()
+    assert isinstance(combo, QLineEdit)
+    combo.setFocus()
+    assert combo.property("smart_completer") is None
+    combo.selectAll()
+    qtbot.keyClicks(combo, "ddmx")
+    qtbot.waitUntil(lambda: combo.property("smart_completer") is not None)
+    completer = combo.property("smart_completer")
+    assert completer.popup().isVisible()
+    assert completer.popup().font().pointSize() == font_size
 
 
 @pytest.mark.parametrize("font_size", [10, 22, 36])
@@ -231,7 +238,9 @@ def test_protected_completion_context(text, protected):
     assert in_protected_code(text, len(text)) is protected
 
 
-@pytest.mark.parametrize("source", ['输出（"如果', '输出（“如果', '输出（） // 如果', "输出（） ' 如果", "输出（）'如果"])
+@pytest.mark.parametrize("source", [
+    '输出（"如果', '输出（“如果', '输出（） // 如果', "输出（） ' 如果", "输出（）'如果", "/* 跨行\n如果",
+])
 def test_code_editor_suppresses_popup_in_text_and_remarks(qtbot, source):
     editor = CodeEditor()
     qtbot.addWidget(editor)
@@ -261,7 +270,7 @@ def test_table_line_edit_suppresses_popup_in_text_and_remarks(qtbot, source):
 
 
 @pytest.mark.parametrize("section", ["global_variables", "members", "parameters", "variables", "declaration"])
-def test_type_cells_show_dropdown_and_match_initials(qtbot, section):
+def test_type_cells_load_candidates_after_typing_and_match_initials(qtbot, section):
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     assembly.global_variables = [Variable(name="全局1")]
@@ -292,12 +301,9 @@ def test_type_cells_show_dropdown_and_match_initials(qtbot, section):
     column = next(index for index, item in enumerate(table.model().columns) if item.kind == "type")
     assert table.edit_from_end(table.model().index(0, column))
     editor = table.cell_delegate.active_editor
-    assert isinstance(editor, QComboBox)
-    assert editor.isEditable()
-    assert editor.findText("文本型") >= 0
-    original_line = editor.lineEdit()
-    line = editor.lineEdit()
-    assert line is original_line
+    assert isinstance(editor, QLineEdit)
+    assert editor.property("smart_completer") is None
+    line = editor
     line.setFocus()
     assert line.hasFocus()
     line.selectAll()
@@ -315,9 +321,11 @@ def test_type_cells_show_dropdown_and_match_initials(qtbot, section):
         for row in range(completer.completionModel().rowCount())
         if completer.completionModel().index(row, 0).data() == "文本型"
     )
-    completer._accept_index(candidate)
-    assert editor.currentText() == "文本型"
-    assert editor.lineEdit() is original_line
+    completer.popup().setCurrentIndex(candidate)
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    assert table.cell_delegate.active_editor is editor
+    assert editor.text() == "文本型"
+    assert not completer.popup().isVisible()
 
 
 def test_resource_kind_matches_initials_and_keeps_underlying_key(qtbot):

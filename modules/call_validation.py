@@ -8,10 +8,12 @@ from pathlib import Path
 
 from model.ast import Assembly, DataType, Program, Subroutine
 from model.declarations import named_declarations
+from model.dll_commands import dll_signatures
 from model.flow_commands import canonical_flow_command, flow_command_key
 from model.resources import resource_reference_names
 from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
 from modules.header_parser import HeaderParser
+from modules.header_paths import resolve_reference_header
 from modules.source_syntax import SourceSyntaxValidator
 from modules.symbols import LibraryConstant, LibraryFunction, LibraryParameter
 from modules.system_keywords import translate_system_keywords
@@ -81,6 +83,7 @@ class FunctionSpec:
     return_type: str = "无返回值"
     return_is_array: bool = False
     source: str = "project"
+    repeat_last_parameter: bool = False
 
     @property
     def minimum_arguments(self) -> int:
@@ -96,6 +99,10 @@ class FunctionSpec:
             if not item.has_default and not item.is_nullable
         ]
         return max(required, default=0)
+
+    @property
+    def maximum_arguments(self) -> int | None:
+        return None if self.repeat_last_parameter else len(self.parameters)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +129,7 @@ class _FunctionResolver:
                 tuple((item.type_name, item.is_array, item.is_by_ref) for item in spec.parameters),
                 spec.source,
                 tuple(item.has_default for item in spec.parameters),
+                spec.repeat_last_parameter,
             )
             if all(
                 (
@@ -132,6 +140,7 @@ class _FunctionResolver:
                     ),
                     existing.source,
                     tuple(item.has_default for item in existing.parameters),
+                    existing.repeat_last_parameter,
                 )
                 != signature
                 for existing in bucket
@@ -141,7 +150,8 @@ class _FunctionResolver:
     def lookup(self, name: str) -> tuple[FunctionSpec, ...]:
         items = tuple(self._items.get(name.strip().casefold(), ()))
         project_items = tuple(item for item in items if item.source == "project")
-        return project_items or items
+        dll_items = tuple(item for item in items if item.source == "dll")
+        return project_items or dll_items or items
 
     def extend(self, other: _FunctionResolver) -> None:
         """复制另一解析器中的别名和签名。"""
@@ -170,6 +180,11 @@ def validate_function_calls(
     )
 
     excluded = frozenset(excluded_assembly_ids or ())
+    # 支持库类模块以只读虚拟程序集参与对象方法解析，不进入项目序列化与诊断范围。
+    from modules.library_classes import is_library_class_assembly, program_with_library_classes
+
+    program = program_with_library_classes(program, project_root)
+    excluded |= frozenset(item.id for item in program.assemblies if is_library_class_assembly(item))
     library_resolver, constant_types = _library_symbols(program, project_root)
     qualified_project = _FunctionResolver()
     for assembly in program.assemblies:
@@ -178,6 +193,26 @@ def validate_function_calls(
         for routine in named_declarations(assembly.subroutines):
             spec = _project_function_spec(routine)
             qualified_project.register((f"{assembly.name}.{routine.name}",), spec)
+
+    from model.window_form import BUILTIN_COMPONENT_KEYS, component_definition
+
+    component_specs: dict[str, FunctionSpec] = {}
+    for form in program.forms:
+        for component in form.components:
+            definition = component_definition(component.kind)
+            if definition is None or component.kind not in BUILTIN_COMPONENT_KEYS:
+                continue
+            for method in definition.method_interfaces:
+                name = f"{component.name}.{method.display_name}"
+                return_type, return_is_array = _normalize_type(method.return_display_type or "无返回值")
+                component_specs[name] = FunctionSpec(
+                    name, name,
+                    tuple(ParameterSpec(p.name, p.type_name, p.is_array, p.is_by_ref, p.is_optional)
+                          for p in method.parameters),
+                    return_type, return_is_array,
+                    source="component",
+                    repeat_last_parameter=method.repeat_last_parameter,
+                )
 
     issues: list[CallValidationIssue] = []
     for assembly in program.assemblies:
@@ -211,6 +246,9 @@ def validate_function_calls(
                     if resolved is not None:
                         resolver.register((call.name,), _project_function_spec(resolved[1]))
             symbols = _routine_symbols(program, assembly, routine)
+            for name, spec in component_specs.items():
+                if name.rpartition(".")[0] not in symbols:
+                    resolver.register((name,), spec)
             syntax_validator = SourceSyntaxValidator()
             # 先扫描整个子程序，确认块备注是否闭合，再与调用诊断合并。
             # 这样未结束的备注不会同时触发括号缺失和参数错误。
@@ -469,21 +507,25 @@ def _validate_call(
     matching_counts = [
         spec
         for spec in specs
-        if spec.minimum_arguments <= len(call.arguments) <= len(spec.parameters)
+        if spec.minimum_arguments <= len(call.arguments)
+        and (spec.maximum_arguments is None or len(call.arguments) <= spec.maximum_arguments)
     ]
     if not matching_counts:
         ranges = sorted({
-            str(spec.minimum_arguments)
+            f"至少 {spec.minimum_arguments}"
+            if spec.repeat_last_parameter
+            else str(spec.minimum_arguments)
             if spec.minimum_arguments == len(spec.parameters)
             else f"{spec.minimum_arguments} 至 {len(spec.parameters)}"
             for spec in specs
         })
+        maximum = max(len(spec.parameters) for spec in specs)
+        extra_argument = not any(spec.repeat_last_parameter for spec in specs) and len(call.arguments) > maximum
         return [CallValidationIssue(
             "call_argument_count",
             f"调用“{call.name}”的参数数量错误：需要 {' 或 '.join(ranges)} 个，实际 {len(call.arguments)} 个",
             statement_id,
-            call.argument_starts[max(len(spec.parameters) for spec in specs)] + 1
-            if len(call.arguments) > max(len(spec.parameters) for spec in specs) else call.end,
+            call.argument_starts[maximum] + 1 if extra_argument else call.end,
         )]
 
     candidates: list[tuple[int, list[CallValidationIssue]]] = []
@@ -493,7 +535,7 @@ def _validate_call(
     for spec in matching_counts:
         candidate_issues: list[CallValidationIssue] = []
         for index, argument in enumerate(call.arguments):
-            parameter = spec.parameters[index]
+            parameter = spec.parameters[min(index, len(spec.parameters) - 1)]
             actual = actual_types[index]
             if not argument.strip():
                 # 可空参数留空等价于省略，不应报“参数不能为空”。
@@ -649,7 +691,7 @@ def _library_function_spec(function: LibraryFunction, source: str) -> FunctionSp
 def _library_parameter_spec(parameter: LibraryParameter) -> ParameterSpec:
     type_name, inferred_array = _normalize_type(parameter.display_type or parameter.type)
     return ParameterSpec(
-        parameter.display_name or parameter.name,
+        parameter.label,
         type_name,
         is_array=parameter.is_array or inferred_array,
         is_by_ref=parameter.is_by_ref,
@@ -716,6 +758,12 @@ def _library_symbols(
     project_root: str | Path | None,
 ) -> tuple[_FunctionResolver, dict[str, ValueType]]:
     resolver = _FunctionResolver()
+    for command in dll_signatures(program):
+        resolver.register((command.name,), FunctionSpec(
+            command.name, command.name,
+            tuple(ParameterSpec(item.name, item.type_name, item.is_array, item.by_ref) for item in command.parameters),
+            command.return_type, source="dll",
+        ))
     constants: dict[str, ValueType] = {}
     for resource in named_declarations(program.resources):
         if not str(resource.resource_id).strip():
@@ -736,7 +784,7 @@ def _library_symbols(
             continue
         qualifiers = tuple(item for item in (reference.name, reference.module_id) if item)
         for header in reference.headers:
-            path = _resolve_header(reference.path, header, project_root)
+            path = resolve_reference_header(reference.path, header, project_root)
             if path is None or path in seen_headers:
                 continue
             seen_headers.add(path)
@@ -859,33 +907,6 @@ def _integer_literal_type(value: str) -> str:
     if -0x80000000 <= number <= 0x7FFFFFFF:
         return "整数型"
     return "长整数型"
-
-
-def _resolve_header(
-    reference_path: str,
-    header: str,
-    project_root: str | Path | None,
-) -> Path | None:
-    header_path = Path(header)
-    candidates: list[Path] = []
-    if header_path.is_absolute():
-        candidates.append(header_path)
-    base = Path(reference_path) if reference_path else Path(project_root or Path.cwd())
-    if not base.is_absolute():
-        base = Path(project_root or Path.cwd()) / base
-    if base.is_file() or (not base.exists() and base.suffix):
-        base = base.parent
-    candidates.append(base / header_path)
-    if project_root is not None:
-        candidates.append(Path(project_root) / header_path)
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if resolved.is_file():
-            return resolved
-    return None
 
 
 def _exact_call(value: str) -> CallExpression | None:

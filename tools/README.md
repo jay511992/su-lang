@@ -30,6 +30,13 @@ $env:EIDE_AGENT_COMPAT_REMOTE_KEY = "独立测试密钥"
 
 ## 支持库校验
 
+`audit_dui_reference.py` 从本地易语言参考文档比对 DUI 属性、方法和事件，默认参考目录为
+`支持库/界面组件支持库`，共用属性取自同级的 `界面组件支持库-通用属性.txt`。可在项目根目录执行以下命令更新逐项对照。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 tools\audit_dui_reference.py docs\界面组件参考接口逐项对照.md
+```
+
 `validate_support_library.py` 可在第三方 `.sulib` 导入 IDE 前检查清单、依赖版本范围、文件、符号索引、
 目标平台、ABI、工具链和构建配置：
 
@@ -112,7 +119,7 @@ MSVC 目录需要保留完整 DLL、头文件、库文件、数据文件和许�
 .\tools\package_windows.ps1 -Output dist\sulang-ide
 ```
 
-仅在确认有权分发并明确需要包含工具链时传 `-IncludeToolchain`；该模式会预检所需 MSVC/MFC、SDK 和 CDB，并复制整个 `tools`。
+仅在确认有权分发并明确需要包含工具链时传 `-IncludeToolchain`。该模式预检所需 MSVC/MFC、SDK 和 CDB，并复制 `tools` 下的解压工具，排除重复安装档 `tools/msvc.zip`。
 输出目录不能放在 `tools` 内部，防止递归复制；不会覆盖无标记的用户目录。
 
 当前 `tools/msvc` 约 4.87 GiB，包含 x64 与 Win32 编译库、SDK、调试器和再分发文件。发布前需

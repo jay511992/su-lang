@@ -21,6 +21,14 @@ def qt_character_offset(text: str, column: int) -> int:
     prefix = text[:min(max(0, column - 1), len(text))]
     return len(prefix.encode("utf-16-le")) // 2
 
+
+def python_character_offset(text: str, qt_offset: int) -> int:
+    """把 Qt UTF-16 偏移转换为 Python 字符位置。"""
+    offset = max(0, qt_offset)
+    if text.isascii():
+        return min(offset, len(text))
+    return len(text.encode("utf-16-le")[:offset * 2].decode("utf-16-le", errors="ignore"))
+
 _IDENTIFIER = re.compile(r"[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*")
 
 

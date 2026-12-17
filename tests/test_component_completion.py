@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from model.component_events import EventParameterDefinition
 from model.project_templates import create_project
 from model.window_form import (
     BUNDLED_COMPONENT_MODULE_ID,
@@ -39,7 +40,10 @@ def test_component_completion_survives_missing_module_reference() -> None:
             ComponentInterfaceDefinition(key="text", display_name="标题"),
         ),
         method_interfaces=(
-            ComponentInterfaceDefinition(key="set_focus", display_name="获取焦点"),
+            ComponentInterfaceDefinition(
+                key="set_focus", display_name="获取焦点",
+                parameters=(EventParameterDefinition("是否选中", "逻辑型", key="selected"),),
+            ),
         ),
     )
     register_component_definition(definition, replace=True)
@@ -63,3 +67,4 @@ def test_component_completion_survives_missing_module_reference() -> None:
     assert [(entry[0], entry[5]) for entry in instances] == [(component.name, True)]
     assert [(entry[0], entry[6]) for entry in properties] == [("标题", f"{component.name} · 属性")]
     assert [(entry[0], entry[6]) for entry in methods] == [("获取焦点", f"{component.name} · 方法")]
+    assert "是否选中: 逻辑型" in methods[0][9]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 from PySide6.QtCore import Qt
 
@@ -53,6 +54,26 @@ def test_resource_table_edits_use_document_history(tmp_path):
     assert document.program.resources[0].kind == "icon"
     assert document.program.resources[0].resource_id == "APP_ICON"
     assert document.undo()
+
+
+def test_resource_patch_validates_target_without_rechecking_other_files(tmp_path, monkeypatch):
+    document = make_document(tmp_path)
+    document.program.resources.append(ProjectResource(name="图标", resource_id="APP_ICON", path="missing.ico"))
+    resource = document.program.resources[0]
+    editor = ResourceEditor(document, "resource-file")
+    validate = Mock(side_effect=AssertionError("资源单元格不应校验整个项目"))
+    monkeypatch.setattr(document.validator, "validate", validate)
+
+    assert editor.update_field("resources", resource.id, "remark", "新备注")
+    model = StructureTableModel(editor, "resources")
+    assert not model.setData(model.index(0, 2), "APP_ICON")
+    assert "资源 ID 重复" in model.last_error
+    assert not model.setData(model.index(0, 3), "resources/missing.bmp")
+    assert "找不到资源文件" in model.last_error
+    assert document.program.resources[0].resource_id == "2000"
+    assert document.undo()
+    assert document.program.resources[0].remark == resource.remark
+    validate.assert_not_called()
 
 
 def test_resource_serializer_round_trip(tmp_path):
@@ -108,6 +129,25 @@ def test_resource_page_uses_shared_table_editor(tmp_path, qtbot):
     assert page.selected_resource_id() == document.program.resources[0].id
 
 
+def test_resource_source_is_loaded_only_on_view_switch(tmp_path, qtbot, monkeypatch):
+    document = make_document(tmp_path)
+    read_source = document.read_code_file_source
+    calls = []
+
+    def record_read(file_id):
+        calls.append(file_id)
+        return read_source(file_id)
+
+    monkeypatch.setattr(document, "read_code_file_source", record_read)
+    page = ResourceEditorPage(document)
+    qtbot.addWidget(page)
+
+    assert not calls
+    assert page.set_mode("e_source")
+    assert calls == [page.code_file_id]
+    assert "resources/a.bmp" in page.source_editor.toPlainText()
+
+
 def test_resource_path_double_click_opens_picker_and_copies_file(tmp_path, qtbot, monkeypatch):
     document = make_document(tmp_path)
     selected = tmp_path / "picked.bmp"
@@ -133,3 +173,49 @@ def test_resource_path_double_click_opens_picker_and_copies_file(tmp_path, qtbot
     assert document.program.resources[0].path == "resources/picked.bmp"
     assert (tmp_path / "resources" / "picked.bmp").read_bytes() == b"picked"
     assert table.model().data(path_index) == "resources/picked.bmp"
+
+
+def test_resource_import_inserts_row_without_resetting_table(tmp_path, qtbot, monkeypatch):
+    from ui.declaration_empty_hint import DeclarationEmptyHint
+
+    document = make_document(tmp_path)
+    document.program.resources.clear()
+    selected = tmp_path / "sample.bmp"
+    selected.write_bytes(b"sample")
+    page = ResourceEditorPage(document)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.waitExposed(page)
+    monkeypatch.setattr("ui.resource_editor.QFileDialog.getOpenFileName", lambda *_args: (str(selected), ""))
+    resets = []
+    page.model.modelReset.connect(lambda: resets.append(True))
+
+    hint = page.findChild(DeclarationEmptyHint)
+    assert hint.text() == "右键添加"
+    menu = page.build_context_menu(hint.mapToGlobal(hint.rect().center()), hint)
+    next(action for action in menu.actions() if "新建资源" in action.text()).trigger()
+
+    assert not resets
+    assert not hint.text()
+    assert page.model.rowCount() == 1
+    assert page.table.currentIndex().row() == 0
+    assert page.table.cell_delegate.active_editor.text() == "sample"
+    assert (tmp_path / "resources" / "sample.bmp").read_bytes() == b"sample"
+
+
+def test_resource_enter_submits_name_and_uses_file_picker(tmp_path, qtbot, monkeypatch):
+    document = make_document(tmp_path)
+    page = ResourceEditorPage(document)
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.waitExposed(page)
+    picker = Mock(return_value=("", ""))
+    monkeypatch.setattr("ui.resource_editor.QFileDialog.getOpenFileName", picker)
+    assert page.table.edit_from_end(page.model.index(0, 0))
+    editor = page.table.cell_delegate.active_editor
+    editor.setText("新资源名称")
+
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+
+    picker.assert_called_once()
+    assert [item.name for item in document.program.resources] == ["新资源名称"]

@@ -23,6 +23,10 @@ def test_diagnostic_rows_default_to_20_pixels(qtbot):
     panel.errors.appendPlainText("[错误] main.su:1: 失败")
     assert panel.errors.rowHeight(0) == 20
     assert panel.errors.horizontalHeader().height() == 20
+    for table in (panel.call_stack, panel.variables, panel.breakpoints):
+        panel.tabs.setCurrentWidget(table)
+        assert table.horizontalHeader().height() == panel.errors.horizontalHeader().height()
+        assert table.horizontalHeader().styleSheet() == panel.errors.horizontalHeader().styleSheet()
 
 
 def test_output_timestamps_stream_fragments_and_location_click(qtbot):

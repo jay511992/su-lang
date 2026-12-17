@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from model import project_metadata
 from model.ast import Assembly, CodeFile, Constant, ModuleReference, Program
 from model.flow_ast import FlowAstBuilder
 from services.e_project_import import (
@@ -249,8 +250,7 @@ def merge_e_module(
         remark=_module_remark(source),
     )
     merged.module_references.append(reference)
-    # 模块代码仍参与编译和候选，但项目树只在模块引用节点下展示，
-    # 不再混入工程的“程序集 / 类模块”分类。
+    # 保存模块声明归属，供编译、候选和模块代码查看使用。项目树仅列模块名称。
     if imported_assemblies:
         module_assemblies = merged.metadata.setdefault("module_assembly_ids", {})
         module_assemblies[reference.module_id] = [item.id for item in imported_assemblies]
@@ -265,6 +265,11 @@ def merge_e_module(
         if isinstance(item, dict)
     ]
     if module_dlls:
+        names = list(dict.fromkeys(
+            name for command in module_dlls if (name := str(command.get("name", "")).strip())
+        ))
+        if names:
+            merged.metadata.setdefault(project_metadata.KEY_MODULE_DLL_NAMES, {})[reference.module_id] = names
         dll_target = merged.metadata.setdefault("dll_commands", [])
         existing_dlls = {
             str(item.get("name", "")).casefold() for item in dll_target if isinstance(item, dict)

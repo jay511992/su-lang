@@ -22,7 +22,7 @@ from model.format_versions import MANIFEST_VERSION as FORMAT_MANIFEST_VERSION
 from model.format_versions import PROJECT_STORE_VERSION as FORMAT_PROJECT_STORE_VERSION
 from model.resources import ProjectResource
 from model.window_form import WindowForm
-from project_formats import project_path
+from project_formats import is_source_path, project_path
 from storage.atomic_file import atomic_write_text
 from storage.source_identity import (
     cpp_embed_fingerprint,
@@ -37,9 +37,9 @@ class ProjectStore:
     """Persist a Program without coupling storage to the Qt UI."""
 
     FORMAT = "sulang-project"
-    LEGACY_FORMAT = "eide-project"
     VERSION = FORMAT_PROJECT_STORE_VERSION
     MANIFEST_VERSION = FORMAT_MANIFEST_VERSION
+    SOURCE_FORMAT = "sulang-source-v2"
 
     @staticmethod
     def _object(value: object, label: str) -> dict:
@@ -85,31 +85,15 @@ class ProjectStore:
         shutil.copy2(target, backup)
         return backup
 
-    def save_json(self, program: Program, path: str | Path) -> Path:
-        target = project_path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        self._backup(target)
-        payload = {"format": self.FORMAT, "version": self.VERSION, "program": program.to_dict()}
-        return atomic_write_text(
-            target,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
-
-    def load_json(self, path: str | Path) -> Program:
-        source = Path(path)
+    def load_autosave(self, path: str | Path) -> Program:
+        """读取崩溃恢复使用的完整项目快照。"""
         try:
-            payload = self._object(json.loads(source.read_text(encoding="utf-8")), "项目文件")
+            payload = self._object(json.loads(Path(path).read_text(encoding="utf-8")), "自动保存草稿")
         except json.JSONDecodeError as error:
-            raise ValueError(f"项目文件不是有效 JSON：第 {error.lineno} 行") from error
-        if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
-            raise ValueError(f"不支持的项目格式：{payload.get('format')}")
-        try:
-            version = int(payload.get("version", 1))
-        except (TypeError, ValueError) as error:
-            raise ValueError("项目文件 version 必须是整数") from error
-        if version > self.VERSION:
-            raise ValueError(f"项目文件版本 {version} 高于当前支持版本 {self.VERSION}")
-        return Program.from_dict(payload.get("program", payload))
+            raise ValueError(f"自动保存草稿不是有效 JSON：第 {error.lineno} 行") from error
+        if payload.get("format") != self.FORMAT or payload.get("version") != self.VERSION:
+            raise ValueError("自动保存草稿的格式或版本无效")
+        return Program.from_dict(self._object(payload.get("program"), "自动保存草稿 program"))
 
     def save_manifest(self, program: Program, path: str | Path) -> Path:
         """Save project metadata without making the AST the source of truth."""
@@ -120,7 +104,7 @@ class ProjectStore:
         payload = {
             "format": self.FORMAT,
             "version": self.MANIFEST_VERSION,
-            "source_format": "sulang-source-v2",
+            "source_format": self.SOURCE_FORMAT,
             "project": {
                 "id": program.id,
                 "name": program.name,
@@ -150,63 +134,39 @@ class ProjectStore:
             json.dumps(payload, ensure_ascii=False, indent=2),
         )
 
-    def load_manifest(self, path: str | Path) -> tuple[Program, bool]:
-        """Load metadata and report whether the project uses the new manifest."""
-        source = Path(path)
+    def load_manifest(self, path: str | Path) -> Program:
+        """载入当前项目清单及源码索引。"""
         try:
-            payload = self._object(json.loads(source.read_text(encoding="utf-8")), "项目清单")
+            payload = self._object(json.loads(Path(path).read_text(encoding="utf-8")), "项目清单")
         except json.JSONDecodeError as error:
             raise ValueError(f"项目清单不是有效 JSON：第 {error.lineno} 行") from error
-        if payload.get("format") not in (None, self.FORMAT, self.LEGACY_FORMAT):
+        if payload.get("format") != self.FORMAT:
             raise ValueError(f"不支持的项目格式：{payload.get('format')}")
-        try:
-            version = int(payload.get("version", 1))
-        except (TypeError, ValueError) as error:
-            raise ValueError("项目清单 version 必须是整数") from error
-        if version < 1:
-            raise ValueError("项目清单 version 必须是正整数")
-        # 早期恢复副本曾把完整项目错误标记成清单版本 4；只要仍在当前
-        # 可识别版本范围且含 program，就按完整项目读取并保持兼容。
-        if "program" in payload and version <= self.MANIFEST_VERSION:
-            return Program.from_dict(payload.get("program", payload)), False
-        if version > self.MANIFEST_VERSION:
-            raise ValueError(f"项目文件版本 {version} 高于当前支持版本 {self.MANIFEST_VERSION}")
-        # 最早期项目允许直接保存 Program 而没有外层 program 包装。
-        # assemblies 是完整项目的必要结构标记，避免普通损坏对象被
-        # 静默当作一个空项目迁移。
-        if "project" not in payload:
-            if "assemblies" not in payload:
-                raise ValueError("旧版项目缺少 program 或完整项目结构 assemblies")
-            program = Program.from_dict(payload)
-            program.ensure_code_files()
-            return program, False
-        project = self._object(payload.get("project", {}), "项目清单 project")
-        project_metadata = self._object(project.get("metadata", {}), "项目 metadata")
-        module_references = self._object_list(project.get("module_references", []), "模块引用")
-        source_index_key = "source_index" if "source_index" in payload else "assemblies"
-        source_index_label = "源码 ID 索引" if source_index_key == "source_index" else "程序集"
-        assemblies = self._object_list(payload.get(source_index_key, []), source_index_label)
-        code_files = self._object_list(payload.get("code_files", []), "代码文件")
-        forms = self._object_list(payload.get("forms", []), "窗体")
-        constants = self._object_list(payload.get("constants", []), "常量")
-        resource_index = self._object_list(
-            payload.get("resource_index", payload.get("resources", [])),
-            "资源索引",
-        )
-        for assembly in assemblies:
-            self._validate_manifest_assembly(assembly)
-        required_sections = [
-            key for key, present in (
-                ("source_index/assemblies", "source_index" in payload or "assemblies" in payload),
-                ("code_files", "code_files" in payload),
-            )
-            if not present
-        ]
+        version = payload.get("version")
+        if type(version) is not int or version != self.MANIFEST_VERSION:
+            raise ValueError(f"不支持的项目清单版本：{version}（当前版本 {self.MANIFEST_VERSION}）")
+        if payload.get("source_format") != self.SOURCE_FORMAT:
+            raise ValueError(f"不支持的项目源码格式：{payload.get('source_format')}")
+        required_sections = [key for key in ("project", "source_index", "code_files", "resource_index") if key not in payload]
         if required_sections:
             raise ValueError(f"项目清单缺少必需区段：{', '.join(required_sections)}")
+        project = self._object(payload["project"], "项目清单 project")
+        project_metadata = self._object(project.get("metadata", {}), "项目 metadata")
+        module_references = self._object_list(project.get("module_references", []), "模块引用")
+        assemblies = self._object_list(payload["source_index"], "源码 ID 索引")
+        code_files = self._object_list(payload["code_files"], "代码文件")
+        for code_file in code_files:
+            relative_path = code_file.get("relative_path")
+            if not isinstance(relative_path, str) or not is_source_path(relative_path):
+                raise ValueError(f"代码文件必须使用 .su 扩展名：{relative_path}")
+        forms = self._object_list(payload.get("forms", []), "窗体")
+        constants = self._object_list(payload.get("constants", []), "常量")
+        resource_index = self._object_list(payload["resource_index"], "资源索引")
+        for assembly in assemblies:
+            self._validate_manifest_assembly(assembly)
         program = Program(
-            id=str(project.get("id") or payload.get("id") or ""),
-            name=str(project.get("name", payload.get("name", "未命名项目"))),
+            id=str(project.get("id") or ""),
+            name=str(project.get("name", "未命名项目")),
             description=str(project.get("description", "")),
             metadata=dict(project_metadata),
             module_references=[ModuleReference.from_dict(item) for item in module_references],
@@ -219,7 +179,7 @@ class ProjectStore:
         if not program.id:
             program.id = Program().id
         program.ensure_code_files()
-        return program, True
+        return program
 
     @staticmethod
     def _source_index_entry(assembly) -> dict:
@@ -294,22 +254,24 @@ class ProjectStore:
 
     @staticmethod
     def _resource_from_manifest_index(item: dict) -> ProjectResource:
-        """读取资源稳定 ID 索引，并兼容旧清单中的完整资源对象。"""
+        """读取资源稳定 ID 索引。"""
         fingerprint = str(item.get("fingerprint", ""))
-        if fingerprint:
-            return ProjectResource(
-                id=str(item.get("id") or ""),
-                name=encode_index_value(fingerprint),
-                resource_id=str(item.get("resource_id", "")),
-            )
-        return ProjectResource.from_dict(item)
+        if not fingerprint:
+            raise ValueError("资源索引缺少指纹")
+        return ProjectResource(
+            id=str(item.get("id") or ""),
+            name=encode_index_value(fingerprint),
+            resource_id=str(item.get("resource_id", "")),
+        )
 
     @staticmethod
     def _assembly_from_manifest_index(item: dict) -> Assembly:
         """把 ID 索引还原为仅供源码载入匹配的占位 AST。"""
-        def placeholder(node: dict, legacy_key: str = "name") -> str:
+        def placeholder(node: dict) -> str:
             fingerprint = str(node.get("fingerprint", ""))
-            return encode_index_value(fingerprint) if fingerprint else str(node.get(legacy_key, ""))
+            if not fingerprint:
+                raise ValueError("源码索引缺少指纹")
+            return encode_index_value(fingerprint)
 
         return Assembly(
             id=str(item.get("id") or ""),
@@ -353,7 +315,7 @@ class ProjectStore:
                     statements=[
                         Statement(
                             id=str(statement.get("id") or ""),
-                            text=placeholder(statement, "text"),
+                            text=placeholder(statement),
                         )
                         for statement in subroutine.get("statements", [])
                     ],

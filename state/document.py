@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Iterable
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import ClassVar
+from typing import ClassVar, Literal
 from uuid import uuid4
 
 from model.ast import (
     Assembly,
     CodeFile,
+    Constant,
     CppEmbed,
     DataType,
     ModuleReference,
@@ -29,19 +33,16 @@ from model.project_metadata import (
     KEY_SOURCE_FOLDERS,
     KEY_SPLIT_DECLARATION_FILES,
     KEY_WORKSPACE_SESSION,
+    build_configuration,
+    set_build_configuration,
 )
 from model.project_templates import PROJECT_METADATA_KEYS
+from model.resources import ProjectResource
 from model.validator import ModelValidator, ValidationIssue
-from project_formats import (
-    LEGACY_SOURCE_SUFFIX,
-    PROJECT_SUFFIX,
-    SOURCE_SUFFIX,
-    is_legacy_project_path,
-    project_path,
-    source_suffix_for_project,
-)
+from model.window_form import WindowForm
+from project_formats import PROJECT_SUFFIX, SOURCE_SUFFIX, is_project_path, project_path, source_path
 from state.breakpoint_binding import BreakpointBinding
-from state.history import History
+from state.history import History, HistoryEntry
 from state.node_matching import match_indices
 from storage.atomic_file import atomic_write_text
 from storage.project_store import ProjectStore
@@ -72,9 +73,6 @@ class ProjectDocument:
 
     def __init__(self, program: Program | None = None):
         self.program = program or Program.create_default()
-        # 旧版伪 C++ 源码只作为导入格式兼容。进入文档模型后立即迁移，
-        # 防止历史标记再次控制“易源码”页面或项目侧车文件的输出。
-        self.program.metadata.pop("source_format", None)
         self.program.ensure_code_files()
         self.path: Path | None = None
         self.history = History(limit=50)
@@ -99,31 +97,32 @@ class ProjectDocument:
 
     @classmethod
     def create_default(cls) -> ProjectDocument:
-        program = Program.create_default()
-        program.metadata.pop("source_format", None)
-        return cls(program)
+        return cls()
 
     @classmethod
     def load(cls, path: str | Path) -> ProjectDocument:
         document = cls()
-        project_file = project_path(path)
-        document.program, is_manifest = document.store.load_manifest(project_file)
-        document.program.metadata.pop("source_format", None)
+        project_file = Path(path)
+        if not is_project_path(project_file):
+            raise ValueError("SuLang 项目清单必须使用 .suproj 扩展名")
+        document.program = document.store.load_manifest(project_file)
         document.program.ensure_code_files()
         document.path = project_file
-        if is_legacy_project_path(project_file):
-            document.program.metadata.pop("source_format", None)
         document._migrate_debug_breakpoints()
-        if is_manifest:
-            document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
-        else:
-            document.reload_all_code_files(project_file.parent, require_all=False, strict=False)
+        document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
         document.history.clear()
         document._mark_clean()
         return document
 
     def snapshot(self) -> Program:
         return Program.from_dict(self.program.to_dict())
+
+    @staticmethod
+    def _program_hash(data: dict) -> str:
+        """用 SHA256 摘要替代完整字典比较，避免大项目下 O(n) 遍历。"""
+        return hashlib.sha256(
+            json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
 
     def _mark_clean(self) -> None:
         """把当前项目记为磁盘一致状态。"""
@@ -134,19 +133,20 @@ class ProjectDocument:
         """根据保存检查点刷新修改标记。
 
         工作区标签会话（``workspace_session``）虽随项目持久化以便恢复界面，
-        但属于纯 UI 状态，不应让“仅切换标签页”把项目标记为未保存。比较时
+        但属于纯 UI 状态，不应让"仅切换标签页"把项目标记为未保存。比较时
         忽略该键，其余字段保持不变。
         """
         if self.program.metadata.get(KEY_WORKSPACE_SESSION) == \
                 self._clean_program.metadata.get(KEY_WORKSPACE_SESSION):
-            self.dirty = self.program != self._clean_program
+            self.dirty = self._program_hash(self.program.to_dict()) != \
+                self._program_hash(self._clean_program.to_dict())
             return
         # 会话发生变化：在副本上剔除该键后比较，避免污染活动项目与检查点。
-        current = self.snapshot()
-        baseline = Program.from_dict(self._clean_program.to_dict())
-        current.metadata.pop(KEY_WORKSPACE_SESSION, None)
-        baseline.metadata.pop(KEY_WORKSPACE_SESSION, None)
-        self.dirty = current != baseline
+        current_data = self.program.to_dict()
+        baseline_data = self._clean_program.to_dict()
+        current_data["metadata"].pop(KEY_WORKSPACE_SESSION, None)
+        baseline_data["metadata"].pop(KEY_WORKSPACE_SESSION, None)
+        self.dirty = self._program_hash(current_data) != self._program_hash(baseline_data)
 
     def autosave_path(self) -> Path | None:
         """Return a sidecar used for crash recovery, when the project has a path."""
@@ -161,7 +161,7 @@ class ProjectDocument:
             return None
         payload = {"format": self.store.FORMAT, "version": self.store.VERSION,
                    "program": self.program.to_dict()}
-        self._atomic_write(target, __import__("json").dumps(payload, ensure_ascii=False, indent=2))
+        self._atomic_write(target, json.dumps(payload, ensure_ascii=False, indent=2))
         return target
 
     def clear_autosave(self) -> None:
@@ -186,8 +186,7 @@ class ProjectDocument:
         target = self.autosave_path()
         if not target or not self.has_autosave():
             return False
-        restored, _ = self.store.load_manifest(target)
-        restored.metadata.pop("source_format", None)
+        restored = self.store.load_autosave(target)
         self.program = restored
         self.program.ensure_code_files()
         self.dirty = True
@@ -209,16 +208,176 @@ class ProjectDocument:
             raise
         after = working
         after_data = after.to_dict()
-        if after_data == before_data:
+        if self._program_hash(after_data) == self._program_hash(before_data):
             self.program = before
             return False
         # 历史不持有可变 AST，避免工作区会话等直接修改污染旧记录。
         self.history.record_data(before_data, after_data, description)
         self.program = after
         self.program.ensure_code_files()
-        # 直接比较独立保存检查点，保留修改回原值即恢复干净状态的语义。
-        self.dirty = after != self._clean_program
+        # 用哈希比较替代完整对象比较，保留修改回原值即恢复干净状态的语义。
+        self.dirty = self._program_hash(after.to_dict()) != \
+            self._program_hash(self._clean_program.to_dict())
         return True
+
+    def commit_form_change(self, index: int, form: WindowForm, description: str) -> None:
+        """记录已校验的窗体变更，复用源码和断点数据。"""
+        before = self.program.to_dict()
+        form_data = list(before["forms"])
+        form_data[index] = form.to_dict()
+        self.history.record_data(before, {**before, "forms": form_data}, description)
+        forms = list(self.program.forms)
+        forms[index] = form
+        self.program = replace(self.program, forms=forms)
+        # 先比较窗体，通常在此即可判断未保存，无需遍历全部源码。
+        clean = self._clean_program
+        self.dirty = forms != clean.forms or replace(
+            self.program, forms=clean.forms,
+            metadata={key: value for key, value in self.program.metadata.items() if key != KEY_WORKSPACE_SESSION},
+        ) != replace(clean, metadata={key: value for key, value in clean.metadata.items() if key != KEY_WORKSPACE_SESSION})
+
+    def append_form_event(self, form: WindowForm, routine: Subroutine) -> None:
+        """原子记录新建事件和绑定，复用其余项目对象。"""
+        self._migrate_debug_breakpoints()
+        program = self.program
+        before = program.to_dict()
+        form_index = next(index for index, item in enumerate(program.forms) if item.id == form.id)
+        assemblies = list(program.assemblies)
+        assemblies_data = list(before["assemblies"])
+        code_files = program.code_files
+        assembly_index = next((index for index, item in enumerate(assemblies) if item.id == form.assembly_id), None)
+        if assembly_index is not None:
+            assembly = assemblies[assembly_index]
+            assemblies[assembly_index] = replace(assembly, subroutines=[*assembly.subroutines, routine])
+            assembly_data = assemblies_data[assembly_index]
+            assemblies_data[assembly_index] = {
+                **assembly_data, "subroutines": [*assembly_data["subroutines"], routine.to_dict()],
+            }
+        else:
+            base_name = f"窗口程序集_{form.name.lstrip('_') or '窗口'}"
+            names = {item.name.casefold() for item in [*assemblies, *code_files]}
+            paths = {self._normalized_code_file_path(item.relative_path).as_posix().casefold() for item in code_files}
+            name = base_name
+            suffix = 2
+            while name.casefold() in names or f"{name}{SOURCE_SUFFIX}".casefold() in paths:
+                name = f"{base_name}{suffix}"
+                suffix += 1
+            assembly = Assembly(name=name, subroutines=[routine])
+            assemblies.append(assembly)
+            assemblies_data.append(assembly.to_dict())
+            form = replace(form, assembly_id=assembly.id)
+        if program.code_file_for_assembly(assembly.id) is None:
+            # 声明文件的程序集索引也在首个事件事务中同步，保留已有文件对象和 ID。
+            code_files = list(code_files)
+            if not assembly.is_class:
+                for index, item in enumerate(code_files):
+                    if item.file_kind in {"globals", "types"} and assembly.id not in item.assembly_ids:
+                        code_files[index] = replace(item, assembly_ids=[*item.assembly_ids, assembly.id])
+            file = CodeFile(
+                name=assembly.name, relative_path=f"{assembly.name}{SOURCE_SUFFIX}", assembly_ids=[assembly.id],
+            )
+            declaration_index = next((i for i, item in enumerate(code_files) if item.file_kind != "code"), len(code_files))
+            code_files.insert(declaration_index, file)
+        forms = list(program.forms)
+        forms[form_index] = form
+        metadata = deepcopy(program.metadata) if program.metadata.get(KEY_DEBUG_BREAKPOINTS) else program.metadata
+        after = replace(program, forms=forms, assemblies=assemblies, code_files=code_files, metadata=metadata)
+        self._normalize_debug_breakpoints(after)
+        forms_data = list(before["forms"])
+        forms_data[form_index] = form.to_dict()
+        self.history.record_data(before, {
+            **before, "forms": forms_data, "assemblies": assemblies_data, "metadata": deepcopy(after.metadata),
+            "code_files": before["code_files"] if code_files is program.code_files else [item.to_dict() for item in code_files],
+        }, "创建并绑定组件事件")
+        self.program = after
+        self.dirty = True
+
+    def insert_subroutine(self, assembly_id: str, routine: Subroutine, position: int) -> None:
+        """在指定程序集中插入函数，复用现有函数对象及历史数据。"""
+        self._commit_subroutine_change(assembly_id, routine, position, "新建子程序", insert=True)
+
+    def replace_subroutine_declaration(
+        self, assembly_id: str, routine: Subroutine, position: int, description: str,
+    ) -> None:
+        """保存函数声明变更，保留该函数的正文对象。"""
+        self._commit_subroutine_change(assembly_id, routine, position, description, insert=False)
+
+    def commit_declarations(
+        self, description: str, *, assembly: Assembly | None = None,
+        project_rows: (
+            tuple[Literal["constants"], list[Constant]] | tuple[Literal["resources"], list[ProjectResource]] | None
+        ) = None,
+    ) -> None:
+        """记录已校验的声明变更，复用未改动的正文、对象及历史数据。"""
+        if assembly is not None:
+            self._migrate_debug_breakpoints()
+        current = self.program
+        before = current.to_dict()
+        if assembly is not None:
+            index = next(i for i, item in enumerate(current.assemblies) if item.id == assembly.id)
+            assemblies = list(current.assemblies)
+            assemblies[index] = assembly
+            updated = replace(current, assemblies=assemblies)
+            assembly_data = list(before["assemblies"])
+            # 声明层事务不修改子程序，保留其现有序列化快照。
+            assembly_data[index] = {
+                **replace(assembly, subroutines=[]).to_dict(),
+                "subroutines": assembly_data[index]["subroutines"],
+            }
+            changes = {"assemblies": assembly_data}
+        elif project_rows is not None:
+            section = project_rows[0]
+            if project_rows[0] == "constants":
+                updated = replace(current, constants=project_rows[1])
+                rows: Iterable[Constant | ProjectResource] = updated.constants
+            else:
+                updated = replace(current, resources=project_rows[1])
+                rows = updated.resources
+            changes = {section: [item.to_dict() for item in rows]}
+        else:
+            raise ValueError("声明变更缺少目标")
+        # 全局变量、类型和类成员可能改变旧项目中同文件的源码行号。
+        if assembly is not None and KEY_DEBUG_BREAKPOINTS in current.metadata:
+            updated = replace(updated, metadata=deepcopy(current.metadata))
+            self._normalize_debug_breakpoints(updated)
+        self.history.record_data(before, {**before, **changes, "metadata": deepcopy(updated.metadata)}, description)
+        self.program = updated
+        self.dirty = True
+
+    def _commit_subroutine_change(
+        self, assembly_id: str, routine: Subroutine, position: int, description: str, *, insert: bool,
+    ) -> None:
+        self._migrate_debug_breakpoints()
+        program = self.program
+        before = program.to_dict()
+        assembly_index = next(index for index, item in enumerate(program.assemblies) if item.id == assembly_id)
+        assembly = program.assemblies[assembly_index]
+        routines = list(assembly.subroutines)
+        if insert:
+            routines.insert(position, routine)
+        else:
+            routines[position] = routine
+        updated_assembly = replace(assembly, subroutines=routines)
+        assemblies = list(program.assemblies)
+        assemblies[assembly_index] = updated_assembly
+        after_assemblies = list(before["assemblies"])
+        routine_data = list(after_assemblies[assembly_index]["subroutines"])
+        if insert:
+            routine_data.insert(position, routine.to_dict())
+        else:
+            # 紧邻的历史快照共享正文，只序列化函数声明和参数变量。
+            routine_data[position] = {
+                **replace(routine, statements=[]).to_dict(), "statements": routine_data[position]["statements"],
+            }
+        after_assemblies[assembly_index] = {**after_assemblies[assembly_index], "subroutines": routine_data}
+        metadata = deepcopy(program.metadata) if program.metadata.get(KEY_DEBUG_BREAKPOINTS) else program.metadata
+        after = replace(program, assemblies=assemblies, metadata=metadata)
+        self._normalize_debug_breakpoints(after)
+        self.history.record_data(before, {
+            **before, "assemblies": after_assemblies, "metadata": deepcopy(after.metadata),
+        }, description)
+        self.program = after
+        self.dirty = True
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
         project_root = self.path.parent if self.path is not None else None
@@ -249,26 +408,18 @@ class ProjectDocument:
 
         return self.commit(description, validated)
 
-    def coalesce_history_from(self, start_index: int, description: str) -> bool:
+    def coalesce_history_after(self, previous: HistoryEntry | None, description: str) -> bool:
         """把指定位置之后的多个相关修改合并为一个撤销步骤。"""
-        if start_index < 0 or start_index >= len(self.history.past) - 1:
-            return False
-        entries = self.history.past[start_index:]
-        self.history.past[start_index:] = [
-            type(entries[0])(
-                before=deepcopy(entries[0].before),
-                after=self.snapshot(),
-                description=description,
-            )
-        ]
-        self.history.future.clear()
-        return True
+        return self.history.coalesce_after(previous, description)
 
     def replace_program(self, program: Program, description: str = "替换项目") -> bool:
         self._migrate_debug_breakpoints()
+        # 快速路径：哈希一致时跳过完整快照和反序列化，避免大项目重复序列化。
+        incoming_data = program.to_dict()
+        if self._program_hash(incoming_data) == self._program_hash(self.program.to_dict()):
+            return False
         before = self.snapshot()
-        after = Program.from_dict(program.to_dict())
-        after.metadata.pop("source_format", None)
+        after = Program.from_dict(incoming_data)
         previous = {(str(item.get("file_id")), str(item.get("line"))): item.get("statement_id")
                     for item in self.get_debug_breakpoints() if item.get("statement_id")}
         incoming = after.metadata.get(KEY_DEBUG_BREAKPOINTS, [])
@@ -278,8 +429,6 @@ class ProjectDocument:
                     statement_id = previous.get((str(item.get("file_id")), str(item.get("line"))))
                     if statement_id:
                         item["statement_id"] = statement_id
-        if after.to_dict() == before.to_dict():
-            return False
         self.program = after
         self.program.ensure_code_files()
         self._normalize_debug_breakpoints(self.program)
@@ -316,26 +465,25 @@ class ProjectDocument:
         document transaction; undo restores both source and breakpoints.
         """
         target = program or self.program
-        serialization = source_program or (self._serialization_program() if target is self.program else target)
+        serialization = source_program or target
         self.breakpoint_binding.normalize(target, serialization)
 
     def _migrate_debug_breakpoints(self) -> None:
         """Bind old line-only breakpoints before source changes, without history."""
-        self.breakpoint_binding.migrate(self.program, self._serialization_program())
+        self.breakpoint_binding.migrate(self.program, self.program)
 
     def read_source(self) -> str:
-        return mask_index_values(self.serializer.serialize(self._serialization_program()))
+        return mask_index_values(self.serializer.serialize(self.program))
 
     def get_build_configuration(self) -> BuildConfiguration:
-        return BuildConfiguration.from_dict(self.program.metadata.get(KEY_BUILD_CONFIGURATION))
+        return build_configuration(self.program.metadata)
 
     def set_build_configuration(self, configuration: BuildConfiguration) -> bool:
-        configuration.validate()
         if configuration == self.get_build_configuration():
             return False
 
         def operation(program: Program) -> None:
-            program.metadata[KEY_BUILD_CONFIGURATION] = configuration.to_dict()
+            set_build_configuration(program.metadata, configuration)
 
         return self.commit_validated("更新构建和运行环境", operation)
 
@@ -344,7 +492,7 @@ class ProjectDocument:
 
     def get_statement_line_ranges(self, code_file_id: str) -> dict[str, tuple[int, int]]:
         """Return current serialized source line ranges keyed by statement id."""
-        return self.breakpoint_binding.statement_line_ranges(self._serialization_program(), code_file_id)
+        return self.breakpoint_binding.statement_line_ranges(self.program, code_file_id)
 
     def debug_breakpoint_line(self, breakpoint: dict[str, object]) -> int | None:
         """Resolve a persisted breakpoint to its current source line.
@@ -449,7 +597,6 @@ class ProjectDocument:
                     "项目源码尚未完整载入，不能保存内部索引占位值；请先检查错误列表中的源码载入诊断。"
                 )
             self._migrate_debug_breakpoints()
-            self._apply_source_format(target, self.program)
             self._normalize_debug_breakpoints(self.program, source_program=self.program)
             if validate:
                 # 保存只检查结构和资源完整性；函数调用由显式检查或构建线程统一校验。
@@ -462,14 +609,13 @@ class ProjectDocument:
                     raise ValueError(f"项目校验失败：\n{details}")
             self._save_project_transaction(target, write_source_sidecar)
         except BaseException:
-            # 格式迁移和断点规范化也属于保存事务；失败或中断都要恢复内存状态，
+            # 断点规范化属于保存事务；失败或中断都要恢复内存状态，
             # 然后原样抛出异常，不把用户中断转换成保存成功。
             self.program = before
             self.path = previous_path
             self.dirty = previous_dirty
             raise
         self.path = target
-        self._apply_source_format(target, self.program)
         self._mark_clean()
         autosaves = {candidate for candidate in (previous_autosave, self.autosave_path()) if candidate is not None}
         for autosave in autosaves:
@@ -499,7 +645,7 @@ class ProjectDocument:
             # code_files 中列出的单文件源码。该参数仅保留给兼容调用方。
             if write_source_sidecar:
                 self._atomic_write(
-                    temporary_project.with_suffix(source_suffix_for_project(target)),
+                    temporary_project.with_suffix(SOURCE_SUFFIX),
                     self.serializer.serialize(stored_program),
                 )
             self.store.save_manifest(stored_program, temporary_project)
@@ -540,7 +686,7 @@ class ProjectDocument:
                         published.append((destination, None))
                     staged.replace(destination)
                 if not write_source_sidecar:
-                    aggregate = root / target.with_suffix(source_suffix_for_project(target)).name
+                    aggregate = root / target.with_suffix(SOURCE_SUFFIX).name
                     source_targets = self._code_file_source_targets(target, stored_program)
                     if aggregate.resolve(strict=False) not in source_targets and (
                         aggregate.exists() or aggregate.is_symlink()
@@ -641,21 +787,15 @@ class ProjectDocument:
             error.args = (message,)
 
     def save_source(self, path: str | Path) -> Path:
-        target = Path(path)
-        if target.suffix.casefold() not in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
-            target = target.with_suffix(SOURCE_SUFFIX)
+        target = source_path(path)
         self.source_store.write(target, self.read_source())
         return target
 
     def read_code_file_source(self, code_file_id: str) -> str:
         code_file = self.get_code_file(code_file_id)
         return mask_index_values(
-            self.serializer.serialize_code_file(self._serialization_program(), code_file.id)
+            self.serializer.serialize_code_file(self.program, code_file.id)
         )
-
-    def _serialization_program(self) -> Program:
-        """返回统一按易源码序列化的当前项目。"""
-        return self.program
 
     def parse_code_file_source(
         self,
@@ -852,8 +992,6 @@ class ProjectDocument:
         insertion = min(insertion, len(program.assemblies))
         program.assemblies[insertion:insertion] = replacements
         code_file.assembly_ids = [assembly.id for assembly in replacements]
-        # 旧版伪 C++ 文件允许导入，但导入后统一迁移为易源码项目。
-        program.metadata.pop("source_format", None)
         parsed_embeds = [CppEmbed.from_dict(item) for item in parsed.metadata.get(KEY_CPP_EMBEDS, [])]
         ProjectDocument._preserve_cpp_embed_ids(code_file.cpp_embeds, parsed_embeds)
         code_file.cpp_embeds = parsed_embeds
@@ -969,13 +1107,7 @@ class ProjectDocument:
     def source_path_for_code_file(self, code_file_id: str, project_root: str | Path | None = None) -> Path:
         code_file = self.get_code_file(code_file_id)
         root = Path(project_root or (self.path.parent if self.path else Path.cwd())).resolve()
-        suffix = ".e" if self.path is not None and self.path.suffix.casefold() == ".eproj" else SOURCE_SUFFIX
-        relative_path = Path(code_file.relative_path)
-        candidates = []
-        if relative_path.suffix.casefold() in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
-            candidates.append(relative_path)
-        candidates.append(relative_path.with_suffix(suffix))
-        relative = next((candidate for candidate in candidates if (root / candidate).resolve().exists()), candidates[0])
+        relative = Path(code_file.relative_path)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
         target = (root / relative).resolve()
@@ -1082,9 +1214,7 @@ class ProjectDocument:
             raise
 
     def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
-        target = Path(path)
-        if target.suffix.casefold() not in {SOURCE_SUFFIX, ".e"}:
-            target = target.with_suffix(SOURCE_SUFFIX)
+        target = source_path(path)
         self.source_store.write(target, self.read_code_file_source(code_file_id))
         return target
 
@@ -1323,8 +1453,6 @@ class ProjectDocument:
         new_name = str(value).strip()
         if new_name.casefold().endswith(SOURCE_SUFFIX.casefold()):
             new_name = new_name[:-len(SOURCE_SUFFIX)].rstrip()
-        elif new_name.casefold().endswith(LEGACY_SOURCE_SUFFIX.casefold()):
-            new_name = new_name[:-len(LEGACY_SOURCE_SUFFIX)].rstrip()
         if not new_name or new_name in {".", ".."} or any(separator in new_name for separator in ("/", "\\")):
             raise ValueError("代码文件名不能为空或包含目录分隔符")
         if new_name.endswith((" ", ".")):
@@ -1412,6 +1540,9 @@ class ProjectDocument:
                 raise ValueError("代码文件包含被其他代码文件引用的程序集，无法移除")
             program.code_files[:] = [item for item in program.code_files if item.id != code_file_id]
             program.assemblies[:] = [item for item in program.assemblies if item.id not in owned_assembly_ids]
+            for form in program.forms:
+                if form.assembly_id in owned_assembly_ids:
+                    form.assembly_id = ""
 
         return self.commit_validated("移除代码文件", operation)
 
@@ -1450,10 +1581,13 @@ class ProjectDocument:
             assembly = next((item for item in program.assemblies if item.id == assembly_id), None)
             if assembly is None:
                 raise KeyError(f"找不到程序集：{assembly_id}")
-            if not assembly.is_class and sum(not item.is_class for item in program.assemblies) <= 1:
+            if not program.forms and not assembly.is_class and sum(not item.is_class for item in program.assemblies) <= 1:
                 raise ValueError("项目至少保留一个程序集")
             self._ensure_assembly_types_unused(program, assembly)
             program.assemblies[:] = [item for item in program.assemblies if item.id != assembly_id]
+            for form in program.forms:
+                if form.assembly_id == assembly_id:
+                    form.assembly_id = ""
             remaining_files = []
             for code_file in program.code_files:
                 if assembly_id not in code_file.assembly_ids:
@@ -1598,14 +1732,27 @@ class ProjectDocument:
             reference.name = candidate
             used_names.add(candidate.casefold())
 
-        def operation(program: Program) -> None:
-            program.module_references.extend(deepcopy(additions))
-            references_by_id = {item.id: item for item in program.module_references}
-            for reference_id in requested_enable_ids:
-                references_by_id[reference_id].enabled = True
-
+        enabled_ids = set(requested_enable_ids)
+        program = self.program
+        updated = replace(program, module_references=[
+            *(replace(item, enabled=True) if item.id in enabled_ids else item for item in program.module_references),
+            *additions,
+        ])
+        errors = [issue.message for issue in self.validator.validate_module_references(updated) if issue.level == "error"]
+        if errors:
+            raise ValueError("\n".join(errors))
+        if updated.module_references == program.module_references:
+            return []
         description = "添加支持库引用" if additions else "启用支持库引用"
-        self.commit_validated(description, operation)
+        before = program.to_dict()
+        self.history.record_data(before, {**before, "module_references": [
+            item.to_dict() for item in updated.module_references
+        ]}, description)
+        self.program = updated
+        if updated.module_references != self._clean_program.module_references:
+            self.dirty = True
+        else:
+            self._refresh_dirty_state()
         return [reference.id for reference in additions]
 
     def update_module_reference(self, reference_id: str, values: dict[str, object]) -> bool:
@@ -1680,59 +1827,34 @@ class ProjectDocument:
             number += 1
         return f"Assembly{number}"
 
-    def _save_code_file_sidecars(self, project_path: Path, program: Program | None = None,
-                               *, existing_root: Path | None = None) -> None:
+    def _save_code_file_sidecars(self, project_path: Path, program: Program, *, existing_root: Path) -> None:
         root = project_path.parent.resolve()
-        program = program or self.program
         self._source_file_cache.prune(program)
+        assemblies_by_file = self._source_file_cache.index_assemblies_by_file(program)
         for code_file in program.code_files:
             relative = Path(code_file.relative_path)
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError(f"代码文件路径必须位于项目目录内：{code_file.relative_path}")
-            suffix = source_suffix_for_project(project_path)
-            targets = [relative.with_suffix(suffix)]
-            if suffix == LEGACY_SOURCE_SUFFIX:
-                targets.append(relative.with_suffix(SOURCE_SUFFIX))
-            source = (self._source_file_cache.serialize(self.serializer, program, code_file)
-                      if existing_root is not None else self.serializer.serialize_code_file(program, code_file.id))
-            for relative_target in targets:
-                target = (root / relative_target).resolve()
-                if root not in target.parents:
-                    raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
-                if existing_root is not None:
-                    existing = existing_root / relative_target
-                    if existing_root not in existing.resolve(strict=False).parents:
-                        raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
-                    # 比较实际内容而非时间戳，外部修改/删除后仍会正确恢复文件。
-                    if existing.is_file() and existing.read_bytes().replace(b"\r\n", b"\n") == source.encode("utf-8"):
-                        continue
-                self._atomic_write(target, source)
+            source = self._source_file_cache.serialize(
+                self.serializer, program, code_file, assemblies_by_file.get(code_file.id, ()),
+            )
+            source_bytes = source.encode("utf-8")
+            target = (root / relative).resolve()
+            if root not in target.parents:
+                raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+            existing = existing_root / relative
+            if existing_root not in existing.resolve(strict=False).parents:
+                raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
+            # 比较实际内容而非时间戳，外部修改或删除后仍会正确恢复文件。
+            if existing.is_file() and existing.read_bytes().replace(b"\r\n", b"\n") == source_bytes:
+                continue
+            self._atomic_write(target, source)
 
     @staticmethod
     def _code_file_source_targets(project_path: Path, program: Program) -> set[Path]:
         """返回项目保存会发布的全部单文件源码绝对路径。"""
         root = project_path.parent.resolve()
-        suffix = source_suffix_for_project(project_path)
-        targets: set[Path] = set()
-        for code_file in program.code_files:
-            relative = Path(code_file.relative_path)
-            targets.add((root / relative.with_suffix(suffix)).resolve())
-            if suffix == LEGACY_SOURCE_SUFFIX:
-                targets.add((root / relative.with_suffix(SOURCE_SUFFIX)).resolve())
-        return targets
-
-    @staticmethod
-    def _normalize_code_file_suffixes(program: Program, project_path: Path) -> None:
-        suffix = source_suffix_for_project(project_path)
-        for code_file in program.code_files:
-            relative = Path(code_file.relative_path)
-            if relative.suffix.casefold() in {SOURCE_SUFFIX, LEGACY_SOURCE_SUFFIX}:
-                code_file.relative_path = relative.with_suffix(suffix).as_posix()
-
-    @classmethod
-    def _apply_source_format(cls, project_path: Path, program: Program) -> None:
-        _ = project_path
-        program.metadata.pop("source_format", None)
+        return {(root / code_file.relative_path).resolve() for code_file in program.code_files}
 
     @staticmethod
     def _remove_tree(path: Path) -> None:

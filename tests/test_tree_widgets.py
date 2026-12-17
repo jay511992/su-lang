@@ -1,51 +1,43 @@
-"""带连接线树控件的层级与兄弟关系辅助逻辑测试。"""
+"""连接线按可见分支逐行绘制的回归。"""
 
-from __future__ import annotations
-
+import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QTreeWidgetItem
 
 from ui import themes
-from ui.tree_widgets import ConnectableTreeWidget, _depth, _has_next_sibling
+from ui.tree_widgets import ConnectableTreeWidget
 
 
-def _build_tree() -> ConnectableTreeWidget:
+@pytest.mark.parametrize("theme_id", (themes.LIGHT_THEME, themes.DARK_THEME))
+def test_branch_stops_at_last_visible_sibling(qtbot, theme_id) -> None:
     tree = ConnectableTreeWidget()
-    first = QTreeWidgetItem(["第一个分类"])
-    second = QTreeWidgetItem(["第二个分类"])
-    tree.addTopLevelItem(first)
-    tree.addTopLevelItem(second)
-    first.addChild(QTreeWidgetItem(["子项一"]))
-    first.addChild(QTreeWidgetItem(["子项二"]))
+    qtbot.addWidget(tree)
+    first = QTreeWidgetItem(tree, ["分类"])
+    a = QTreeWidgetItem(first, ["子项一"])
+    b = QTreeWidgetItem(first, ["子项二"])
+    nested = QTreeWidgetItem(a, ["孙项"])
     first.setExpanded(True)
-    return tree
+    a.setExpanded(True)
+    themes.apply_theme(tree, theme_id)
+    tree.resize(250, 175)
+    tree.show()
 
+    line_color = QColor(themes.current_palette().border_light)
 
-def test_depth_and_sibling_relations(qapp) -> None:
-    tree = _build_tree()
-    first = tree.topLevelItem(0)
-    second = tree.topLevelItem(1)
-    child = first.child(0)
+    def color(item, offset: int, y: int):
+        return tree.viewport().grab().toImage().pixelColor(tree.visualItemRect(item).left() + offset, y)
 
-    assert _depth(first) == 0
-    assert _depth(child) == 1
-    assert _has_next_sibling(first) is True
-    assert _has_next_sibling(second) is False
-    assert _has_next_sibling(child) is True
-    assert _has_next_sibling(first.child(1)) is False
-
-
-def test_visible_items_count(qapp) -> None:
-    tree = _build_tree()
-    visible = tree._visible_items()
-    # 两个分类 + 第一个分类展开后的两个子项。
-    assert len(visible) == 4
-
-
-def test_paint_under_both_themes(qapp) -> None:
-    for theme_id in (themes.LIGHT_THEME, themes.DARK_THEME):
-        tree = _build_tree()
-        themes.apply_theme(tree, theme_id)
-        tree.resize(200, 200)
-        tree.show()
-        qapp.processEvents()
-        tree.grab()
+    column = -tree.indentation() // 2 - 1
+    y = tree.visualItemRect(nested).bottom() - 2
+    assert color(nested, column - tree.indentation(), y) == line_color
+    b.setHidden(True)
+    assert color(nested, column - tree.indentation(), y) != line_color
+    assert color(nested, column, y) != line_color
+    a.setExpanded(False)
+    assert tree.visualItemRect(nested).isEmpty()
+    branch = tree.visualItemRect(a)
+    qtbot.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton,
+                     pos=QPoint(branch.left() + column, branch.center().y()))
+    assert a.isExpanded()
+    tree.close()

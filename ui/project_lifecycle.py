@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from compiler.environment import ide_application_root
+from model import project_metadata
 from model.project_templates import create_project, template_by_id
 from modules.compatibility import detect_toolchain
 from modules.reference_sync import (
@@ -25,6 +26,8 @@ from services.e_project_import import (
 )
 from state.document import ProjectDocument
 from storage.atomic_file import atomic_write_text
+from ui.constant_table_page import ConstantTablePage
+from ui.dll_declaration_page import DllDeclarationPage
 from ui.form_designer import FormDesignerPage
 from ui.project_template_dialog import ProjectTemplateDialog, project_target_error
 from ui.resource_editor import ResourceEditorPage
@@ -92,12 +95,19 @@ class ProjectLifecycleMixin:
                     page.reload_components()
 
     def _support_library_diagnostics(self: MainWindowProtocol) -> list[str]:
-        """汇总发现诊断以及项目引用和当前清单不一致的问题。"""
-        messages = list(self.module_registry.diagnostics)
+        """汇总发现诊断以及项目引用和当前清单不一致的问题。
+
+        非关键诊断（如支持库目录不存在）不显示到错误面板，避免打开项目时
+        输出大量无关信息。
+        """
+        messages = [
+            message for message in self.module_registry.diagnostics
+            if not message.startswith("支持库目录不存在")
+        ]
         configuration = self.document.get_build_configuration()
         toolchain = detect_toolchain(
             configuration.compiler,
-            uses_dui=self.document.program.metadata.get("ui_framework") == "dui",
+            uses_dui=project_metadata.ui_framework(self.document.program.metadata) == "dui",
         )
         for reference in self.document.program.module_references:
             if not reference.module_id:
@@ -215,8 +225,11 @@ class ProjectLifecycleMixin:
             )
         self.refresh_project_tree()
         if not self._restore_workspace_session():
-            first_file = next(iter(self.document.program.code_files), None)
-            if first_file:
+            program = self.document.program
+            first_file = next(iter(program.code_files), None)
+            if program.forms and (first_file is None or first_file.file_kind != "code"):
+                self.open_form_designer(program.forms[0].id)
+            elif first_file:
                 # 小文件继续一次性展示全部函数；大型代码文件只先创建当前
                 # 函数块，其他函数在滚动、导航或显式打开文件时按需创建。
                 # 每个正文编辑器都会初始化文档、高亮器、补全模型和流程布局，
@@ -363,7 +376,7 @@ class ProjectLifecycleMixin:
             self,
             "打开项目或源码",
             "",
-            "SuLang 项目/源码 (*.suproj *.su *.eproj *.e);;所有文件 (*.*)",
+            "SuLang 项目/源码 (*.suproj *.su);;所有文件 (*.*)",
         )
         if file_name:
             self.open_project_path(file_name)
@@ -382,7 +395,7 @@ class ProjectLifecycleMixin:
             self,
             "保存项目",
             f"项目{PROJECT_SUFFIX}",
-            "SuLang 项目 (*.suproj);;旧版项目 (*.eproj);;所有文件 (*.*)",
+            "SuLang 项目 (*.suproj);;所有文件 (*.*)",
         )
         if file_name:
             return self._save_to(project_path(file_name))
@@ -434,7 +447,7 @@ class ProjectLifecycleMixin:
             self,
             "保存源码",
             f"项目{SOURCE_SUFFIX}",
-            "SuLang 源码 (*.su);;旧版源码 (*.e);;所有文件 (*.*)",
+            "SuLang 源码 (*.su);;所有文件 (*.*)",
         )
         if file_name:
             try:
@@ -447,7 +460,7 @@ class ProjectLifecycleMixin:
         if not self.has_open_project:
             return True
         has_pending = any(
-            isinstance((page := self.code_tabs.widget(index)), TableCodePage)
+            isinstance((page := self.code_tabs.widget(index)), (TableCodePage, ConstantTablePage, DllDeclarationPage))
             and page.has_pending
             for index in range(self.code_tabs.count())
         )
@@ -469,7 +482,7 @@ class ProjectLifecycleMixin:
             # 项目切换属于关闭流程，允许保留尚未通过校验的编辑草稿。
             if self.current_file is not None:
                 return self._save_to(self.current_file, validate=False)
-            if self.document.dirty:
+            if self.document.dirty or has_pending:
                 return self.save_as_project()
         return True
 
@@ -482,7 +495,7 @@ class ProjectLifecycleMixin:
                 self._capture_workspace_session()
             self.sync_all_pages(validate=False)
             if self.current_file is not None and (self.document.dirty or any(
-                isinstance((page := self.code_tabs.widget(index)), TableCodePage)
+                isinstance((page := self.code_tabs.widget(index)), (TableCodePage, ConstantTablePage, DllDeclarationPage))
                 and page.has_pending
                 for index in range(self.code_tabs.count())
             )):
@@ -511,6 +524,8 @@ class ProjectLifecycleMixin:
                 item = {"kind": "form", "id": page.form_id}
             elif isinstance(page, ResourceEditorPage) and page.document is self.document:
                 item = {"kind": "resources", "id": self.document.program.id}
+            elif isinstance(page, DllDeclarationPage) and page.document is self.document:
+                item = {"kind": "dll_commands", "id": self.document.program.id}
             if item is None:
                 continue
             tabs.append(item)
@@ -542,6 +557,9 @@ class ProjectLifecycleMixin:
             elif kind == "resources":
                 self.open_resource_editor()
                 opened = True
+            elif kind == "dll_commands":
+                self.open_dll_declarations()
+                opened = True
         active = session.get("active")
         if isinstance(active, dict):
             kind, node_id = str(active.get("kind", "")), str(active.get("id", ""))
@@ -555,4 +573,6 @@ class ProjectLifecycleMixin:
                 self.open_form_designer(node_id)
             elif kind == "resources":
                 self.open_resource_editor()
+            elif kind == "dll_commands":
+                self.open_dll_declarations()
         return opened

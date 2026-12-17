@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from compiler.dui_generator import DuiProjectGenerator
-from model.ast import Program
+from model.ast import Program, Subroutine
 from model.component_events import (
     ComponentEventDefinition,
     register_event_definition,
@@ -66,6 +66,19 @@ def _editor() -> tuple[ProjectDocument, FormEditor]:
     return document, FormEditor(document, form.id)
 
 
+def test_window_template_uses_startup_form_name() -> None:
+    program = create_project("window", "窗口标题")
+    form, = program.forms
+    assert form.name == "_启动窗口"
+    assert form.title == "窗口标题"
+    assert not form.assembly_id and not form.events
+    assert not program.assemblies and all(item.file_kind != "code" for item in program.code_files)
+    project = DuiProjectGenerator().generate(program)
+    assert not project.diagnostics
+    assert any(item.relative_path == "SuDuiApplication.cpp" for item in project.files)
+    assert Program.from_dict(program.to_dict()).forms[0].name == "_启动窗口"
+
+
 def test_design_flow_roundtrip(dui_button_definition) -> None:
     document, editor = _editor()
 
@@ -98,6 +111,63 @@ def test_design_flow_roundtrip(dui_button_definition) -> None:
     assert again.form.find_component(component_id) is not None
 
 
+def test_geometry_commit_keeps_code_objects_and_undo(dui_button_definition, monkeypatch) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 40, 80)
+    document._mark_clean()
+    original = document.program
+    snapshot_count = 0
+    serialize = Program.to_dict
+
+    def count_snapshot(program):
+        nonlocal snapshot_count
+        snapshot_count += 1
+        return serialize(program)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Program, "to_dict", count_snapshot)
+        assert editor.update_component_geometries({component_id: {"x": 56}})
+        assert not editor.update_component_geometries({component_id: {"x": 56}})
+        assert snapshot_count == 1
+    assert document.program.assemblies is original.assemblies
+    assert original.forms[0].find_component(component_id).x == 40
+    assert editor.form.find_component(component_id).x == 56
+    assert document.dirty
+    assert document.undo() and not document.dirty
+    assert editor.form.find_component(component_id).x == 40
+    assert document.redo() and document.dirty
+    assert editor.form.find_component(component_id).x == 56
+
+
+def test_first_event_keeps_existing_code_objects_and_undo(dui_button_definition, monkeypatch) -> None:
+    document, editor = _editor()
+    component_id = editor.add_component("button", 40, 80)
+    code_id = document.create_code_file("公共代码")
+    assembly_id, = document.get_code_file(code_id).assembly_ids
+    document.program.assemblies[0].subroutines.append(Subroutine(name="辅助函数"))
+    document._mark_clean()
+    previous = document.program
+    first_routine = previous.assemblies[0].subroutines[0]
+
+    def unexpected_commit(*args, **kwargs):
+        pytest.fail("创建事件不应走全项目复制与校验")
+
+    monkeypatch.setattr(document, "commit_validated", unexpected_commit)
+    handler_id, _, changed = editor.create_event_handler(component_id, "click")
+    assert changed
+    assert document.program.assemblies[0].subroutines[0] is first_routine
+    assert editor.form.assembly_id != assembly_id
+    assert document.program.find_subroutine(handler_id)[0].id == editor.form.assembly_id
+    assert previous.forms[0].find_component(component_id).events == {}
+    assert editor.form.find_component(component_id).events["click"] == handler_id
+    assert document.undo() and not document.dirty
+    assert document.program.find_subroutine(handler_id) is None
+    assert not editor.form.assembly_id and len(document.program.assemblies) == 1
+    assert document.redo() and document.dirty
+    assert editor.form.find_component(component_id).events["click"] == handler_id
+    assert document.program.find_subroutine(handler_id)
+
+
 def test_design_flow_generates_dui_application(
     tmp_path: Path,
     dui_button_definition,
@@ -126,9 +196,9 @@ def test_design_flow_generates_dui_application(
     application = files["SuDuiApplication.cpp"]
     assert '#include "SuDuiResources.h"' in application
     # rc.exe 的 RCDATA 关键字生成数值类型 10，字符串 "RCDATA" 查不到该资源。
-    assert 'builder.Create(STRINGorID(MAKEINTRESOURCE(SU_DUI_WINDOW_XML_ID)), RT_RCDATA, nullptr, &m_pm)' in application
+    assert 'builder.Create(STRINGorID(MAKEINTRESOURCE(SU_DUI_WINDOW_XML_ID)), RT_RCDATA, &factory, &m_pm)' in application
     # 资源缺失时必须还能退回同目录 XML，否则设计期替换布局会直接启动失败。
-    assert 'builder.Create(_T("SuDuiWindow.xml"), nullptr, nullptr, &m_pm)' in application
+    assert 'builder.Create(_T("SuDuiWindow.xml"), nullptr, &factory, &m_pm)' in application
     # duilib 使用 CWindowWnd + INotifyUI，Notify 按控件名和通知类型路由到子程序。
     assert "INotifyUI" in application
     assert "::Notify(TNotifyUI& msg)" in application

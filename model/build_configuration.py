@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 class BuildConfiguration:
     """项目级构建与运行设置，保存于 Program.metadata["build_configuration"]。
 
-    字段名属于 .suproj 兼容契约；修改默认值时同步环境对话框、迁移及配置说明。
+    修改字段或默认值时同步环境对话框与配置说明。
     跨项目字体与配色由 EditorSettings 管理，不在此处持久化。
     """
 
@@ -24,7 +24,7 @@ class BuildConfiguration:
     DEFAULT_DEBUG_DIR: ClassVar[str] = f"{IDE_DIRECTORY}/debug"
 
     name: str = "Debug"
-    # 以下生成器字段保留旧项目兼容和 CMake 导出；普通 IDE 构建直接调用 C++ 编译器。
+    # 生成器设置供 CMake 导出使用。
     generator: str = "cmake"
     # 空值交给工具链检测；指定路径只影响当前项目，不修改系统 PATH。
     compiler: str = ""
@@ -83,6 +83,14 @@ class BuildConfiguration:
         """返回稳定的产物平台目录名，避免 ARM64 与 x64 共用目录。"""
         return {"Win32": "32", "x64": "64", "ARM64": "ARM64"}[self.platform]
 
+    def resolve_build_cache_directory(self, project_root: str | Path) -> Path:
+        """解析当前平台和配置的 IDE 构建缓存。"""
+        root = Path(project_root).resolve()
+        cache = (self.ide_root(root) / "build" / self.platform_directory() / self.name).resolve()
+        if cache == root or not cache.is_relative_to(root):
+            raise ValueError("构建缓存目录解析后超出项目目录")
+        return cache
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
@@ -98,17 +106,11 @@ class BuildConfiguration:
         values: dict[str, Any] = {
             item.name: data.get(item.name, getattr(defaults, item.name)) for item in fields(cls)
         }
-        # 旧版 .eide 布局在内存中迁移，下次保存才写入新版相对路径。
-        for key, replacement in (("build_dir", "build"), ("output_dir", ".sulang/generated/cpp"),
-                                 ("debug_dir", ".sulang/debug")):
-            value = str(values.get(key, ""))
-            if value.casefold().startswith(".eide/") or value.casefold().startswith(".eide\\"):
-                values[key] = replacement
-        if "auto_toolchain" not in data and any(name in data for name in ("cmake_generator", "compiler", "cmake_path")):
-            # 旧配置未记录自动选择状态，保留用户已经指定的工具。
-            values["auto_toolchain"] = False
         configuration = cls(**values)
         configuration.validate()
+        # 编辑配置时只能通过文档事务写回，避免直接改写清单中的容器。
+        configuration.environment = dict(configuration.environment)
+        configuration.arguments = list(configuration.arguments)
         return configuration
 
     def validate(self) -> None:
@@ -173,17 +175,15 @@ class BuildConfiguration:
         if debug == build or debug in build.parents or build in debug.parents:
             raise ValueError("调试目录和构建目录不能相同或互相包含")
 
-    def resolve_directories(self, project_root: str | Path) -> tuple[Path, Path]:
+    def resolve_directories(self, project_root: str | Path, *, debug_build: bool = False) -> tuple[Path, Path]:
         self.validate()
         root = Path(project_root).resolve()
         output = (root / self.output_dir).resolve()
         platform_directory = self.platform_directory()
         # Debug 放在 IDE 缓存中，发布配置写入项目 build/<平台>/<配置>，
         # 避免 Release、RelWithDebInfo 和 MinSizeRel 互相覆盖。
-        if self.name == "Debug":
-            build = (root / self.IDE_DIRECTORY / "build" / platform_directory / self.name).resolve()
-        else:
-            build = (root / self.build_dir / platform_directory / self.name).resolve()
+        build = (self.resolve_build_cache_directory(root) if self.name == "Debug"
+                 else (root / self.build_dir / platform_directory / self.name).resolve())
         debug = (root / self.debug_dir).resolve()
         for target in (output, build, debug):
             if target == root or not target.is_relative_to(root):
@@ -194,5 +194,17 @@ class BuildConfiguration:
             raise ValueError("调试与生成目录解析后发生重叠")
         if debug == build or debug in build.parents or build in debug.parents:
             raise ValueError("调试与构建目录解析后发生重叠")
+        if debug_build:
+            # 调试输出宏会改变目标文件。调试版本独立缓存，清理当前配置时一并删除。
+            session = self.resolve_build_cache_directory(root) / ".debug-session"
+            generated, binaries = session / "generated", session / "bin"
+            if any(path.resolve() != path for path in (session, generated, binaries)):
+                raise ValueError("调试产物目录不能重定向")
+            for path in (output, debug):
+                if session == path or session in path.parents or path in session.parents:
+                    raise ValueError("调试产物目录与生成或运行目录发生重叠")
+            if session == build or session in build.parents:
+                raise ValueError("调试产物目录与构建目录发生重叠")
+            return generated, binaries
         return output, build
 

@@ -6,7 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog, QTreeWidgetItemIterator
 
 from model.ast import ModuleReference, Program
 from model.reference_kinds import (
@@ -41,10 +42,100 @@ def test_real_static_support_manifest_stays_in_support_library_table() -> None:
 
     root = build_modern_solution_tree(Program(name="支持库分类", module_references=[reference]))
     by_kind = {item.kind: item for item in root.children}
-    assert by_kind["modules_root"].label == "模块引用表 (0)"
-    assert by_kind["support_libraries_root"].label == "支持库引用 (1)"
-    assert by_kind["native_dependencies_root"].label == "C++依赖 (0)"
-    assert by_kind["support_libraries_root"].children[0].label == "静态支持库 (1)"
+    assert by_kind["modules_root"].label == "模块"
+    assert by_kind["support_libraries_root"].label == "支持库"
+    assert by_kind["native_dependencies_root"].label == "C++依赖"
+    assert by_kind["support_libraries_root"].children[0].label == reference.name
+    assert by_kind["support_libraries_root"].children[0].children == []
+
+
+def test_project_support_library_double_click_locates_existing_library(qtbot) -> None:
+    from ui.main_window import MainWindow
+    from ui.module_code_view_dialog import ModuleCodeViewDialog
+    from ui.panels import NODE_ROLE
+    from ui.structured_editor import StructuredCodeEditor
+    from ui.table_view import CellDelegate, StructureTableView
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    manifest = window.module_registry.modules["sulang-core-support"]
+    reference = manifest.to_reference()
+    module = ModuleReference(name="文本模块", kind="module_library", module_id="text-module")
+    program = Program(name="定位支持库", module_references=[reference, module])
+    window.document = window.project_service.create(program)
+    window.refresh_project_tree()
+    window.show()
+    before = window.code_tabs.currentWidget()
+
+    for kind in ("modules_root", "support_libraries_root"):
+        parent = window.project_panel._nodes[(kind, program.id)]
+        parent.setExpanded(False)
+        window.project_tree.scrollToItem(parent)
+        position = window.project_tree.visualItemRect(parent).center()
+        qtbot.mouseClick(window.project_tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        qtbot.mouseDClick(window.project_tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        qtbot.mouseRelease(window.project_tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        assert parent.isExpanded()
+        assert window.project_panel.tabs.currentIndex() == window.project_panel.project_tab_index
+        assert window.code_tabs.currentWidget() is before
+        assert not window.findChildren(ModuleCodeViewDialog)
+
+    item = window.project_panel._nodes[("module_reference", reference.id)]
+    window.project_tree.setCurrentItem(item)
+    assert window.project_panel.tabs.currentIndex() == window.project_panel.project_tab_index
+    window.project_tree.itemDoubleClicked.emit(item, 0)
+
+    assert window.project_panel.tabs.currentIndex() == window.project_panel.support_library_tab_index
+    assert window.library_tree.currentItem().data(0, NODE_ROLE) == ("support_library", manifest.id)
+    assert window.code_tabs.currentWidget() is window.support_library_page
+    assert window.support_library_page._current_module_id == manifest.id
+    assert not window.findChildren(ModuleCodeViewDialog)
+    page = window.support_library_page
+    assert page.detail_stack.currentWidget() is page.detail_tables
+    assert manifest.name in page.detail_header.text()
+    assert "统计：函数 " in page.detail_header.text()
+    assert page.detail_tables.count() == 0
+
+    function = next(item for item in manifest.parse_symbols().functions if item.display_name and item.parameters)
+    iterator = QTreeWidgetItemIterator(window.library_tree)
+    while (node := iterator.value()) is not None:
+        if node.data(0, NODE_ROLE) == ("support_library_symbol", manifest.id, "library_function", function.name):
+            break
+        iterator += 1
+    assert node is not None
+    group = node.parent()
+    if group.data(0, NODE_ROLE)[0] == "support_library_group":
+        window.library_tree.setCurrentItem(group)
+        assert "统计：" in page.detail_header.text()
+        assert page.detail_tables.count() == 0
+    window.library_tree.setCurrentItem(node)
+    view = page.detail_stack.currentWidget()
+    assert isinstance(view, StructuredCodeEditor)
+    assert view.shared_line_number_area.isHidden()
+    block, = view.blocks.values()
+    table = block.tables["declaration"]
+    assert isinstance(table, StructureTableView)
+    assert isinstance(table.itemDelegate(), CellDelegate)
+    assert table.model().rowCount() == 1
+    assert table.model().index(0, 0).data() == function.display_name
+    assert function.display_name in page.detail_header.text()
+    assert block.body.isHidden()
+    assert not block.tables["parameters"].isHidden()
+    qtbot.waitUntil(lambda: block.tables["parameters"].y() >= table.geometry().bottom())
+    params = block.tables["parameters"].model()
+    assert params.rowCount() == len(function.parameters)
+    parameter = function.parameters[0]
+    assert params.index(0, 0).data() == (parameter.display_name or parameter.name)
+    assert parameter.name in params.index(0, 5).data()
+    assert window.project_panel.locate_support_library(manifest.id)
+    library = window.library_tree.currentItem()
+    labels = [library.child(i).text(0) for i in range(library.childCount())]
+    assert labels.count("常量表") == 1
+    assert "常量" not in labels and "DLL目录" not in labels
+    window.library_tree.setCurrentItem(library.child(labels.index("常量表")))
+    assert page._declaration_view is None
+    assert page.detail_tables.currentWidget().model().rowCount() > 1
 
 
 def test_native_dialog_restricts_types_to_native_dependencies(qtbot) -> None:

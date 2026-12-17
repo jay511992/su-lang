@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import base64
 from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFocusEvent, QFont, QPalette
+from PySide6.QtGui import QColor, QFocusEvent, QFont, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QColorDialog,
     QComboBox,
+    QFileDialog,
     QFontComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -27,13 +30,51 @@ from PySide6.QtWidgets import (
 )
 
 from model.ast import Program
+from model.component_cursor import (
+    CURSOR_CHOICES,
+    CURSOR_PROPERTY,
+    CUSTOM_CURSOR_INDEX,
+    cursor_preview_image,
+    decode_cursor_data,
+    encode_system_cursor,
+    system_cursor_index,
+)
 from model.component_events import event_display_name
+from model.component_font import FONT_TYPE_NAME
 from model.e_language_colors import e_language_property_grid_colors
 from model.editor_settings import EditorSettings
 from model.form_events import form_event_display_name, form_event_keys
-from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowComponent, WindowForm
+from model.window_form import (
+    COMPONENT_COLORREF_PROPERTIES,
+    COMPONENT_DEFINITION_BY_KEY,
+    COMPONENT_GEOMETRY_PROPERTIES,
+    CONTAINER_COMPONENT_KINDS,
+    RANGE_COMPONENT_KINDS,
+    WindowComponent,
+    WindowForm,
+    component_alignment,
+    component_color_text,
+    component_tab_order,
+)
 from ui.font_controls import LimitedFontComboBox
 from ui.icons import SolutionIcons
+
+_PROPERTY_OPTIONS = {
+    "orientation": ("横向", "纵向"),
+    "draw_mode": ("分块", "连续"),
+    "border_style": ("无边框", "凹入式", "凸出式", "浅凹入式", "镜框式", "单线边框式"),
+    "tick_style": ("无", "上/左", "下/右", "双向"),
+    "line_effect": ("通常", "凹入", "凸出"),
+    "line_style": ("无", "直线", "划线", "点线", "点划线", "双点划线"),
+    "first_day_of_week": ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"),
+    "scrollbars": ("无", "横向滚动条", "纵向滚动条", "横向及纵向滚动条"),
+    "input_mode": (
+        "通常方式", "只读方式", "密码输入", "整数文本输入", "小数文本输入", "输入字节",
+        "输入短整数", "输入整数", "输入长整数", "输入小数", "输入双精度小数", "输入日期时间",
+    ),
+    "convert_mode": ("无", "大写转小写", "小写转大写"),
+    "spin_mode": ("无调节器", "自动调节器", "手动调节器"),
+}
 
 
 class _MultilinePropertyEdit(QPlainTextEdit):
@@ -149,8 +190,8 @@ class FormPropertyEditor(QWidget):
         self._configure_combo(self.target, embedded=False, header=True)
         self.name_edit = QLineEdit()
         self.text_edit = QLineEdit()
-        self.x_spin = self._spin(0, 10000)
-        self.y_spin = self._spin(0, 10000)
+        self.x_spin = self._spin(-10000, 10000)
+        self.y_spin = self._spin(-10000, 10000)
         self.width_spin = self._spin(8, 10000)
         self.height_spin = self._spin(8, 10000)
         self.event_binding: QComboBox | None = None
@@ -177,11 +218,15 @@ class FormPropertyEditor(QWidget):
         self._main_layout = layout
 
         self._add_dynamic_row("core:name", "名称", self.name_edit)
+        self._component_remark_edit = QLineEdit()
+        self._component_remark_edit.editingFinished.connect(
+            partial(self._commit_line_property, "remark", self._component_remark_edit)
+        )
+        self._add_dynamic_row("component:remark", "备注", self._component_remark_edit)
         self._add_dynamic_row("core:x", "左边", self.x_spin)
         self._add_dynamic_row("core:y", "顶边", self.y_spin)
         self._add_dynamic_row("core:width", "宽度", self.width_spin)
         self._add_dynamic_row("core:height", "高度", self.height_spin)
-        self._add_dynamic_row("core:text", "标题", self.text_edit)
         self._create_dynamic_controls()
 
         self.name_edit.editingFinished.connect(partial(self._commit_text, "name", self.name_edit))
@@ -308,30 +353,41 @@ class FormPropertyEditor(QWidget):
 
     def _create_dynamic_controls(self) -> None:
         """一次性创建动态属性控件，刷新期间仅切换可见性和值。"""
+        self._component_tag_edit = QLineEdit()
+        self._component_tag_edit.editingFinished.connect(
+            partial(self._commit_line_property, "tag", self._component_tag_edit)
+        )
+        self._add_dynamic_row("component:tag", "标记", self._component_tag_edit)
+        self._component_checks: dict[str, _BoolPropertyCombo | QToolButton] = {}
+        for field, label in (("visible", "可视"), ("disabled", "禁止")):
+            self._add_component_check(field, label)
+        self._cursor_combo = QComboBox()
+        self._cursor_combo.addItems([
+            label if not index else f"{index}. {label}" for index, label in enumerate(CURSOR_CHOICES)
+        ])
+        self._cursor_combo.activated[int].connect(self._change_cursor_property)
+        self._add_dynamic_row(f"component:{CURSOR_PROPERTY}", "鼠标指针", self._cursor_combo)
+        self._add_component_check("tab_stop", "可停留焦点")
+        self._tab_order_spin = self._spin(0, 2147483647)
+        self._tab_order_spin.editingFinished.connect(partial(self._commit_number_property, "tab_order", self._tab_order_spin))
+        self._add_dynamic_row("component:tab_order", "停留顺序", self._tab_order_spin)
+
+        self._add_dynamic_row("core:text", "标题", self.text_edit)
+        for field, label in (
+            ("enabled", "启用"), ("read_only", "只读"),
+            ("password", "密码输入"), ("checked", "默认选中"),
+        ):
+            self._add_component_check(field, label)
+
         self._form_checks: dict[str, _BoolPropertyCombo] = {}
         for field, label in (
-            ("resizable", "允许调整大小"),
-            ("minimize_button", "最小化按钮"),
-            ("maximize_button", "最大化按钮"),
-            ("start_centered", "启动时居中"),
+            ("resizable", "允许调整大小"), ("minimize_button", "最小化按钮"),
+            ("maximize_button", "最大化按钮"), ("start_centered", "启动时居中"),
         ):
             check = _BoolPropertyCombo()
             check.toggled.connect(partial(self._commit_property, field))
             self._form_checks[field] = check
             self._add_dynamic_row(f"form:{field}", label, check)
-
-        self._component_checks: dict[str, _BoolPropertyCombo | QToolButton] = {}
-        for field, label in (
-            ("visible", "可见"),
-            ("enabled", "启用"),
-            ("read_only", "只读"),
-            ("password", "密码输入"),
-            ("checked", "默认选中"),
-        ):
-            check = _BoolPropertyCombo()
-            check.toggled.connect(partial(self._commit_property, field))
-            self._component_checks[field] = check
-            self._add_dynamic_row(f"component:{field}", label, check, "基本")
 
         self._font_style_host = QWidget()
         self._font_style_layout = QHBoxLayout(self._font_style_host)
@@ -341,6 +397,7 @@ class FormPropertyEditor(QWidget):
             ("font_bold", "加粗", "font_bold"),
             ("font_italic", "斜体", "font_italic"),
             ("font_underline", "下划线", "font_underline"),
+            ("font_strike_out", "删除线", "font_strike_out"),
         ):
             button = self._icon_toggle_button(icon_name, tooltip)
             button.toggled.connect(partial(self._commit_property, field))
@@ -410,7 +467,7 @@ class FormPropertyEditor(QWidget):
         self._font_family_combo.currentFontChanged.connect(self._commit_font_family)
         self._add_dynamic_row("component:font_family", "字体", self._font_family_combo, "字体")
 
-        self._font_size_spin = self._spin(6, 72)
+        self._font_size_spin = self._spin(1, 1638)
         self._font_size_spin.setSuffix(" pt")
         self._font_size_spin.editingFinished.connect(
             partial(self._commit_number_property, "font_size", self._font_size_spin)
@@ -435,7 +492,7 @@ class FormPropertyEditor(QWidget):
         )
 
         # 自定义组件的属性和方法通过清单动态创建，不把第三方 key 写死在属性面板。
-        self._custom_property_controls: dict[str, QWidget] = {}
+        self._custom_property_controls: dict[tuple[str, str], QWidget] = {}
 
         # 事件：底部常驻一个下拉框，无标签、无分组框；选中即创建（或复用）处理函数并跳转。
         event_combo = QComboBox()
@@ -454,6 +511,12 @@ class FormPropertyEditor(QWidget):
 
         self._set_visible_dynamic_rows(set())
         self.apply_editor_settings(EditorSettings.defaults())
+
+    def _add_component_check(self, field: str, label: str) -> None:
+        check = _BoolPropertyCombo()
+        check.toggled.connect(partial(self._commit_property, field))
+        self._component_checks[field] = check
+        self._add_dynamic_row(f"component:{field}", label, check)
 
     @staticmethod
     def _spin(minimum: int, maximum: int) -> QSpinBox:
@@ -503,7 +566,8 @@ class FormPropertyEditor(QWidget):
                 )
                 self.name_edit.setText(component.name)
                 self.text_edit.setText(component.text)
-                values = (component.x, component.y, component.width, component.height)
+                x, y = self._component_parent_origin()
+                values = (component.x - x, component.y - y, component.width, component.height)
                 self.width_spin.setMinimum(8)
                 self.height_spin.setMinimum(8)
                 title = "窗体组件"
@@ -632,8 +696,15 @@ class FormPropertyEditor(QWidget):
         declared_properties = set(definition.properties)
         properties = component.properties
         if "text" in declared_properties:
+            self._dynamic_rows["core:text"][0].setText(definition.property_display_name("text"))
             visible_rows.add("core:text")
-        for field in ("visible", "enabled"):
+        for field, editor in (("remark", self._component_remark_edit), ("tag", self._component_tag_edit)):
+            if field in declared_properties:
+                editor.setText(str(properties.get(field, "")))
+                visible_rows.add(f"component:{field}")
+        for field in ("visible", "enabled", "disabled", "tab_stop"):
+            if field == "enabled" and "disabled" in declared_properties:
+                continue
             if field not in declared_properties:
                 continue
             check = self._component_checks[field]
@@ -644,8 +715,15 @@ class FormPropertyEditor(QWidget):
                 f"component:{field}",
                 self._interface_group(definition.property_interface(field), "基本"),
             )
-            check.setChecked(bool(properties.get(field, True)))
+            value = properties.get(field, dict(definition.property_defaults).get(field, True))
+            check.setChecked(not bool(properties.get("enabled", True)) if field == "disabled" else bool(value))
             visible_rows.add(f"component:{field}")
+        if CURSOR_PROPERTY in declared_properties:
+            self._sync_cursor_choice(properties.get(CURSOR_PROPERTY))
+            visible_rows.add(f"component:{CURSOR_PROPERTY}")
+        if "tab_order" in declared_properties:
+            self._tab_order_spin.setValue(component_tab_order(properties.get("tab_order")))
+            visible_rows.add("component:tab_order")
         if "alignment" in declared_properties:
             self._dynamic_rows["component:alignment"][0].setText(
                 definition.property_display_name("alignment")
@@ -654,14 +732,14 @@ class FormPropertyEditor(QWidget):
                 "component:alignment",
                 self._interface_group(definition.property_interface("alignment"), "基本"),
             )
-            alignment = str(properties.get("alignment", "left"))
+            alignment = component_alignment(properties.get("alignment"))
             self._alignment_buttons.get(
                 alignment,
                 self._alignment_buttons["left"],
             ).setChecked(True)
             visible_rows.add("component:alignment")
 
-        if "read_only" in declared_properties:
+        if "read_only" in declared_properties and "input_mode" not in declared_properties:
             self._dynamic_rows["component:read_only"][0].setText(
                 definition.property_display_name("read_only")
             )
@@ -672,7 +750,7 @@ class FormPropertyEditor(QWidget):
             check = self._component_checks["read_only"]
             check.setChecked(bool(properties.get("read_only", False)))
             visible_rows.add("component:read_only")
-        if "password" in declared_properties:
+        if "password" in declared_properties and "input_mode" not in declared_properties:
             self._dynamic_rows["component:password"][0].setText(
                 definition.property_display_name("password")
             )
@@ -706,7 +784,7 @@ class FormPropertyEditor(QWidget):
                 "\n".join(str(item) for item in properties.get("items", []) if item is not None)
             )
             visible_rows.add("component:items")
-        if "current_index" in declared_properties:
+        if "current_index" in declared_properties and not (component.kind == "listbox" and properties.get("multi_select")):
             self._dynamic_rows["component:current_index"][0].setText(
                 definition.property_display_name("current_index")
             )
@@ -750,7 +828,7 @@ class FormPropertyEditor(QWidget):
             visible_rows.add("component:font_size")
         style_fields = tuple(
             field
-            for field in ("font_bold", "font_italic", "font_underline")
+            for field in ("font_bold", "font_italic", "font_underline", "font_strike_out")
             if field in declared_properties
         )
         if style_fields:
@@ -759,7 +837,7 @@ class FormPropertyEditor(QWidget):
                 "component:font_styles",
                 self._interface_group(style_interface, "基本"),
             )
-            for field in ("font_bold", "font_italic", "font_underline"):
+            for field in ("font_bold", "font_italic", "font_underline", "font_strike_out"):
                 button = self._component_checks[field]
                 button.setVisible(field in style_fields)
                 if field in style_fields:
@@ -780,59 +858,139 @@ class FormPropertyEditor(QWidget):
                 f"component:{field}",
                 self._interface_group(definition.property_interface(field), "基本"),
             )
-            button.set_color(properties.get(field, fallback))
+            button.set_color(component_color_text(properties.get(field, fallback)))
             visible_rows.add(f"component:{field}")
 
         for property_name in definition.properties:
-            if property_name in {
-                "text", "visible", "enabled", "read_only", "password", "checked",
+            if property_name in COMPONENT_GEOMETRY_PROPERTIES or property_name in {
+                CURSOR_PROPERTY, "name", "remark", "tag", "tab_stop", "tab_order",
+                "text", "visible", "enabled", "disabled", "read_only", "password", "checked",
                 "alignment", "items", "current_index", "image", "font_family", "font_size",
-                "font_bold", "font_italic", "font_underline", "text_color", "background_color",
+                "font_bold", "font_italic", "font_underline", "font_strike_out", "text_color", "background_color",
             }:
                 continue
-            control = self._custom_property_controls.get(property_name)
+            interface = definition.property_interface(property_name)
+            if interface is not None and interface.runtime_only:
+                continue
+            if property_name == "font" and interface is not None and interface.type_name == FONT_TYPE_NAME:
+                continue
+            type_name = interface.type_name if interface is not None else ""
+            options = _PROPERTY_OPTIONS.get(property_name, ()) if (
+                type_name == "整数型" and (component.kind in RANGE_COMPONENT_KINDS
+                    or component.kind in {"spin", "shape", "calendar", "edit"})
+            ) else ()
+            color_picker = (component.kind == "color_picker" and property_name == "color") or property_name in COMPONENT_COLORREF_PROPERTIES.get(component.kind, ())
+            editor_kind = (
+                "选项" if options else "多行文本" if property_name == "rows"
+                else "COLORREF" if color_picker else type_name
+            )
+            control_key = property_name, editor_kind
+            if component.kind == "slider" and property_name in {"selection_start", "selection_length"}:
+                control_key = property_name, "滑块条整数型"
+                row_key = f"custom_property:{property_name}:滑块条整数型"
+            row_key = f"custom_property:{property_name}:{editor_kind}"
+            control = self._custom_property_controls.get(control_key)
             if control is None:
-                interface = definition.property_interface(property_name)
-                if interface is not None and interface.type_name == "颜色型":
+                if options:
+                    selector = QComboBox()
+                    selector.addItems(list(options))
+                    selector.activated[int].connect(partial(self._commit_selected_property, property_name))
+                    control = selector
+                elif editor_kind == "多行文本":
+                    lines = _MultilinePropertyEdit()
+                    lines.setMaximumHeight(96)
+                    lines.setPlaceholderText("每行一条记录，列之间用 | 分隔")
+                    lines.editing_finished.connect(
+                        lambda field=property_name, widget=lines: self._emit_change(
+                            "property:" + field, widget.toPlainText()
+                        )
+                    )
+                    control = lines
+                elif color_picker:
+                    color_control = _ColorPropertyButton()
+                    color_control.color_changed.connect(partial(self._commit_colorref_property, property_name))
+                    control = color_control
+                elif type_name == "颜色型":
                     color_control = _ColorPropertyButton()
                     color_control.color_changed.connect(
                         partial(self._commit_color_property, property_name)
                     )
                     control = color_control
-                elif interface is not None and interface.type_name == "字体型":
+                elif type_name == "字体型":
                     font_control = LimitedFontComboBox()
                     font_control.currentFontChanged.connect(
                         partial(self._commit_custom_font_property, property_name)
                     )
                     control = font_control
+                elif type_name == "整数型":
+                    minimum = 1 if property_name == "tick_frequency" else -2147483648
+                    if property_name == "selection_length":
+                        minimum = 0 if component.kind == "slider" else -1
+                    elif property_name == "selection_start" and component.kind != "slider":
+                        minimum = -1
+                    spin = self._spin(20, 1000) if property_name == "scale" and component.kind == "grid" else self._spin(minimum, 2147483647)
+                    if property_name in {"spin_minimum", "spin_maximum"}:
+                        spin.setRange(-32767, 32767)
+                    spin.editingFinished.connect(partial(self._commit_number_property, property_name, spin))
+                    control = spin
+                elif type_name == "逻辑型":
+                    toggle = _BoolPropertyCombo()
+                    toggle.toggled.connect(partial(self._commit_property, property_name))
+                    control = toggle
                 else:
                     text_control = QLineEdit()
                     text_control.editingFinished.connect(
                         partial(self._commit_custom_property, property_name, text_control)
                     )
                     control = text_control
-                self._custom_property_controls[property_name] = control
+                self._custom_property_controls[control_key] = control
                 self._add_dynamic_row(
-                    f"custom_property:{property_name}",
+                    row_key,
                     definition.property_display_name(property_name),
                     control,
                     self._interface_group(interface, "基本"),
                 )
-            interface = definition.property_interface(property_name)
             self._place_dynamic_row(
-                f"custom_property:{property_name}",
+                row_key,
                 self._interface_group(interface, "基本"),
             )
-            self._dynamic_rows[f"custom_property:{property_name}"][0].setText(
+            self._dynamic_rows[row_key][0].setText(
                 definition.property_display_name(property_name)
             )
             if isinstance(control, _ColorPropertyButton):
-                control.set_color(properties.get(property_name, "#000000"))
+                default_color = properties.get("background_color", "#ffffff") if (
+                    component.kind == "shape" and property_name == "fill_color"
+                ) else "#000000"
+                value = properties.get(property_name, default_color)
+                if color_picker and isinstance(value, int):
+                    if value == -16777216:
+                        value = "transparent"
+                    else:
+                        value = f"#{value & 255:02x}{value >> 8 & 255:02x}{value >> 16 & 255:02x}"
+                control.set_color(value)
             elif isinstance(control, QFontComboBox):
                 control.setCurrentFont(QFont(str(properties.get(property_name, "Segoe UI"))))
+            elif isinstance(control, QSpinBox):
+                try:
+                    value = int(properties.get(property_name, 0))
+                except (TypeError, ValueError, OverflowError):
+                    value = 0
+                control.setValue(max(control.minimum(), min(control.maximum(), value)))
+            elif isinstance(control, _BoolPropertyCombo):
+                control.setChecked(bool(properties.get(property_name, False)))
+            elif isinstance(control, QComboBox):
+                legacy_mode = 1 if properties.get("read_only") else 2 if properties.get("password") else 0
+                value = properties.get(property_name, legacy_mode if property_name == "input_mode" else 0)
+                try:
+                    index = max(0, min(control.count() - 1, int(value)))
+                except (TypeError, ValueError, OverflowError):
+                    index = 0
+                control.setCurrentIndex(index)
+            elif isinstance(control, _MultilinePropertyEdit):
+                control.setPlainText(str(properties.get(property_name, "") or ""))
             elif isinstance(control, QLineEdit):
                 control.setText(str(properties.get(property_name, "")))
-            visible_rows.add(f"custom_property:{property_name}")
+            visible_rows.add(row_key)
         self._active_event_names.extend(definition.events)
         for event_name in definition.events:
             self._event_display_names[event_name] = event_display_name(event_name)
@@ -897,20 +1055,44 @@ class FormPropertyEditor(QWidget):
         self._emit_change(field, editor.text())
 
     def _commit_number(self, field: str, spin: QSpinBox) -> None:
-        self._emit_change(field, spin.value())
+        value = spin.value()
+        if field in {"x", "y"}:
+            value += self._component_parent_origin()[int(field == "y")]
+        self._emit_change(field, value)
+
+    def _component_parent_origin(self) -> tuple[int, int]:
+        if self._form is None or self._component is None or not self._component.parent_id:
+            return 0, 0
+        parent = self._form.find_component(self._component.parent_id)
+        return (parent.x, parent.y) if parent is not None and parent.kind in CONTAINER_COMPONENT_KINDS else (0, 0)
 
     def _commit_property(self, field: str, value: bool) -> None:
+        if field == "disabled":
+            field, value = "enabled", not value
         self._emit_change(f"property:{field}", value)
 
     def _commit_alignment(self, alignment: str, checked: bool) -> None:
         if checked:
-            self._emit_change("property:alignment", alignment)
+            component = self._component
+            definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind) if component is not None else None
+            interface = definition.property_interface("alignment") if definition is not None else None
+            value = ("left", "center", "right").index(alignment) if interface and interface.type_name == "整数型" else alignment
+            self._emit_change("property:alignment", value)
 
     def _commit_items(self) -> None:
         self._emit_change("property:items", self._items_edit.toPlainText().splitlines())
 
+    def _commit_colorref_property(self, field: str, value: str) -> None:
+        color = QColor(value)
+        if color.isValid():
+            result = -16777216 if color.alpha() == 0 else color.red() | (color.green() << 8) | (color.blue() << 16)
+            self._emit_change(f"property:{field}", result)
+
     def _commit_number_property(self, field: str, spin: QSpinBox) -> None:
         self._emit_change(f"property:{field}", spin.value())
+
+    def _commit_selected_property(self, field: str, index: int) -> None:
+        self._emit_change(f"property:{field}", index)
 
     def _commit_line_property(self, field: str, editor: QLineEdit) -> None:
         self._emit_change(f"property:{field}", editor.text())
@@ -922,12 +1104,49 @@ class FormPropertyEditor(QWidget):
         self._image_edit.clear()
         self._commit_line_property("image", self._image_edit)
 
+    def _sync_cursor_choice(self, value: object) -> None:
+        index = system_cursor_index(decode_cursor_data(value))
+        self._cursor_combo.setCurrentIndex(CUSTOM_CURSOR_INDEX if index is None else index)
+
+    def _change_cursor_property(self, index: int) -> None:
+        if self._updating or self._component is None:
+            return
+        if index != CUSTOM_CURSOR_INDEX:
+            self._emit_change(f"property:{CURSOR_PROPERTY}", encode_system_cursor(index))
+            return
+        data = self._pick_cursor_property()
+        if data is None:
+            self._sync_cursor_choice(self._component.properties.get(CURSOR_PROPERTY))
+            return
+        self._emit_change(f"property:{CURSOR_PROPERTY}", base64.b64encode(data).decode("ascii"))
+
+    def _pick_cursor_property(self) -> bytes | None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择鼠标指针", "", "光标资源 (*.cur *.ico *.bin)")
+        if not path:
+            return None
+        try:
+            data = Path(path).read_bytes()
+        except OSError as error:
+            QMessageBox.warning(self, "无法读取鼠标指针", str(error))
+            return None
+        image = cursor_preview_image(data)
+        if image is None or not QPixmap().loadFromData(image[0]):
+            QMessageBox.warning(self, "无效的鼠标指针", "无法读取此文件中的光标图片和热点。")
+            return None
+        return data
+
     def _commit_font_family(self, font: QFont) -> None:
         """提交支持库字体名称，项目中继续保存稳定字符串。"""
         self._emit_change("property:font_family", font.family())
 
     def _commit_color_property(self, field: str, value: str) -> None:
         """提交颜色选择器产生的标准十六进制颜色。"""
+        if self._component is not None and (
+            (self._component.kind == "grid" and field == "background_color")
+            or (self._component.kind == "edit" and field == "text_color")
+        ):
+            self._commit_colorref_property(field, value)
+            return
         self._emit_change(f"property:{field}", value)
 
     def _commit_custom_font_property(self, field: str, font: QFont) -> None:

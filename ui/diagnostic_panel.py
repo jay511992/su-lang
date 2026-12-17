@@ -23,6 +23,13 @@ from ui.diagnostic_links import diagnostic_link
 
 DIAGNOSTIC_ROW_HEIGHT = 20
 
+
+def configure_output_table_header(header: QHeaderView) -> None:
+    """底部表格使用错误列表的表头高度和文字边距。"""
+    header.setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
+    header.setStyleSheet("QHeaderView::section { padding: 0px 4px; }")
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
 _TIME = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]")
 _LEVEL = re.compile(r"\[(?:错误|失败|警告|成功|完成|检查|开始|构建|输出|命令|程序输出|调试|配置|环境|IDE|代码)\]")
 
@@ -143,11 +150,7 @@ class DiagnosticListWidget(QTableWidget):
         self.verticalHeader().setMinimumSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         self.verticalHeader().setDefaultSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         header = self.horizontalHeader()
-        header.setFixedHeight(DIAGNOSTIC_ROW_HEIGHT)
-        # 对齐直接通过 Qt API 设置；QSS 中的位或表达式会使整个规则失效，
-        # 回退到全局 6px 纵向内边距后，20px 表头仅剩 7px 文字绘制高度。
-        header.setStyleSheet("QHeaderView::section { padding: 0px 4px; }")
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        configure_output_table_header(header)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)

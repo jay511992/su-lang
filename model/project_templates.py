@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from model import project_metadata
 from model.ast import Assembly, CppEmbed, DataType, Program, Statement, Subroutine
 from model.project_template_catalog import (
     DEFAULT_TEMPLATES,
@@ -85,7 +86,10 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
     initial_content = str(data.get("initial_content", "startup" if has_startup else "library")).strip()
     if initial_content not in {"blank", "startup", "library"}:
         raise ValueError(f"模板初始内容无效：{path.name}")
-    target_kind = str(data.get("target_kind", "executable"))
+    issues = project_metadata.target_metadata_issues(data)
+    if issues:
+        raise ValueError(f"模板字段无效：{path.name}（{issues[0][1]}）")
+    target_kind = project_metadata.target_kind(data)
     if initial_content == "blank":
         default_assembly, default_code_file, default_routine = "", "", ""
     elif target_kind == "module":
@@ -99,13 +103,13 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
         name=str(data.get("name", template_id)),
         description=str(data.get("description", "")),
         target_kind=target_kind,
-        subsystem=str(data.get("subsystem", "console")),
+        subsystem=project_metadata.subsystem(data),
         has_startup=has_startup,
         startup_statements=strings("startup_statements"),
         sample_statements=strings("sample_statements", ("返回（0）",)),
         file_embeds=embeds("file_embeds"),
         startup_embeds=embeds("startup_embeds"),
-        ui_framework=str(data.get("ui_framework", "")),
+        ui_framework=project_metadata.ui_framework(data),
         initial_content=initial_content,
         assembly_name=str(data.get("assembly_name", default_assembly)),
         code_file_name=str(data.get("code_file_name", default_code_file)),
@@ -194,13 +198,13 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
         assemblies = [Assembly(name=template.assembly_name or "Assembly1", subroutines=routines)]
     program = Program(name=name, assemblies=assemblies)
     program.metadata.update({
-        "project_template": template.id,
-        "target_kind": template.target_kind,
-        "subsystem": template.subsystem,
-        "split_declaration_files": True,
+        project_metadata.KEY_PROJECT_TEMPLATE: template.id,
+        project_metadata.KEY_TARGET_KIND: template.target_kind,
+        project_metadata.KEY_SUBSYSTEM: template.subsystem,
+        project_metadata.KEY_SPLIT_DECLARATION_FILES: True,
     })
     if template.ui_framework:
-        program.metadata["ui_framework"] = template.ui_framework
+        program.metadata[project_metadata.KEY_UI_FRAMEWORK] = template.ui_framework
     if template.ui_framework == "dui":
         program.forms.append(WindowForm(title=name))
     program.ensure_code_files()

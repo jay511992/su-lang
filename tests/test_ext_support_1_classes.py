@@ -47,7 +47,7 @@ def _header_contract() -> dict[str, tuple[str, ...]]:
 
 def test_manifest_wires_class_module_headers():
     manifest = _manifest()
-    assert manifest.version == "0.5.0"
+    assert manifest.version == "0.6.0"
     assert "include/ext_support_1_class_internal.h" in manifest.files
     for path in CLASS_HEADERS:
         assert f"include/{path.name}" in manifest.files
@@ -56,7 +56,7 @@ def test_manifest_wires_class_module_headers():
     categories = dict(manifest.header_categories)
     assert len(categories) == 26
     class_categories = {key: value for key, value in categories.items() if value.startswith("类模块·")}
-    assert len(class_categories) == 17
+    assert len(class_categories) == 18
     for name in ("wininet", "winmm", "rasapi32", "pdh"):
         assert name in manifest.libraries
 
@@ -127,6 +127,52 @@ def test_class_module_call_argument_count_is_validated():
     routine.statements = [Statement(text="类_环境存取.取运行目录 ()")]
     issues = validate_function_calls(program)
     assert [issue.code for issue in issues] == ["call_argument_count"]
+
+
+def test_class_variable_declares_and_auto_releases():
+    """声明即创建 + 函数退出自动释放：类变量配 RAII 句柄守卫。"""
+    program = _program()
+    routine = next(program.all_subroutines())
+    routine.variables = [
+        Variable(name="时钟", type=DataType("类_时钟")),
+        Variable(name="静态时钟", type=DataType("类_时钟"), is_static=True),
+        Variable(name="时钟数组", type=DataType("类_时钟"), is_array=True),
+    ]
+    routine.statements = [Statement(text="时钟.置周期 (100)")]
+    assert validate_function_calls(program) == ()
+    project = CppGenerator().generate(program, ROOT)
+    assert not project.diagnostics
+    content = "\n".join(item.content for item in project.files)
+    # 声明即创建
+    assert "ExtSupport1TimerHandle 时钟 = ExtSupport1TimerCreate();" in content
+    assert "时钟.置周期" not in content
+    assert "ExtSupport1TimerM04 (时钟, 100);" in content
+    # 函数退出自动释放：普通与静态变量有守卫，数组变量没有创建语义也无守卫
+    assert "const SuLangLibraryHandleGuard 时钟_guard{ &时钟, &ExtSupport1TimerRelease };" in content
+    assert "static const SuLangLibraryHandleGuard 静态时钟_guard" \
+        "{ &静态时钟, &ExtSupport1TimerRelease };" in content
+    assert "时钟数组_guard" not in content
+    assert content.count("struct SuLangLibraryHandleGuard") == 1
+    assert '#include "ext_support_1_class_timer.h"' in content
+
+
+def test_global_class_variable_auto_releases_at_exit():
+    """全局类变量同样声明即创建，进程退出时由命名空间作用域守卫释放。"""
+    program = _program()
+    assembly = program.assemblies[0]
+    assembly.global_variables.append(Variable(name="全局时钟", type=DataType("类_时钟")))
+    project = CppGenerator().generate(program, ROOT)
+    assert not project.diagnostics
+    content = "\n".join(item.content for item in project.files)
+    assert "ExtSupport1TimerHandle 全局时钟 = ExtSupport1TimerCreate();" in content
+    assert "const SuLangLibraryHandleGuard 全局时钟_guard{ &全局时钟, &ExtSupport1TimerRelease };" in content
+
+
+def test_types_header_defines_handle_guard():
+    """守卫类型是支持库公共类型头的一部分，对全部类模块可用。"""
+    text = (INCLUDE / "ext_support_1_types.h").read_text(encoding="utf-8")
+    assert "struct ExtSupport1HandleGuard" in text
+    assert "release(*handle)" in text
 
 
 @pytest.mark.parametrize("header", CLASS_HEADERS, ids=lambda path: path.stem)

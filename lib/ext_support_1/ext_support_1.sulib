@@ -1,16 +1,17 @@
 {
   "id": "ext-support-1",
   "name": "扩展支持库1（兼容精易模块）",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
   "ide_version": ">=0.1,<1.0",
   "abi": "msvc",
   "author": "SuLang",
-  "description": "扩展支持库1：文本、编码、字节集、文件、目录、系统、进程、窗口、JSON 9 个分类，以及 17 个类模块共 614 个命令，以 MSVC 预编译静态库加头文件方式提供。",
+  "description": "扩展支持库1：文本、编码、字节集、文件、目录、系统、进程、窗口 8 个程序集函数分类，以及 18 个可声明类模块共 614 个命令，以 MSVC 预编译静态库加头文件方式提供。",
   "kind": "static",
   "capabilities": [
-    "symbol_categories"
+    "symbol_categories",
+    "library_classes"
   ],
   "header_categories": {
     "include/ext_support_1_text.h": "文本操作",
@@ -21,7 +22,7 @@
     "include/ext_support_1_system.h": "系统信息",
     "include/ext_support_1_process.h": "进程操作",
     "include/ext_support_1_window.h": "窗口操作",
-    "include/ext_support_1_json.h": "JSON操作",
+    "include/ext_support_1_json.h": "类模块·类_json",
     "include/ext_support_1_class_adsl.h": "类模块·ADSL拨号类",
     "include/ext_support_1_class_apihook.h": "类模块·类_APIHOOK",
     "include/ext_support_1_class_cpuinfo.h": "类模块·类_CPU信息",

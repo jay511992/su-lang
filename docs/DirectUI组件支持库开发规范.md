@@ -22,7 +22,7 @@ SuLang IDE 的窗口后端已全量迁移到 **duilib 官方仓库**（`third_pa
 
 | component_mode | 适用场景 | 运行方式 |
 | --- | --- | --- |
-| `metadata` | 直接映射 duilib 原生控件 | 只提供元数据，由 XML 布局创建控件；内置九类组件使用此模式 |
+| `metadata` | 由 duilib 或 SDK 工厂创建 | 只提供元数据，由 XML 布局创建控件；内置组件使用此模式 |
 | `source` | 自定义 `CControlUI` 派生控件 | 源码随宿主编译，生成器用 C++ 创建控件 |
 | `static` | 预编译静态库组件 | 链接 `.lib`，创建方式与 `source` 相同 |
 | `dynamic` | 独立 DLL 组件 | 通过稳定 C ABI 创建与销毁控件 |
@@ -57,8 +57,16 @@ class CSuSampleButton final : public sulang::dui::ComponentControl<DuiLib::CButt
 | `@dui_style …` | 追加到 XML 控件的属性片段，例如 `multiline="true"`；仅允许安全字符 |
 | `@dui_event <事件key> <Notify类型> <参数生成器>` | 把 duilib `Notify` 映射到 SuLang 事件 |
 
-参数生成器只有四种：`sender`（控件名）、`text`（控件文本）、`selection`（选中索引与文本）、`none`（空参数）。
+参数生成器包括 `none`（空参数）、`integer`（整数）、`rectangle`（矩形四边坐标），以及兼容用的 `sender`（控件名）、`text`（控件文本）、`selection`（选中索引与文本）。
 常用 Notify 类型：`click`、`textchanged`、`itemselect`；`setfocus`/`killfocus`/`buttondown` 等全部走控件事件通道（见 §7.3）。
+
+### 公共接口继承
+
+用 `@component_base` 标记公共接口基类，在类体内声明共享属性、方法和事件，在类前登记对应的 `@dui_event`。组件通过 C++ `public` 继承取得这些接口。基类头文件与组件头文件一并列入 `.sulib` 的 `headers` 和 `files`。加载器扫描完清单再解析继承关系，展开结果供设计器、支持库详情和代码生成使用。
+
+同一祖先的接口只注册一次。循环继承、重复接口和无效事件路由会报告声明错误。默认事件可以通过 `@default_event` 指定，支持引用继承来的事件。
+
+内置声明示例见 `lib/dui_controls/include/component_interfaces.h`。`SuComponent` 提供通用属性，`SuVisualComponent` 提供显示状态、显示和隐藏方法以及共用交互事件，`SuTabFocus` 提供键盘停留属性。编辑框、列表、选项控件和数值控件还可复用各自的公共接口。共享事件的中文名称、参数和通知路由应一致，滑块条和滚动条的「位置被改变」分别保留各自的路由。
 
 ## 3. 属性、方法与事件声明
 
@@ -83,6 +91,8 @@ SULANG_DUI_EVENT(click, sender);
 ```
 
 - 属性默认值决定设计器初始属性；`text` 属性与组件主文本字段绑定。
+- `@runtime_only true` 用于仅在业务代码中读写的属性。此属性不声明 `@default`，设计器和生成器均不应用设计初值。
+- `@repeat_last_parameter true` 可声明方法的末参数允许重复。调用校验对每次传入的值使用末参数的数据类型及传递方式。
 - 事件参数必须与 `@dui_event` 的参数生成器一致：`selection` 对应 `index`（整数型）与 `text`（文本型）。
 - 宏只提供解析锚点，不生成 C++ 成员；实际行为由 SDK 或组件类实现。
 
@@ -138,7 +148,7 @@ void destroy(handle);
 
 ## 7. 内置组件矩阵
 
-内置九类组件为纯 `metadata`，属性/方法/事件已按 duilib 实际能力裁剪（不再暴露无法触发的接口）。
+内置十四类组件通过 `metadata` 清单注册。DUI SDK 提供原生控件适配和默认皮肤。
 
 | 组件 | duilib 控件 | 属性 | 方法 | 事件 |
 | --- | --- | --- | --- | --- |
@@ -151,8 +161,14 @@ void destroy(handle);
 | 组合框 | `Combo` | visible、enabled、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text）+ 交互十项 |
 | 列表 | `List` | visible、enabled、background_color、items、current_index | set_focus、show、hide、clear | selection_changed（index、text）+ 交互十项 |
 | 图片 | `Label` + `bkimage` | text、visible、enabled、字体五项、text_color、background_color、alignment、image | set_focus、show、hide、clear_image | 交互十项、无 click（`CLabelUI` 不发 click） |
+| 进度条 | `Progress` | minimum、maximum、value、orientation、draw_mode、fill_color、background_color、visible、enabled | show、hide | 交互十项 |
+| 滑块条 | `Slider` | minimum、maximum、value、orientation、line_step、background_color、visible、enabled | set_focus、show、hide | position_changed（位置被改变，无参数）及交互十项 |
+| 横向滚动条、纵向滚动条 | `ScrollBar` | minimum、maximum、value、line_step、page_step、track_drag、background_color、visible、enabled | show、hide | position_changed（位置被改变，无参数）及交互十项 |
+| 分组框 | `SuGroupBox` | text、alignment、字体五项、text_color、background_color、visible、enabled | show、hide | 交互十项 |
 
-交互十项：`mouse_left_down`（鼠标左键被按下）、`mouse_left_up`（鼠标左键被放开）、`double_click`（被双击）、`mouse_right_down`（鼠标右键被按下）、`mouse_right_up`（鼠标右键被放开）、`mouse_move`（鼠标位置被移动）、`focus_in`（获得焦点）、`focus_out`（失去焦点）、`key_down`（按下某键）、`key_up`（放开某键）。九类组件声明完全一致，便于设计器在不同组件上提供同一套交互事件。
+交互十项：`mouse_left_down`（鼠标左键被按下）、`mouse_left_up`（鼠标左键被放开）、`double_click`（被双击）、`mouse_right_down`（鼠标右键被按下）、`mouse_right_up`（鼠标右键被放开）、`mouse_move`（鼠标位置被移动）、`focus_in`（获得焦点）、`focus_out`（失去焦点）、`key_down`（按下某键）、`key_up`（放开某键）。
+
+进度条、滑块条和滚动条的「最小位置」「最大位置」「位置」可以在速语言代码中直接读写，例如 `进度条1.位置 = 滑块条1.位置`。进度条方向 `0` 为横向、`1` 为纵向，显示方式 `0` 为分块、`1` 为连续。滑块和滚动条的位置改变事件通过 duilib 的 `valuechanged` 和 `scroll` 通知触发。分组框已支持标题和边框，可把控件布置在框内，目前框内的控件仍按窗体客户区坐标独立布局。
 
 已移除的接口及原因：
 
@@ -187,7 +203,7 @@ void destroy(handle);
 | --- | --- | --- |
 | 位置 | `self.event_binding` 直接 `_main_layout.addWidget` | 滚动区下方常驻；不随属性滚动，不并入滚动内容 |
 | 常驻策略 | 始终可见且 `setEnabled(True)` | 选中窗体时列出 13 项窗口事件，选中组件时列出该组件事件；二者都不为空，下拉不会空白/灰显 |
-| 下拉来源 | 组件：`COMPONENT_DEFINITION_BY_KEY[kind].events`；窗体：`model/form_events.py::form_event_keys` | 组件取自支持库头文件登记的事件 key，窗体按 `组件属性事件表\窗口.txt` 固定 13 项 |
+| 下拉来源 | 组件：`COMPONENT_DEFINITION_BY_KEY[kind].events`；窗体：`model/form_events.py::form_event_keys` | 组件取自支持库头文件登记的事件 key，窗体参考 `支持库/界面组件支持库/窗口.txt` 的 13 项 |
 | 中文显示名 | `event_display_name` / `form_event_display_name` | 组件名由 `ModuleLoader` 扫描 `// @name` 注册，窗体名在 `_FORM_EVENTS` 静态登记；未登记时回退 key |
 | 勾标记 | `_sync_event_combo` | 已绑定事件项加 `✔` 前缀并附处理函数名，如 `✔ 被单击（_按钮3_被单击）`、`✔ 创建完毕（_主窗口_创建完毕）`；未绑定项用全角空格占位保持对齐 |
 | 触发信号 | `QComboBox.activated[int]` | 单事件组件（按钮）只有一项，`currentIndexChanged` 不会因重复点选而发出；`activated` 只在用户交互时发出，程序化刷新不受影响 |
@@ -198,7 +214,7 @@ void destroy(handle);
 
 ### 7.3 组件交互事件的双通道：Notify 与 DoEvent
 
-duilib 的 `CPaintManagerUI::Notify` 只发 `click`/`textchanged`/`itemselect`，焦点与键盘**没有** Notify（`CControlUI::DoEvent` 只把 `m_bFocused` 置位，`CControlUI::Event` 才是 `SetFocus` 的入口），鼠标按下/抬起/双击/右键/移动同样只有 `TEventUI`。因此除 `click`/`text_changed`/`selection_changed` 外，九类组件的交互事件全部走 DoEvent 通道：
+`click`、`textchanged`、`itemselect`、`valuechanged` 和 `scroll` 走 duilib 的 Notify 通道。鼠标、焦点和键盘的通用交互走 `TEventUI`，由 SDK 在 DoEvent 中转发：
 
 | 通道 | 事件 | 链路 |
 | --- | --- | --- |
@@ -214,23 +230,29 @@ duilib 的 `CPaintManagerUI::Notify` 只发 `click`/`textchanged`/`itemselect`�
 | `mouse_right_up` | `UIEVENT_CONTEXTMENU` | duilib 不派发 `WM_RBUTTONUP`；按住右键移出控件再放开不会触发 |
 | `mouse_move` | `UIEVENT_MOUSEMOVE` | 鼠标禁用时不转发 |
 | `focus_in` / `focus_out` | `UIEVENT_SETFOCUS` / `UIEVENT_KILLFOCUS` | `CPaintManagerUI::SetFocus` 通过 `CControlUI::Event` → `DoEvent` 派发，控件被点击或 `set_focus` 方法调用时触发 |
-| `key_down` / `key_up` | `UIEVENT_KEYDOWN` / `UIEVENT_KEYUP` | 只发给焦点控件；payload 只有 sender，暂不携带键码 |
+| `key_down` / `key_up` | `UIEVENT_KEYDOWN` / `UIEVENT_KEYUP` | 只发给焦点控件，内置组件不附带参数 |
 
 **统一挂接点**：`ComponentEventSource` 是非模板基类，只保存 sink 与 user data；`ComponentControl<T>` 继承它并实现事件转发。`attach_event_sink` 用 `dynamic_cast<ComponentEventSource*>` 挂接，不再局限于按钮类型。
 
-**工厂覆盖**：`ControlFactory` 包装 `Label`、`Button`、`Edit`、`RichEdit`、`CheckBox`、`Option`、`Combo`、`List` 八类 XML 控件（复选框/单选框/组合框/列表框另有自绘子类），`Container` 与 `Window` 保持原生。生成器 `EVENT_SINK_CLASSES` 与之保持一致；`_xml_event_components` 判定「XML 创建 + 类在 `EVENT_SINK_CLASSES` + 至少绑定一个 UIEVENT 源事件」才生成 `ControlFactory factory;` 与 `attach_event_sink(control, &SuFrame::OnComponentEvent, this)`；`_render_notify` 跳过所有 `is_uievent_source` 的事件，避免两通道重复触发。
+**工厂覆盖**：`ControlFactory` 处理 `Label`、`Button`、`Edit`、`RichEdit`、`CheckBox`、`Option`、`Combo`、`List`、`Progress`、`Slider`、`ScrollBar` 和 `SuGroupBox`。需要 SDK 皮肤的组件即使没有绑定事件也经过工厂。`_xml_event_components` 为绑定 UIEVENT 的控件生成 `attach_event_sink()`。`_render_notify` 跳过 `is_uievent_source` 的事件，避免两通道重复触发。
 
 **duilib 补丁（vendored 源码，必须保留）**：`third_party/duilib/DuiLib/Core/UIDlgBuilder.cpp::_Parse` 原本先 `new CButtonUI`、只有内置分支全落空才问 `IDialogBuilderCallback`，导致 XML 里的 `<Button>` 永远是原生 `CButtonUI`、`attach_event_sink` 的 `dynamic_cast` 失败。补丁把宿主工厂调用提到内置创建之前，并用 `if( pControl == NULL )` 包住内置 switch。回归测试 `tests/test_dui_component_contract.py::test_duilib_host_factory_priority_patch` 断言工厂下标必须小于 `new CButtonUI` 下标。
 
 实机实证（2026-11-19，x64 `su_931c35.exe`，真实鼠标 + `keybd_event`，事件写入日志）：`mouse_move`、`left_down`、`click`、`left_up`、`dblclick`、`right_down`、`right_up`、`key_down`、`key_up` 全部触发（按钮）。
 
-交互十项按易语言习惯提供（与用户提供的易语言截图一致），九类组件声明一致；`click` 仍只给 `CButtonUI` 系（按钮、复选框、单选框）。
+交互十项保留 SuLang 的事件入口，内置组件以无参签名分发。第三方组件可按自己的声明使用 SDK 发送者参数。`click` 由 `CButtonUI` 系控件提供。
 
-窗体事件（13 项，与 `组件属性事件表\窗口.txt` 一致）：创建完毕、可否被关闭、将被销毁、位置被改变、尺寸被改变、被激活、被取消激活、空闲、首次激活、托盘事件、被显示、被隐藏、窗口可否被关闭。其中「空闲」「托盘事件」「窗口可否被关闭」当前只创建子程序并写绑定，生成器不注入调用（消息循环/托盘尚未接入）。
+窗体事件参考 `支持库/界面组件支持库/窗口.txt`：创建完毕、可否被关闭、将被销毁、位置被改变、尺寸被改变、被激活、被取消激活、空闲、首次激活、托盘事件、被显示、被隐藏、窗口可否被关闭。关闭查询读取逻辑型返回值。空闲事件接收整数型「已空闲时间」，逻辑型返回值决定继续通知。托盘事件接收整数型「操作类型」，托盘图标的创建与移除仍待实现。
 
-## 8. 当前边界
+## 8. 扩展组件与参考接口
 
-- 内置九类组件直接映射 duilib 原生控件；九类组件统一提供交互十项（鼠标按下/抬起/双击/右键/移动、焦点、按键，全部走 DoEvent 通道），`click` 只给按钮/复选框/单选框，文字类保留 `text_changed`、条目类保留 `selection_changed`。`key_down`/`key_up` 只发给焦点控件，标签/图片需先通过 `set_focus` 方法或鼠标点击取得焦点。
+- 原生子窗口共用布局、裁剪、启用状态、焦点与事件转发。日期、月历、调节器、AVI、文件、目录、驱动器、表格、选择列表和选择夹从 `dui_native_controls.h` 创建。
+- 图形按钮、外形框、画板、超链接、颜色选择器、时钟和通用对话框从 `dui_extended_controls.h` 创建。构建指纹包括 SDK 内全部头文件。
+- 公开接口按参考资料定义名称、类型、参数顺序和返回值。逐项实现状态见 [界面组件支持库接口审计](界面组件支持库接口审计.md)。
+
+## 9. 当前边界
+
+- `key_down` 和 `key_up` 由取得焦点的控件接收。标签和图片可以通过 `set_focus` 获取焦点。进度条和分组框用于显示，不进入 Tab 焦点顺序。
 - 组合框、列表不提供控件级字体与文字颜色：文字由条目绘制，只能在 XML 侧用 `itemfont`/`itemtextcolor` 调整（生成器按默认字体写入）。
 - 窗体菜单使用 Win32 菜单栏（`CreateMenu`/`AppendMenuW`），当前仅创建菜单，不绑定菜单命令子程序。
 - 当前生成器仅支持单主窗体；多窗体需要在后续版本扩展。

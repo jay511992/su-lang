@@ -8,10 +8,13 @@
 
 ```powershell
 # x64
+New-Item -ItemType Directory -Force obj64 | Out-Null
 cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /DSULANG_CORE_SUPPORT=1 /DNOMINMAX /Foobj64\ src\*.cpp
 lib.exe /nologo /OUT:lib\core_support_x64.lib obj64\*.obj
 
-# x86：换成 x86 的 cl.exe 和 obj32 目录
+# x86：在 x86 MSVC 环境执行
+New-Item -ItemType Directory -Force obj32 | Out-Null
+cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /DSULANG_CORE_SUPPORT=1 /DNOMINMAX /Foobj32\ src\*.cpp
 lib.exe /nologo /OUT:lib\core_support_x86.lib obj32\*.obj
 ```
 
@@ -33,7 +36,7 @@ int main()
 ```
 
 ```powershell
-cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_32.lib iphlpapi.lib winmm.lib user32.lib shell32.lib gdi32.lib advapi32.lib
+cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_32.lib iphlpapi.lib winmm.lib user32.lib shell32.lib gdi32.lib advapi32.lib ole32.lib oleaut32.lib uuid.lib
 ```
 
 `types.h` 会自动链接 `core_support_x64.lib` / `core_support_x86.lib`，无需手动写出库文件名；系统库仍需按上面的链接参数提供。
@@ -53,7 +56,7 @@ cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_
 
 ## 构建依赖
 
-支持 Windows x86/x64，工具链为 MSVC，语言标准为 C++17 及以上。静态库依赖系统库 `ws2_32`、`iphlpapi`、`winmm`、`user32`、`shell32`、`gdi32` 和 `advapi32`。
+支持 Windows x86/x64，工具链为 MSVC，语言标准为 C++17 及以上。使用 `.sulib` 接入时，清单会声明 Windows 系统库及 COM 依赖。
 
 ## 验证
 
@@ -61,6 +64,7 @@ cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_
 
 ```powershell
 .\.venv\Scripts\python.exe tools\validate_support_library.py lib\core_support --compiler cl
+.\.venv\Scripts\python.exe -m pytest -q tests/test_core_support_library.py -k distributed_library
 ```
 
 已使用 x64 与 x86 两个架构的最小 SuLang 项目完成引用、构建和运行验证；项目只编译生成的源文件并链接静态库。

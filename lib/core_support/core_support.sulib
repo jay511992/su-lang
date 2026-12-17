@@ -10,7 +10,8 @@
   "description": "提供文本、字节集、数值、时间、文件、磁盘、网络及 Windows 系统基础能力。",
   "kind": "static",
   "capabilities": [
-    "symbol_categories"
+    "symbol_categories",
+    "library_classes"
   ],
   "header_categories": {
     "include/variables.h": "变量操作",
@@ -29,7 +30,9 @@
     "include/text.h": "文本操作",
     "include/file.h": "文件读写",
     "include/system.h": "系统处理",
-    "include/bytes.h": "字节集操作"
+    "include/bytes.h": "字节集操作",
+    "include/core_class_variant.h": "类模块·变体型",
+    "include/core_class_comobject.h": "类模块·对象"
   },
   "systems": [
     "windows-x64",
@@ -63,6 +66,8 @@
     "include/system.h",
     "include/bytes.h",
     "include/types.h",
+    "include/core_class_variant.h",
+    "include/core_class_comobject.h",
     "README.md",
     "lib/core_support_x64.lib",
     "lib/core_support_x86.lib"
@@ -84,7 +89,9 @@
     "include/text.h",
     "include/file.h",
     "include/system.h",
-    "include/bytes.h"
+    "include/bytes.h",
+    "include/core_class_variant.h",
+    "include/core_class_comobject.h"
   ],
   "sources": [],
   "include_dirs": [
@@ -100,7 +107,10 @@
     "user32",
     "shell32",
     "gdi32",
-    "advapi32"
+    "advapi32",
+    "ole32",
+    "oleaut32",
+    "uuid"
   ],
   "runtime_files": [],
   "compile_definitions": [
