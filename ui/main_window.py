@@ -3266,7 +3266,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         if follow_defaults:
             defaults = themes.editor_defaults(theme_id)
             self.editor_settings = replace(
-                self.editor_settings, **defaults
+                self.editor_settings, **defaults  # type: ignore[arg-type]
             )
             self.editor_settings_store.save(self.editor_settings)
             for index in range(self.code_tabs.count()):

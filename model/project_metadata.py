@@ -56,8 +56,24 @@ VALID_TARGET_KINDS: Final = frozenset({TARGET_KIND_EXECUTABLE, "static", "shared
 
 UI_FRAMEWORK_NONE: Final = ""
 UI_FRAMEWORK_DUI: Final = "dui"
-VALID_UI_FRAMEWORKS: Final[frozenset[str]] = frozenset({UI_FRAMEWORK_NONE, UI_FRAMEWORK_DUI})
-UiFramework = Literal["", "dui"]
+UI_FRAMEWORK_WIN32: Final = "win32"
+VALID_UI_FRAMEWORKS: Final[frozenset[str]] = frozenset({
+    UI_FRAMEWORK_NONE, UI_FRAMEWORK_DUI, UI_FRAMEWORK_WIN32,
+})
+UiFramework = Literal["", "dui", "win32"]
+
+# ---- 后端能力映射 -----------------------------------------------------------
+
+# 每个 UI 后端声明自己的支持库能力，manifest 用此字段区分组件来源。
+UI_BACKEND_CAPABILITY: Final[dict[str, str]] = {
+    UI_FRAMEWORK_DUI: "dui_components",
+    UI_FRAMEWORK_WIN32: "win32_components",
+}
+
+
+def ui_backend_capability(framework: str) -> str:
+    """返回后端对应的 manifest 能力标识；未知值返回空串。"""
+    return UI_BACKEND_CAPABILITY.get(framework, "")
 
 SUBSYSTEM_WINDOWS: Final = "windows"
 SUBSYSTEM_CONSOLE: Final = "console"
@@ -76,9 +92,11 @@ def target_kind(metadata: Mapping[str, object]) -> TargetKind:
 
 
 def ui_framework(metadata: Mapping[str, object]) -> UiFramework:
-    """返回 UI 框架；非法值回退为空（无 UI 框架）。"""
+    """返回 UI 后端标识；非法值回退为空（无 UI 框架）。"""
     value = metadata.get(KEY_UI_FRAMEWORK, UI_FRAMEWORK_NONE)
-    return UI_FRAMEWORK_DUI if isinstance(value, str) and value == UI_FRAMEWORK_DUI else UI_FRAMEWORK_NONE
+    if not isinstance(value, str) or value not in VALID_UI_FRAMEWORKS:
+        return UI_FRAMEWORK_NONE
+    return cast(UiFramework, value)
 
 
 def subsystem(metadata: Mapping[str, object]) -> Subsystem:
@@ -146,8 +164,8 @@ def target_metadata_issues(metadata: Mapping[str, object]) -> list[tuple[str, st
         issues.append(("invalid_ui_framework", "UI 框架必须是文本"))
     elif framework not in VALID_UI_FRAMEWORKS:
         issues.append(("invalid_ui_framework", f"不支持的 UI 框架：{framework}"))
-    elif framework == UI_FRAMEWORK_DUI and (kind != TARGET_KIND_EXECUTABLE or system != SUBSYSTEM_WINDOWS):
-        issues.append(("invalid_dui_target", "DUI 项目必须是 Windows 可执行目标"))
+    elif framework in (UI_FRAMEWORK_DUI, UI_FRAMEWORK_WIN32) and (kind != TARGET_KIND_EXECUTABLE or system != SUBSYSTEM_WINDOWS):
+        issues.append(("invalid_ui_target", f"{framework} 项目必须是 Windows 可执行目标"))
     return issues
 
 

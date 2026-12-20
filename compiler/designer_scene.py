@@ -100,6 +100,8 @@ def encode_scene(form: WindowForm, root: Path | None, *, mapping: str, interacti
     pages = []
     for index, item in enumerate(items):
         definition = component_definition(item.kind)
+        if definition is None:
+            raise ValueError(f"未注册组件定义: {item.kind}")
         if not _supports_native(item):
             raise ValueError(f"组件使用 Qt 预览：{item.kind}")
         name = names[item.id]

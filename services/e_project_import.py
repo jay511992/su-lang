@@ -782,13 +782,13 @@ def convert_unpacked_project(work_dir: str | Path, project_name: str) -> EProjec
         form_name = str(binding.get("formName", "")).strip()
         if class_name and form_name:
             bindings[form_name] = class_name
-    assemblies_by_name = {assembly.name: assembly for assembly in program.assemblies}
+    assemblies_by_name: dict[str, Assembly] = {assembly.name: assembly for assembly in program.assemblies}
     linked_assemblies: set[str] = set()
     for form in program.forms:
-        assembly = assemblies_by_name.get(bindings.get(form.name, ""))
-        if assembly is not None and assembly.id not in linked_assemblies:
-            form.assembly_id = assembly.id
-            linked_assemblies.add(assembly.id)
+        resolved_assembly: Assembly | None = assemblies_by_name.get(bindings.get(form.name, ""))
+        if resolved_assembly is not None and resolved_assembly.id not in linked_assemblies:
+            form.assembly_id = resolved_assembly.id
+            linked_assemblies.add(resolved_assembly.id)
 
     programs_subroutines = sum(len(item.subroutines) for item in program.assemblies)
     stats["assemblies"] = len(program.assemblies)

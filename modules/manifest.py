@@ -253,9 +253,15 @@ class ModuleManifest:
     @property
     def is_component_library(self) -> bool:
         """支持库是否声明了组件扩展能力。"""
-        return self.kind.casefold() in {"component", "dui_component"} or any(self.supports_capability(value) for value in (
+        return self.kind.casefold() in {"component", "dui_component", "win32_component"} or any(self.supports_capability(value) for value in (
             "dui_components", "dui_component", "components", "component_extension",
+            "win32_components",
         ))
+
+    @property
+    def is_win32_component(self) -> bool:
+        """支持库是否声明了原生 Win32 组件能力。"""
+        return self.kind.casefold() == "win32_component" or self.supports_capability("win32_components")
 
     def supports_platform(
         self,
@@ -392,11 +398,12 @@ class ModuleManifest:
         return issues
 
     def validate(self) -> None:
-        if self.kind not in {"static", "dynamic", "module", "component", "dui_component"}:
-            raise ValueError(f"SuLang 支持库类型必须是 static、dynamic、module 或 component：{self.id}")
+        if self.kind not in {"static", "dynamic", "module", "component", "dui_component", "win32_component"}:
+            raise ValueError(f"SuLang 支持库类型必须是 static、dynamic、module、component 或 win32_component：{self.id}")
         valid_capabilities = {
             "dui_components",
             "dui_component",
+            "win32_components",
             "components",
             "component_extension",
             "symbol_categories",
@@ -409,8 +416,13 @@ class ModuleManifest:
             raise ValueError(f"声明组件能力的支持库必须在 headers 中提供组件头文件：{self.id}")
         if self.component_mode not in {"", "source", "static", "dynamic", "metadata"}:
             raise ValueError(f"组件支持库 component_mode 必须是 metadata、source、static 或 dynamic：{self.id}")
+        # Win32 组件首版仅允许源码模式，禁止进入 DUI 动态组件加载链路。
+        if self.is_win32_component and self.component_mode not in {"", "source"}:
+            raise ValueError(f"Win32 组件支持库首版仅支持 component_mode=source：{self.id}")
         if self.component_entry and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.component_entry):
             raise ValueError(f"组件支持库 component_entry 不是有效导出名：{self.component_entry}")
+        if self.is_win32_component and self.component_entry == "SuDuiGetComponentApi":
+            raise ValueError(f"Win32 组件支持库禁止使用 DUI 组件入口：{self.id}")
         if self.is_component_library and self.component_mode:
             mode = self.effective_component_mode
             if mode == "source" and not self.sources:

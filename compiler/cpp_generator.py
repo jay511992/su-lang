@@ -1519,8 +1519,8 @@ class CppGenerator:
                     continue
             self._current_expression_symbols[path] = cpp
             if label == FONT_TYPE_NAME and not variable.is_array and self._data_type(variable.type) == FONT_CPP_TYPE:
-                for member, (field, _, _) in FONT_MEMBERS.items():
-                    self._current_expression_symbols[f"{path}.{member}"] = f"{cpp}.{field}"
+                for font_member, (field, _, _) in FONT_MEMBERS.items():
+                    self._current_expression_symbols[f"{path}.{font_member}"] = f"{cpp}.{field}"
             target = class_for_type(self._program, variable.type)
             if target is not None and not variable.is_array:
                 expand(path, cpp, target, frozenset())
@@ -1669,7 +1669,14 @@ class CppGenerator:
             elif isinstance(node, FlowBreak):
                 result.append(f"{pad}break;")
             elif isinstance(node, FlowReturn):
-                result.append(f"{pad}return;" if not node.value else f"{pad}return {self._expression(node.value, condition=True)};")
+                if not node.value:
+                    # 空返回：若函数声明了非 void 返回类型则填充默认值。
+                    if self._current_return_type and self._current_return_type.name != "无返回值":
+                        result.append(f"{pad}return {self._default_value(self._current_return_type)};")
+                    else:
+                        result.append(f"{pad}return;")
+                else:
+                    result.append(f"{pad}return {self._expression(node.value, condition=True)};")
             elif isinstance(node, FlowEnd):
                 value = self._default_value(self._current_return_type) if self._current_return_type else ""
                 result.append(f"{pad}return {value};" if value else f"{pad}return;")
@@ -2065,7 +2072,12 @@ class CppGenerator:
                 return debug_statement
         if self._has_command_boundary(stripped, "返回"):
             value = self._unwrap_parentheses(stripped[len("返回"):].strip())
-            return "return;" if not value else f"return {self._expression(value, condition=True)};"
+            if not value:
+                # 返回空值时，若函数声明了非 void 返回类型则填充默认值。
+                if self._current_return_type and self._current_return_type.name != "无返回值":
+                    return f"return {self._default_value(self._current_return_type)};"
+                return "return;"
+            return f"return {self._expression(value, condition=True)};"
         if stripped.startswith("//"):
             return stripped
         bridge = self._component_bridge_statement(stripped)
@@ -2889,13 +2901,39 @@ class CppGenerator:
         return candidates[0]
 
     def target_name(self, program: Program) -> str:
-        """返回构建产物的稳定 ASCII 标识（公开 API）。
+        """返回 C++ 符号层的稳定 ASCII 标识（namespace / 宏 / CMake project）。
 
         构建层、插件与其他调用方应使用本方法，而非私有的 ``_target_name``。
         """
         # 构建产物名继续使用稳定 ASCII 标识，避免 Windows 调试器处理中文路径失败；
         # 预览与构建源码的内部符号策略由生成上下文分别决定。
         return self._short_symbol(program.id)
+
+    @staticmethod
+    def artifact_name(program_name: str) -> str:
+        """返回构建产物（.exe / .dll / .lib）的安全文件名。
+
+        与 :meth:`target_name` 不同——后者服务于 C++ 符号层（namespace、宏），
+        要求稳定 ASCII；本方法服务于最终发布的二进制文件名，直接用项目名，
+        但会把 Windows 禁止的字符和控制字符替换为下划线，空值回退到 ``su_project``。
+
+        Args:
+            program_name: Program.name，可能是中文或包含特殊字符。
+
+        Returns:
+            可直接拼扩展名的安全文件名（不含扩展名）。
+        """
+        name = str(program_name or "").strip()
+        if not name:
+            return "su_project"
+        # Windows 禁止的字符: \ / : * ? " < > | 以及 0x00-0x1F 控制字符
+        forbidden = frozenset('\\/:*?"<>|')
+        cleaned = "".join(
+            "_" if ch in forbidden or ord(ch) < 32 else ch
+            for ch in name
+        )
+        cleaned = cleaned.rstrip(". ")  # Windows 末尾 . 和空格也不行
+        return cleaned or "su_project"
 
     def _target_name(self, program: Program) -> str:
         """兼容旧调用点；新代码请使用 :meth:`target_name`。"""

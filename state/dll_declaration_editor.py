@@ -6,9 +6,9 @@ import csv
 import io
 from collections.abc import Callable, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
-from model.ast import Program, new_id
+from model.ast import Assembly, Program, Subroutine, TypeDefinition, new_id
 from model.dll_commands import dll_commands, dll_source_slot, module_dll_names, project_dll_commands
 from model.identifiers import is_identifier
 from model.project_metadata import KEY_DLL_COMMANDS
@@ -66,11 +66,13 @@ class DllDeclarationEditor(StructureEditor):
         parameters = command.get("parameters")
         return [item for item in parameters if isinstance(item, dict)] if isinstance(parameters, list) else []
 
-    def _rows(self, routine: Program, section: str) -> list[SimpleNamespace]:
+    def _rows(self, routine: Subroutine | Assembly | TypeDefinition | Program, section: str) -> list[SimpleNamespace]:
+        # 只接受 Program；父类签名更宽以兼容其他编辑器，此处收窄。
+        program = cast(Program, routine)
         if self.command_id is None:
-            indexed = _indexed_rows(self._records(routine, section))
+            indexed = _indexed_rows(self._records(program, section))
         else:
-            commands = self.display_index if self.display_index is not None else self.command_index(routine)
+            commands = self.display_index if self.display_index is not None else self.command_index(program)
             record = commands.get(self.command_id)
             if section == "dll_commands":
                 indexed = {self.command_id: record} if record is not None else {}

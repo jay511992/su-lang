@@ -191,3 +191,69 @@ class ProcessExecutor:
                     if hasattr(error, "add_note"):
                         error.add_note(f"进程清理失败：{cleanup_error}")
                 raise
+
+    def run_batch(
+        self,
+        commands: list[list[str]],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout: float,
+        cancellation: CancellationToken | None = None,
+        max_workers: int | None = None,
+    ) -> list[tuple[list[str], subprocess.CompletedProcess[str] | Exception]]:
+        """并行执行多条独立命令，收集每个命令的结果或异常。
+
+        使用 ``ThreadPoolExecutor`` 并行调度；在 Windows 上每个任务启动一个
+        Python 线程再 ``subprocess.Popen``，避开 GIL 对实际 clang++ 进程的
+        影响。所有命令共用工作目录和环境。
+
+        Args:
+            commands: 待执行的命令列表，每条为一个 argv 数组。
+            cwd: 命令的工作目录。
+            env: 命令的环境变量。
+            timeout: 单条命令的超时（秒）。
+            cancellation: 取消令牌；任何线程检测到请求后，剩余任务直接抛出
+                ``BuildCancelled``，已启动的进程仍会被 ``terminate_process_tree``
+                清理。
+            max_workers: 并行线程数；None 时取 ``os.cpu_count()`` 与命令数的较小值。
+
+        Returns:
+            与 ``commands`` 同序的结果列表，每项为 ``(command, result_or_exception)``。
+            成功时 result 为 ``CompletedProcess``，失败时为 ``Exception`` 子类。
+        """
+        if not commands:
+            return []
+        token = cancellation or CancellationToken()
+        token.check()
+        workers = max_workers or min(len(commands), os.cpu_count() or 2)
+        _Result = tuple[list[str], subprocess.CompletedProcess[str] | Exception]
+        results: list[_Result | None] = [None] * len(commands)
+
+        # 延迟导入避免模块初始化时的额外开销。
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def _run_one(index: int, command: list[str]) -> tuple[int, subprocess.CompletedProcess[str] | Exception]:
+            try:
+                return index, self.run(command, cwd=cwd, env=env, timeout=timeout, cancellation=token)
+            except BuildCancelled:
+                # 取消令牌必须穿透线程池直接中断外层；不包装成返回值。
+                raise
+            except Exception as exc:  # noqa: BLE001 — 并行执行中统一捕获普通异常
+                return index, exc
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_run_one, i, cmd): i for i, cmd in enumerate(commands)}
+            for future in as_completed(futures):
+                token.check()
+                _index, outcome = future.result()
+                results[_index] = (commands[_index], outcome)
+
+        # 保证顺序输出，未填充的位置说明对应任务因取消被跳过。
+        final: list[_Result] = []
+        for i, slot in enumerate(results):
+            if slot is None:
+                final.append((commands[i], BuildCancelled("并行批次被取消。")))
+            else:
+                final.append(slot)
+        return final

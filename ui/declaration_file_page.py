@@ -522,8 +522,7 @@ class DeclarationFilePage(TableCodePage):
         if section in {"global_variables", "members"}:
             table.set_enter_insert_target(
                 section,
-                lambda node_id, _position, target=table:
-                self._reveal_inserted_row(target, node_id),
+                lambda node_id, _position, target=table: self._reveal_inserted_row(target, node_id),  # type: ignore[misc]
             )
         table.selectionModel().currentChanged.connect(
             lambda index, _previous, target=table: self._selection_changed(target, index)

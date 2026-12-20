@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from model.ast import (
@@ -324,7 +324,8 @@ class ProjectDocument:
             }
         else:
             base_name = f"窗口程序集_{form.name.lstrip('_') or '窗口'}"
-            names = {item.name.casefold() for item in [*assemblies, *code_files]}
+            names_list: list[Any] = [*assemblies, *code_files]
+            names = {item.name.casefold() for item in names_list}
             paths = {self._normalized_code_file_path(item.relative_path).as_posix().casefold() for item in code_files}
             name = base_name
             suffix = 2

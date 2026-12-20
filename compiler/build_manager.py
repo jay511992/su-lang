@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 from compiler.cpp_generator import CppGenerator, CppProject
@@ -81,6 +81,12 @@ class BuildResult:
     diagnostics: tuple[object, ...] = ()
     # 主产物及实际发布的依赖文件，供命令行导出使用。
     published_files: tuple[Path, ...] = ()
+    # 本次构建的缓存统计，供 IDE 状态栏 / 构建面板显示。结构：
+    #   {"top_level_reuse": bool,  # L1 顶层 fingerprint 完全命中 → 跳过编译
+    #    "compiled": int,          # 实际重编的 .cpp/.o 数量
+    #    "reused": int,            # 从 ObjectBuildCache 复用的 .o 数量
+    #    "sccache": str}           # sccache 状态（未安装 / N/A / 命中率）
+    cache_stats: dict[str, object] = field(default_factory=dict)
 
 
 class BuildCommands(list[list[str]]):
@@ -98,6 +104,18 @@ def _excluded_module_assemblies(program: Program) -> set[str]:
             if isinstance(values, list):
                 excluded.update(item for item in values if isinstance(item, str))
     return excluded
+
+
+class _EarlyReturn(Exception):
+    """``_run_compile`` 内部用于提前返回完整的 BuildResult。
+
+    设计为 ``Exception`` 子类以让上层 ``except BuildCancelled`` 仍然生效；
+    正常捕获后直接把 ``.result`` 作为函数返回值。
+    """
+
+    def __init__(self, result: BuildResult) -> None:
+        super().__init__()
+        self.result = result
 
 
 class BuildManager:
@@ -199,10 +217,10 @@ class BuildManager:
             return None
         _source_dir, build_dir = config.resolve_directories(project_root, debug_build=debug_build)
         suffix = ".exe" if os.name == "nt" else ""
-        target_name = self.generator.target_name(program)
+        artifact = self.generator.artifact_name(program.name)
         # 可执行目标直接发布到 build/<平台>/<配置>（或对应的 Debug 缓存目录），
         # 输出目录保持扁平，避免启动目标产生歧义。
-        return build_dir / f"{target_name}{suffix}"
+        return build_dir / f"{artifact}{suffix}"
 
     def launch_executable(self, program: Program, project_root: str | Path,
                           configuration: BuildConfiguration | None = None, *, debug_build: bool = False) -> str:
@@ -411,8 +429,13 @@ class BuildManager:
         source_dir, resolved_build_dir = config.resolve_directories(root, debug_build=debug_output)
         build_dir = build_dir_override or resolved_build_dir
         target_kind = project_metadata.target_kind(program.metadata)
-        target_name = self.generator.target_name(program)
-        output_path = self._output_path(target_kind, target_name, build_dir)
+        # 最终产物名：exe 用项目名（artifact_name），模块/静态库继续用稳定 ASCII（target_name）。
+        # C++ namespace / 宏 / CMake project() 内部符号仍由 target_name 提供，不影响这里。
+        if target_kind == "executable":
+            artifact = self.generator.artifact_name(program.name)
+        else:
+            artifact = self.generator.target_name(program)
+        output_path = self._output_path(target_kind, artifact, build_dir)
         program, reference_messages = refresh_references_from_paths(program, root)
         resource_error = self._resource_input_error(program, root)
         if resource_error:
@@ -539,6 +562,7 @@ class BuildManager:
                 source_files=sources,
                 generated_project=project,
                 published_files=tuple(cached_files),
+                cache_stats={"top_level_reuse": True, "compiled": 0, "reused": 0},
             )
             if target_kind == "module":
                 try:
@@ -607,6 +631,28 @@ class BuildManager:
             if object_cache is not None:
                 result.output = (f"[增量] 编译 {object_cache.compiled} 个源文件，复用 {object_cache.reused} 个目标文件。\n"
                                  + result.output).strip()
+                result.cache_stats = {
+                    "top_level_reuse": False,
+                    "compiled": object_cache.compiled,
+                    "reused": object_cache.reused,
+                }
+            else:
+                result.cache_stats = {"top_level_reuse": False, "compiled": len(compile_sources), "reused": 0}
+            # 首次全量构建提示：顶层缓存未命中、L2 复用数为 0、且至少有一个源文件。
+            # 不依赖 result.success——即使编译失败用户也需要知道"第一次构建慢是正常的"。
+            stats = result.cache_stats
+            compiled_count = cast(int, stats.get("compiled", 0))
+            reused_count = cast(int, stats.get("reused", 0))
+            first_full_build = (
+                not stats.get("top_level_reuse", False)
+                and reused_count == 0
+                and compiled_count > 0
+            )
+            if first_full_build:
+                result.output = (
+                    f"[首次全量构建] 共编译 {compiled_count} 个源文件，后续修改单个 Assembly 时将只重编对应 .cpp。\n"
+                    + result.output
+                ).strip()
             if reference_messages:
                 result.output = "\n".join((*reference_messages, result.output)).strip()
             if result.success and publish_output and target_kind == "module":
@@ -1312,20 +1358,120 @@ class BuildManager:
                      object_cache: ObjectBuildCache | None = None,
                      cancellation: CancellationToken | None = None,
                      publish_output: bool = True) -> BuildResult:
-        """顺序执行编译命令并处理超时、启动失败与产物发布。"""
+        """执行编译命令，独立编译源文件并行执行，链接/归档保持串行。
+
+        命令按特征划分为两类：带 ``-c`` 的 clang++ 单源编译和 windres 资源编译
+        可安全并行；llvm-ar / 链接 clang++ 需要所有目标文件就绪，留在串行阶段。
+        并行只在命令数量大于 1 时启用，避免线程开销掩盖收益。
+
+        如果检测到 sccache 可用，自动用它包装编译命令并注入调优环境变量——
+        这样跨项目的相同编译输入可以共享缓存结果。
+        """
+        from compiler.cache_wrapper import (
+            detect_sccache,
+            sccache_environment,
+            wrap_commands,
+        )
+
         environment = environment or tool_environment(root, process_environment(config.environment))
+
+        # --- 跨项目编译缓存：检测 sccache 并注入环境 ---
+        sccache_exe = detect_sccache()
+        if sccache_exe is not None:
+            environment = sccache_environment(environment)
+
         if not commands:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(
                 False, False, [], "没有可执行的编译命令。", generated, [],
                 output_path=output_path, source_files=sources,
             )
+
+        # 用 sccache 包装编译命令（链接/归档保持原样）
+        commands = wrap_commands(commands, sccache_exe)
+
+        # 并行组：独立编译命令（含独立的 "-c" 元素或 windres 资源编译）。
+        # 串行组：llvm-ar 归档 / clang++ 链接（无 "-c"、有多个 .o 或目标文件）。
+        # 必须检查列表元素而非拼接子串——避免 mingw32-clang++ 中 "-cl" 误匹配 "-c"。
+        parallel_batch: list[list[str]] = []
+        serial_batch: list[list[str]] = []
+        for cmd in commands:
+            exe = cmd[0].casefold()
+            if "-c" in cmd or "windres" in exe:
+                parallel_batch.append(cmd)
+            else:
+                serial_batch.append(cmd)
+
         token = cancellation or CancellationToken()
         active_command = commands[0]
         outputs: list[str] = []
+        last_completed: subprocess.CompletedProcess[str] | None = None
+        parallel_failed = False  # 并行阶段是否有任何失败
+
+        def _record_completed(command: list[str], result: subprocess.CompletedProcess[str] | Exception) -> None:
+            """统一收集输出、记录成功、更新活动命令。"""
+            nonlocal active_command, last_completed, parallel_failed
+            active_command = command
+            if isinstance(result, subprocess.CompletedProcess):
+                last_completed = result
+                text = (result.stdout or "").strip()
+                if text:
+                    outputs.append(text)
+                if object_cache is not None and result.returncode == 0:
+                    object_cache.record_success(command)
+                if result.returncode != 0:
+                    parallel_failed = True
+            else:
+                # 超时或进程启动失败：用 raise 传递；取消会单独捕获。
+                if isinstance(result, BuildCancelled):
+                    raise result
+                if isinstance(result, subprocess.TimeoutExpired):
+                    shutil.rmtree(compile_root, ignore_errors=True)
+                    partial = decode_process_output(result.output)
+                    message = "\n".join(part for part in (*outputs, partial,
+                        f"直接编译超过 {config.process_timeout} 秒。") if part)
+                    raise _EarlyReturn(BuildResult(
+                        False, False, active_command, message, generated, commands,
+                        output_path=output_path, source_files=sources,
+                    ))
+                shutil.rmtree(compile_root, ignore_errors=True)
+                raise _EarlyReturn(BuildResult(
+                    False, False, active_command,
+                    f"无法启动 C++ 编译器：{result}",
+                    generated, commands, output_path=output_path, source_files=sources,
+                ))
+
         try:
-            completed = None
-            for command in commands:
+            # --- 并行阶段 ---
+            if len(parallel_batch) > 1:
+                batch_results = self.executor.run_batch(
+                    parallel_batch, cwd=compile_root, env=environment,
+                    timeout=config.process_timeout, cancellation=token,
+                )
+                for command, result in batch_results:
+                    _record_completed(command, result)
+                # 只要并行阶段有一个失败，就跳过串行阶段直接返回。
+                if parallel_failed:
+                    assert last_completed is not None
+                    token.seal()
+                    return self._post_run_result(
+                        config, root, build_dir, compile_root, commands,
+                        generated, output_path, compile_output, sources,
+                        runtime_files, toolchain_runtime_files, environment,
+                        publish_output, active_command, last_completed, outputs,
+                    )
+            else:
+                for command in parallel_batch:
+                    token.check()
+                    active_command = command
+                    completed = self.executor.run(
+                        command, cwd=compile_root, env=environment,
+                        timeout=config.process_timeout, cancellation=token,
+                    )
+                    _record_completed(command, completed)
+
+            # --- 串行阶段（链接 / 归档） ---
+            for command in serial_batch:
                 token.check()
                 active_command = command
                 completed = self.executor.run(
@@ -1340,7 +1486,9 @@ class BuildManager:
                     break
                 if object_cache is not None:
                     object_cache.record_success(command)
-            assert completed is not None
+                last_completed = completed
+
+            assert last_completed is not None
             token.seal()
         except BuildCancelled:
             shutil.rmtree(compile_root, ignore_errors=True)
@@ -1348,6 +1496,8 @@ class BuildManager:
                 False, False, active_command, "\n".join((*outputs, "构建已取消。")),
                 generated, commands, output_path=output_path, source_files=sources, cancelled=True,
             )
+        except _EarlyReturn as early:
+            return early.result
         except subprocess.TimeoutExpired as error:
             shutil.rmtree(compile_root, ignore_errors=True)
             partial = decode_process_output(error.output)
@@ -1356,8 +1506,22 @@ class BuildManager:
         except OSError as error:
             shutil.rmtree(compile_root, ignore_errors=True)
             return BuildResult(False, False, active_command, f"无法启动 C++ 编译器：{error}", generated, commands, output_path=output_path, source_files=sources)
+        return self._post_run_result(
+            config, root, build_dir, compile_root, commands,
+            generated, output_path, compile_output, sources,
+            runtime_files, toolchain_runtime_files, environment,
+            publish_output, active_command, last_completed, outputs,
+        )
+
+    def _post_run_result(
+        self, config, root, build_dir, compile_root, commands,
+        generated, output_path, compile_output, sources,
+        runtime_files, toolchain_runtime_files, environment,
+        publish_output, active_command, last_completed, outputs,
+    ) -> BuildResult:
+        """把 ``_run_compile`` 后半段的产物发布 / 平台校验 / 清理集中在此。"""
         build_output = "\n".join(outputs)
-        success = completed.returncode == 0
+        success = last_completed is not None and last_completed.returncode == 0
         if success and not compile_output.is_file():
             success = False
             missing_message = f"编译器返回成功，但未生成预期产物：{compile_output.name}"

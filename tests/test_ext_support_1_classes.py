@@ -47,7 +47,7 @@ def _header_contract() -> dict[str, tuple[str, ...]]:
 
 def test_manifest_wires_class_module_headers():
     manifest = _manifest()
-    assert manifest.version == "0.6.0"
+    assert manifest.version == "1.0.0"
     assert "include/ext_support_1_class_internal.h" in manifest.files
     for path in CLASS_HEADERS:
         assert f"include/{path.name}" in manifest.files
