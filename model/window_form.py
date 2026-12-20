@@ -56,6 +56,18 @@ class ComponentDuiDefinition:
 
 
 @dataclass(frozen=True, slots=True)
+class ComponentWin32Definition:
+    """组件生成原生 Win32 控件所需的最小适配信息。"""
+
+    factory_key: str = ""  # 引用 SDK 已注册的工厂 key，如 "button"、"edit"
+    header: str = ""
+
+    def is_valid(self) -> bool:
+        """返回是否声明了可用的 Win32 工厂 key。"""
+        return bool(self.factory_key)
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentInterfaceDefinition:
     """组件属性或方法的稳定 key 与中文显示名称。"""
 
