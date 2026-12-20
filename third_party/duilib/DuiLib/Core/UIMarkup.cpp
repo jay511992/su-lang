@@ -293,7 +293,7 @@ bool CMarkup::LoadFromMem(BYTE* pByte, DWORD dwSize, int encoding)
 
                 for ( DWORD nSwap = 0 ; nSwap < dwSize ; nSwap ++ )
                 {
-                    register CHAR nTemp = pByte[ ( nSwap << 1 ) + 0 ];
+                    CHAR nTemp = pByte[ ( nSwap << 1 ) + 0 ];
                     pByte[ ( nSwap << 1 ) + 0 ] = pByte[ ( nSwap << 1 ) + 1 ];
                     pByte[ ( nSwap << 1 ) + 1 ] = nTemp;
                 }
@@ -343,7 +343,7 @@ bool CMarkup::LoadFromMem(BYTE* pByte, DWORD dwSize, int encoding)
 
                 for ( DWORD nSwap = 0 ; nSwap < dwSize ; nSwap ++ )
                 {
-                    register CHAR nTemp = pByte[ ( nSwap << 1 ) + 0 ];
+                    CHAR nTemp = pByte[ ( nSwap << 1 ) + 0 ];
                     pByte[ ( nSwap << 1 ) + 0 ] = pByte[ ( nSwap << 1 ) + 1 ];
                     pByte[ ( nSwap << 1 ) + 1 ] = nTemp;
                 }
@@ -561,13 +561,13 @@ void CMarkup::_SkipWhitespace(LPTSTR& pstr) const
 
 void CMarkup::_SkipIdentifier(LPCTSTR& pstr) const
 {
-    // ÊôÐÔÖ»ÄÜÓÃÓ¢ÎÄ£¬ËùÒÔÕâÑù´¦ÀíÃ»ÓÐÎÊÌâ
+    // å±žæ€§åªèƒ½ç”¨è‹±æ–‡ï¼Œæ‰€ä»¥è¿™æ ·å¤„ç†æ²¡æœ‰é—®é¢˜
     while( *pstr != _T('\0') && (*pstr == _T('_') || *pstr == _T(':') || _istalnum(*pstr)) ) pstr = ::CharNext(pstr);
 }
 
 void CMarkup::_SkipIdentifier(LPTSTR& pstr) const
 {
-    // ÊôÐÔÖ»ÄÜÓÃÓ¢ÎÄ£¬ËùÒÔÕâÑù´¦ÀíÃ»ÓÐÎÊÌâ
+    // å±žæ€§åªèƒ½ç”¨è‹±æ–‡ï¼Œæ‰€ä»¥è¿™æ ·å¤„ç†æ²¡æœ‰é—®é¢˜
     while( *pstr != _T('\0') && (*pstr == _T('_') || *pstr == _T(':') || _istalnum(*pstr)) ) pstr = ::CharNext(pstr);
 }
 

@@ -12,7 +12,7 @@
 | 结构化表格编程 | 连续编辑程序集、函数、参数、变量和代码正文；支持中文语法、智能补全、流程线与折叠、撤销重做，以及易源码 / C++ 预览。 |
 | 可视化窗体设计 | 设计 DUI 主窗体，拖放组件、调整布局、配置属性和绑定事件，生成对应 C++ 代码。 |
 | 支持库与语法提示 | 检索系统语法和支持库函数，查看参数说明，检查函数调用，通过模块引用扩展项目。 |
-| 编译与发布 | 转换为 C++，使用 MSVC 构建 Win32 / x64 程序；按平台和 Debug / Release 等配置隔离产物。 |
+| 编译与发布 | 转换为 C++，使用 LLVM-MinGW 构建 Win32 / x64 程序；按平台和 Debug / Release 等配置隔离产物。 |
 | 原生调试 | 设置表格 / 源码断点，单步执行，查看调用堆栈和变量，并还原易声明名称。 |
 | 互联网 AI 助手 | 接入用户配置的模型 API，支持 Markdown 聊天、任务规划、源码差异审阅、块级审批和会话管理。 |
 | 编辑器设置 | 自定义字体、字号、行距、语法颜色、表格样式和流程线，适应不同编辑习惯。 |
@@ -21,7 +21,7 @@
 
 ## 开发状态
 
-当前已实现 DUI 窗体设计、结构化编辑、控制台构建调试和 AI 工作流。详细变更、验证结果与已知边界见[任务清单](docs/任务清单.md)；带日期的入口核对报告仅记录当时环境，不作为当前功能状态。
+当前已实现 DUI 窗体设计、结构化编辑、控制台构建调试和 AI 工作流。详细变更、验证结果与已知边界见[项目地图](docs/项目地图.md)；带日期的入口核对报告仅记录当时环境，不作为当前功能状态。
 
 ## 项目信息与引用
 
@@ -58,29 +58,13 @@
 
 ![结构化表格编程与智能补全](image/5.png)
 
-## 下载与安装 MSVC 工具链
+## 下载与安装 LLVM 工具链
 
-源码仓库和默认便携目录**不包含 MSVC**。编译/原生调试时单独下载；只编辑项目或使用 AI 聊天不需要。
-
-| 下载页 | 提取码 |
-| --- | --- |
-| [夸克网盘](https://pan.quark.cn/s/c6db63445f6f) | 未提供，以分享页提示为准 |
-| [百度网盘](https://pan.baidu.com/s/1dHFpTLukXQfI-QAHfFXpKQ?pwd=6mcd) | `6mcd` |
-| [迅雷云盘](https://pan.xunlei.com/s/VP7lzn-GgdpeRPecAGrOVPFYA1?pwd=yfqg) | `yfqg` |
-
-压缩包大小：**1.32 GB**；解压后约 4.87 GiB。大小及以下 SHA-256 由维护者提供，下载后请自行校验：
-
-```text
-9229a7b57ba1a1013c2617de708884c342b8a51b6e4ee019036b602058a11ed5
-```
-
-下载 → 校验 → 解压：将完整的 `msvc` 文件夹放到 IDE 根目录的 `tools/msvc`（不要多套一层目录），重启 IDE，在“项目环境”保留自动工具链并选择 Win32 或 x64。
-
-```powershell
-Get-FileHash -LiteralPath 'D:\Downloads\实际下载文件名' -Algorithm SHA256
-```
-
-此处下载的是工具链，不是 IDE 安装包。详细目录、常见问题和微软官方安装替代方案见 [MSVC 下载与配置](docs/MSVC工具链下载与配置.md)。微软组件适用独立许可，网盘分发仍需核对授权。
+使用 [LLVM-MinGW 20261215 UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215)，
+将 x64 宿主包完整解压到 `tools/llvm`。Win32 调试还需将 i686 宿主包的完整 bin
+放入 `tools/llvm/debuggers/x86`，保留依赖 DLL 与许可证。
+下载摘要见 [工具链来源清单](tools/llvm-toolchain.json)。
+保留自动工具链后，IDE 按 Win32/x64 选择编译器与 LLDB-MI。
 
 ## 快速开始
 
@@ -97,7 +81,7 @@ py -3.14 -m venv .venv
 
 AI 助手通过“视图 → AI Agent”（Ctrl+Alt+A）打开，在设置中填写服务地址、模型和 API Key。相关源码上下文会发送到指定服务，费用和数据政策由服务商决定，详见[隐私说明](docs/隐私与数据说明.md)。
 
-配置好 MSVC 后，运行 `.\.venv\Scripts\python.exe -B -m compiler.build_designer` 生成原生 DUI 设计宿主。详见[窗体设计与预览](docs/用户指南.md#窗体设计与预览)。
+配置好 LLVM 后，运行 `.\.venv\Scripts\python.exe -B -m compiler.build_designer` 生成原生 DUI 设计宿主。详见[窗体设计与预览](docs/用户指南.md#窗体设计与预览)。
 
 ## 命令行编译
 
@@ -139,7 +123,6 @@ MIT 只覆盖项目自有代码，不能替代第三方组件的独立条款。�
 | e-packager | <https://github.com/aiqinxuancai/e-packager> | MIT | `third_party/e-packager/`，含 `LICENSE`、`UPSTREAM.md`（上游提交 `11ed4da7` 与裁剪说明） |
 
 运行与构建依赖按各自许可独立适用：Python（PSF 许可）、PySide6/Qt（LGPL/GPL/商业，按实际 wheel 与链接方式核对）、
-可选的 pypinyin（MIT）、MSVC/Windows SDK/CDB（微软条款，不随公开源码仓库分发）、互联网模型 API（服务商条款）。
+可选的 pypinyin（MIT）、LLVM-MinGW（各组件独立许可，保留工具包许可证）、互联网模型 API（服务商条款）。
 完整边界、开发依赖许可及仍需核对的资源见[第三方声明](THIRD_PARTY_NOTICES.md)；分发 wheel、Qt DLL、
 工具链或封装 EXE 前须逐项补齐相应许可证、版权声明与必要的源码获取/替换说明。
-网盘工具链的再分发授权未由本项目确认，详见 [MSVC 下载与配置](docs/MSVC工具链下载与配置.md)。

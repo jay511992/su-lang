@@ -10,7 +10,6 @@ import pytest
 
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
-from compiler.msvc_bundle import inspect_msvc_bundle
 from model.ast import DataType, Statement, Variable
 from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
@@ -102,7 +101,7 @@ def test_documented_pointer_text_and_window_color_are_exported():
     } <= names
 
 
-@pytest.mark.skipif(not inspect_msvc_bundle(ROOT / "tools" / "msvc")["ready"], reason="需要托管 MSVC")
+@pytest.mark.skipif(not (ROOT / "tools/llvm/bin/x86_64-w64-mingw32-clang++.exe").is_file(), reason="需要托管 LLVM")
 @pytest.mark.parametrize("platform", ["Win32", "x64"])
 def test_core_classes_link_using_only_distributed_library(platform, tmp_path):
     """通过正常 IDE 构建入口验证核心类声明和新命令只链接预编译库。"""

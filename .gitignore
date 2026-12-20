@@ -42,12 +42,14 @@ test_output.txt
 !/tools/benchmark_performance.py
 !/tools/benchmark_editing.py
 !/tools/benchmark_new_subroutine.py
-!/tools/collect_msvc_environment.py
-!/tools/check_msvc_environment.py
 !/tools/generate_release_manifest.py
 !/tools/validate_support_library.py
 !/tools/audit_dui_reference.py
 !/tools/probe_agent_compatibility.py
+!/tools/probe_llvm_mingw.py
+!/tools/verify_llvm_exports.py
+!/tools/build_llvm_libraries.py
+!/tools/llvm-toolchain.json
 !/tools/build_e_packager.py
 !/tools/e_packager_unpack_entry.cpp
 # 开发工具的个人状态；共享 .vscode/settings.json 保留在版本控制中。

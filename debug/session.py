@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 import queue
 import re
@@ -134,6 +135,9 @@ class MiDebuggerSession(DebugSession):
                 self.state = DebugState.FAILED
             raise ValueError(f"无法启动调试器：{error}") from error
         self._events = ResponseQueue()
+        if Path(self.debugger).name.casefold() == "lldb-mi.exe" and isinstance(self.process.stdin, io.TextIOWrapper):
+            # LLDB-MI 不会剥离 Windows 文本流自动补入的 CR，命令必须使用 LF。
+            self.process.stdin.reconfigure(newline="\n")
         self._deferred_events.clear()
         self._reader = threading.Thread(target=self._read_output, args=(self.process, self._events), daemon=True)
         self._reader.start()
@@ -574,7 +578,7 @@ class MiDebuggerSession(DebugSession):
 
     @staticmethod
     def _decode_mi_string(value: str) -> str:
-        """Decode MI C strings without corrupting literal or octal UTF-8 text."""
+        """解析 MI 字符串，兼容 LLDB 的有符号十六进制 UTF-8 字节。"""
         output = bytearray()
         index = 0
         escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "a": "\a",
@@ -587,7 +591,10 @@ class MiDebuggerSession(DebugSession):
                 continue
             index += 1
             character = value[index]
-            if character in "01234567":
+            if character == "x" and (match := re.match(r"x([0-9a-fA-F]{2,8})", value[index:])):
+                output.append(int(match[1], 16) & 0xFF)
+                index += len(match[0])
+            elif character in "01234567":
                 end = index + 1
                 while end < min(index + 3, len(value)) and value[end] in "01234567":
                     end += 1

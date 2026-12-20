@@ -42,6 +42,8 @@ def _batch_outputs(events: Sequence[DebugEvent]) -> list[DebugEvent]:
             result.append(event)
         elif event.payload.get("text"):
             message = event.payload["text"].rstrip()
+            if not message:
+                continue
             # 输出面板按块回收，单条超长记录也需要限制布局和历史占用。
             if len(message) > 4096:
                 message = message[:4096] + f"…（已省略 {len(message) - 4096} 个字符）"
@@ -527,6 +529,8 @@ class DebugMixin:
         elif event.kind == "output":
             if event.payload.get("text"):
                 message = event.payload["text"].rstrip()
+                if not message:
+                    return
                 self.show_output_tab("输出")
                 if message.startswith(("[调试输出] ", "[程序输出] ")):
                     self.output.appendPlainText(message)

@@ -341,7 +341,7 @@ def test_derived_class_cpp_uses_public_inheritance():
     assert "class 派生类 : public 基类" in content
 
 
-def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Path, msvc_tools):
+def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Path, llvm_tools):
     """类构造、析构和对象成员调用生成可编译的 C++。"""
     class_assembly = Assembly(name="类A", is_class=True, assembly_variables=[
         Variable(name="成员", type=DataType("整数型")),
@@ -359,7 +359,7 @@ def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Pat
                           CodeFile(name="类A", relative_path="类A.su", assembly_ids=[class_assembly.id])]
     generated = CppGenerator().generate(program)
     assert any("类A::类A()" in item.content for item in generated.files)
-    config, environment = msvc_tools
+    config, environment = llvm_tools
     sources = []
     for item in generated.files:
         if item.relative_path.endswith((".cpp", ".hpp")):
@@ -368,7 +368,7 @@ def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Pat
             if target.suffix == ".cpp":
                 sources.append(str(target))
     result = subprocess.run(
-        [config.compiler, "/nologo", "/utf-8", "/EHsc", "/std:c++20", "/MT", *sources, "/Fe:class.exe"],
+        [config.compiler, "-std=c++20", "-static", *sources, "-o", "class.exe"],
         cwd=tmp_path, env=environment, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=45, check=False,
     )

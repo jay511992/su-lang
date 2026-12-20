@@ -11,8 +11,7 @@
 | PySide6、Essentials、Addons、shiboken6 | `PySide6>=6.6`，含 Qt WebEngine/WebChannel | 本机 6.11.2 元数据标注 `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only`；这是包级信息，不代替各 Qt 模块的逐项许可 |
 | Qt、Qt WebEngine/Chromium 及其第三方依赖 | 由 PySide6 wheel 提供 | 需按实际 wheel、模块和链接方式核对 LGPL/GPL/商业许可及第三方声明；分发 wheel、Qt DLL 或封装 EXE 时一并保留必要材料 |
 | pypinyin（可选） | `modules/pinyin.py` 可选导入，未安装时使用回退实现 | 当前环境未安装，不是强制依赖；如增加或随包分发，按所选版本的上游 MIT 许可及附带声明再次核对 |
-| MSVC/MFC、Windows SDK、CDB、CRT | 本机安装/收集或用户单独下载，不进公开源码仓库 | 微软组件采用各自许可；完整开发工具并不等于可再分发运行库。网盘分发同样需要核对授权，保留文件不等于获得授权 |
-| MinGW/GCC/GDB（外部可选） | 用户手动配置的兼容后端，不再内置 | 源码仓库不分发这些工具；自行附带时需另核对 GPL、运行库例外及对应源代码义务 |
+| LLVM-MinGW UCRT / libc++ / compiler-rt / LLDB | 默认 Windows 工具链，tools/llvm（不随 Git 跟踪） | 来源与摘要见 tools/llvm-toolchain.json；分发须保留原包许可及对应组件材料；不使用 GCC/GDB |
 | 互联网模型 API | 用户选择服务商并配置 Key | 计费、服务条款和数据政策由服务商决定，与本项目源码许可证无关 |
 
 ## 仓库内随附的第三方源码
@@ -35,8 +34,7 @@ Chromium 第三方声明已经随包齐备。源码仓库通过依赖声明安�
 
 参考：[Qt for Python 许可](https://doc.qt.io/qtforpython-6/licenses.html)、
 [Qt 许可概览](https://doc.qt.io/qt-6/licensing.html)、
-[Qt WebEngine 许可](https://doc.qt.io/qt-6/qtwebengine-licensing.html)、
-[微软再分发文件说明](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)。
+[Qt WebEngine 许可](https://doc.qt.io/qt-6/qtwebengine-licensing.html)。
 这些链接帮助定位条款，不是针对当前收集包的许可批准。
 
 ## 开发依赖

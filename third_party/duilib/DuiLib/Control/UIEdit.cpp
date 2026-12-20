@@ -160,7 +160,7 @@ namespace DuiLib
 		}
 		else if( uMsg == WM_KEYDOWN && TCHAR(wParam) == VK_RETURN ) {
 			if( m_pOwner != NULL && m_pOwner->GetManager() != NULL ) {
-				// ÊÂ¼þ´¦ÀíÀï¿ÉÄÜµ¯³öÄ£Ì¬´°¿Ú£¬ÆÚ¼ä±¾´°¿Ú»á±»Ïú»Ù£»ÍÆ³Ùµ½»Øµ÷·µ»ØºóÔÙ¹Ø¡£
+				// äº‹ä»¶å¤„ç†é‡Œå¯èƒ½å¼¹å‡ºæ¨¡æ€çª—å£ï¼ŒæœŸé—´æœ¬çª—å£ä¼šè¢«é”€æ¯ï¼›æŽ¨è¿Ÿåˆ°å›žè°ƒè¿”å›žåŽå†å…³ã€‚
 				m_bInNotify = true;
 				m_bClosePending = false;
 				m_pOwner->GetManager()->SendNotify(m_pOwner, DUI_MSGTYPE_RETURN);
@@ -204,7 +204,7 @@ namespace DuiLib
 		else if( uMsg == WM_PRINT ) {
 			if (m_pOwner->GetManager()->IsLayered()) {
 				lRes = CWindowWnd::HandleMessage(uMsg, wParam, lParam);
-				if( m_pOwner->IsEnabled() && m_bDrawCaret ) { // todo:ÅÐ¶ÏÊÇ·ñenabled
+				if( m_pOwner->IsEnabled() && m_bDrawCaret ) { // todo:åˆ¤æ–­æ˜¯å¦enabled
 					RECT rcClient;
 					::GetClientRect(m_hWnd, &rcClient);
 					POINT ptCaret;
@@ -233,15 +233,15 @@ namespace DuiLib
 
 	LRESULT CEditWnd::OnKillFocus(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
 	{
-		// Ô­Éú±à¼­´°¿Ú»áÔÚÊ§½¹Ê±Ïú»Ù£¬ÌáÇ°±£´æÑ¡Çø¡£
+		// åŽŸç”Ÿç¼–è¾‘çª—å£ä¼šåœ¨å¤±ç„¦æ—¶é”€æ¯ï¼Œæå‰ä¿å­˜é€‰åŒºã€‚
 		m_pOwner->GetSel(m_pOwner->m_selectionStart, m_pOwner->m_selectionEnd);
 		LRESULT lRes = ::DefWindowProc(m_hWnd, uMsg, wParam, lParam);
 		if ((HWND)wParam != m_pOwner->GetManager()->GetPaintWindow()) {
 			::SendMessage(m_pOwner->GetManager()->GetPaintWindow(), WM_KILLFOCUS, wParam, lParam);
 		}
 		if( m_pOwner != NULL && m_bInNotify ) {
-			// ÊÂ¼þ»Øµ÷£¨Èçµ¯³öÄ£Ì¬ÐÅÏ¢¿ò£©ÉÐÎ´·µ»Ø£¬´ËÊ±Ïú»Ù´°¿Ú»áÈÃ»Øµ÷·µ»Øºó
-			// ·ÃÎÊÒÑÊÍ·ÅµÄ¶ÔÏó£»±ê¼Ç´ý¹Ø±Õ£¬ÓÉ»Øµ÷ÔÚ return Ö®Ç°´¦Àí¡£
+			// äº‹ä»¶å›žè°ƒï¼ˆå¦‚å¼¹å‡ºæ¨¡æ€ä¿¡æ¯æ¡†ï¼‰å°šæœªè¿”å›žï¼Œæ­¤æ—¶é”€æ¯çª—å£ä¼šè®©å›žè°ƒè¿”å›žåŽ
+			// è®¿é—®å·²é‡Šæ”¾çš„å¯¹è±¡ï¼›æ ‡è®°å¾…å…³é—­ï¼Œç”±å›žè°ƒåœ¨ return ä¹‹å‰å¤„ç†ã€‚
 			m_bClosePending = true;
 		}
 		else {
@@ -263,8 +263,8 @@ namespace DuiLib
 		m_pOwner->m_sText = pstr;
 		CEditUI* pOwner = m_pOwner;
 		CPaintManagerUI* pManager = pOwner->GetManager();
-		// ÊÂ¼þ´¦ÀíÀï³£»áµ¯³öÄ£Ì¬ÐÅÏ¢¿ò£ºÄ£Ì¬ÏûÏ¢Ñ­»·»áÈÃ±¾´°¿ÚÊ§½¹²¢±»Ïú»Ù£¬
-		// ÈôÔÚ»Øµ÷Õ»ÄÚÖ±½ÓÏú»Ù£¬»Øµ÷·µ»Øºó·ÃÎÊ this/m_pOwner ¾Í»á±ÀÀ£¡£
+		// äº‹ä»¶å¤„ç†é‡Œå¸¸ä¼šå¼¹å‡ºæ¨¡æ€ä¿¡æ¯æ¡†ï¼šæ¨¡æ€æ¶ˆæ¯å¾ªçŽ¯ä¼šè®©æœ¬çª—å£å¤±ç„¦å¹¶è¢«é”€æ¯ï¼Œ
+		// è‹¥åœ¨å›žè°ƒæ ˆå†…ç›´æŽ¥é”€æ¯ï¼Œå›žè°ƒè¿”å›žåŽè®¿é—® this/m_pOwner å°±ä¼šå´©æºƒã€‚
 		m_bInNotify = true;
 		m_bClosePending = false;
 		pManager->SendNotify(pOwner, DUI_MSGTYPE_TEXTCHANGED);

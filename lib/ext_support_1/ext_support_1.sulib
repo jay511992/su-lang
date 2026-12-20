@@ -1,13 +1,13 @@
 {
   "id": "ext-support-1",
   "name": "扩展支持库1（兼容精易模块）",
-  "version": "0.6.0",
+  "version": "1.0.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
   "ide_version": ">=0.1,<1.0",
-  "abi": "msvc",
+  "abi": "llvm-mingw",
   "author": "SuLang",
-  "description": "扩展支持库1：文本、编码、字节集、文件、目录、系统、进程、窗口 8 个程序集函数分类，以及 18 个可声明类模块共 614 个命令，以 MSVC 预编译静态库加头文件方式提供。",
+  "description": "扩展支持库1：文本、编码、字节集、文件、目录、系统、进程、窗口 8 个程序集函数分类，以及 18 个可声明类模块共 614 个命令，以 LLVM-MinGW libc++ 静态库加头文件方式提供。",
   "kind": "static",
   "capabilities": [
     "symbol_categories",
@@ -46,7 +46,7 @@
     "windows-x86"
   ],
   "toolchains": [
-    "msvc"
+    "llvm-mingw"
   ],
   "configurations": [
     "Debug",
@@ -84,8 +84,8 @@
     "include/ext_support_1_class_timer.h",
     "include/ext_support_1_class_tray.h",
     "include/ext_support_1_class_volume.h",
-    "lib/ext_support_1_x64.lib",
-    "lib/ext_support_1_x86.lib",
+    "lib/llvm-mingw/x64/libext_support_1.a",
+    "lib/llvm-mingw/Win32/libext_support_1.a",
     "README.md"
   ],
   "headers": [
@@ -121,9 +121,10 @@
     "include"
   ],
   "library_dirs": [
-    "lib"
+    "lib/llvm-mingw"
   ],
   "libraries": [
+    "ext_support_1",
     "kernel32",
     "user32",
     "gdi32",
@@ -135,7 +136,10 @@
     "wininet",
     "winmm",
     "rasapi32",
-    "pdh"
+    "pdh",
+    "powrprof",
+    "version",
+    "comctl32"
   ],
   "runtime_files": [],
   "compile_definitions": [

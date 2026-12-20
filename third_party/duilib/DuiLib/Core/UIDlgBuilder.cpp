@@ -10,8 +10,8 @@ CDialogBuilder::CDialogBuilder() : m_pCallback(NULL), m_pstrtype(NULL)
 CControlUI* CDialogBuilder::Create(STRINGorID xml, LPCTSTR type, IDialogBuilderCallback* pCallback, 
                                    CPaintManagerUI* pManager, CControlUI* pParent)
 {
-	//×ÊÔ´IDÎª0-65535£¬Á½¸ö×Ö½Ú£»×Ö·û´®Ö¸ÕëÎª4¸ö×Ö½Ú
-	//×Ö·û´®ÒÔ<¿ªÍ·ÈÏÎªÊÇXML×Ö·û´®£¬·ñÔòÈÏÎªÊÇXMLÎÄ¼ş
+	//èµ„æºIDä¸º0-65535ï¼Œä¸¤ä¸ªå­—èŠ‚ï¼›å­—ç¬¦ä¸²æŒ‡é’ˆä¸º4ä¸ªå­—èŠ‚
+	//å­—ç¬¦ä¸²ä»¥<å¼€å¤´è®¤ä¸ºæ˜¯XMLå­—ç¬¦ä¸²ï¼Œå¦åˆ™è®¤ä¸ºæ˜¯XMLæ–‡ä»¶
 
     if( HIWORD(xml.m_lpstr) != NULL ) {
         if( *(xml.m_lpstr) == _T('<') ) {
@@ -218,19 +218,19 @@ CControlUI* CDialogBuilder::_Parse(CMarkupNode* pRoot, CControlUI* pParent, CPai
 			for ( int i = 0; i < count; i++ ) {
 				if (!builder.GetMarkup()->IsValid())
 				{
-					if( m_pstrtype != NULL ) { // Ê¹ÓÃ×ÊÔ´dll£¬´Ó×ÊÔ´ÖĞ¶ÁÈ¡
+					if( m_pstrtype != NULL ) { // ä½¿ç”¨èµ„æºdllï¼Œä»èµ„æºä¸­è¯»å–
 						WORD id = (WORD)_tcstol(szValue, &pstr, 10); 
 						pControl = builder.Create((UINT)id, m_pstrtype, m_pCallback, pManager, pParent);
 					}
 					else 
-						pControl = builder.Create((LPCTSTR)szValue, (UINT)0, m_pCallback, pManager, pParent);
+						pControl = builder.Create((LPCTSTR)szValue, nullptr, m_pCallback, pManager, pParent);
 				}
 				else
 					pControl = builder.Create(m_pCallback, pManager, pParent);
 			}
             continue;
         }
-		//Ê÷¿Ø¼şXML½âÎö
+		//æ ‘æ§ä»¶XMLè§£æ
 		else if( _tcsicmp(pstrClass, _T("TreeNode")) == 0 ) {
 			CTreeNodeUI* pParentNode	= static_cast<CTreeNodeUI*>(pParent->GetInterface(_T("TreeNode")));
 			CTreeNodeUI* pNode			= new CTreeNodeUI();
@@ -241,7 +241,7 @@ CControlUI* CDialogBuilder::_Parse(CMarkupNode* pRoot, CControlUI* pParent, CPai
 				}
 			}
 
-			// ÈôÓĞ¿Ø¼şÄ¬ÈÏÅäÖÃÏÈ³õÊ¼»¯Ä¬ÈÏÊôĞÔ
+			// è‹¥æœ‰æ§ä»¶é»˜è®¤é…ç½®å…ˆåˆå§‹åŒ–é»˜è®¤å±æ€§
 			if( pManager ) {
 				pNode->SetManager(pManager, NULL, false);
 				LPCTSTR pDefaultAttributes = pManager->GetDefaultAttributeList(pstrClass);
@@ -250,7 +250,7 @@ CControlUI* CDialogBuilder::_Parse(CMarkupNode* pRoot, CControlUI* pParent, CPai
 				}
 			}
 
-			// ½âÎöËùÓĞÊôĞÔ²¢¸²¸ÇÄ¬ÈÏÊôĞÔ
+			// è§£ææ‰€æœ‰å±æ€§å¹¶è¦†ç›–é»˜è®¤å±æ€§
 			if( node.HasAttributes() ) {
 				TCHAR szValue[500] = { 0 };
 				SIZE_T cchLen = lengthof(szValue) - 1;
@@ -261,7 +261,7 @@ CControlUI* CDialogBuilder::_Parse(CMarkupNode* pRoot, CControlUI* pParent, CPai
 				}
 			}
 
-			//¼ìË÷×Ó½Úµã¼°¸½¼Ó¿Ø¼ş
+			//æ£€ç´¢å­èŠ‚ç‚¹åŠé™„åŠ æ§ä»¶
 			if(node.HasChildren()){
 				CControlUI* pSubControl = _Parse(&node,pNode,pManager);
 				if(pSubControl && _tcsicmp(pSubControl->GetClass(),_T("TreeNodeUI")) != 0)
@@ -390,7 +390,7 @@ CControlUI* CDialogBuilder::_Parse(CMarkupNode* pRoot, CControlUI* pParent, CPai
         TCHAR szValue[256] = { 0 };
         int cchLen = lengthof(szValue) - 1;
         // Attach to parent
-        // ÒòÎªÄ³Ğ©ÊôĞÔºÍ¸¸´°¿ÚÏà¹Ø£¬±ÈÈçselected£¬±ØĞëÏÈAddµ½¸¸´°¿Ú
+        // å› ä¸ºæŸäº›å±æ€§å’Œçˆ¶çª—å£ç›¸å…³ï¼Œæ¯”å¦‚selectedï¼Œå¿…é¡»å…ˆAddåˆ°çˆ¶çª—å£
 		if( pParent != NULL ) {
             LPCTSTR lpValue = szValue;
             if( node.GetAttributeValue(_T("cover"), szValue, cchLen) && _tcscmp(lpValue, _T("true")) == 0 ) {

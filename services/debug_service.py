@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -9,13 +8,12 @@ from typing import Any
 
 from compiler.cpp_generator import GeneratedSymbol
 from compiler.environment import (
-    detect_msvc_environment,
     process_environment,
     resolve_executable,
     resolve_toolchain_configuration,
     tool_environment,
 )
-from debug.cdb_session import CdbDebuggerSession
+from compiler.llvm_mingw import is_llvm_mingw
 from debug.session import DebugEvent, DebugSession, DebugState, MiDebuggerSession
 from debug.source_map import SourceMap
 from model.ast import Program
@@ -121,25 +119,16 @@ class DebugService:
         """
         root = Path(project_root).resolve()
         # 调试服务也必须解析自动工具链；调用方可能直接传入项目保存的空
-        # compiler 配置，不能因此把 x64 MSVC 目标误判为 MinGW/GDB。
+        # compiler 配置，必须先确定 LLVM 路径与目标位数。
         configuration = resolve_toolchain_configuration(configuration, root)
-        uses_msvc = (
-            getattr(program, "metadata", {}).get("ui_framework") == "dui"
-            or Path(configuration.compiler).name.casefold() == "cl.exe"
-            or (os.name == "nt" and configuration.auto_toolchain and configuration.platform in {"Win32", "x64"})
-        )
-        if uses_msvc:
-            msvc = detect_msvc_environment(root, configuration)
-            if msvc["error"]:
-                raise ValueError(msvc["error"])
-            environment = msvc["environment"]
-            debugger = msvc["debugger"]
-        else:
-            environment = tool_environment(root, process_environment(configuration.environment))
-            debugger = resolve_executable(configuration.debugger, root, environment)
+        environment = tool_environment(root, process_environment(configuration.environment))
+        llvm_debugger = (Path(configuration.compiler).resolve().parent.parent / "debuggers/x86/lldb-mi.exe"
+                         if configuration.platform == "Win32" else Path(configuration.compiler).parent / "lldb-mi.exe")
+        debugger = resolve_executable(configuration.debugger or (str(llvm_debugger)
+                                      if is_llvm_mingw(configuration.compiler) else ""), root, environment)
         executable = self.build_service.launch_executable(program, root, configuration, debug_build=debug_build)
         if not debugger:
-            label = "CDB" if uses_msvc else "GDB/LLDB"
+            label = "LLDB"
             raise ValueError(f"未检测到 {label}，未启动进程；请打开“项目环境 → 环境变量”检查 IDE 工具目录。")
         if not executable:
             raise ValueError("当前活动配置尚未生成可执行程序，请先构建；IDE 会自动选择构建目标。")
@@ -154,7 +143,6 @@ class DebugService:
         pairs: list[tuple[str, int]] = []
         sources: dict[tuple[str, int], tuple[str, int]] = {}
         breakpoint_errors: list[tuple[str, int, str]] = []
-        generated_root = output_root
         for item in breakpoints:
             if not getattr(item, "enabled", True):
                 continue
@@ -171,7 +159,7 @@ class DebugService:
                 # GDB 的 DWARF 文件表记录的是生成目录内的相对路径。直接传入该
                 # 身份可区分不同目录下的同名文件，也不会把中文项目根路径带入 MI。
                 generated_file = Path(match.generated_file)
-                debugger_file = generated_root / generated_file if uses_msvc else generated_file
+                debugger_file = generated_file
                 pair = (debugger_file.as_posix(), match.generated_line)
                 pairs.append(pair)
                 sources[pair] = (file_id, source_line)
@@ -185,7 +173,7 @@ class DebugService:
             environment=environment,
             source_map=source_map,
             breakpoints=pairs,
-            backend="cdb" if uses_msvc else "mi",
+            backend="mi",
             breakpoint_errors=tuple(breakpoint_errors),
             symbols=symbols,
             breakpoint_sources=sources,
@@ -376,8 +364,6 @@ class DebugService:
             raise ValueError("调试会话已经启动")
         if self.session_factory is not None:
             session = self.session_factory(target.debugger)
-        elif target.backend == "cdb":
-            session = CdbDebuggerSession(target.debugger)
         else:
             session = MiDebuggerSession(target.debugger)
         self.session = session
@@ -535,24 +521,7 @@ class DebugService:
         self._restart_session(self._require_session())
 
     def _restart_session(self, session: DebugSession) -> None:
-        if not isinstance(session, CdbDebuggerSession):
-            session.restart()
-            return
-        # CDB 重建进程会重新分配编号，按生成位置把新编号绑定回原源码坐标。
-        previous = {number: location for location, number in session._breakpoint_numbers.items()}
-        try:
-            session.restart()
-        except (OSError, ValueError):
-            if session.process is None:
-                self.session = None
-                self.breakpoint_numbers.clear()
-            raise
-        updated = {
-            key: session._breakpoint_numbers[previous[number]]
-            for key, number in self.breakpoint_numbers.items()
-            if number in previous and previous[number] in session._breakpoint_numbers
-        }
-        self.breakpoint_numbers = updated
+        session.restart()
 
     def map_location(
         self,
@@ -643,8 +612,6 @@ class DebugService:
             raise ValueError("调试生成目录尚未准备")
         match = matches[0]
         generated_path = Path(match.generated_file)
-        if isinstance(session, CdbDebuggerSession):
-            generated_path = self._output_root / generated_path
         return generated_path.as_posix(), match.generated_line
 
     def remove_breakpoint(self, source_file_id: str, source_line: int) -> None:

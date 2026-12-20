@@ -427,7 +427,7 @@ class ModuleManifest:
             raise ValueError(f"SuLang 支持库版本不能为空：{self.id}")
         if not isinstance(self.manifest_version, int) or isinstance(self.manifest_version, bool) or self.manifest_version < 1:
             raise ValueError(f"SuLang 支持库 manifest_version 必须是正整数：{self.id}")
-        if self.abi not in {"", "source", "c", "msvc", "itanium"}:
+        if self.abi not in {"", "source", "c", "msvc", "itanium", "llvm-mingw"}:
             raise ValueError(f"SuLang 支持库 ABI 必须是 source、c、msvc 或 itanium：{self.id}")
         validate_version_specifier(self.ide_version)
         if not self.systems:
@@ -440,7 +440,7 @@ class ModuleManifest:
             validate_version_specifier(self.dependency_version(dependency))
         if any(module_id not in self.dependencies for module_id, _specifier in self.dependency_versions):
             raise ValueError(f"SuLang 支持库依赖版本约束缺少对应依赖：{self.id}")
-        valid_toolchains = {"msvc", "mingw", "gcc", "clang"}
+        valid_toolchains = {"msvc", "mingw", "gcc", "clang", "llvm-mingw"}
         if any(value.casefold() not in valid_toolchains for value in self.toolchains):
             raise ValueError(f"SuLang 支持库 toolchains 包含未知工具链：{self.id}")
         valid_configurations = {"debug", "release", "relwithdebinfo", "minsizerel"}

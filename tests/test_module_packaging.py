@@ -23,7 +23,7 @@ def _module_package(tmp_path: Path) -> tuple[ModuleManifest, Path]:
         output,
         generated,
         BuildConfiguration(name="Release", platform="x64"),
-        "cl.exe",
+        "x86_64-w64-mingw32-clang++.exe",
     )
     return ModuleManifest.load(manifest_path), manifest_path
 
@@ -33,6 +33,8 @@ def test_module_package_contains_headers_import_library_and_manifest(tmp_path: P
 
     assert manifest_path.name == f"{manifest.id}.sulib"
     assert manifest.kind == "module"
+    assert manifest.abi == "llvm-mingw"
+    assert manifest.toolchains == ("llvm-mingw",)
     assert manifest.diagnostics() == []
     assert "include/eide_generated_types.hpp" in manifest.headers
     assert "su_module.lib" in manifest.libraries

@@ -1,0 +1,13 @@
+{
+  "provider": "mstorsjo/llvm-mingw",
+  "release": "20261215",
+  "clang": "23.1.8",
+  "runtime": "ucrt",
+  "cxx_library": "libc++",
+  "source": "https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215",
+  "x64_sha256": "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797",
+  "x86_sha256": "7437884c037d6f26626ba7f27c56d8b4d8785f6c8a87d4890f44862d40fc6a12",
+  "root": "llvm",
+  "debugger_x64": "llvm/bin/lldb-mi.exe",
+  "debugger_x86": "llvm/debuggers/x86/lldb-mi.exe"
+}

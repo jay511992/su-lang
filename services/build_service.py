@@ -8,10 +8,6 @@ from time import monotonic
 
 from compiler.build_manager import BuildManager, BuildResult
 from compiler.environment import (
-    detect_msvc_environment as _detect_msvc_environment,
-)
-from compiler.environment import dui_environment_report as _dui_environment_report
-from compiler.environment import (
     environment_report as _environment_report,
 )
 from compiler.environment import (
@@ -24,8 +20,8 @@ from compiler.environment import managed_platform_error
 from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
+from compiler.llvm_mingw import is_llvm_mingw
 from compiler.process_executor import CancellationToken
-from model import project_metadata
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from modules.call_validation import CallValidationIssue
@@ -164,10 +160,6 @@ class BuildService:
         """生成项目构建环境诊断报告。"""
         effective = _resolve_toolchain_configuration(configuration, root)
         report = _environment_report(effective, root)
-        if (
-            program is not None and project_metadata.ui_framework(program.metadata) == "dui"
-        ) or Path(effective.compiler).name.casefold() == "cl.exe":
-            report.extend(_dui_environment_report(effective, root))
         return report
 
     def inspect_toolchain(self, configuration: BuildConfiguration, *, require_debugger: bool = False,
@@ -183,14 +175,11 @@ class BuildService:
         effective = _resolve_toolchain_configuration(configuration, project_root)
         if issue := managed_platform_error(effective):
             return False, issue
-        if (
-            program is not None and project_metadata.ui_framework(program.metadata) == "dui"
-        ) or Path(effective.compiler).name.casefold() == "cl.exe":
-            msvc = _detect_msvc_environment(project_root, effective)
-            if msvc["error"]:
-                return False, msvc["error"]
-            if require_debugger and not msvc.get("debugger", ""):
-                return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到 cdb.exe。"
+        if is_llvm_mingw(effective.compiler):
+            if not Path(effective.compiler).is_file():
+                return False, "未找到 LLVM-MinGW 编译器，请安装完整 tools/llvm"
+            if require_debugger and not Path(effective.debugger).is_file():
+                return False, "未找到 LLVM-MinGW 的 lldb-mi.exe"
             return True, ""
         if not effective.auto_toolchain:
             return True, ""

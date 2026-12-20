@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from compiler.build_manager import BuildManager
-from compiler.environment import detect_msvc_environment
+from compiler.environment import resolve_toolchain_configuration
 from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from state.document import ProjectDocument
@@ -43,8 +43,8 @@ def test_cli_rejects_invalid_input(tmp_path):
 
 @pytest.mark.parametrize(("flag", "platform"), [("--x64", "x64"), ("--x86", "Win32")])
 def test_cli_build_and_export(tmp_path, flag, platform):
-    if os.name != "nt" or detect_msvc_environment(tmp_path, BuildConfiguration(platform=platform))["error"]:
-        pytest.skip("需要 MSVC")
+    if os.name != "nt" or not Path(resolve_toolchain_configuration(BuildConfiguration(platform=platform)).compiler).is_file():
+        pytest.skip("需要 LLVM-MinGW")
     project = _project(tmp_path)
     original = project.read_bytes()
     target = Path("输出 目录") / "中文.exe"

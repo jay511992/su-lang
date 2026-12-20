@@ -4,14 +4,6 @@
 #include <string>
 #include <vector>
 
-#if defined(_MSC_VER)
-#if defined(_M_X64)
-#pragma comment(lib, "ext_support_1_x64.lib")
-#elif defined(_M_IX86)
-#pragma comment(lib, "ext_support_1_x86.lib")
-#endif
-#endif
-
 // 扩展支持库1（兼容精易模块）公共类型约定：
 // - 文本统一使用 UTF-8 std::string，与 SuLang 运行时一致。
 // - 字节集使用 std::vector<std::uint8_t>。

@@ -14,13 +14,11 @@ import pytest
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
 from compiler.debug_output_runtime import RUNTIME_HEADER
-from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, MiDebuggerSession
 from model.ast import DataType, Statement, Variable
 from model.project_templates import create_project
 from modules.call_validation import validate_function_calls
 from modules.core_syntax import CORE_SYNTAX
-from modules.debug_output import DEBUG_OUTPUT_UTF8_PREFIX
 from modules.syntax_registry import build_syntax_registry
 from ui.debug_mixin import DebugMixin
 from ui.inline_parameters import parse_parameter_invocation
@@ -81,35 +79,6 @@ def test_inline_parameter_panel_keeps_all_variadic_values():
     assert len(invocation.fields) == 4
 
 
-def test_cdb_routes_debug_output_to_output_events():
-    session = CdbDebuggerSession()
-    events = []
-    session._parse_event_line('0:000> [调试输出] 1 真', events)
-    assert len(events) == 1
-    assert events[0].kind == "output"
-    assert events[0].payload["text"] == "[调试输出] 1 真"
-
-
-def test_cdb_decodes_utf8_debug_frames_without_duplicate_output():
-    """独立控制台不接收调试文本，CDB ASCII 帧仍须完整还原中文和格式。"""
-    session = CdbDebuggerSession()
-    events = []
-    output = '[调试输出] "中文内容"   |   真   |   123'
-    frame = DEBUG_OUTPUT_UTF8_PREFIX + (output + "\n").encode("utf-8").hex()
-
-    session._parse_event_line("0:000> " + frame, events)
-
-    assert events == [DebugEvent("output", {"text": output})]
-
-
-@pytest.mark.parametrize("payload", ["invalid-hex", "f", "ff", "616263"])
-def test_cdb_ignores_invalid_debug_frames(payload):
-    """损坏帧或非调试内容不能中断轮询，也不能伪装成正常输出。"""
-    events = []
-    CdbDebuggerSession()._parse_event_line(DEBUG_OUTPUT_UTF8_PREFIX + payload, events)
-    assert events == []
-
-
 def test_gdb_mi_routes_inferior_output_to_output_events():
     session = MiDebuggerSession()
     events = []
@@ -117,6 +86,18 @@ def test_gdb_mi_routes_inferior_output_to_output_events():
     assert len(events) == 1
     assert events[0].kind == "output"
     assert events[0].payload["text"] == "[调试输出] 甲 乙\n"
+
+
+def test_lldb_signed_hex_utf8_stream():
+    """LLDB 将高位 UTF-8 字节符号扩展后，仍须还原中文。"""
+    assert MiDebuggerSession._decode_mi_string(r"\xffffffe7\xffffff94\xffffffb2") == "甲"
+
+
+def test_separate_stream_newline_does_not_add_output_prefix():
+    """MI 可将结尾换行单独发送，界面不能为它生成额外空记录。"""
+    host = SimpleNamespace(output=Mock(), show_output_tab=Mock())
+    DebugMixin._handle_debug_event(host, DebugEvent("output", {"text": "\n"}))
+    host.output.appendPlainText.assert_not_called()
 
 
 def test_gdb_console_stream_with_debug_marker_is_output_event():
@@ -213,8 +194,8 @@ def test_debug_command_suffix_keeps_runtime_translation(suffix, generated_suffix
     assert "输出调试文本" not in source
 
 
-def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot, msvc_tools):
-    config, environment = msvc_tools
+def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot, llvm_tools):
+    config, environment = llvm_tools
     program = _program(
         '输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）',
         '调试输出("文本"，123)', '调试输出("123", -12, 3.5)',
@@ -239,7 +220,7 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot,
                                    text=True, encoding="utf-8", env=environment, timeout=10)
         if debug:
             assert execution.stdout.splitlines() == expected_lines
-            session = CdbDebuggerSession(config.debugger)
+            session = MiDebuggerSession(config.debugger)
             exited = False
             try:
                 session.start(executable, [], tmp_path, environment)
@@ -264,9 +245,9 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot,
             assert "[调试输出]" not in execution.stdout
 
 
-def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path, msvc_tools):
+def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path, llvm_tools):
     """实际编译运行适配器，覆盖文本变量、泛型文本、数字和特殊字符。"""
-    config, environment = msvc_tools
+    config, environment = llvm_tools
     (tmp_path / "eide_debug_output.hpp").write_text(RUNTIME_HEADER, encoding="utf-8")
     source = tmp_path / "debug_format.cpp"
     source.write_text(r'''#include "eide_debug_output.hpp"
@@ -282,7 +263,7 @@ int main() {
 ''', encoding="utf-8")
     executable = tmp_path / "debug_format.exe"
     build = subprocess.run(
-        [config.compiler, "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/MT", source.name, f"/Fe:{executable.name}"],
+        [config.compiler, "-std=c++20", "-static", source.name, "-o", executable.name],
         cwd=tmp_path,
         check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=45,
     )

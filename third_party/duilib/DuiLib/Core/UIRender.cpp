@@ -4,7 +4,7 @@
 DECLARE_HANDLE(HZIP);	// An HZIP identifies a zip file that has been opened
 typedef DWORD ZRESULT;
 typedef struct
-{ 
+{
     int index;                 // index of this file within the zip
     char name[MAX_PATH];       // filename within the zip
     DWORD attr;                // attributes, as in GetFileAttributes.
@@ -13,7 +13,7 @@ typedef struct
     long unc_size;             // may be -1 if not yet known (e.g. being streamed in)
 } ZIPENTRY;
 typedef struct
-{ 
+{
     int index;                 // index of this file within the zip
     TCHAR name[MAX_PATH];      // filename within the zip
     DWORD attr;                // attributes, as in GetFileAttributes.
@@ -154,8 +154,8 @@ static void HSLtoRGB(DWORD* ARGB, float H, float S, float L) {
 
 static COLORREF PixelAlpha(COLORREF clrSrc, double src_darken, COLORREF clrDest, double dest_darken)
 {
-    return RGB (GetRValue (clrSrc) * src_darken + GetRValue (clrDest) * dest_darken, 
-        GetGValue (clrSrc) * src_darken + GetGValue (clrDest) * dest_darken, 
+    return RGB (GetRValue (clrSrc) * src_darken + GetRValue (clrDest) * dest_darken,
+        GetGValue (clrSrc) * src_darken + GetGValue (clrDest) * dest_darken,
         GetBValue (clrSrc) * src_darken + GetBValue (clrDest) * dest_darken);
 }
 
@@ -192,7 +192,7 @@ static BOOL WINAPI AlphaBitBlt(HDC hDC, int nDestX, int nDestY, int dwWidth, int
         hSrcDC, lpbiSrc, DIB_RGB_COLORS, (void **)&pSrcBits,
         NULL, NULL);
 
-    if ((NULL == hSrcDib) || (NULL == pSrcBits)) 
+    if ((NULL == hSrcDib) || (NULL == pSrcBits))
     {
 		delete [] lpbiSrc;
         ::DeleteDC(hTempDC);
@@ -281,7 +281,7 @@ DWORD CRenderEngine::AdjustColor(DWORD dwColor, short H, short S, short L)
     float L1 = L / 100.0f;
     RGBtoHSL(dwColor, &fH, &fS, &fL);
     fH += (H - 180);
-    fH = fH > 0 ? fH : fH + 360; 
+    fH = fH > 0 ? fH : fH + 360;
     fS *= S1;
     fL *= L1;
     HSLtoRGB(&dwColor, fH, fS, fL);
@@ -313,8 +313,8 @@ HBITMAP CRenderEngine::CreateARGB32Bitmap(HDC hDC, int cx, int cy, COLORREF** pB
 
 void CRenderEngine::AdjustImage(bool bUseHSL, TImageInfo* imageInfo, short H, short S, short L)
 {
-	if( imageInfo == NULL || imageInfo->bUseHSL == false || imageInfo->hBitmap == NULL || 
-		imageInfo->pBits == NULL || imageInfo->pSrcBits == NULL ) 
+	if( imageInfo == NULL || imageInfo->bUseHSL == false || imageInfo->hBitmap == NULL ||
+		imageInfo->pBits == NULL || imageInfo->pSrcBits == NULL )
 		return;
 	if( bUseHSL == false || (H == 180 && S == 100 && L == 100)) {
 		::CopyMemory(imageInfo->pBits, imageInfo->pSrcBits, imageInfo->nX * imageInfo->nY * 4);
@@ -327,7 +327,7 @@ void CRenderEngine::AdjustImage(bool bUseHSL, TImageInfo* imageInfo, short H, sh
 	for( int i = 0; i < imageInfo->nX * imageInfo->nY; i++ ) {
 		RGBtoHSL(*(DWORD*)(imageInfo->pSrcBits + i*4), &fH, &fS, &fL);
 		fH += (H - 180);
-		fH = fH > 0 ? fH : fH + 360; 
+		fH = fH > 0 ? fH : fH + 360;
 		fS *= S1;
 		fL *= L1;
 		HSLtoRGB((DWORD*)(imageInfo->pBits + i*4), fH, fS, fL);
@@ -339,7 +339,7 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
     LPBYTE pData = NULL;
     DWORD dwSize = 0;
 
-	do 
+	do
 	{
 		if( type == NULL ) {
 			CDuiString sFile = CPaintManagerUI::GetResourcePath();
@@ -372,8 +372,8 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
 				if( CPaintManagerUI::IsCachedResourceZip() ) hz = (HZIP)CPaintManagerUI::GetResourceZipHandle();
 				else hz = OpenZip((void*)sFile.GetData(), 0, 2);
 				if( hz == NULL ) break;
-				ZIPENTRY ze; 
-				int i; 
+				ZIPENTRY ze;
+				int i;
 				if( FindZipItem(hz, bitmap.m_lpstr, true, &i, &ze) != 0 ) break;
 				dwSize = ze.unc_size;
 				if( dwSize == 0 ) break;
@@ -410,7 +410,7 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
 
 	while (!pData)
 	{
-		//¶Á²»µ½Í¼Æ¬, ÔòÖ±½ÓÈ¥¶ÁÈ¡bitmap.m_lpstrÖ¸ÏòµÄÂ·¾¶
+		//è¯»ä¸åˆ°å›¾ç‰‡, åˆ™ç›´æ¥å»è¯»å–bitmap.m_lpstræŒ‡å‘çš„è·¯å¾„
 		HANDLE hFile = ::CreateFile(bitmap.m_lpstr, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, \
 			FILE_ATTRIBUTE_NORMAL, NULL);
 		if( hFile == INVALID_HANDLE_VALUE ) break;
@@ -434,7 +434,7 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
 	}
 	if (!pData)
 	{
-		//::MessageBox(0, _T("¶ÁÈ¡Í¼Æ¬Êı¾İÊ§°Ü£¡"), _T("×¥BUG"), MB_OK);
+		//::MessageBox(0, _T("è¯»å–å›¾ç‰‡æ•°æ®å¤±è´¥ï¼"), _T("æŠ“BUG"), MB_OK);
 		return NULL;
 	}
 
@@ -444,7 +444,7 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
         pImage = stbi_load_from_memory(pData, dwSize, &x, &y, &n, 4);
         delete[] pData;
         if( !pImage ) {
-            //::MessageBox(0, _T("½âÎöÍ¼Æ¬Ê§°Ü"), _T("×¥BUG"), MB_OK);
+            //::MessageBox(0, _T("è§£æå›¾ç‰‡å¤±è´¥"), _T("æŠ“BUG"), MB_OK);
             return NULL;
         }
     }
@@ -462,7 +462,7 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
     LPBYTE pDest = NULL;
     HBITMAP hBitmap = ::CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void**)&pDest, NULL, 0);
 	if( !hBitmap ) {
-		//::MessageBox(0, _T("CreateDIBSectionÊ§°Ü"), _T("×¥BUG"), MB_OK);
+		//::MessageBox(0, _T("CreateDIBSectionå¤±è´¥"), _T("æŠ“BUG"), MB_OK);
 		return NULL;
 	}
 
@@ -482,27 +482,27 @@ TImageInfo* CRenderEngine::LoadImage(STRINGorID bitmap, LPCTSTR type, DWORD mask
         pImage = bColorBits;
     }
 
-    for( int i = 0; i < x * y; i++ ) 
+    for( int i = 0; i < x * y; i++ )
     {
         pDest[i*4 + 3] = pImage[i*4 + 3];
         if( pDest[i*4 + 3] < 255 )
         {
             pDest[i*4] = (BYTE)(DWORD(pImage[i*4 + 2])*pImage[i*4 + 3]/255);
             pDest[i*4 + 1] = (BYTE)(DWORD(pImage[i*4 + 1])*pImage[i*4 + 3]/255);
-            pDest[i*4 + 2] = (BYTE)(DWORD(pImage[i*4])*pImage[i*4 + 3]/255); 
+            pDest[i*4 + 2] = (BYTE)(DWORD(pImage[i*4])*pImage[i*4 + 3]/255);
             bAlphaChannel = true;
         }
         else
         {
             pDest[i*4] = pImage[i*4 + 2];
             pDest[i*4 + 1] = pImage[i*4 + 1];
-            pDest[i*4 + 2] = pImage[i*4]; 
+            pDest[i*4 + 2] = pImage[i*4];
         }
 
         if( *(DWORD*)(&pDest[i*4]) == mask ) {
             pDest[i*4] = (BYTE)0;
             pDest[i*4 + 1] = (BYTE)0;
-            pDest[i*4 + 2] = (BYTE)0; 
+            pDest[i*4 + 2] = (BYTE)0;
             pDest[i*4 + 3] = (BYTE)0;
             bAlphaChannel = true;
         }
@@ -538,7 +538,7 @@ void CRenderEngine::FreeImage(TImageInfo* bitmap, bool bDelete)
 }
 
 void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RECT& rcPaint,
-							  const RECT& rcBmpPart, const RECT& rcScale9, bool bAlpha, 
+							  const RECT& rcBmpPart, const RECT& rcScale9, bool bAlpha,
 							  BYTE uFade, bool bHole, bool bTiledX, bool bTiledY)
 {
 	ASSERT(::GetObjectType(hDC)==OBJ_DC || ::GetObjectType(hDC)==OBJ_MEMDC);
@@ -595,8 +595,8 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 								lDrawWidth -= lDestRight - rcDest.right;
 								lDestRight = rcDest.right;
 							}
-							lpAlphaBlend(hDC, rcDest.left + lWidth * i, rcDest.top + lHeight * j, 
-								lDestRight - lDestLeft, lDestBottom - lDestTop, hCloneDC, 
+							lpAlphaBlend(hDC, rcDest.left + lWidth * i, rcDest.top + lHeight * j,
+								lDestRight - lDestLeft, lDestBottom - lDestTop, hCloneDC,
 								rcBmpPart.left + rcScale9.left, rcBmpPart.top + rcScale9.top, lDrawWidth, lDrawHeight, bf);
 						}
 					}
@@ -613,7 +613,7 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 							lDestRight = rcDest.right;
 						}
 						rcDest.bottom -= rcDest.top;
-						lpAlphaBlend(hDC, lDestLeft, rcDest.top, lDestRight - lDestLeft, rcDest.bottom, 
+						lpAlphaBlend(hDC, lDestLeft, rcDest.top, lDestRight - lDestLeft, rcDest.bottom,
 							hCloneDC, rcBmpPart.left + rcScale9.left, rcBmpPart.top + rcScale9.top, \
 							lDrawWidth, rcBmpPart.bottom - rcBmpPart.top - rcScale9.top - rcScale9.bottom, bf);
 					}
@@ -630,9 +630,9 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 							lDestBottom = rcDest.bottom;
 						}
 						rcDest.right -= rcDest.left;
-						lpAlphaBlend(hDC, rcDest.left, rcDest.top + lHeight * i, rcDest.right, lDestBottom - lDestTop, 
+						lpAlphaBlend(hDC, rcDest.left, rcDest.top + lHeight * i, rcDest.right, lDestBottom - lDestTop,
 							hCloneDC, rcBmpPart.left + rcScale9.left, rcBmpPart.top + rcScale9.top, \
-							rcBmpPart.right - rcBmpPart.left - rcScale9.left - rcScale9.right, lDrawHeight, bf);                    
+							rcBmpPart.right - rcBmpPart.left - rcScale9.left - rcScale9.right, lDrawHeight, bf);
 					}
 				}
 			}
@@ -764,7 +764,7 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 			}
 		}
 	}
-	else 
+	else
 	{
 		if (rc.right - rc.left == rcBmpPart.right - rcBmpPart.left \
 			&& rc.bottom - rc.top == rcBmpPart.bottom - rcBmpPart.top \
@@ -833,7 +833,7 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 								lDestRight = rcDest.right;
 							}
 							rcDest.bottom -= rcDest.top;
-							::StretchBlt(hDC, lDestLeft, rcDest.top, lDestRight - lDestLeft, rcDest.bottom, 
+							::StretchBlt(hDC, lDestLeft, rcDest.top, lDestRight - lDestLeft, rcDest.bottom,
 								hCloneDC, rcBmpPart.left + rcScale9.left, rcBmpPart.top + rcScale9.top, \
 								lDrawWidth, rcBmpPart.bottom - rcBmpPart.top - rcScale9.top - rcScale9.bottom, SRCCOPY);
 						}
@@ -850,9 +850,9 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 								lDestBottom = rcDest.bottom;
 							}
 							rcDest.right -= rcDest.left;
-							::StretchBlt(hDC, rcDest.left, rcDest.top + lHeight * i, rcDest.right, lDestBottom - lDestTop, 
+							::StretchBlt(hDC, rcDest.left, rcDest.top + lHeight * i, rcDest.right, lDestBottom - lDestTop,
 								hCloneDC, rcBmpPart.left + rcScale9.left, rcBmpPart.top + rcScale9.top, \
-								rcBmpPart.right - rcBmpPart.left - rcScale9.left - rcScale9.right, lDrawHeight, SRCCOPY);                    
+								rcBmpPart.right - rcBmpPart.left - rcScale9.left - rcScale9.right, lDrawHeight, SRCCOPY);
 						}
 					}
 				}
@@ -990,11 +990,11 @@ void CRenderEngine::DrawImage(HDC hDC, HBITMAP hBitmap, const RECT& rc, const RE
 	::DeleteDC(hCloneDC);
 }
 
-bool CRenderEngine::DrawImage(HDC hDC, CPaintManagerUI* pManager, const RECT& rcItem, const RECT& rcPaint, 
+bool CRenderEngine::DrawImage(HDC hDC, CPaintManagerUI* pManager, const RECT& rcItem, const RECT& rcPaint,
 					  TDrawInfo& drawInfo)
 {
-	// 1¡¢aaa.jpg
-	// 2¡¢file='aaa.jpg' res='' restype='0' dest='0,0,0,0' source='0,0,0,0' scale9='0,0,0,0' 
+	// 1ã€aaa.jpg
+	// 2ã€file='aaa.jpg' res='' restype='0' dest='0,0,0,0' source='0,0,0,0' scale9='0,0,0,0'
 	// mask='#FF0000' fade='255' hole='false' xtiled='false' ytiled='false' hsl='false'
 	if( pManager == NULL ) return true;
 	if( drawInfo.pImageInfo == NULL ) {
@@ -1050,21 +1050,21 @@ bool CRenderEngine::DrawImage(HDC hDC, CPaintManagerUI* pManager, const RECT& rc
 					sImageName = sValue;
 				}
 				else if( sItem == _T("dest") ) {
-					drawInfo.rcDestOffset.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);    
+					drawInfo.rcDestOffset.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);
 					drawInfo.rcDestOffset.top = _tcstol(pstr + 1, &pstr, 10);    ASSERT(pstr);
 					drawInfo.rcDestOffset.right = _tcstol(pstr + 1, &pstr, 10);  ASSERT(pstr);
 					drawInfo.rcDestOffset.bottom = _tcstol(pstr + 1, &pstr, 10); ASSERT(pstr);
 				}
 				else if( sItem == _T("source") ) {
-					drawInfo.rcBmpPart.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);    
-					drawInfo.rcBmpPart.top = _tcstol(pstr + 1, &pstr, 10);    ASSERT(pstr);    
-					drawInfo.rcBmpPart.right = _tcstol(pstr + 1, &pstr, 10);  ASSERT(pstr);    
-					drawInfo.rcBmpPart.bottom = _tcstol(pstr + 1, &pstr, 10); ASSERT(pstr);  
+					drawInfo.rcBmpPart.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);
+					drawInfo.rcBmpPart.top = _tcstol(pstr + 1, &pstr, 10);    ASSERT(pstr);
+					drawInfo.rcBmpPart.right = _tcstol(pstr + 1, &pstr, 10);  ASSERT(pstr);
+					drawInfo.rcBmpPart.bottom = _tcstol(pstr + 1, &pstr, 10); ASSERT(pstr);
 				}
 				else if( sItem == _T("corner") || sItem == _T("scale9")) {
-					drawInfo.rcScale9.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);    
-					drawInfo.rcScale9.top = _tcstol(pstr + 1, &pstr, 10);    ASSERT(pstr);    
-					drawInfo.rcScale9.right = _tcstol(pstr + 1, &pstr, 10);  ASSERT(pstr);    
+					drawInfo.rcScale9.left = _tcstol(sValue.GetData(), &pstr, 10);  ASSERT(pstr);
+					drawInfo.rcScale9.top = _tcstol(pstr + 1, &pstr, 10);    ASSERT(pstr);
+					drawInfo.rcScale9.right = _tcstol(pstr + 1, &pstr, 10);  ASSERT(pstr);
 					drawInfo.rcScale9.bottom = _tcstol(pstr + 1, &pstr, 10); ASSERT(pstr);
 				}
 				else if( sItem == _T("mask") ) {
@@ -1101,7 +1101,7 @@ bool CRenderEngine::DrawImage(HDC hDC, CPaintManagerUI* pManager, const RECT& rc
 		if( !data ) return false;
 
 		drawInfo.pImageInfo = data;
-		if( drawInfo.rcBmpPart.left == 0 && drawInfo.rcBmpPart.right == 0 && 
+		if( drawInfo.rcBmpPart.left == 0 && drawInfo.rcBmpPart.right == 0 &&
 			drawInfo.rcBmpPart.top == 0 && drawInfo.rcBmpPart.bottom == 0 ) {
 				drawInfo.rcBmpPart.right = data->nX;
 				drawInfo.rcBmpPart.bottom = data->nY;
@@ -1189,17 +1189,17 @@ void CRenderEngine::DrawGradient(HDC hDC, const RECT& rc, DWORD dwFirst, DWORD d
         ASSERT(hPaintBitmap);
         hOldPaintBitmap = (HBITMAP) ::SelectObject(hPaintDC, hPaintBitmap);
     }
-    if( lpGradientFill != NULL ) 
+    if( lpGradientFill != NULL )
     {
-        TRIVERTEX triv[2] = 
+        TRIVERTEX triv[2] =
         {
-            { rcPaint.left, rcPaint.top, GetBValue(dwFirst) << 8, GetGValue(dwFirst) << 8, GetRValue(dwFirst) << 8, 0xFF00 },
-            { rcPaint.right, rcPaint.bottom, GetBValue(dwSecond) << 8, GetGValue(dwSecond) << 8, GetRValue(dwSecond) << 8, 0xFF00 }
+            { rcPaint.left, rcPaint.top, static_cast<COLOR16>(GetBValue(dwFirst) << 8), static_cast<COLOR16>(GetGValue(dwFirst) << 8), static_cast<COLOR16>(GetRValue(dwFirst) << 8), 0xFF00 },
+            { rcPaint.right, rcPaint.bottom, static_cast<COLOR16>(GetBValue(dwSecond) << 8), static_cast<COLOR16>(GetGValue(dwSecond) << 8), static_cast<COLOR16>(GetRValue(dwSecond) << 8), 0xFF00 }
         };
         GRADIENT_RECT grc = { 0, 1 };
         lpGradientFill(hPaintDC, triv, 2, &grc, 1, bVertical ? GRADIENT_FILL_RECT_V : GRADIENT_FILL_RECT_H);
     }
-    else 
+    else
     {
         // Determine how many shades
         int nShift = 1;
@@ -1296,8 +1296,8 @@ void CRenderEngine::DrawText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, LPCTS
 
 void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, LPCTSTR pstrText, DWORD dwTextColor, RECT* prcLinks, CDuiString* sLinks, int& nLinkRects, int iDefaultFont, UINT uStyle)
 {
-    // ¿¼ÂÇµ½ÔÚxml±à¼­Æ÷ÖĞÊ¹ÓÃ<>·ûºÅ²»·½±ã£¬¿ÉÒÔÊ¹ÓÃ{}·ûºÅ´úÌæ
-    // Ö§³Ö±êÇ©Ç¶Ì×£¨Èç<l><b>text</b></l>£©£¬µ«ÊÇ½»²æÇ¶Ì×ÊÇÓ¦¸Ã±ÜÃâµÄ£¨Èç<l><b>text</l></b>£©
+    // è€ƒè™‘åˆ°åœ¨xmlç¼–è¾‘å™¨ä¸­ä½¿ç”¨<>ç¬¦å·ä¸æ–¹ä¾¿ï¼Œå¯ä»¥ä½¿ç”¨{}ç¬¦å·ä»£æ›¿
+    // æ”¯æŒæ ‡ç­¾åµŒå¥—ï¼ˆå¦‚<l><b>text</b></l>ï¼‰ï¼Œä½†æ˜¯äº¤å‰åµŒå¥—æ˜¯åº”è¯¥é¿å…çš„ï¼ˆå¦‚<l><b>text</l></b>ï¼‰
     // The string formatter supports a kind of "mini-html" that consists of various short tags:
     //
     //   Bold:             <b>text</b>
@@ -1306,13 +1306,13 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
     //   Italic:           <i>text</i>
     //   Image:            <i x y z>            where x = image name and y = imagelist num and z(optional) = imagelist id
     //   Link:             <a x>text</a>        where x(optional) = link content, normal like app:notepad or http:www.xxx.com
-    //   NewLine           <n>                  
+    //   NewLine           <n>
     //   Paragraph:        <p x>text</p>        where x = extra pixels indent in p
     //   Raw Text:         <r>text</r>
     //   Selected:         <s>text</s>
     //   Underline:        <u>text</u>
     //   X Indent:         <x i>                where i = hor indent in pixels
-    //   Y Indent:         <y i>                where i = ver indent in pixels 
+    //   Y Indent:         <y i>                where i = ver indent in pixels
 	//   Vertical align    <v x>				where x = top or x = center or x = bottom
 
     ASSERT(::GetObjectType(hDC)==OBJ_DC || ::GetObjectType(hDC)==OBJ_MEMDC);
@@ -1394,7 +1394,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
     bool bInSelected = false;
     int iLineLinkIndex = 0;
 
-    // ÅÅ°æÏ°¹ßÊÇÍ¼ÎÄµ×²¿¶ÔÆë£¬ËùÒÔÃ¿ĞĞ»æÖÆ¶¼Òª·ÖÁ½²½£¬ÏÈ¼ÆËã¸ß¶È£¬ÔÙ»æÖÆ
+    // æ’ç‰ˆä¹ æƒ¯æ˜¯å›¾æ–‡åº•éƒ¨å¯¹é½ï¼Œæ‰€ä»¥æ¯è¡Œç»˜åˆ¶éƒ½è¦åˆ†ä¸¤æ­¥ï¼Œå…ˆè®¡ç®—é«˜åº¦ï¼Œå†ç»˜åˆ¶
     CDuiPtrArray aLineFontArray;
     CDuiPtrArray aLineColorArray;
     CDuiPtrArray aLinePIndentArray;
@@ -1407,7 +1407,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
 	int cxLineWidth = 0;
     int cyLineHeight = 0;
 	int cxOffset = 0;
-    bool bLineDraw = false; // ĞĞµÄµÚ¶ş½×¶Î£º»æÖÆ
+    bool bLineDraw = false; // è¡Œçš„ç¬¬äºŒé˜¶æ®µï¼šç»˜åˆ¶
     while( *pstrText != _T('\0') ) {
         if( pt.x >= rc.right || *pstrText == _T('\n') || bLineEnd ) {
             if( *pstrText == _T('\n') ) pstrText++;
@@ -1432,7 +1432,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                 bLineInLink = bInLink;
                 iLineLinkIndex = iLinkIndex;
             }
-            if( (uStyle & DT_SINGLELINE) != 0 && (!bDraw || bLineDraw) ) 
+            if( (uStyle & DT_SINGLELINE) != 0 && (!bDraw || bLineDraw) )
 				break;
             if( bDraw ) bLineDraw = !bLineDraw; // !
             pt.x = rc.left;
@@ -1448,7 +1448,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
             else {
 				pt.y += cyLine;
 			}
-            if( pt.y > rc.bottom && bDraw ) 
+            if( pt.y > rc.bottom && bDraw )
 				break;
             ptLinkStart = pt;
             cyLine = pTm->tmHeight + pTm->tmExternalLeading + (int)aPIndentArray.GetAt(aPIndentArray.GetSize() - 1);
@@ -1540,7 +1540,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                     while( *pstrText > _T('\0') && *pstrText <= _T(' ') ) pstrText = ::CharNext(pstrText);
                     LPCTSTR pstrTemp = pstrText;
                     int iFont = (int) _tcstol(pstrText, const_cast<LPTSTR*>(&pstrText), 10);
-                    //if( isdigit(*pstrText) ) { // debug°æ±¾»áÒıÆğÒì³£
+                    //if( isdigit(*pstrText) ) { // debugç‰ˆæœ¬ä¼šå¼•èµ·å¼‚å¸¸
                     if( pstrTemp != pstrText ) {
                         TFontInfo* pFontInfo = pManager->GetFontInfo(iFont);
                         aFontArray.Add(pFontInfo);
@@ -1589,7 +1589,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                 }
                 break;
             case _T('i'):  // Italic or Image
-                {    
+                {
                     pstrNextStart = pstrText - 1;
                     pstrText++;
 					CDuiString sImageString = pstrText;
@@ -1686,15 +1686,15 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                                 if( bDraw && bLineDraw ) {
                                     CDuiRect rcImage(pt.x + cxOffset, pt.y + cyLineHeight - iHeight, pt.x + + cxOffset + iWidth, pt.y + cyLineHeight);
 									iVAlign = DT_BOTTOM;
-									if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1); 
+									if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1);
 									if (iVAlign == DT_VCENTER) {
-										if( iHeight < cyLineHeight ) { 
+										if( iHeight < cyLineHeight ) {
 											rcImage.bottom -= (cyLineHeight - iHeight) / 2;
 											rcImage.top = rcImage.bottom -  iHeight;
 										}
 									}
 									else if (iVAlign == DT_TOP) {
-										if( iHeight < cyLineHeight ) { 
+										if( iHeight < cyLineHeight ) {
 											rcImage.bottom = pt.y + iHeight;
 											rcImage.top = pt.y;
 										}
@@ -1870,7 +1870,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                     if( pTm->tmItalic && pFontInfo->bItalic == false ) {
                         ABC abc;
                         ::GetCharABCWidths(hDC, _T(' '), _T(' '), &abc);
-                        pt.x += abc.abcC / 2; // ¼òµ¥ĞŞÕıÒ»ÏÂĞ±Ìå»ìÅÅµÄÎÊÌâ, ÕıÈ·×ö·¨Ó¦¸ÃÊÇhttp://support.microsoft.com/kb/244798/en-us
+                        pt.x += abc.abcC / 2; // ç®€å•ä¿®æ­£ä¸€ä¸‹æ–œä½“æ··æ’çš„é—®é¢˜, æ­£ç¡®åšæ³•åº”è¯¥æ˜¯http://support.microsoft.com/kb/244798/en-us
 					}
                     pTm = &pFontInfo->tm;
                     ::SelectObject(hDC, pFontInfo->hFont);
@@ -1887,7 +1887,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
             ::GetTextExtentPoint32(hDC, &pstrText[1], 1, &szSpace);
             if( bDraw && bLineDraw ) {
 				iVAlign = DT_BOTTOM;
-				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1); 
+				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1);
 				if (iVAlign == DT_VCENTER) ::TextOut(hDC, pt.x + cxOffset, pt.y + (cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading)/2, &pstrText[1], 1);
 				else if (iVAlign == DT_TOP) ::TextOut(hDC, pt.x + cxOffset, pt.y, &pstrText[1], 1);
 				else ::TextOut(hDC, pt.x + cxOffset, pt.y + cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading, &pstrText[1], 1);
@@ -1903,7 +1903,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
             ::GetTextExtentPoint32(hDC, &pstrText[1], 1, &szSpace);
             if( bDraw && bLineDraw ) {
 				iVAlign = DT_BOTTOM;
-				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1); 
+				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1);
 				if (iVAlign == DT_VCENTER) ::TextOut(hDC, pt.x + cxOffset, pt.y + (cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading)/2, &pstrText[1], 1);
 				else if (iVAlign == DT_TOP) ::TextOut(hDC, pt.x + cxOffset, pt.y, &pstrText[1], 1);
 				else ::TextOut(hDC, pt.x + cxOffset, pt.y + cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading, &pstrText[1], 1);
@@ -1921,7 +1921,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
             // underline formatting.
             if( bDraw && bLineDraw ) {
 				iVAlign = DT_BOTTOM;
-				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1); 
+				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1);
 				if (iVAlign == DT_VCENTER) ::TextOut(hDC, pt.x + cxOffset, pt.y + (cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading)/2, _T(" "), 1);
 				else if (iVAlign == DT_TOP) ::TextOut(hDC, pt.x + cxOffset, pt.y, _T(" "), 1);
 				else ::TextOut(hDC, pt.x + cxOffset, pt.y + cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading, _T(" "), 1);
@@ -1947,7 +1947,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                 // slow when repeated so often.
                 // TODO: Rewrite and use GetTextExtentExPoint() instead!
                 if( bInRaw ) {
-                    if( ( *p == _T('<') || *p == _T('{') ) && p[1] == _T('/') 
+                    if( ( *p == _T('<') || *p == _T('{') ) && p[1] == _T('/')
                         && p[2] == _T('r') && ( p[3] == _T('>') || p[3] == _T('}') ) ) {
                             p += 4;
                             bInRaw = false;
@@ -1971,7 +1971,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                     }
                     if( (uStyle & DT_WORDBREAK) != 0 && cchLastGoodWord > 0 ) {
                         cchChars = cchLastGoodWord;
-                        cchSize = cchLastGoodSize;                 
+                        cchSize = cchLastGoodSize;
                     }
                     if( (uStyle & DT_END_ELLIPSIS) != 0 && cchChars > 0 ) {
                         cchChars -= 1;
@@ -1981,7 +1981,7 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                             pstrPrev = ::CharPrev(pstrText, pstrPrev);
                             cchSize -= (int)(p - pstrPrev);
                         }
-                        else 
+                        else
                             cchSize -= (int)(p - pstrPrev);
                         pt.x = rc.right;
                     }
@@ -2000,11 +2000,11 @@ void CRenderEngine::DrawHtmlText(HDC hDC, CPaintManagerUI* pManager, RECT& rc, L
                 }
                 p = ::CharNext(p);
             }
-            
+
             ::GetTextExtentPoint32(hDC, pstrText, cchSize, &szText);
             if( bDraw && bLineDraw ) {
 				iVAlign = DT_BOTTOM;
-				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1); 
+				if (aVAlignArray.GetSize() > 0) iVAlign = (UINT)aVAlignArray.GetAt(aVAlignArray.GetSize() - 1);
 				if (iVAlign == DT_VCENTER) ::TextOut(hDC, pt.x + cxOffset, pt.y + (cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading)/2, pstrText, cchSize);
 				else if (iVAlign == DT_TOP) ::TextOut(hDC, pt.x + cxOffset, pt.y, pstrText, cchSize);
 				else ::TextOut(hDC, pt.x + cxOffset, pt.y + cyLineHeight - pTm->tmHeight - pTm->tmExternalLeading, pstrText, cchSize);
@@ -2124,7 +2124,7 @@ HBITMAP CRenderEngine::GenerateBitmap(CPaintManagerUI* pManager, RECT rc, CContr
 		RECT rcClone = {0, 0, cx, cy};
 		if (dwFilterColor > 0x00FFFFFF) DrawColor(hCloneDC, rcClone, dwFilterColor);
 		::SelectObject(hCloneDC, hOldBitmap);
-		::DeleteDC(hCloneDC);  
+		::DeleteDC(hCloneDC);
 		::GdiFlush();
 	}
 
@@ -2169,7 +2169,7 @@ HBITMAP CRenderEngine::GenerateBitmap(CPaintManagerUI* pManager, CControlUI* pCo
 		RECT rcClone = {0, 0, cx, cy};
 		if (dwFilterColor > 0x00FFFFFF) DrawColor(hCloneDC, rcClone, dwFilterColor);
         ::SelectObject(hCloneDC, hOldBitmap);
-        ::DeleteDC(hCloneDC);  
+        ::DeleteDC(hCloneDC);
         ::GdiFlush();
     }
 

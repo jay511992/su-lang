@@ -1,26 +1,19 @@
 # 核心支持库
 
-本支持库由 IDE 内置加载器读取 `.sulib` 清单和分类头文件。实现已编译为 **MSVC 预编译静态库**：项目只包含 `include/` 头文件并链接 `lib/core_support_x64.lib` 或 `lib/core_support_x86.lib`，不再把 `src/*.cpp` 加入项目编译，也不需要 DLL 或额外运行时。
-
-`include/types.h` 会根据 `_M_X64` / `_M_IX86` 自动写入对应的 `#pragma comment(lib, ...)`，清单只负责把 `lib` 目录加入链接搜索路径。
+本支持库由 IDE 加载 `.sulib` 清单和分类头文件，链接 LLVM-MinGW 预编译静态库。
+x64 产物为 `lib/llvm-mingw/x64/libcore_support.a`，Win32 产物位于对应的 `Win32` 目录。
+项目只解析 `include/` 声明，不重复编译 `src/` 实现；系统链接库由清单声明。
 
 ## 静态库构建
 
-```powershell
-# x64
-New-Item -ItemType Directory -Force obj64 | Out-Null
-cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /DSULANG_CORE_SUPPORT=1 /DNOMINMAX /Foobj64\ src\*.cpp
-lib.exe /nologo /OUT:lib\core_support_x64.lib obj64\*.obj
+在仓库根目录使用 Python 3.14 虚拟环境：
 
-# x86：在 x86 MSVC 环境执行
-New-Item -ItemType Directory -Force obj32 | Out-Null
-cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /DSULANG_CORE_SUPPORT=1 /DNOMINMAX /Foobj32\ src\*.cpp
-lib.exe /nologo /OUT:lib\core_support_x86.lib obj32\*.obj
+```powershell
+.venv/Scripts/python.exe -B tools/build_llvm_libraries.py --toolchain tools/llvm
 ```
 
-- 静态库按 `/MT`（静态 CRT）编译，与 SuLang 直接 MSVC 构建保持一致；用 `/MD` 或 CMake 默认运行库链接时需改为 `MultiThreaded`，否则会报 `LNK2038`。
-- `src/` 随库提交到版本库，避免实现丢失；`obj64/`、`obj32/` 及 `*.obj`、`*.pdb` 由 `.gitignore` 排除。
-- 发布和校验只分发 `include/`、`lib/*.lib`、`core_support.sulib` 和本说明。
+脚本同时重编两种架构及三套二进制支持库，全部成功后发布归档。
+发布需包含头文件、架构对应的 `.a`、清单及许可材料；实现源码继续在仓库维护。
 
 ## C++ 直接调用
 
@@ -36,10 +29,10 @@ int main()
 ```
 
 ```powershell
-cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_32.lib iphlpapi.lib winmm.lib user32.lib shell32.lib gdi32.lib advapi32.lib ole32.lib oleaut32.lib uuid.lib
+../../tools/llvm/bin/x86_64-w64-mingw32-clang++.exe -std=c++20 -static -Iinclude app.cpp lib/llvm-mingw/x64/libcore_support.a -lws2_32 -liphlpapi -lwinmm -luser32 -lshell32 -lgdi32 -ladvapi32 -lole32 -loleaut32 -luuid -o app.exe
 ```
 
-`types.h` 会自动链接 `core_support_x64.lib` / `core_support_x86.lib`，无需手动写出库文件名；系统库仍需按上面的链接参数提供。
+直接调用时须显式链接对应架构的静态库和系统库。
 
 ## 分类规则
 
@@ -56,14 +49,14 @@ cl /nologo /utf-8 /std:c++17 /EHsc /MT /Iinclude app.cpp /link /LIBPATH:lib ws2_
 
 ## 构建依赖
 
-支持 Windows x86/x64，工具链为 MSVC，语言标准为 C++17 及以上。使用 `.sulib` 接入时，清单会声明 Windows 系统库及 COM 依赖。
+支持 Windows x86/x64，工具链为 LLVM-MinGW，语言标准为 C++20。使用 `.sulib` 接入时，清单会声明 Windows 系统库及 COM 依赖。
 
 ## 验证
 
 在项目根目录运行：
 
 ```powershell
-.\.venv\Scripts\python.exe tools\validate_support_library.py lib\core_support --compiler cl
+.\.venv\Scripts\python.exe tools\validate_support_library.py lib\core_support --compiler tools/llvm/bin/x86_64-w64-mingw32-clang++.exe
 .\.venv\Scripts\python.exe -m pytest -q tests/test_core_support_library.py -k distributed_library
 ```
 

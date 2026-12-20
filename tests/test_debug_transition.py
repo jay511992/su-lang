@@ -8,7 +8,6 @@ import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
-from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugState, MiDebuggerSession
 from debug.source_map import SourceMap
 from services.debug_service import DebugService, DebugTarget
@@ -140,7 +139,7 @@ def test_close_window_waits_for_cleanup_without_second_question(debug_window, qt
     session.close.assert_called_once()
 
 
-@pytest.mark.parametrize("backend", [MiDebuggerSession, CdbDebuggerSession])
+@pytest.mark.parametrize("backend", [MiDebuggerSession])
 def test_close_timeout_retains_process_for_retry(backend):
     service = DebugService(Mock())
     session = service.session = backend()

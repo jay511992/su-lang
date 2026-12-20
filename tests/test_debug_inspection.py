@@ -5,7 +5,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, DebugState, MiDebuggerSession
 from debug.source_map import SourceMap, SourceMapEntry
 from services.debug_service import DebugService
@@ -221,7 +220,7 @@ def test_stop_during_write_does_not_refresh_closed_session():
     assert service.take_inspection() is None
 
 
-@pytest.mark.parametrize("backend", [CdbDebuggerSession, MiDebuggerSession])
+@pytest.mark.parametrize("backend", [MiDebuggerSession])
 @pytest.mark.parametrize("close", [True, False])
 def test_native_query_wakes_on_close_or_output_eof(backend, close):
     service = DebugService(Mock())
@@ -247,7 +246,7 @@ def test_native_query_wakes_on_close_or_output_eof(backend, close):
         service.stop()
 
 
-@pytest.mark.parametrize("backend", [CdbDebuggerSession, MiDebuggerSession])
+@pytest.mark.parametrize("backend", [MiDebuggerSession])
 def test_exit_waits_for_last_output_batch(backend):
     session = backend()
     session.process = Mock(returncode=0)
@@ -262,19 +261,6 @@ def test_exit_waits_for_last_output_batch(backend):
     assert [event.kind for event in last] == ["output", "exited"]
     assert last[0].payload["text"] == "[调试输出] 512"
     assert not session.poll_events()
-
-
-def test_cdb_expression_error_drains_marker_and_preserves_output(monkeypatch):
-    session = CdbDebuggerSession()
-    session.state = DebugState.STOPPED
-    monkeypatch.setattr(session, "_write", Mock())
-    for line in ["[调试输出] 保留", "Syntax error at '<EOL>'", "0:000> __SULANG_CDB_COMMAND_1__",
-                 "0:000> int 0n42", "0:000> __SULANG_CDB_COMMAND_2__"]:
-        session._events.put(line)
-    with pytest.raises(ValueError, match="Syntax error"):
-        session.evaluate("x +")
-    assert session.evaluate("x") == "int 0n42"
-    assert session.poll_events() == [DebugEvent("output", {"text": "[调试输出] 保留"})]
 
 
 def test_stopped_queries_return_to_ui_without_blocking(qtbot, monkeypatch):
@@ -327,28 +313,7 @@ def test_stop_drops_old_result_and_cancels_remaining_query():
     assert service.take_inspection() is None
 
 
-def test_cdb_command_echo_cannot_finish_query(monkeypatch):
-    session = CdbDebuggerSession()
-    session.state = DebugState.STOPPED
-    monkeypatch.setattr(session, "_write", Mock())
-    session._events.put("0:000> dv /t; .echo __SULANG_CDB_COMMAND_1__")
-    session._events.put("int x = 0n42")
-    session._events.put("__SULANG_CDB_COMMAND_1__")
-    assert session.list_variables() == [("x", "0n42")]
-
-
-def test_cdb_unrelated_output_does_not_extend_deadline(monkeypatch):
-    session = CdbDebuggerSession()
-    session.state = DebugState.STOPPED
-    monkeypatch.setattr(session, "_write", Mock())
-    monkeypatch.setattr("debug.cdb_session.monotonic", Mock(side_effect=[0, 1, 11]))
-    session._events.put("无关输出")
-    session._events.put("__SULANG_CDB_COMMAND_1__")
-    with pytest.raises(TimeoutError):
-        session.list_frames()
-
-
-@pytest.mark.parametrize("backend", [MiDebuggerSession, CdbDebuggerSession])
+@pytest.mark.parametrize("backend", [MiDebuggerSession])
 def test_output_flood_preserves_protocol_and_latest_lines(backend):
     session = backend()
     session.process = Mock()
@@ -357,7 +322,7 @@ def test_output_flood_preserves_protocol_and_latest_lines(backend):
     for i in range(15000):
         session._events.put(f"[调试输出] {i}")
         if i == 120:
-            session._events.put("1^done" if backend is MiDebuggerSession else "__SULANG_CDB_COMMAND_1__")
+            session._events.put("1^done")
     session._events.put("[调试输出] " + "甲" * 1100000)
     session._command("test")
     session._events.finish()
@@ -417,15 +382,6 @@ def test_unknown_mi_insertion_does_not_claim_other_breakpoint(monkeypatch):
     with pytest.raises(TimeoutError):
         session.add_breakpoint("a", 2)
     assert not session._breakpoint_numbers
-
-
-def test_cdb_missing_query_boundary_cannot_confirm_deletion(monkeypatch):
-    session = CdbDebuggerSession()
-    session._breakpoint_numbers[("a", 2)] = "7"
-    monkeypatch.setattr(session, "_command", Mock(side_effect=[TimeoutError, []]))
-    with pytest.raises(TimeoutError):
-        session.remove_breakpoint("7")
-    assert session._breakpoint_numbers == {("a", 2): "7"}
 
 
 def test_mi_output_cannot_change_session_state():

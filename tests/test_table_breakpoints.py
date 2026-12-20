@@ -231,9 +231,9 @@ def test_runtime_breakpoint_uses_statement_identity(tmp_path: Path):
         service.add_breakpoint("file", 999, "missing-statement")
 
 
-def test_table_breakpoint_with_moved_line_reaches_real_cdb(tmp_path: Path, msvc_tools):
-    """表格行移动后仍按语句 ID 安装断点，并由随附 CDB 实际命中。"""
-    configuration, _ = msvc_tools
+def test_table_breakpoint_with_moved_line_reaches_real_lldb(tmp_path: Path, llvm_tools):
+    """表格行移动后仍按语句 ID 安装断点，并由随附 LLDB 实际命中。"""
+    configuration, _ = llvm_tools
     configuration.working_directory = "."
     program = create_project("console", name="TableBreakpoint")
     routine = program.assemblies[0].subroutines[0]
@@ -270,10 +270,12 @@ def test_table_breakpoint_with_moved_line_reaches_real_cdb(tmp_path: Path, msvc_
         assert service.loaded_breakpoint_count == 1
         deadline = time.monotonic() + 10
         stopped = False
+        observations = []
         while time.monotonic() < deadline:
             events = service.poll_events()
-            if any(event.kind == "stopped" and event.payload.get("reason") == "breakpoint-or-step"
-                   and event.payload.get("fullname") == target.breakpoints[0][0]
+            observations.extend(events)
+            if any(event.kind == "stopped" and event.payload.get("reason") in {"breakpoint-hit", "breakpoint-or-step"}
+                   and Path(event.payload.get("fullname", "")).name == Path(target.breakpoints[0][0]).name
                    and event.payload.get("line") == str(target.breakpoints[0][1])
                    for event in events):
                 stopped = True
@@ -281,6 +283,6 @@ def test_table_breakpoint_with_moved_line_reaches_real_cdb(tmp_path: Path, msvc_
             if any(event.kind == "exited" for event in events):
                 break
             time.sleep(0.02)
-        assert stopped, "CDB 未命中表格语句断点"
+        assert stopped, (target.breakpoints, observations)
     finally:
         service.stop()

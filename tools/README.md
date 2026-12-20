@@ -1,5 +1,10 @@
 # IDE 便携构建与调试工具
 
+当前默认工具链为 `tools/llvm` 的 LLVM-MinGW UCRT（Clang/libc++/LLD）。
+Win32 使用 `debuggers/x86/lldb-mi.exe`，x64 使用 `bin/lldb-mi.exe`；需要保留依赖 DLL 与许可证。
+支持库重编：`.venv/Scripts/python.exe -B tools/build_llvm_libraries.py --toolchain tools/llvm`。
+迁移范围与待清理的历史分支见 [LLVM 迁移验证](../docs/LLVM迁移验证.md)。工具链维护入口统一使用 LLVM。
+
 ## Agent 互联网 API 兼容探测
 
 探测器仅发送合成消息，结果不保存 URL、模型名、提示词、响应正文、项目源码或密钥：
@@ -47,94 +52,17 @@ $env:EIDE_AGENT_COMPAT_REMOTE_KEY = "独立测试密钥"
 校验器会自动从组件邻近的 `modules` 目录、用户模块目录和 IDE 内置 `lib` 解析依赖。私有 SDK 或
 尚未安装的依赖可重复传入 `--dependency-dir path\to\modules`；待校验清单始终优先于同 ID 已安装版本。
 
-此目录用于随 SuLang IDE 保存普通 Windows 项目和窗口项目共用的 MSVC、MFC、Windows SDK 与 CDB。CMake、Ninja、GCC、GDB 不再随 IDE 内置发布；需要 MinGW/GCC 时在项目环境中手动指定外部工具路径。安装完成后，IDE 从自身目录解析 MSVC/CDB，不要求用户配置系统 PATH。
+## 构建与发布
 
-## 单独下载与只读检查
+`build_e_packager.py --force` 用 LLVM 分别构建 x64 解包器与 Win32 属性工作进程。
+`generate_release_manifest.py --require-tools` 记录 LLVM 来源、版本和工具摘要。
+`probe_llvm_mingw.py` 为独立构建探针，结果见 `docs/llvm_mingw_probe_results.json`。
+`verify_llvm_exports.py` 验证双架构四模板 CMake 编译链接与控制台/窗口缓存，
+使用系统 CMake 和虚拟环境中的 Ninja；临时工程位于系统临时目录并自动回收。
+`verify_llvm_exports.py --extended` 只跑双架构三库实际调用、模块打包与宿主链接运行，
+以及 Release/RelWithDebInfo/MinSizeRel 退出码验证，避免重复执行窗口冷编。
 
-公开源码和默认便携目录不包含 `msvc`。用户按 [MSVC 工具链下载与配置](../docs/MSVC工具链下载与配置.md)
-从维护者提供的夸克、百度或迅雷网盘单独下载，链接和提取码统一见上述说明；维护者提供的压缩包大小为 1.32 GB，SHA-256 已公布在上述说明和 README 下载区，实际包名仍待补充。
-下载后按公布的 SHA-256 校验，再把完整目录放到 IDE 的 `tools/msvc`。
-网盘安装后重启 IDE 并保持自动工具链，不需要再点击收集按钮。
-
-```powershell
-.venv\Scripts\python.exe tools\check_msvc_environment.py
-```
-
-只读检查不执行编译器，也不验证来源、授权或真实编译能力。发布网盘包前仍需核对微软各组件再分发许可。
-
-本地 `tools/msvc` 已按实际支持范围精简为 **x64 + Win32(x86)**：删除 arm/arm64 工具与库、
-Spectre 变体库、onecore/UWP/Store CRT、内核模式（km）SDK、XAML 编译器、调试器分发包，
-以及重复的 `tools/msvc.zip`（需要时可重新下载网盘包）。目录从约 5.8 GB 降到约 2.26 GB，
-`inspect_msvc_bundle` 仍判定完整，x64/Win32 均可正常编译。重新用“收集本机 MSVC/CDB 环境”
-生成时会复制完整架构，如需保持精简需按上述清单再次清理。
-
-已有微软官方安装环境的用户，可在 IDE 中打开“项目环境…”（Alt+Enter），进入“环境变量”页，点击“收集本机 MSVC/CDB 环境”。保持“使用 IDE 管理的工具链（推荐）”勾选即可。
-
-源码运行时，也可以在项目根目录执行：
-
-```powershell
-.venv\Scripts\python.exe tools\collect_msvc_environment.py
-```
-
-安装后的布局：
-
-```text
-tools/
-  msvc/
-    compiler/
-      bin/HostX64/x64/cl.exe
-      bin/HostX64/x86/cl.exe
-      include/...
-      lib/...
-      atlmfc/include/...
-      atlmfc/lib/...
-    windows_sdk/
-      bin/x64/rc.exe
-      include/...
-      lib/...
-      redist/...
-    debuggers/x64/cdb.exe
-    redist/...
-    licenses/...
-    manifest.json
-```
-
-`tools/msvc` 由本机已安装且获许可的 Visual Studio、MFC、Windows SDK 和 Debugging Tools
-收集，命令如下：
-
-```powershell
-.venv\Scripts\python.exe tools\collect_msvc_environment.py
-```
-
-收集过程使用临时目录和完整性检查，失败时保留原环境。IDE 优先使用该便携环境构建 MFC 项目；
-MFC 与 CRT 采用静态链接，Debug 的 PDB 与 EXE 一起发布。CDB 及依赖已保存在目录中，IDE 当前
-Win32/x64 控制台、普通 C++ 和 MFC 项目使用对应位数的 CDB/PDB；手动配置的 MinGW 项目仍可使用 GDB/MI。
-
-MSVC 目录需要保留完整 DLL、头文件、库文件、数据文件和许可证，不能仅复制 `.exe`。源码运行使用仓库根目录的 `tools`；打包运行使用 IDE 可执行程序旁的 `tools`。工具链独立分发时也必须核对许可并保留要求的材料，不能因为复制完整目录就认定有权公开分发。
-
-便携目录由 `tools/package_windows.ps1` 生成，默认不要求或复制 MSVC，只复制维护脚本；用户另装工具链。
-此目录仍需 Python 和 PySide6，不是单文件 IDE EXE。源码 ZIP 的 Git 归档命令见[开源发布准备](../docs/开源发布准备.md)。
-
-```powershell
-.\tools\package_windows.ps1 -Output dist\sulang-ide
-```
-
-仅在确认有权分发并明确需要包含工具链时传 `-IncludeToolchain`。该模式预检所需 MSVC/MFC、SDK 和 CDB，并复制 `tools` 下的解压工具，排除重复安装档 `tools/msvc.zip`。
-输出目录不能放在 `tools` 内部，防止递归复制；不会覆盖无标记的用户目录。
-
-当前 `tools/msvc` 约 4.87 GiB，包含 x64 与 Win32 编译库、SDK、调试器和再分发文件。发布前需
-核对微软许可；收集脚本不会在 `manifest.json` 中保存开发机的绝对安装路径。
-
-MSVC/CDB 版本来自本机已安装且获许可的 Visual Studio、Windows SDK 和 Debugging Tools；
-收集脚本不保存本机绝对路径。CMake、Ninja、MinGW/GDB 如需使用，应由用户自行维护并在项目中配置。
-
-当前随 IDE 不再下载第三方开源工具包：
-
-| 组件 | 来源 | 说明 |
-| --- | --- | --- |
-| MSVC/MFC、Windows SDK、CDB | 本机已安装组件 | 由 `tools/collect_msvc_environment.py` 收集到 `tools/msvc` |
-
-收集脚本使用临时目录和完整性检查，不修改系统 PATH、注册表或管理员目录。收集失败时保留现有完整环境。IDE 所在目录需要可写。
-
-项目自己的配置和生成源码存放于项目内 `.sulang`，发布产物存放于项目根目录 `build/32/<配置>`、`build/64/<配置>` 或 `build/ARM64/<配置>`，不存放在这里。IDE 会核对 MSVC 目标和最终 PE 架构，避免目录名称与程序真实位数不一致。详细配置、兼容行为和排错见 [IDE 构建与调试环境](../docs/IDE环境说明.md)。
+便携打包：`tools/package_windows.ps1 -Output dist/sulang-ide`；
+默认不复制工具链，`-IncludeToolchain` 会检查 LLVM 并复制工具依赖，排除退役工具包。
+不得仅分发几个 EXE，须保留 LLVM 的 DLL、头文件、库和许可证。
 

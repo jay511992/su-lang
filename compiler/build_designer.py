@@ -1,41 +1,46 @@
-"""用项目随附的 x64 MSVC 编译独立的 DUI 设计宿主。"""
+"""用独立 LLVM-MinGW 编译 DUI 设计宿主。"""
 
+import argparse
 import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from compiler.designer_scene import HOST_NAME
-from compiler.msvc_bundle import portable_msvc_environment
+from compiler.environment import ide_tools_root
+from compiler.llvm_mingw import build_commands, is_llvm_mingw
+from model.build_configuration import BuildConfiguration
+from model.project_templates import create_project
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "tools" / HOST_NAME
 
 
-def build() -> None:
-    bundle = ROOT / "tools" / "msvc"
-    env, error = portable_msvc_environment(bundle, "x64", dict(os.environ))
-    if error:
-        raise RuntimeError(error)
-    cl = bundle / "compiler/bin/HostX64/x64/cl.exe"
-    dui = ROOT / "third_party/duilib/DuiLib"
-    sources = sorted([*dui.rglob("*.cpp"), *dui.rglob("*.c")])
-    if not sources:
-        raise FileNotFoundError(dui)
-    flags = [str(cl), "/nologo", "/EHsc", "/MT", "/O1", "/Gy", "/DNDEBUG", "/DUNICODE", "/D_UNICODE",
-             "/DUILIB_STATIC", "/D_HAS_STD_BYTE=0", "/D_CRT_SECURE_NO_WARNINGS", "/D_WIN32_WINNT=0x0601",
-             "/wd4091", "/wd4819", f"/I{dui}"]
-    libs = "user32 gdi32 gdiplus comctl32 ole32 oleaut32 uuid advapi32 shell32 shlwapi winmm msimg32 comdlg32 imm32 version"
-    with TemporaryDirectory(dir=HOST.parent) as directory:
-        work = Path(directory)
-        subprocess.run([*flags, "/MP", "/std:c++17", "/c", *sources], cwd=work, env=env, check=True)
-        subprocess.run([
-            *flags, "/std:c++20", "/utf-8", "/wd4828", f"/I{ROOT / 'lib/dui_sdk/include'}",
-            Path(__file__).with_name("dui_designer.cpp"), *sorted(work.glob("*.obj")),
-            f"/Fe:{HOST.name}", "/link", "/OPT:REF", "/OPT:ICF", *[f"{lib}.lib" for lib in libs.split()],
-        ], cwd=work, env=env, check=True)
-        (work / HOST.name).replace(HOST)
+def build(compiler: Path | None = None, output: Path | None = None) -> None:
+    cl = compiler.resolve() if compiler else ide_tools_root() / "llvm/bin/x86_64-w64-mingw32-clang++.exe"
+    env = dict(os.environ)
+    destination = output.resolve() if output else HOST
+    if is_llvm_mingw(str(cl)):
+        with TemporaryDirectory(dir=HOST.parent) as temporary:
+            work = Path(temporary)
+            program = create_project("window", "设计宿主")
+            commands = build_commands(program, ROOT, BuildConfiguration(), str(cl), work,
+                                      [ROOT / "compiler/dui_designer.cpp"], Path(HOST.name), [], ([], [], [], []))
+            # 宿主协议入口是 main，而不是用户窗口项目的 wWinMain。
+            commands[-1] = [item for item in commands[-1] if item not in {"-mwindows", "-municode"}]
+            for command in commands:
+                result = subprocess.run(command, cwd=work, env=env, capture_output=True, check=False)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (work / HOST.name).replace(destination)
+        return
+    raise ValueError("设计器仅支持独立 LLVM-MinGW 编译器")
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description="使用独立 LLVM-MinGW 构建设计器")
+    parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--output", type=Path)
+    arguments = parser.parse_args()
+    build(arguments.compiler, arguments.output)

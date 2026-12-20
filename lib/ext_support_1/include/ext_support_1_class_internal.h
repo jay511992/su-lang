@@ -73,19 +73,15 @@ inline std::string Utf8(const std::wstring &value) {
     return WideToUtf8(value);
 }
 
-// 进程内指针读取：地址来自调用方，必须用 SEH 隔离非法地址，避免整个进程崩溃。
-// 该函数刻意不持有任何需要 C++ 栈展开的局部对象。
+// 通过系统内存访问接口核对地址与实际字节数，不依赖 MSVC SEH 语法。
 template <typename T>
 bool ReadPointerValue(std::intptr_t address, T *output) {
     if (address == 0 || output == nullptr) {
         return false;
     }
-    __try {
-        *output = *reinterpret_cast<const T *>(address);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(address),
+                             output, sizeof(T), &copied) && copied == sizeof(T);
 }
 
 template <typename T>
@@ -93,36 +89,27 @@ bool WritePointerValue(std::intptr_t address, const T &value) {
     if (address == 0) {
         return false;
     }
-    __try {
-        *reinterpret_cast<T *>(address) = value;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
+    SIZE_T copied = 0;
+    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(address),
+                              &value, sizeof(T), &copied) && copied == sizeof(T);
 }
 
 inline bool ReadPointerBytes(std::intptr_t address, std::size_t size, void *output) {
     if (address == 0 || output == nullptr || size == 0) {
         return false;
     }
-    __try {
-        std::memcpy(output, reinterpret_cast<const void *>(address), size);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(address),
+                             output, size, &copied) && copied == size;
 }
 
 inline bool WritePointerBytes(std::intptr_t address, const void *data, std::size_t size) {
     if (address == 0 || data == nullptr || size == 0) {
         return false;
     }
-    __try {
-        std::memcpy(reinterpret_cast<void *>(address), data, size);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
+    SIZE_T copied = 0;
+    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(address),
+                              data, size, &copied) && copied == size;
 }
 
 inline std::string UrlEncode(std::string_view value) {

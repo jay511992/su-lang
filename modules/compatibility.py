@@ -131,12 +131,12 @@ def detect_toolchain(
     operating_system: str | None = None,
 ) -> str:
     """根据项目编译器配置返回稳定工具链标识。"""
-    if uses_dui:
-        return "msvc"
     name = Path(compiler).name.casefold()
+    if "-w64-mingw32-clang++" in name:
+        return "llvm-mingw"
     system_name = (operating_system or platform_module.system()).strip().casefold()
-    if name in {"cl", "cl.exe"}:
-        return "msvc"
+    if name in {"cl", "cl.exe", "clang-cl", "clang-cl.exe"}:
+        return "unsupported"
     if "clang" in name:
         return "clang"
     if "mingw" in compiler.casefold():
@@ -144,7 +144,7 @@ def detect_toolchain(
     if name in {"gcc", "gcc.exe", "g++", "g++.exe", "c++", "c++.exe"}:
         return "mingw" if system_name in {"windows", "win32"} else "gcc"
     if not name:
-        return "msvc" if system_name in {"windows", "win32"} else "gcc"
+        return "llvm-mingw" if system_name in {"windows", "win32"} else "gcc"
     return name.removesuffix(".exe")
 
 
@@ -191,6 +191,8 @@ def compatibility_issues(
     abi_name = abi.casefold()
     if abi_name == "msvc" and normalized_toolchain != "msvc":
         issues.append(f"ABI msvc 与工具链 {toolchain} 不兼容")
+    elif abi_name == "llvm-mingw" and normalized_toolchain != "llvm-mingw":
+        issues.append(f"ABI llvm-mingw 与工具链 {toolchain} 不兼容")
     elif abi_name == "itanium" and normalized_toolchain not in {"mingw", "gcc", "clang"}:
         issues.append(f"ABI itanium 与工具链 {toolchain} 不兼容")
     return issues

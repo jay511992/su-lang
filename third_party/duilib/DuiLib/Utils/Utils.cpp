@@ -890,7 +890,7 @@ namespace DuiLib
 					pItem->pPrev = NULL;
 					pItem->pNext = m_aT[slot];
 					pItem->pNext->pPrev = pItem;
-					//½«itemÒÆ¶¯ÖÁÁ´ÌõÍ·²¿
+					//å°†itemç§»åŠ¨è‡³é“¾æ¡å¤´éƒ¨
 					m_aT[slot] = pItem;
 				}
 				return pItem->Data;
@@ -976,7 +976,7 @@ namespace DuiLib
 
 	LPCTSTR CDuiStringPtrMap::GetAt(int iIndex) const
 	{
-		if( m_nBuckets == 0 || GetSize() == 0 ) return false;
+		if( m_nBuckets == 0 || GetSize() == 0 ) return nullptr;
 
 		int pos = 0;
 		int len = m_nBuckets;

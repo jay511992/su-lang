@@ -15,7 +15,6 @@ from uuid import uuid4
 from compiler.cpp_generator import CppGenerator, CppProject
 from compiler.dui_generator import DuiProjectGenerator
 from compiler.environment import (
-    detect_msvc_environment,
     ide_application_root,
     managed_platform_error,
     process_environment,
@@ -23,13 +22,9 @@ from compiler.environment import (
     resolve_toolchain_configuration,
     tool_environment,
 )
-from compiler.msvc_cache import (
-    CompositeObjectCache,
-    DuiBaseObjectCache,
-    MsvcObjectBuildCache,
-    file_signature,
-    tree_signature,
-)
+from compiler.llvm_inputs import tool_environment_signature, tree_signature
+from compiler.llvm_mingw import build_commands as llvm_mingw_commands
+from compiler.llvm_mingw import is_llvm_mingw
 from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
 from compiler.output_integrity import output_digests
 from compiler.picture_assets import materialize_picture_resources
@@ -107,7 +102,7 @@ def _excluded_module_assemblies(program: Program) -> set[str]:
 
 class BuildManager:
     # 直接编译参数发生变化时递增，防止更新 IDE 后复用旧参数生成的产物。
-    DIRECT_BUILD_RECIPE_VERSION = 8
+    DIRECT_BUILD_RECIPE_VERSION = 9
     _DUI_SDK_INCLUDE = Path(__file__).resolve().parents[1] / "lib" / "dui_sdk" / "include"
     _PE_MACHINES: ClassVar[dict[str, tuple[int, str]]] = {
         "Win32": (0x014C, "x86"),
@@ -477,34 +472,7 @@ class BuildManager:
                 output_path=output_path, source_files=[],
             )
         environment = tool_environment(root, process_environment(config.environment))
-        uses_msvc = (
-            project_metadata.ui_framework(program.metadata) == "dui"
-            or Path(config.compiler).name.casefold() == "cl.exe"
-            or (os.name == "nt" and config.auto_toolchain and config.platform in {"Win32", "x64"})
-        )
-        if uses_msvc:
-            msvc = detect_msvc_environment(root, config)
-            compiler = msvc["compiler"]
-            environment = msvc["environment"]
-        else:
-            msvc = None
-            compiler = resolve_executable(config.compiler or "c++", root, environment)
-        if msvc is not None and (msvc["error"] or not self._is_msvc_compiler(compiler)):
-            fallback = (
-                "DUI 项目必须使用安装了 C++ DUI 组件的 cl.exe。"
-                if project_metadata.ui_framework(program.metadata) == "dui"
-                else "普通 MSVC 项目必须使用完整的 cl.exe、C++ 标准库和 Windows SDK 环境。"
-            )
-            return BuildResult(
-                False,
-                False,
-                [],
-                msvc["error"] or fallback,
-                generated,
-                [],
-                output_path=output_path,
-                source_files=[],
-            )
+        compiler = resolve_executable(config.compiler or "c++", root, environment)
         platform_error = self._compiler_platform_error(
             compiler,
             config,
@@ -547,13 +515,10 @@ class BuildManager:
             runtime_files,
             root,
             debug_output=debug_output,
+            environment=environment,
         )
         token.check()
-        needs_debug_symbols = (
-            debug_output and msvc is not None and target_kind != "static"
-            and config.name in {"Debug", "RelWithDebInfo"}
-        )
-        has_debug_symbols = not needs_debug_symbols or output_path.with_suffix(".pdb").is_file()
+        has_debug_symbols = True
         cached_files: list[Path] = []
         if publish_output and not force_rebuild and has_debug_symbols and self._can_reuse_build(
             build_dir,
@@ -604,7 +569,15 @@ class BuildManager:
                 shutil.rmtree(compile_root, ignore_errors=True)
                 return BuildResult(False, False, commands[-1], "找不到 C++ 编译器，请配置 compiler。", generated, commands, output_path=output_path, source_files=sources)
             object_cache = getattr(commands, "cache", None)
-            if object_cache is None and publish_output and msvc is None and target_kind != "static" and len(compile_sources) > 1 and len(commands) == 1:
+            if object_cache is None and publish_output and is_llvm_mingw(compiler):
+                mapping = dict(zip(compile_sources, sources, strict=True))
+                mapping.update({
+                    compile_root / path.relative_to(source_dir): path
+                    for path in generated if path.suffix.lower() in {".hpp", ".h", ".hh", ".hxx"}
+                })
+                object_cache = ObjectBuildCache(build_dir / "llvm-objects", compile_root, mapping)
+                commands = object_cache.plan_commands(commands, environment, rebuild=force_rebuild)
+            if object_cache is None and publish_output and target_kind != "static" and len(compile_sources) > 1 and len(commands) == 1:
                 # 源码支持库仍按用户源码编译，单文件修改时仅复用依赖未变化的
                 # 目标文件。缓存按项目、平台和配置存放，清理构建时一并删除。
                 mapping = dict(zip(compile_sources, sources, strict=True))
@@ -735,6 +708,7 @@ class BuildManager:
         root: Path,
         *,
         debug_output: bool = False,
+        environment: dict[str, str] | None = None,
     ) -> str:
         """收集直接编译输入，避免调试每次都重新编译未变化源码。"""
         generated_inputs = []
@@ -799,6 +773,9 @@ class BuildManager:
             "module_references": [reference.to_dict() for reference in program.module_references],
             "configuration": build_config,
             "compiler": cls._file_signature(Path(compiler)) if Path(compiler).is_file() else compiler,
+            "tools": tool_environment_signature(environment or process_environment(config.environment)),
+            "duilib": tree_signature(Path(__file__).resolve().parents[1] / "third_party/duilib/DuiLib")
+            if project_metadata.ui_framework(program.metadata) == "dui" else "",
             "generated": generated_inputs,
             "sources": file_inputs,
             "headers": header_inputs,
@@ -1002,26 +979,37 @@ class BuildManager:
                         environment: dict[str, str] | None = None,
                         *, force_rebuild: bool = False, object_root: Path | None = None,
                         duilib_cache_root: Path | None = None) -> list[list[str]]:
+        commands = self._build_driver_commands(
+            program, project_root, config, source_dir, compiler, target_kind, compile_root,
+            compile_sources, output_path, definitions, environment, force_rebuild=force_rebuild,
+            object_root=object_root, duilib_cache_root=duilib_cache_root,
+        )
+        return commands
+
+    def _build_driver_commands(self, program: Program, project_root: Path, config: BuildConfiguration, source_dir: Path,
+                        compiler: str, target_kind: str, compile_root: Path, compile_sources: list[Path],
+                        output_path: Path, definitions: list[str],
+                        environment: dict[str, str] | None = None,
+                        *, force_rebuild: bool = False, object_root: Path | None = None,
+                        duilib_cache_root: Path | None = None) -> list[list[str]]:
         """组装 static/shared/executable 目标的直接编译命令。"""
         if not compiler:
             return [[config.compiler or "c++"]]
-        if project_metadata.ui_framework(program.metadata) == "dui":
-            return self._build_msvc_dui_commands(
-                program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
-                environment, force_rebuild=force_rebuild, source_dir=source_dir, object_root=object_root,
-                duilib_cache_root=duilib_cache_root,
+        if is_llvm_mingw(compiler):
+            if target_kind in {"shared", "module"}:
+                macro = getattr(self.generator, "_building_macro", "")
+                if macro:
+                    definitions = [*definitions, f"-D{macro}"]
+            return llvm_mingw_commands(
+                program, project_root, config, compiler, compile_root, compile_sources,
+                output_path, definitions, self._module_build_flags(program, project_root),
             )
         # 共享库/模块通过 API 宏切换 dllimport 与 dllexport。直接编译不会收到
-        # CMake 的目标定义，因此 MSVC/GNU 编译库时都必须显式加入 BUILDING 宏。
+        # CMake 的目标定义，因此直接编译库时必须显式加入 BUILDING 宏。
         if target_kind in {"shared", "module"}:
             building_macro = getattr(self.generator, "_building_macro", "")
             if building_macro and f"-D{building_macro}" not in definitions:
                 definitions = [*definitions, f"-D{building_macro}"]
-        if self._is_msvc_compiler(compiler):
-            return self._build_msvc_commands(
-                program, project_root, config, compiler, compile_root, compile_sources, output_path, definitions,
-                environment, force_rebuild=force_rebuild, source_dir=source_dir, object_root=object_root,
-            )
         include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
         commands: list[list[str]] = []
         compile_flags, link_flags = self._gnu_configuration_flags(config, compile_root, source_dir)
@@ -1197,10 +1185,6 @@ class BuildManager:
         }
         return [item for item in candidates if item[1].casefold() in imports]
 
-    @staticmethod
-    def _is_msvc_compiler(compiler: str) -> bool:
-        return bool(compiler) and Path(compiler).name.casefold() == "cl.exe"
-
     @classmethod
     def _compiler_platform_error(
         cls,
@@ -1210,7 +1194,7 @@ class BuildManager:
         environment: dict[str, str],
     ) -> str:
         """在编译前检查 GNU 工具链的真实目标架构。"""
-        if not compiler or detect_toolchain(compiler) not in {"mingw", "gcc", "clang"}:
+        if not compiler or detect_toolchain(compiler) not in {"mingw", "gcc", "clang", "llvm-mingw"}:
             return ""
         try:
             completed = subprocess.run(
@@ -1309,360 +1293,6 @@ class BuildManager:
                 files.append((source, resource.path.replace("\\", "/")))
         return files
 
-    def _build_msvc_dui_commands(
-        self,
-        program: Program,
-        project_root: Path,
-        config: BuildConfiguration,
-        compiler: str,
-        compile_root: Path,
-        compile_sources: list[Path],
-        output_path: Path,
-        definitions: list[str],
-        environment: dict[str, str] | None = None,
-        *,
-        force_rebuild: bool = False,
-        source_dir: Path | None = None,
-        object_root: Path | None = None,
-        duilib_cache_root: Path | None = None,
-    ) -> list[list[str]]:
-        """构造 duilib 静态链接的 MSVC 编译命令。
-
-        duilib 上游源码是 GBK 编码，必须单独编译且不能加 /utf-8；
-        SuLang 生成的 C++ 文件是 UTF-8，使用 /utf-8 编译后与 duilib 对象文件链接。
-        """
-        if not self._is_msvc_compiler(compiler):
-            return [[compiler or "cl.exe"]]
-        include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
-        translated_definitions = [f"/D{item[2:]}" for item in definitions if item.startswith("-D")]
-        translated_includes = [f"/I{item[2:]}" for item in include_dirs if item.startswith("-I")]
-        translated_library_dirs = [f"/LIBPATH:{item[2:]}" for item in library_dirs if item.startswith("-L")]
-        translated_libraries = [
-            f"{item[2:]}.lib" if item.startswith("-l") else item
-            for item in libraries
-        ]
-        sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-        duilib_source_dir = Path(__file__).resolve().parents[1] / "third_party" / "duilib" / "DuiLib"
-        if not duilib_source_dir.is_dir():
-            raise ValueError(f"未找到 duilib 源码目录：{duilib_source_dir}")
-        # duilib 源码必须位于 ASCII 编译工作区内： cl 以 compile_root 为 cwd，
-        # 同时也避免 IDE 安装在非 ASCII 路径时编译器无法解析源文件。
-        duilib_workspace = compile_root / "duilib_src"
-        shutil.copytree(duilib_source_dir, duilib_workspace, dirs_exist_ok=True)
-        duilib_sources = sorted([
-            *duilib_workspace.rglob("*.cpp"),
-            *duilib_workspace.rglob("*.c"),  # stb_image.c 提供图片解码实现
-        ])
-        # 内置组件 SDK 是 DUI 项目的默认能力，不依赖项目显式添加模块引用。
-        sdk_include = self._DUI_SDK_INCLUDE
-        sdk_workspace = compile_root / "dui_sdk_include"
-        if sdk_include.is_dir():
-            shutil.copytree(sdk_include, sdk_workspace, dirs_exist_ok=True)
-        normal_source_dir, normal_build_root = config.resolve_directories(project_root)
-        source_dir = source_dir or normal_source_dir
-        duilib_object_dir = (
-            (duilib_cache_root or normal_build_root) / "objects" / "dui"
-            / config.platform_directory() / config.name
-        )
-        # 基础库对象放在持久目录：源码和编译参数不变时直接复用，避免每次
-        # 构建都重新编译 35 个 duilib 源文件。
-        duilib_object_dir.mkdir(parents=True, exist_ok=True)
-        duilib_objects = [duilib_object_dir / f"{source.stem}.obj" for source in duilib_sources]
-        duilib_arguments = [self._compile_source_argument(path, compile_root) for path in duilib_sources]
-        common_flags = [
-            "/nologo",
-            "/EHsc",
-            "/MP",
-            "/FS",
-            # duilib 与 CRT 均为静态链接，生成程序不依赖目标机器预装运行库。
-            "/MT",
-            "/DUNICODE",
-            "/D_UNICODE",
-            "/DUILIB_STATIC",
-            # C++17 的 std::byte 会与 GDI+ 的 byte 冲突（C2872）。
-            "/D_HAS_STD_BYTE=0",
-            "/D_CRT_SECURE_NO_WARNINGS",
-            "/D_WIN32_WINNT=0x0601",
-        ]
-        optimization = "/Od" if config.name == "Debug" else ("/O1" if config.name == "MinSizeRel" else "/O2")
-        release_definition = [] if config.name == "Debug" else ["/DNDEBUG"]
-        duilib_flags = [
-            *common_flags,
-            "/std:c++17",
-            optimization,
-            *release_definition,
-            "/Gy",
-            # 上游头文件保留历史 typedef，且少量源码混用 UTF-8/GBK；
-            # 这两类告警不属于项目代码，也不影响生成结果。
-            "/wd4091",
-            "/wd4819",
-        ]
-        duilib_key = hashlib.sha256(json.dumps({
-            "version": 1,
-            "sources": tree_signature(duilib_source_dir),
-            "compiler": file_signature(Path(compiler)),
-            "flags": duilib_flags,
-        }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        duilib_cache = DuiBaseObjectCache(duilib_object_dir, duilib_key, duilib_objects)
-        skip_duilib = duilib_cache.plan(rebuild=force_rebuild)
-        duilib_command = [
-            compiler,
-            *duilib_flags,
-            f"/I{duilib_workspace}",
-            "/c",
-            *duilib_arguments,
-            f"/Fo{duilib_object_dir}\\",
-        ]
-        # 窗体 XML 以 RCDATA 资源编入 EXE：duilib 的 CDialogBuilder 只有收到整数
-        # 资源 ID 时才走 FindResource（Core/UIDlgBuilder.cpp:25），字符串形式只当文件路径。
-        resource_script = compile_root / "SuDuiResources.rc"
-        resource_object = compile_root / "SuDuiResources.res"
-        resource_commands: list[list[str]] = []
-        if resource_script.is_file():
-            rc_tool = resolve_executable("rc.exe", project_root, environment or {}) or "rc.exe"
-            resource_commands.append([
-                rc_tool,
-                "/nologo",
-                f"/I{compile_root}",
-                f"/fo{resource_object.name}",
-                resource_script.name,
-            ])
-        commands: BuildCommands = BuildCommands()
-        if not skip_duilib:
-            commands.append(duilib_command)
-        su_objects = [compile_root / f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
-        su_compile_base = [
-            compiler,
-            *common_flags,
-            "/std:c++20",
-            "/utf-8",
-            # duilib 头文件为 GBK 编码，包含在 UTF-8 编译单元中会产生 C4828 警告。
-            "/wd4828",
-            # duilib 公共头文件保留历史 typedef，宿主代码包含时会触发 C4091。
-            "/wd4091",
-            *translated_definitions,
-            "/I.",
-            "/Idui_sdk_include",
-            f"/I{duilib_workspace}",
-            *translated_includes,
-        ]
-        if config.name in {"Debug", "RelWithDebInfo"}:
-            optimization = "/Od" if config.name == "Debug" else "/O2"
-            su_compile_base.extend([
-                # /Z7 把调试信息写入对象文件，避免逐文件编译时共享 PDB 被覆盖。
-                "/Z7",
-                optimization,
-                *(["/DNDEBUG"] if config.name == "RelWithDebInfo" else []),
-                "/Gy",
-                "/Gw",
-                "/experimental:deterministic",
-                f"/pathmap:{compile_root.resolve()}={source_dir}",
-            ])
-        else:
-            optimization = "/O1" if config.name == "MinSizeRel" else "/O2"
-            su_compile_base.extend([optimization, "/DNDEBUG", "/Gy", "/Gw"])
-        su_compile_commands = [
-            [*su_compile_base, "/c", source, f"/Fo{object_path.name}"]
-            for source, object_path in zip(sources, su_objects, strict=True)
-        ]
-        cache_dir = (
-            (object_root or normal_build_root) / "objects" / "msvc"
-            / config.platform_directory() / config.name / f"dui_{output_path.stem}"
-        )
-        include_paths = [
-            compile_root,
-            sdk_workspace,
-            duilib_workspace,
-            *[Path(item[2:]) for item in translated_includes if item.startswith("/I")],
-        ]
-        object_cache = MsvcObjectBuildCache(
-            cache_dir,
-            compile_root,
-            dict(zip(compile_sources, compile_sources, strict=True)),
-            compiler=compiler,
-            environment=environment or {},
-            include_dirs=include_paths,
-            header_files=[],
-        )
-        commands.extend(
-            object_cache.plan(su_compile_commands, compile_sources, rebuild=force_rebuild)
-        )
-        commands.extend(resource_commands)
-        commands.cache = CompositeObjectCache(duilib_cache, object_cache)
-        link_command = [
-            compiler,
-            "/nologo",
-            f"/Fe:{output_path.name}",
-            *[path.name for path in su_objects],
-            *[str(path) for path in duilib_objects],
-            *([resource_object.name] if resource_commands else []),
-            "/link",
-            "/SUBSYSTEM:WINDOWS",
-            "user32.lib",
-            "gdi32.lib",
-            "gdiplus.lib",
-            "comctl32.lib",
-            "ole32.lib",
-            "oleaut32.lib",
-            "uuid.lib",
-            "advapi32.lib",
-            "shell32.lib",
-            "shlwapi.lib",
-            "winmm.lib",
-            "msimg32.lib",
-            "comdlg32.lib",
-            "imm32.lib",
-            "version.lib",
-            *translated_library_dirs,
-            *translated_libraries,
-        ]
-        if config.name in {"Debug", "RelWithDebInfo"}:
-            link_command.extend([
-                "/DEBUG",
-                f"/PDB:{output_path.stem}.pdb",
-                "/OPT:REF",
-                "/OPT:NOICF",
-                "/INCREMENTAL:NO",
-            ])
-        else:
-            link_command.extend(["/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO"])
-        commands.append(link_command)
-        return commands
-
-    def _build_msvc_commands(
-        self,
-        program: Program,
-        project_root: Path,
-        config: BuildConfiguration,
-        compiler: str,
-        compile_root: Path,
-        compile_sources: list[Path],
-        output_path: Path,
-        definitions: list[str],
-        environment: dict[str, str] | None = None,
-        *,
-        force_rebuild: bool = False,
-        source_dir: Path | None = None,
-        object_root: Path | None = None,
-    ) -> list[list[str]]:
-        """构造普通控制台/窗口项目的 MSVC 直接编译命令。"""
-        include_dirs, library_dirs, libraries, _module_definitions = self._module_build_flags(program, project_root)
-        translated_definitions = [f"/D{item[2:]}" if item.startswith("-D") else item for item in definitions]
-        translated_includes = [f"/I{item[2:]}" for item in include_dirs if item.startswith("-I")]
-        translated_library_dirs = [f"/LIBPATH:{item[2:]}" for item in library_dirs if item.startswith("-L")]
-        translated_libraries = [
-            f"{item[2:]}.lib" if item.startswith("-l") else item
-            for item in libraries
-        ]
-        sources = [self._compile_source_argument(path, compile_root) for path in compile_sources]
-        target_kind = project_metadata.target_kind(program.metadata)
-        compile_flags, link_flags = self._msvc_configuration_flags(config, output_path)
-        if config.name in {"Debug", "RelWithDebInfo"}:
-            source_dir = source_dir or project_root.joinpath(config.output_dir).resolve()
-            compile_flags.extend([
-                "/experimental:deterministic",
-                f"/pathmap:{compile_root.resolve()}={source_dir}",
-            ])
-        if target_kind == "static":
-            objects = [f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
-            commands = []
-            for source, object_name in zip(sources, objects, strict=True):
-                commands.append([
-                    compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/c",
-                    *compile_flags, *translated_definitions,
-                    "/I.", *translated_includes, source, f"/Fo{object_name}",
-                ])
-            # Windows 创建子进程时不会用子进程的 PATH 查找程序，直接选用同一架构的归档器。
-            librarian = Path(compiler).with_name("lib.exe")
-            commands.append([str(librarian), "/nologo", f"/OUT:{output_path.name}", *objects])
-            return commands
-        # Debug 的 /Zi 会让逐文件编译共享 vc140.pdb；改为 /Z7 把调试信息
-        # 写进对象文件，最后链接时统一生成目标 PDB。
-        per_file_flags = ["/Z7" if item == "/Zi" else item for item in compile_flags]
-        compile_base = [
-            compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT",
-            *per_file_flags, *translated_definitions,
-            "/I.", *translated_includes,
-        ]
-        if target_kind in {"shared", "module"}:
-            # 与 cl /LD 保持一致的 DLL 编译宏；链接阶段再传 /DLL。
-            compile_base.append("/D_WINDLL")
-        if len(sources) > 1:
-            object_paths = [compile_root / f"su_obj_{index}.obj" for index, _source in enumerate(sources)]
-            compile_commands = [
-                [*compile_base, "/c", source, f"/Fo{object_path.name}"]
-                for source, object_path in zip(sources, object_paths, strict=True)
-            ]
-            if object_root is None:
-                _source_dir, object_root = config.resolve_directories(project_root)
-            cache_dir = (
-                object_root / "objects" / "msvc"
-                / config.platform_directory() / config.name / f"{target_kind}_{output_path.stem}"
-            )
-            cache = MsvcObjectBuildCache(
-                cache_dir,
-                compile_root,
-                dict(zip(compile_sources, compile_sources, strict=True)),
-                compiler=compiler,
-                environment=environment or {},
-                include_dirs=[
-                    compile_root,
-                    *[Path(item[2:]) for item in translated_includes if item.startswith("/I")],
-                ],
-                header_files=[],
-            )
-            commands = BuildCommands(cache.plan(compile_commands, compile_sources, rebuild=force_rebuild))
-            commands.cache = cache
-            link_command = [
-                compiler, "/nologo", f"/Fe:{output_path.name}",
-                *[path.name for path in object_paths], "/link",
-            ]
-            if target_kind in {"shared", "module"}:
-                link_command.extend([
-                    "/DLL", f"/IMPLIB:{output_path.with_suffix('.lib').name}",
-                ])
-            if target_kind == "executable" and project_metadata.subsystem(program.metadata) == "windows":
-                link_command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
-            elif target_kind == "executable":
-                link_command.append("/SUBSYSTEM:CONSOLE")
-            link_command.extend([*translated_library_dirs, *translated_libraries, *link_flags])
-            commands.append(link_command)
-            return commands
-        command = [
-            compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT",
-            *compile_flags, *translated_definitions,
-            "/I.", *translated_includes, *sources, f"/Fe:{output_path.name}", "/link",
-        ]
-        if target_kind in {"shared", "module"}:
-            command.insert(5, "/LD")
-            # cl /LD 默认会把导入库写到当前目录；显式指定与 DLL 同名，
-            # 发布阶段据此把 .lib 一起复制到 build/lib。
-            command.append(f"/IMPLIB:{output_path.with_suffix('.lib').name}")
-        if target_kind == "executable" and project_metadata.subsystem(program.metadata) == "windows":
-            command.extend(["/SUBSYSTEM:WINDOWS", "user32.lib"])
-        elif target_kind == "executable":
-            command.append("/SUBSYSTEM:CONSOLE")
-        command.extend([*translated_library_dirs, *translated_libraries, *link_flags])
-        return [command]
-
-    @staticmethod
-    def _msvc_configuration_flags(
-        config: BuildConfiguration,
-        output_path: Path,
-    ) -> tuple[list[str], list[str]]:
-        """返回普通 MSVC 目标的编译和链接配置参数。"""
-        if config.name == "Debug":
-            return ["/Zi", "/Od", "/FS"], [
-                "/DEBUG", f"/PDB:{output_path.stem}.pdb", "/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO",
-            ]
-        if config.name == "RelWithDebInfo":
-            return ["/Zi", "/O2", "/DNDEBUG", "/FS"], [
-                "/DEBUG", f"/PDB:{output_path.stem}.pdb", "/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO",
-            ]
-        return ["/O1" if config.name == "MinSizeRel" else "/O2", "/DNDEBUG"], [
-            "/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO",
-        ]
-
     @staticmethod
     def _compile_source_argument(source: Path, compile_root: Path) -> str:
         """返回编译工作区内的相对源码路径，并兼容调用方传入相对路径。"""
@@ -1756,11 +1386,6 @@ class BuildManager:
                     (compile_output, output_path),
                     *((source, output_path.parent / target_name) for source, target_name in (runtime_files or [])),
                 ]
-                # MSVC 的 Debug 构建会在 ASCII 临时目录生成 PDB。PDB 必须和
-                # 可执行文件一起发布，否则临时目录清理后 CDB 无法读取调试符号。
-                debug_symbols = compile_output.with_suffix(".pdb")
-                if debug_symbols.is_file():
-                    publish_files.append((debug_symbols, output_path.with_suffix(".pdb")))
                 import_library = compile_output.with_suffix(".lib")
                 if import_library != compile_output and import_library.is_file():
                     # 模块/动态库的导入库必须先于宿主项目发布，否则引用方链接失败。
@@ -1908,7 +1533,8 @@ class BuildManager:
             "manifest_version": 1,
             "api_version": "1.0.0",
             "kind": "module",
-            "abi": "c",
+            "abi": "llvm-mingw" if is_llvm_mingw(compiler) else "c",
+            "toolchains": ["llvm-mingw"] if is_llvm_mingw(compiler) else [],
             "systems": [f"{system}-{arch}"],
             "include_dirs": ["include"],
             "library_dirs": ["."],

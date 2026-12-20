@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QWidget
 
 from compiler.build_manager import BuildManager
 from compiler.dui_generator import DuiProjectGenerator
-from compiler.msvc_bundle import inspect_msvc_bundle
 from model.ast import DataType, Parameter, Statement, Subroutine, Variable
 from model.build_configuration import BuildConfiguration
 from model.component_events import event_definition, is_uievent_source
@@ -628,7 +627,7 @@ static BOOL CALLBACK find_test_modal(HWND window, LPARAM) {
     monkeypatch.setattr(DuiProjectGenerator, "_event_subroutine_invocation", record_event)
 
 
-@pytest.mark.skipif(not inspect_msvc_bundle(ROOT / "tools" / "msvc")["ready"], reason="需要托管 MSVC")
+@pytest.mark.skipif(not (ROOT / "tools/llvm/bin/x86_64-w64-mingw32-clang++.exe").is_file(), reason="需要托管 LLVM")
 @pytest.mark.parametrize("platform", ["Win32", "x64"])
 def test_all_dui_components_build_and_dispatch_interfaces(tmp_path, monkeypatch, platform):
     program = _matrix_program()

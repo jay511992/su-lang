@@ -80,8 +80,8 @@ def test_missing_duplicate_class_and_imported_entry():
     assert not entry_issue(doc.program)
 
 
-def test_startup_result_is_process_exit_code(tmp_path, msvc_tools):
-    config, env = msvc_tools
+def test_startup_result_is_process_exit_code(tmp_path, llvm_tools):
+    config, env = llvm_tools
     program = create_project("blank", "ExitCode")
     next(program.all_subroutines()).statements = [Statement(text="返回（37）")]
     result = BuildManager().build(program, tmp_path, config)
@@ -154,8 +154,8 @@ def test_dialog_describes_all_builtin_entries(qtbot):
 
 
 @pytest.mark.parametrize("template", ["static_library", "dynamic_library", "module"])
-def test_library_entry_builds_with_managed_msvc(tmp_path, msvc_tools, template):
-    config, _env = msvc_tools
+def test_library_entry_builds_with_managed_llvm(tmp_path, llvm_tools, template):
+    config, _env = llvm_tools
     result = BuildManager().build(create_project(template, "EntryLibrary"), tmp_path, config)
     assert result.success, result.output
     assert result.output_path.is_file()

@@ -52,6 +52,11 @@ class ObjectBuildCache:
         self.recorded = 0
         self._signatures: dict[str, tuple[str, int, int] | None] = {}
 
+    @property
+    def dependencies_complete(self) -> bool:
+        """仅全部新编译对象成功记录依赖后允许整项目无变化复用。"""
+        return self.recorded == self.compiled
+
     def _signature(self, value: str | Path) -> tuple[str, int, int] | None:
         """同次构建中共享头文件只查询一次，避免每个源文件重复扫描 SDK。"""
         key = str(value)
@@ -90,6 +95,31 @@ class ObjectBuildCache:
             commands.append(compile_command)
         commands.append([replacements.get(item, item) for item in command])
         return commands
+
+    def plan_commands(self, commands: list[list[str]], environment: dict[str, str], *, rebuild: bool) -> list[list[str]]:
+        """复用已拆分的 LLVM 编译命令，资源与链接命令保持原顺序。"""
+        planned = []
+        for command in commands:
+            if "-c" not in command or "-o" not in command:
+                planned.append(command)
+                continue
+            argument = command[command.index("-c") + 1]
+            staged = (self.workspace / argument).resolve()
+            original = self.path_mapping.get(staged, staged)
+            name = command[command.index("-o") + 1]
+            dependency = self.workspace / Path(name).with_suffix(".d")
+            compile_command = [*command, "-MD", "-MF", dependency.name, "-MT", "__sulang_object__"]
+            key = hashlib.sha256(json.dumps({
+                "version": self.VERSION, "command": compile_command,
+                "compiler": file_signature(Path(command[0])), "environment": environment,
+            }, sort_keys=True).encode("utf-8")).hexdigest()
+            if not rebuild and self._restore(Path(name).stem, key, self.workspace / name):
+                self.reused += 1
+                continue
+            self.pending[name] = key, original, dependency
+            self.compiled += 1
+            planned.append(compile_command)
+        return planned
 
     def _restore(self, name: str, key: str, target: Path) -> bool:
         try:

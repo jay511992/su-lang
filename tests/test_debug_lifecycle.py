@@ -1,14 +1,12 @@
 """调试器清理与单次断点迭代器的回归验证。"""
 
-import os
 import subprocess
 from unittest.mock import Mock
 
 import pytest
 
 from compiler.cpp_generator import CppGenerator
-from debug.cdb_session import CdbDebuggerSession
-from debug.session import DebugEvent, DebugState, MiDebuggerSession
+from debug.session import DebugState, MiDebuggerSession
 from debug.source_map import SourceMap, SourceMapEntry
 from model.ast import DataType, Parameter, Statement, Variable
 from model.build_configuration import BuildConfiguration
@@ -89,30 +87,6 @@ def test_start_installs_breakpoints_from_one_shot_iterator(tmp_path, monkeypatch
     assert session.state == DebugState.RUNNING
 
 
-def test_cdb_start_separates_interactive_target_console_from_debugger_pipes(tmp_path, monkeypatch):
-    """真实启动入口必须分离目标控制台，同时保留断点和调试器协议管道。"""
-    session = CdbDebuggerSession()
-    process = Mock()
-    popen = Mock(return_value=process)
-    monkeypatch.setattr("debug.cdb_session.subprocess.Popen", popen)
-    monkeypatch.setattr("debug.cdb_session.threading.Thread", Mock())
-    monkeypatch.setattr(session, "_command", Mock(return_value=[" 0 e 00000001"]))
-    source = str(tmp_path / "generated.cpp")
-
-    session.start(tmp_path / "program.exe", ["--test"], tmp_path, {}, [(source, 12)])
-
-    command = popen.call_args.args[0]
-    options = popen.call_args.kwargs
-    assert command[1] == "-2"
-    assert "bu0" in command[command.index("-c") + 1]
-    assert command[-1] == "--test"
-    assert options["stdin"] == subprocess.PIPE
-    assert options["stdout"] == subprocess.PIPE
-    if os.name == "nt":
-        assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
-    assert session.state == DebugState.RUNNING
-
-
 def test_debug_symbol_map_restores_source_declaration_names():
     """哈希构建的变量和调用栈符号应还原为易声明名称。"""
     program = create_project("console", name="DebugSymbols")
@@ -168,41 +142,8 @@ def test_call_stack_location_requires_exact_generated_line():
     assert service.map_location("generated.cpp", 40) is not None
 
 
-def test_plain_msvc_project_uses_cdb_backend(tmp_path, monkeypatch):
-    """普通控制台项目选择 cl.exe 后应和 DUI 一样使用 CDB/PDB。"""
-    program = create_project("console", name="MsvcDebugBackend")
-    executable = tmp_path / "program.exe"
-    executable.write_bytes(b"pe")
-    build_service = Mock()
-    build_service.launch_executable.return_value = str(executable)
-    generated = CppGenerator().generate(program, tmp_path / "generated", symbol_mode="hashed")
-    monkeypatch.setattr(
-        "services.debug_service.detect_msvc_environment",
-        lambda *_args, **_kwargs: {
-            "compiler": "cl.exe",
-            "debugger": "cdb.exe",
-            "environment": {"PATH": "x86"},
-            "vcvarsall": "",
-            "error": "",
-        },
-    )
-
-    target = DebugService(build_service).prepare_target(
-        program,
-        tmp_path,
-        BuildConfiguration(platform="Win32", compiler="cl.exe", debugger="cdb.exe", auto_toolchain=False),
-        [],
-        {},
-        generated_project=generated,
-    )
-
-    assert target.backend == "cdb"
-    assert target.debugger == "cdb.exe"
-    assert target.environment["PATH"] == "x86"
-
-
-def test_managed_x64_project_resolves_msvc_before_selecting_debug_backend(tmp_path, monkeypatch):
-    """x64 托管配置未保存编译器路径时也必须选择 MSVC/CDB。"""
+def test_managed_x64_project_resolves_llvm_before_selecting_debug_backend(tmp_path, monkeypatch):
+    """x64 托管配置使用独立 LLVM/LLDB，不加载 MSVC。"""
     program = create_project("console", name="ManagedX64DebugBackend")
     executable = tmp_path / "program.exe"
     executable.write_bytes(b"pe")
@@ -210,23 +151,13 @@ def test_managed_x64_project_resolves_msvc_before_selecting_debug_backend(tmp_pa
     build_service.launch_executable.return_value = str(executable)
     generated = CppGenerator().generate(program, tmp_path / "generated", symbol_mode="hashed")
     tools = tmp_path / "tools"
-    compiler = tools / "msvc" / "compiler" / "bin" / "HostX64" / "x64" / "cl.exe"
-    debugger = tools / "msvc" / "debuggers" / "x64" / "cdb.exe"
+    compiler = tools / "llvm/bin/x86_64-w64-mingw32-clang++.exe"
+    debugger = tools / "llvm/bin/lldb-mi.exe"
     compiler.parent.mkdir(parents=True)
-    debugger.parent.mkdir(parents=True)
+    debugger.parent.mkdir(parents=True, exist_ok=True)
     compiler.write_bytes(b"cl")
     debugger.write_bytes(b"cdb")
     monkeypatch.setattr("compiler.environment.ide_tools_root", lambda: tools)
-    monkeypatch.setattr(
-        "services.debug_service.detect_msvc_environment",
-        lambda *_args, **_kwargs: {
-            "compiler": str(compiler),
-            "debugger": str(debugger),
-            "environment": {"PATH": "x64"},
-            "vcvarsall": "",
-            "error": "",
-        },
-    )
 
     target = DebugService(build_service).prepare_target(
         program,
@@ -237,52 +168,6 @@ def test_managed_x64_project_resolves_msvc_before_selecting_debug_backend(tmp_pa
         generated_project=generated,
     )
 
-    assert target.backend == "cdb"
+    assert target.backend == "mi"
     assert target.debugger == str(debugger)
-    assert target.environment["PATH"] == "x64"
-
-
-def test_cdb_stop_event_uses_independent_marker_and_breakpoint_location():
-    """CDB 应在独立停止标记出现时暂停，并带回已命中断点的位置。"""
-    session = CdbDebuggerSession()
-    events = []
-    session.state = DebugState.RUNNING
-    session._breakpoint_numbers[("C:\\work\\generated.cpp", 24)] = "0"
-
-    session._parse_event_line("Breakpoint 0 hit", events)
-    session._parse_event_line("__SULANG_CDB_STOP__", events)
-
-    assert session.state == DebugState.STOPPED
-    assert len(events) == 1
-    assert events[0].kind == "stopped"
-    assert events[0].payload["fullname"] == "C:\\work\\generated.cpp"
-    assert events[0].payload["line"] == "24"
-
-
-def test_cdb_native_stop_without_source_still_pauses():
-    """手动中断落在系统代码时也要进入暂停状态。"""
-    session = CdbDebuggerSession()
-    events = []
-    session.state = DebugState.RUNNING
-
-    session._parse_event_line("__SULANG_CDB_STOP__", events)
-
-    assert session.state == DebugState.STOPPED
-    assert events == [DebugEvent("stopped", {"reason": "breakpoint-or-step"})]
-
-
-def test_cdb_ignores_marker_text_in_command_echo_and_stopped_queries():
-    """命令回显和暂停期查询不能制造重复暂停事件。"""
-    session = CdbDebuggerSession()
-    events = []
-
-    session._parse_event_line(
-        'cdb: Reading initial command ".echo __SULANG_CDB_STOP__"',
-        events,
-    )
-    assert events == []
-    assert session.state == DebugState.IDLE
-
-    session.state = DebugState.STOPPED
-    session._parse_event_line("__SULANG_CDB_STOP__", events)
-    assert events == []
+    assert "llvm" in target.environment.get("PATH", target.environment.get("Path", "")).lower()

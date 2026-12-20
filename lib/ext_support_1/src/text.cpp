@@ -436,7 +436,7 @@ std::string ExtSupport1TextFileLine(const std::string &path, std::int32_t line) 
     if (line <= 0) {
         return {};
     }
-    std::ifstream stream(ext_support_1::Utf8ToWide(path), std::ios::binary);
+    std::ifstream stream(ext_support_1::Utf8ToWide(path).c_str(), std::ios::binary);
     if (!stream) {
         return {};
     }

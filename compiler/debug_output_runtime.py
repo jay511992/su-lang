@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT, DEBUG_OUTPUT_UTF8_PREFIX
+from modules.debug_output import DEBUG_OUTPUT_ANY, DEBUG_OUTPUT_TEXT
 
 
 def debug_output_statement(name: str, arguments: list[str]) -> str:
@@ -28,9 +28,6 @@ RUNTIME_HEADER = r'''#pragma once
 #include <type_traits>
 #include <utility>
 #include <vector>
-#if defined(_WIN32) && defined(_MSC_VER)
-#include <windows.h>
-#endif
 
 namespace eide_debug_output {
 inline std::string quote_text(std::string_view value) {
@@ -128,4 +125,4 @@ void text(const Args&... values) {
     any(values...);
 }
 }
-'''.replace("@SULANG_DEBUG_UTF8_PREFIX@", DEBUG_OUTPUT_UTF8_PREFIX)
+'''

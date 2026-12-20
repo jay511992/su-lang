@@ -26,19 +26,17 @@ def pytest_runtest_teardown(item):
 
 
 @pytest.fixture
-def msvc_tools(tmp_path):
+def llvm_tools(tmp_path):
     """按 IDE 托管配置加载真实的 x64 编译器、调试器和子进程环境。"""
     import os
     from pathlib import Path
 
-    from compiler.environment import detect_msvc_environment, resolve_toolchain_configuration
+    from compiler.environment import resolve_toolchain_configuration, tool_environment
     from model.build_configuration import BuildConfiguration
 
     if os.name != "nt":
-        pytest.skip("MSVC/CDB 实测需要 Windows")
+        pytest.skip("LLVM/LLDB 实测需要 Windows")
     config = resolve_toolchain_configuration(BuildConfiguration(), tmp_path)
     if not all(Path(tool).is_file() for tool in (config.compiler, config.debugger)):
         pytest.skip("未安装 IDE MSVC/CDB 工具链")
-    status = detect_msvc_environment(tmp_path, config)
-    assert not status["error"], status["error"]
-    return config, status["environment"]
+    return config, tool_environment(tmp_path, dict(os.environ))

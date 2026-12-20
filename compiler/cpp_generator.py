@@ -679,7 +679,7 @@ class CppGenerator:
                 self._flow_ast_cache[subroutine.id] = flow
                 # 易工程解包会保留大量被注释掉的流程块，产生孤立的流程尾。
                 # 这些诊断对应的语句已退化为注释，不影响生成代码，编译阶段会
-                # 用 MSVC 的真实结果兜底，因此不阻塞构建。
+                # 用编译器的真实结果兜底，因此不阻塞构建。
                 ignored_codes = {
                     "unexpected_flow_tail",
                     "mismatched_flow_tail",
@@ -1814,7 +1814,7 @@ class CppGenerator:
             f"    {source_files}" if source_files else "",
             ")",
             'target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")',
-            'target_compile_options(${PROJECT_NAME} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)',
+            'target_compile_options(${PROJECT_NAME} PRIVATE -fms-extensions)',
         ]
         if self._target_kind in {"shared", "module"}:
             lines.append(f"target_compile_definitions(${{PROJECT_NAME}} PRIVATE {self._building_macro})")
@@ -1824,16 +1824,17 @@ class CppGenerator:
                 '    message(FATAL_ERROR "This project requires a Windows target toolchain")',
                 "endif()",
                 "target_link_libraries(${PROJECT_NAME} PRIVATE user32)",
+                "target_link_options(${PROJECT_NAME} PRIVATE -municode)",
             ])
         if self._ui_framework == "dui":
             ide_root = Path(__file__).resolve().parents[1]
             duilib_dir = self._cmake_path(ide_root / "third_party" / "duilib" / "DuiLib")
             sdk_include = self._cmake_path(ide_root / "lib" / "dui_sdk" / "include")
             lines.extend([
-                "if(NOT MSVC)",
-                '    message(FATAL_ERROR "DUI projects require the MSVC toolchain")',
+                "if(NOT MINGW OR NOT CMAKE_CXX_COMPILER_ID STREQUAL \"Clang\")",
+                '    message(FATAL_ERROR "DUI projects require LLVM-MinGW")',
                 "endif()",
-                # duilib 上游源码为 GBK 编码，独立静态库目标，不能继承主目标的 /utf-8。
+                # 上游源码已统一为 UTF-8，与直接构建共用 LLVM 编译参数。
                 f'file(GLOB_RECURSE SULANG_DUILIB_SOURCES CONFIGURE_DEPENDS "{duilib_dir}/*.cpp" "{duilib_dir}/*.c")',
                 "add_library(sulang_duilib STATIC ${SULANG_DUILIB_SOURCES})",
                 f'target_include_directories(sulang_duilib PUBLIC "{duilib_dir}")',
@@ -1843,10 +1844,8 @@ class CppGenerator:
                     "_HAS_STD_BYTE=0 _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)"
                 ),
                 f'target_include_directories(${{PROJECT_NAME}} PRIVATE "{duilib_dir}" "{sdk_include}")',
-                "target_compile_options(${PROJECT_NAME} PRIVATE /wd4828)",
+                "target_compile_options(sulang_duilib PRIVATE -fms-extensions -Wno-inconsistent-missing-override -Wno-nonportable-include-path -Wno-missing-declarations)",
                 "target_compile_definitions(${PROJECT_NAME} PRIVATE UNICODE _UNICODE UILIB_STATIC _HAS_STD_BYTE=0)",
-                # duilib 源文件为 GBK，宿主生成代码为 UTF-8；仅宿主目标启用 /utf-8。
-                "target_compile_options(${PROJECT_NAME} PRIVATE /utf-8 /wd4828)",
                 (
                     "target_link_libraries(${PROJECT_NAME} PRIVATE sulang_duilib user32 gdi32 gdiplus comctl32 "
                     "ole32 oleaut32 uuid advapi32 shell32 shlwapi winmm msimg32 comdlg32 imm32 version)"
@@ -1915,9 +1914,20 @@ class CppGenerator:
                     f'"{self._cmake_module_path(reference, include_dir, project_root)}")'
                 )
             for library_dir in reference.library_dirs:
+                resolved_library_dir = self._cmake_module_path(reference, library_dir, project_root)
+                if resolved_library_dir.replace("\\", "/").rstrip("/").endswith("/llvm-mingw"):
+                    # 由目标指针位数选择归档，不能使用宿主系统位数。
+                    lines.extend([
+                        "if(CMAKE_SIZEOF_VOID_P EQUAL 8)",
+                        f'    target_link_directories(${{PROJECT_NAME}} PRIVATE "{resolved_library_dir}/x64")',
+                        "else()",
+                        f'    target_link_directories(${{PROJECT_NAME}} PRIVATE "{resolved_library_dir}/Win32")',
+                        "endif()",
+                    ])
+                    continue
                 lines.append(
                     f'target_link_directories(${{PROJECT_NAME}} PRIVATE '
-                    f'"{self._cmake_module_path(reference, library_dir, project_root)}")'
+                    f'"{resolved_library_dir}")'
                 )
             for definition in reference.compile_definitions:
                 normalized = normalize_compile_definition(definition)

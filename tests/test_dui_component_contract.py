@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
 from compiler.build_manager import BuildManager
 from compiler.cpp_generator import CppGenerator
 from compiler.dui_generator import EXTENDED_CONTROL_CLASSES, DuiProjectGenerator
-from compiler.msvc_bundle import inspect_msvc_bundle
 from model.ast import DataType, Statement, Variable
 from model.build_configuration import BuildConfiguration
 from model.component_cursor import CURSOR_PROPERTY, CUSTOM_CURSOR_INDEX, cursor_preview_image, decode_cursor_data
@@ -154,9 +153,9 @@ def test_reference_component_text_layout(qtbot):
         assert preview._preview_text_color.name() == "#ff0000"
 
 
-@pytest.mark.skipif(not inspect_msvc_bundle(ROOT / "tools" / "msvc")["ready"], reason="需要托管 MSVC")
+@pytest.mark.skipif(not (ROOT / "tools/llvm/bin/x86_64-w64-mingw32-clang++.exe").is_file(), reason="需要托管 LLVM")
 @pytest.mark.parametrize("platform", ["Win32", "x64"])
-def test_edit_component_access_builds_with_msvc(tmp_path, platform):
+def test_edit_component_access_builds_with_llvm(tmp_path, platform):
     program = _edit_component_program()
     built = BuildManager().build(program, tmp_path, BuildConfiguration(platform=platform, hash_build_symbols=False))
     assert built.success, built.output

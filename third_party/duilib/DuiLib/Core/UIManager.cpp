@@ -29,7 +29,7 @@ static UINT MapKeyState()
     return uState;
 }
 
-// °´×é¼şÅäÖÃÅÅÁĞ½¹µã£¬Î´ÅäÖÃË³ĞòµÄµÚÈı·½¿Ø¼şÑØÓÃÊ÷ĞÎ±éÀúË³Ğò¡£
+// æŒ‰ç»„ä»¶é…ç½®æ’åˆ—ç„¦ç‚¹ï¼Œæœªé…ç½®é¡ºåºçš„ç¬¬ä¸‰æ–¹æ§ä»¶æ²¿ç”¨æ ‘å½¢éå†é¡ºåºã€‚
 static CControlUI* CALLBACK CollectTabControls(CControlUI* control, LPVOID data)
 {
     static_cast<std::vector<CControlUI*>*>(data)->push_back(control);
@@ -424,8 +424,8 @@ bool CPaintManagerUI::LoadPlugin(LPCTSTR pstrModuleName)
     if( hModule != NULL ) {
         LPCREATECONTROL lpCreateControl = (LPCREATECONTROL)::GetProcAddress(hModule, "CreateControl");
         if( lpCreateControl != NULL ) {
-            if( m_aPlugins.Find(lpCreateControl) >= 0 ) return true;
-            m_aPlugins.Add(lpCreateControl);
+            if( m_aPlugins.Find(reinterpret_cast<void*>(lpCreateControl)) >= 0 ) return true;
+            m_aPlugins.Add(reinterpret_cast<void*>(lpCreateControl));
             return true;
         }
     }
@@ -1086,7 +1086,7 @@ bool CPaintManagerUI::MessageHandler(UINT uMsg, WPARAM wParam, LPARAM lParam, LR
 					}
                     BLENDFUNCTION bf = { AC_SRC_OVER, 0, m_nOpacity, AC_SRC_ALPHA };
                     POINT ptPos   = { rcWnd.left, rcWnd.top };
-                    SIZE sizeWnd  = { dwWidth, dwHeight };
+                    SIZE sizeWnd  = { static_cast<LONG>(dwWidth), static_cast<LONG>(dwHeight) };
                     POINT ptSrc   = { 0, 0 };
                     g_fUpdateLayeredWindow(m_hWndPaint, m_hDcPaint, &ptPos, &sizeWnd, m_hDcOffscreen, &ptSrc, 0, &bf, ULW_ALPHA);
                 }
@@ -1244,7 +1244,7 @@ bool CPaintManagerUI::MessageHandler(UINT uMsg, WPARAM wParam, LPARAM lParam, LR
                 ::SendMessage(m_hwndTooltip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&m_ToolTip);
 
             }
-            // by jiangdong 2016-8-6 ĞŞ¸Ätooltip ĞüÍ£Ê±ºò ÉÁË¸bug
+            // by jiangdong 2016-8-6 ä¿®æ”¹tooltip æ‚¬åœæ—¶å€™ é—ªçƒbug
             if (m_pLastToolTip == NULL) {
                 m_pLastToolTip = pHover;
             }
@@ -1264,7 +1264,7 @@ bool CPaintManagerUI::MessageHandler(UINT uMsg, WPARAM wParam, LPARAM lParam, LR
                     ::SendMessage(m_hwndTooltip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&m_ToolTip);
                 }
             }
-            //ĞŞ¸ÄÔÚCListElementUI ÓĞÌáÊ¾ ×ÓÏîÎŞÌáÊ¾ÏÂÎŞ·¨¸úËæÒÆ¶¯£¡£¨°´ÀíËµ²»Ó¦¸ÃÒÆ¶¯µÄ£©
+            //ä¿®æ”¹åœ¨CListElementUI æœ‰æç¤º å­é¡¹æ— æç¤ºä¸‹æ— æ³•è·Ÿéšç§»åŠ¨ï¼ï¼ˆæŒ‰ç†è¯´ä¸åº”è¯¥ç§»åŠ¨çš„ï¼‰
             ::SendMessage(m_hwndTooltip, TTM_TRACKPOSITION, 0, (LPARAM)(DWORD)MAKELONG(pt.x, pt.y));
     }
         return true;
@@ -1412,12 +1412,12 @@ bool CPaintManagerUI::MessageHandler(UINT uMsg, WPARAM wParam, LPARAM lParam, LR
             event.wKeyState = (WORD)wParam;
             event.dwTimestamp = ::GetTickCount();
 			// By daviyang35 at 2015-6-5 16:10:13
-			// ÔÚClickÊÂ¼şÖĞµ¯³öÁËÄ£Ì¬¶Ô»°¿ò£¬ÍË³ö½×¶Î´°¿ÚÊµÀı¿ÉÄÜÒÑ¾­É¾³ı
-			// this³ÉÔ±ÊôĞÔ¸³Öµ½«»áµ¼ÖÂheap´íÎó
-			// this³ÉÔ±º¯Êıµ÷ÓÃ½«»áµ¼ÖÂÒ°Ö¸ÕëÒì³£
-			// Ê¹ÓÃÕ»ÉÏµÄ³ÉÔ±À´µ÷ÓÃÏìÓ¦£¬ÌáÇ°Çå¿Õ³ÉÔ±
-			// µ±×èÈûµÄÄ£Ì¬´°¿Ú·µ»ØÊ±£¬»ØÕ»½×¶Î²»·ÃÎÊÈÎºÎÀàÊµÀı·½·¨»òÊôĞÔ
-			// ½«²»»á´¥·¢Òì³£
+			// åœ¨Clickäº‹ä»¶ä¸­å¼¹å‡ºäº†æ¨¡æ€å¯¹è¯æ¡†ï¼Œé€€å‡ºé˜¶æ®µçª—å£å®ä¾‹å¯èƒ½å·²ç»åˆ é™¤
+			// thisæˆå‘˜å±æ€§èµ‹å€¼å°†ä¼šå¯¼è‡´heapé”™è¯¯
+			// thisæˆå‘˜å‡½æ•°è°ƒç”¨å°†ä¼šå¯¼è‡´é‡æŒ‡é’ˆå¼‚å¸¸
+			// ä½¿ç”¨æ ˆä¸Šçš„æˆå‘˜æ¥è°ƒç”¨å“åº”ï¼Œæå‰æ¸…ç©ºæˆå‘˜
+			// å½“é˜»å¡çš„æ¨¡æ€çª—å£è¿”å›æ—¶ï¼Œå›æ ˆé˜¶æ®µä¸è®¿é—®ä»»ä½•ç±»å®ä¾‹æ–¹æ³•æˆ–å±æ€§
+			// å°†ä¸ä¼šè§¦å‘å¼‚å¸¸
 			CControlUI* pClick = m_pEventClick;
 			m_pEventClick = NULL;
             pClick->Event(event);
@@ -1857,7 +1857,7 @@ void CPaintManagerUI::SetFocusNeeded(CControlUI* pControl)
         SendNotify(m_pFocus, DUI_MSGTYPE_KILLFOCUS);
         m_pFocus = NULL;
     }
-    // ÏÂÒ»´ÎÖØ»æ»Ö¸´Ô­½¹µãÊ±Ê¹ÓÃÍ¬Ò»Í£ÁôË³Ğò¡£
+    // ä¸‹ä¸€æ¬¡é‡ç»˜æ¢å¤åŸç„¦ç‚¹æ—¶ä½¿ç”¨åŒä¸€åœç•™é¡ºåºã€‚
     m_pFocus = AdjacentTabControl(m_pRoot, pControl, false);
     m_bFocusNeeded = true;
     if( m_pRoot != NULL ) m_pRoot->NeedUpdate();
@@ -2779,7 +2779,7 @@ const TImageInfo* CPaintManagerUI::AddImage(LPCTSTR bitmap, LPCTSTR type, DWORD 
 
 const TImageInfo* CPaintManagerUI::AddImage(LPCTSTR bitmap, HBITMAP hBitmap, int iWidth, int iHeight, bool bAlpha, bool bShared)
 {
-	// ÒòÎŞ·¨È·¶¨Íâ²¿HBITMAP¸ñÊ½£¬²»ÄÜÊ¹ÓÃhslµ÷Õû
+	// å› æ— æ³•ç¡®å®šå¤–éƒ¨HBITMAPæ ¼å¼ï¼Œä¸èƒ½ä½¿ç”¨hslè°ƒæ•´
 	if( bitmap == NULL || bitmap[0] == _T('\0') ) return NULL;
     if( hBitmap == NULL || iWidth <= 0 || iHeight <= 0 ) return NULL;
 
@@ -3523,7 +3523,7 @@ bool CPaintManagerUI::TranslateMessage(const LPMSG pMsg)
 	if (uChildRes != 0)
 	{
 		HWND hWndParent = ::GetParent(pMsg->hwnd);
-		//code by redrain 2014.12.3,½â¾öeditºÍwebbrowser°´tabÎŞ·¨ÇĞ»»½¹µãµÄbug
+		//code by redrain 2014.12.3,è§£å†³editå’ŒwebbrowseræŒ‰tabæ— æ³•åˆ‡æ¢ç„¦ç‚¹çš„bug
 		//		for( int i = 0; i < m_aPreMessages.GetSize(); i++ ) 
 		for( int i = m_aPreMessages.GetSize() - 1; i >= 0 ; --i ) 
 		{
@@ -3537,7 +3537,7 @@ bool CPaintManagerUI::TranslateMessage(const LPMSG pMsg)
 					if (pT->TranslateAccelerator(pMsg))
 						return true;
 
-					// ÒÑÓÃÓÚÇĞ»»½¹µãµÄ°´¼ü²»ÔÙ×ª¸øÔ­Éú×Ó¿Ø¼şÊäÈë¡£
+					// å·²ç”¨äºåˆ‡æ¢ç„¦ç‚¹çš„æŒ‰é”®ä¸å†è½¬ç»™åŸç”Ÿå­æ§ä»¶è¾“å…¥ã€‚
 					if (pT->PreMessageHandler(pMsg->message, pMsg->wParam, pMsg->lParam, lRes)) return true;
 					// 					if( pT->PreMessageHandler(pMsg->message, pMsg->wParam, pMsg->lParam, lRes) ) 
 					// 						return true;

@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("target", help=".sulib 文件、支持库目录或包含多个支持库的目录")
     parser.add_argument("--platform", default="x64", help="目标平台，例如 x64、Win32、ARM64")
     parser.add_argument("--configuration", default="Debug", help="构建配置，例如 Debug 或 Release")
-    parser.add_argument("--compiler", default="cl.exe", help="编译器名称或路径，用于推导 ABI 工具链")
+    parser.add_argument("--compiler", default="x86_64-w64-mingw32-clang++.exe", help="编译器名称或路径，用于推导 ABI 工具链")
     parser.add_argument(
         "--dependency-dir",
         action="append",

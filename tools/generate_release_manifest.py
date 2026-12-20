@@ -16,15 +16,15 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAMES = ("PySide6", "pytest", "pytest-qt", "coverage", "ruff", "mypy")
 TOOL_EXECUTABLES: tuple[tuple[str, str, str, str], ...] = ()
-MSVC_EXECUTABLES = (
-    ("msvc_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x64/cl.exe", "msvc_version"),
-    ("win32_compiler", "msvc", "tools/msvc/compiler/bin/HostX64/x86/cl.exe", "msvc_version"),
-    ("resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x64/rc.exe", "windows_sdk_version"),
-    ("win32_resource_compiler", "windows_sdk", "tools/msvc/windows_sdk/bin/x86/rc.exe", "windows_sdk_version"),
-    ("windows_debugger", "windows_sdk", "tools/msvc/debuggers/x64/cdb.exe", "windows_sdk_version"),
-    ("win32_debugger", "windows_sdk", "tools/msvc/debuggers/x86/cdb.exe", "windows_sdk_version"),
-    ("debug_breakin", "windows_sdk", "tools/msvc/debuggers/x64/breakin.exe", "windows_sdk_version"),
-    ("win32_debug_breakin", "windows_sdk", "tools/msvc/debuggers/x86/breakin.exe", "windows_sdk_version"),
+LLVM_EXECUTABLES = (
+    ("compiler_x64", "tools/llvm/bin/x86_64-w64-mingw32-clang++.exe"),
+    ("compiler_x86", "tools/llvm/bin/i686-w64-mingw32-clang++.exe"),
+    ("linker", "tools/llvm/bin/ld.lld.exe"),
+    ("archiver", "tools/llvm/bin/llvm-ar.exe"),
+    ("resource_x64", "tools/llvm/bin/x86_64-w64-mingw32-windres.exe"),
+    ("resource_x86", "tools/llvm/bin/i686-w64-mingw32-windres.exe"),
+    ("debugger_x64", "tools/llvm/bin/lldb-mi.exe"),
+    ("debugger_x86", "tools/llvm/debuggers/x86/lldb-mi.exe"),
 )
 
 
@@ -80,7 +80,7 @@ def _installed_packages() -> dict[str, str]:
 
 
 def _tool_packages() -> dict[str, dict[str, object]]:
-    """返回随 IDE 发布的工具包版本；MSVC 版本写入 msvc_bundle。"""
+    """返回随 IDE 发布的工具包版本；LLVM 版本写入 llvm_bundle。"""
     return {}
 
 
@@ -129,44 +129,29 @@ def _tool_executables(root: Path) -> tuple[list[dict[str, object]], bool]:
     return executables, ready
 
 
-def _msvc_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[str, str]]:
-    """验证 IDE 私有 MSVC/SDK 环境，并读取不含本机路径的版本清单。"""
-    from compiler.msvc_bundle import inspect_msvc_bundle
-
-    inspection = inspect_msvc_bundle(root / "tools" / "msvc")
-    manifest = inspection["manifest"]
+def _llvm_executables(root: Path) -> tuple[list[dict[str, object]], bool, dict[str, object]]:
+    """记录 LLVM 工具完整性与来源版本，不依赖本机注册环境。"""
+    manifest_path = root / "tools/llvm-toolchain.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     executables: list[dict[str, object]] = []
-    for role, package, relative, version_key in MSVC_EXECUTABLES:
+    for role, relative in LLVM_EXECUTABLES:
         path = root / relative
-        item: dict[str, object] = {"role": role, "package": package, "path": relative}
-        version = manifest.get(version_key, "")
-        if not path.is_file() or not version:
-            item["status"] = "missing"
+        item: dict[str, object] = {"role": role, "package": "llvm-mingw", "path": relative}
+        if path.is_file():
+            item.update(status="verified", size=path.stat().st_size, sha256=_sha256(path))
         else:
-            item.update(
-                {
-                    "status": "verified",
-                    "reported_version": version,
-                    "size": path.stat().st_size,
-                    "sha256": _sha256(path),
-                }
-            )
+            item["status"] = "missing"
         executables.append(item)
-    versions: dict[str, str] = {}
-    for key in ("msvc_version", "windows_sdk_version"):
-        value = manifest.get(key)
-        if value:
-            versions[key] = value
-    return executables, inspection["ready"] and all(
+    return executables, bool(manifest) and all(
         item["status"] == "verified" for item in executables
-    ), versions
+    ), manifest
 
 
 def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
     """汇总声明依赖、当前验证环境和随附工具链信息。"""
     root = root.resolve()
     _executables, _ready = _tool_executables(root)
-    msvc_executables, msvc_ready, msvc_versions = _msvc_executables(root)
+    llvm_executables, llvm_ready, llvm_versions = _llvm_executables(root)
     return {
         "schema_version": 1,
         "project": _project_metadata(root / "pyproject.toml"),
@@ -178,10 +163,10 @@ def build_manifest(root: Path = PROJECT_ROOT) -> dict[str, object]:
         },
         "bundled_toolchain": {
             "platform": "windows-x86_64",
-            "ready": msvc_ready,
+            "ready": llvm_ready,
             "packages": _tool_packages(),
-            "msvc_bundle": msvc_versions,
-            "executables": [*msvc_executables],
+            "llvm_bundle": llvm_versions,
+            "executables": [*llvm_executables],
         },
     }
 

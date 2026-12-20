@@ -1,25 +1,21 @@
 # 扩展支持库1（兼容精易模块）
 
-库标识为 `ext_support_1`：目录 `lib/ext_support_1/`、清单 `ext_support_1.sulib`、清单 id `ext-support-1`、静态库 `ext_support_1_x64.lib` / `ext_support_1_x86.lib`，头文件前缀 `ext_support_1_`、C++ 导出符号前缀 `ExtSupport1`、编译宏 `SULANG_EXT_SUPPORT_1`。中文显示名与命令名（含 `类_json.*`）保持不变，「兼容精易模块」仅说明命令来源。
+库标识为 `ext_support_1`：目录 `lib/ext_support_1/`、清单 `ext_support_1.sulib`、清单 id `ext-support-1`、静态库 `lib/llvm-mingw/{x64,Win32}/libext_support_1.a`，头文件前缀 `ext_support_1_`、C++ 导出符号前缀 `ExtSupport1`、编译宏 `SULANG_EXT_SUPPORT_1`。中文显示名与命令名（含 `类_json.*`）保持不变，「兼容精易模块」仅说明命令来源。
 
-本支持库把精易模块中的基础工具命令用 C++ 实现，并编译为 **MSVC 预编译静态库**。项目只通过 `include/` 头文件解析命令，链接 `lib/ext_support_1_x64.lib` 或 `lib/ext_support_1_x86.lib`；不再把 `src/*.cpp` 加入项目编译，也不需要 DLL 或额外运行时。
-
-`include/ext_support_1_types.h` 会根据 `_M_X64` / `_M_IX86` 自动写入对应的 `#pragma comment(lib, ...)`，清单只负责把 `lib` 目录加入链接搜索路径。
+本支持库把精易模块中的基础工具命令用 C++ 实现，提供 LLVM-MinGW 预编译静态库。
+项目解析 `include/` 声明，按架构链接 `lib/llvm-mingw/{x64,Win32}/libext_support_1.a`；
+系统依赖由清单统一声明，不重复编译实现文件。
 
 ## 静态库构建
 
-```powershell
-# x64
-cl /nologo /c /utf-8 /W4 /permissive- /EHsc /std:c++17 /MT /O2 /DNDEBUG /Iinclude /Foobj64\ src\*.cpp
-lib.exe /nologo /OUT:lib\ext_support_1_x64.lib obj64\*.obj
+在仓库根目录执行：
 
-# x86：换成 x86 的 cl.exe 和 obj32 目录
-lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
+```powershell
+.venv/Scripts/python.exe -B tools/build_llvm_libraries.py --toolchain tools/llvm
 ```
 
-- 静态库按 `/MT`（静态 CRT）编译，与 SuLang 直接 MSVC 构建保持一致；用 `/MD` 或 CMake 默认运行库链接时需改为 `MultiThreaded`，否则会报 `LNK2038`。
-- `src/` 随库提交到版本库，避免实现丢失；`*.obj`、`*.pdb` 由 `.gitignore` 排除。
-- 发布和校验只分发 `include/`、`lib/*.lib`、`ext_support_1.sulib` 和本说明。
+统一使用 C++20、libc++ 和 llvm-mingw ABI。源码保留在 `src/`；
+发布包含头文件、双架构 `.a`、清单和许可材料。
 
 ## 当前范围
 
@@ -81,13 +77,13 @@ lib.exe /nologo /OUT:lib\ext_support_1_x86.lib obj32\*.obj
 点号命令形态下按「长整数型」校验）。补充 `类_X.创建` / `类_X.释放` 生命周期命令；
 类中已有「创建」方法时（`类_时钟`、`类_托盘`）改用 `创建实例` 避免中文命令重名。
 公共基础设施在 `include/ext_support_1_class_internal.h`：`ClassInstanceTable<State>` 句柄表、
-FILETIME 与 `ExtSupport1DateTime` 互转、带 SEH 隔离的指针读写、URL 编解码与 JSON 转义。
+FILETIME 与 `ExtSupport1DateTime` 互转、核对实际字节数的进程内指针读写、URL 编解码与 JSON 转义。
 
 实现覆盖：环境变量、POST 数据、日志输出、系统音量、时钟、线程池、钩子、托盘图标、任务栏、
 系统服务、CPU 信息、系统信息、进程内存读写、FTP（WinINet）、ADSL（RAS/WinINet）、
 脚本表达式、API 钩子状态管理。除既有依赖外引入 `user32`、`shell32`、`advapi32`、
-`wininet`、`rasapi32`、`iphlpapi`、`winmm` 等系统库，均以 `#pragma comment(lib, ...)` 写入目标文件，
-只链接本静态库即可解析。
+`wininet`、`rasapi32`、`iphlpapi`、`winmm` 等系统库，由清单的 `libraries` 统一声明；
+C++ 直接调用时须显式链接这些依赖。
 
 **IDE 侧声明与使用**：类模块不只是点号命令。`HeaderParser` 把 `@class` / `@class_handle` / `@method`
 解析成 `LibraryClass` 节点，`modules/library_classes.py` 把中文类名接入类型候选，并生成只读虚拟类
@@ -166,4 +162,4 @@ IDE 侧契约由 `tests/test_ext_support_1_json.py`、`tests/test_ext_support_1_
 `tests/test_library_class_declarations.py` 覆盖：清单解析无诊断、26 个分类与 614 个命令、
 类模块分类与点号命令映射、参数与返回类型契约、`类_json.*` 到 C++ 导出符号的映射，
 以及**声明类类型变量后 `对象.方法` 的调用校验、代码生成与嵌套调用重写**。
-类声明使用形态另经 x64/Win32 MSVC 端到端编译链接运行验证（只用 `include/` 与 `.lib`）。
+类声明使用形态的当前验证范围见 [LLVM 工具链验证](../../docs/LLVM迁移验证.md)。

@@ -15,7 +15,7 @@ class BuildConfiguration:
 
     CONFIGURATIONS: ClassVar[tuple[str, ...]] = ("Debug", "Release", "RelWithDebInfo", "MinSizeRel")
     PLATFORMS: ClassVar[tuple[str, ...]] = ("x64", "Win32", "ARM64", "native")
-    CMAKE_GENERATORS: ClassVar[tuple[str, ...]] = ("Visual Studio 17 2022", "Ninja", "Ninja Multi-Config")
+    CMAKE_GENERATORS: ClassVar[tuple[str, ...]] = ("Ninja", "Ninja Multi-Config")
     # IDE 缓存、生成源码与默认运行目录位于项目内，随项目移动而重新解析。
     IDE_DIRECTORY: ClassVar[str] = ".sulang"
     # 发布产物按平台和配置隔离；Debug 构建使用 .sulang/build/<平台>/Debug。
@@ -36,7 +36,7 @@ class BuildConfiguration:
     # 只覆盖编译/运行子进程环境，键按 Windows 规则不区分大小写。
     environment: dict[str, str] = field(default_factory=dict)
     cmake_path: str = "cmake"
-    cmake_generator: str = "Visual Studio 17 2022"
+    cmake_generator: str = "Ninja"
     # 开启时由检测及安装流程选择工具；关闭后优先保留项目明确指定的工具。
     auto_toolchain: bool = True
     # 编译与调试默认使用稳定 ID 哈希符号；关闭后生成可读源码名称。

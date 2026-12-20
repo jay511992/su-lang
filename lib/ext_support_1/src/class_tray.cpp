@@ -41,7 +41,7 @@ struct State {
 };
 
 HICON IconFromBytes(const std::vector<std::uint8_t> &bytes) {
-    HICON fallback = ::LoadIconA(nullptr, IDI_APPLICATION);
+    HICON fallback = ::LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
     if (bytes.empty()) {
         return fallback;
     }

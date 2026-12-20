@@ -1,21 +1,21 @@
 {
   "id": "testlib",
   "name": "SuLang 测试支持库",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
   "ide_version": ">=0.1,<1.0",
-  "abi": "msvc",
+  "abi": "llvm-mingw",
   "author": "SuLang IDE",
   "homepage": "https://example.invalid/sulang/testlib",
-  "description": "用于验证 .sulib 加载、头文件解析、代码补全和编译参数传递，以 MSVC 预编译静态库交付。",
+  "description": "用于验证 .sulib 加载、头文件解析、代码补全和编译参数传递，以 LLVM-MinGW libc++ 静态库交付。",
   "kind": "static",
   "systems": [
     "windows-x64",
     "windows-x86"
   ],
   "toolchains": [
-    "msvc"
+    "llvm-mingw"
   ],
   "configurations": [
     "Debug",
@@ -25,8 +25,8 @@
   ],
   "files": [
     "include/testlib.h",
-    "lib/testlib_x64.lib",
-    "lib/testlib_x86.lib"
+    "lib/llvm-mingw/x64/libtestlib.a",
+    "lib/llvm-mingw/Win32/libtestlib.a"
   ],
   "headers": [
     "include/testlib.h"
@@ -36,9 +36,9 @@
     "include"
   ],
   "library_dirs": [
-    "lib"
+    "lib/llvm-mingw"
   ],
-  "libraries": [],
+  "libraries": ["testlib"],
   "runtime_files": [],
   "compile_definitions": [
     "SULANG_TESTLIB=1"

@@ -23,4 +23,4 @@
 - API Key 使用 Windows Credential Manager 或启动环境变量；不要把密钥写入源码、示例、截图和 Issue。
 - Agent 默认的宿主接口不提供任意 Shell；外部工具、MCP、第三方插件和技能需显式信任/授权，仍应审核其来源。
 - 下载工具链必须校验来源、版本、SHA-256 和许可；不要运行来路不明的 EXE 或为安装而关闭安全软件。
-- 源码开源许可不自动覆盖 Qt、Python、MSVC、SDK、CDB 和用户调用的模型服务。
+- 源码开源许可不自动覆盖 Qt、Python、LLVM 工具链 和用户调用的模型服务。

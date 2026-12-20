@@ -1,13 +1,5 @@
 #pragma once
 
-#if defined(_MSC_VER)
-#if defined(_M_X64)
-#pragma comment(lib, "testlib_x64.lib")
-#elif defined(_M_IX86)
-#pragma comment(lib, "testlib_x86.lib")
-#endif
-#endif
-
 #define SU_TEST_ENABLED 1
 const int SU_TEST_VERSION_MAJOR = 1;
 

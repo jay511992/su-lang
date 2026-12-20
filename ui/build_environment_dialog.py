@@ -42,13 +42,14 @@ class _ToolchainInstallThread(QThread):
 
     def run(self) -> None:
         try:
-            from compiler.msvc_bundle import collect_msvc_bundle
-
-            collect_msvc_bundle(self.destination / "msvc", self.progress.emit)
+            required = ("x86_64-w64-mingw32-clang++.exe", "i686-w64-mingw32-clang++.exe", "lldb-mi.exe")
+            missing = [name for name in required if not (self.destination / "llvm/bin" / name).is_file()]
+            if missing:
+                raise ValueError("请将完整 LLVM-MinGW UCRT 工具包解压到 tools/llvm，缺少：" + "、".join(missing))
         except Exception as error:  # noqa: BLE001 — 线程边界必须兜底
             self.outcome.emit(False, str(error))
         else:
-            self.outcome.emit(True, "IDE MSVC/CDB 构建与调试环境已收集")
+            self.outcome.emit(True, "LLVM-MinGW / LLDB 环境检查通过")
 
 
 class BuildConfigurationDialog(QDialog):
@@ -76,10 +77,10 @@ class BuildConfigurationDialog(QDialog):
         self.platform_edit = self._combo(tuple(p for p in BuildConfiguration.PLATFORMS if p != "native"), configuration.platform)
         self._filled_paths: dict[QLineEdit, str] = {}
         self.platform_edit.currentTextChanged.connect(self._platform_changed)
-        self.managed_toolchain_check = QCheckBox("使用 IDE 管理的 MSVC / CDB")
+        self.managed_toolchain_check = QCheckBox("使用 IDE 管理的 LLVM-MinGW / LLDB")
         self.managed_toolchain_check.setChecked(configuration.auto_toolchain)
         self.compiler_edit = QLineEdit(configuration.compiler)
-        self.compiler_edit.setPlaceholderText("选择 MSVC 编译器 cl.exe")
+        self.compiler_edit.setPlaceholderText("选择目标架构的 clang++.exe 完整路径")
         self.compiler_field = self._path_field(self.compiler_edit)
 
         build_page = QWidget()
@@ -90,7 +91,7 @@ class BuildConfigurationDialog(QDialog):
         build_form.addRow("目标平台", self.platform_edit)
         build_form.addRow("自定义 C++ 编译器", self.compiler_field)
         build_hint = QLabel(
-            "托管模式按目标平台选择 MSVC 和 CDB。Win32 生成 32 位程序，x64 生成 64 位程序。"
+            "托管模式使用 LLVM-MinGW 与 LLDB。Win32 生成 32 位程序，x64 生成 64 位程序。"
         )
         build_hint.setWordWrap(True)
         build_hint.setObjectName("PanelHint")
@@ -100,7 +101,7 @@ class BuildConfigurationDialog(QDialog):
         self.executable_edit = QLineEdit(configuration.executable)
         self.executable_edit.setPlaceholderText("留空使用当前项目构建目标")
         self.debugger_edit = QLineEdit(configuration.debugger)
-        self.debugger_edit.setPlaceholderText("选择与目标平台匹配的 cdb.exe")
+        self.debugger_edit.setPlaceholderText("选择与目标平台匹配的 lldb-mi.exe")
         self.debugger_field = self._path_field(self.debugger_edit)
         self.working_directory_edit = QLineEdit(configuration.working_directory)
         self.working_directory_edit.setPlaceholderText("留空使用 IDE 运行目录")
@@ -135,7 +136,7 @@ class BuildConfigurationDialog(QDialog):
         self.detect_button.clicked.connect(self.detect_environment)
         self.auto_button = QPushButton("自动填充工具路径")
         self.auto_button.clicked.connect(self.auto_detect_tools)
-        self.install_button = QPushButton("收集本机 MSVC/CDB 环境")
+        self.install_button = QPushButton("检查 LLVM 工具包")
         self.install_button.clicked.connect(self.install_tools)
 
         environment_page = QWidget()
@@ -148,7 +149,7 @@ class BuildConfigurationDialog(QDialog):
         for button in (self.detect_button, self.auto_button, self.install_button):
             actions.addWidget(button)
         environment_layout.addLayout(actions)
-        self.install_button.setToolTip(f"收集到 {ide_tools_root() / 'msvc'}")
+        self.install_button.setToolTip(f"检查 {ide_tools_root() / 'llvm'}")
         environment_layout.addWidget(self.detection_output, 2)
         self.tabs.addTab(environment_page, "环境")
         self.tabs.setCurrentIndex({"build": 0, "run": 1, "environment": 2}.get(tab, 0))
@@ -221,7 +222,7 @@ class BuildConfigurationDialog(QDialog):
     def _toolchain_mode_changed(self, managed: bool) -> None:
         self.detection_output.clear()
         self.auto_button.setEnabled(not managed)
-        self.auto_button.setToolTip("手动模式可自动填充工具路径" if managed else "按目标平台查找 MSVC 和 CDB")
+        self.auto_button.setToolTip("手动模式可自动填充工具路径" if managed else "按目标平台查找 LLVM 和 LLDB")
         self.compiler_field.setEnabled(not managed)
         self.debugger_field.setEnabled(not managed)
 
@@ -320,7 +321,7 @@ class BuildConfigurationDialog(QDialog):
             thread.deleteLater()
         self.tabs.setEnabled(True)
         self.buttons.setEnabled(True)
-        self.install_button.setText("收集本机 MSVC/CDB 环境")
+        self.install_button.setText("检查 LLVM 工具包")
         successful, message = self._install_result or (False, "安装任务未返回结果，请重试")
         if successful:
             self.detect_environment()

@@ -6,14 +6,6 @@
 #include <string>
 #include <vector>
 
-#if defined(_MSC_VER)
-#if defined(_M_X64)
-#pragma comment(lib, "core_support_x64.lib")
-#elif defined(_M_IX86)
-#pragma comment(lib, "core_support_x86.lib")
-#endif
-#endif
-
 namespace sulang::core
 {
 using ByteArray = std::vector<std::uint8_t>;

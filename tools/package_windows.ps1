@@ -9,23 +9,12 @@ $OutputPath = if ([IO.Path]::IsPathRooted($Output)) {
 }
 $ToolSource = Join-Path $ProjectRoot "tools"
 $RequiredTools = @(
-    "msvc/compiler/bin/HostX64/x64/cl.exe",
-    "msvc/compiler/bin/HostX64/x86/cl.exe",
-    "msvc/compiler/atlmfc/include/afxwin.h",
-    "msvc/compiler/atlmfc/lib/spectre/x64/uafxcw.lib",
-    "msvc/compiler/atlmfc/lib/spectre/x64/uafxcwd.lib",
-    "msvc/compiler/lib/x64/libcmt.lib",
-    "msvc/compiler/lib/x64/libcmtd.lib",
-    "msvc/windows_sdk/lib/ucrt/x64/ucrt.lib",
-    "msvc/windows_sdk/lib/um/x64/kernel32.lib",
-    "msvc/windows_sdk/bin/x64/rc.exe",
-    "msvc/debuggers/x64/cdb.exe",
-    "msvc/debuggers/x64/dbgeng.dll",
-    "msvc/debuggers/x64/breakin.exe",
-    "msvc/debuggers/x86/cdb.exe",
-    "msvc/debuggers/x86/breakin.exe",
-    "vendor/e-packager/e-packager.exe",
-    "msvc/manifest.json"
+    "llvm/bin/x86_64-w64-mingw32-clang++.exe",
+    "llvm/bin/i686-w64-mingw32-clang++.exe",
+    "llvm/bin/lldb-mi.exe",
+    "llvm/debuggers/x86/lldb-mi.exe",
+    "llvm/bin/llvm-ar.exe",
+    "llvm/bin/llvm-windres.exe"
 )
 $ForbiddenTargets = @(
     $ProjectRoot,
@@ -98,8 +87,8 @@ try {
             "/XF", "*.pyc", "*.pyo"
         )
         if ($Item -eq "tools") {
-            # 安装档与已解压的 MSVC 内容重复，便携包只需要后者。
-            $CopyArguments += (Join-Path $ToolSource "msvc.zip")
+            # 不把已停用的微软工具包、旧下载包带入 LLVM 发布包。
+            $CopyArguments += @("/XD", (Join-Path $ToolSource "msvc"), "/XF", "msvc.zip")
         }
         & robocopy @CopyArguments | Out-Null
         if ($LASTEXITCODE -gt 7) {
@@ -111,8 +100,8 @@ try {
         $ToolStage = Join-Path $StagePath "tools"
         New-Item -ItemType Directory -Path $ToolStage | Out-Null
         $ToolFiles = @(
-            "README.md", "package_windows.ps1", "check_msvc_environment.py",
-            "collect_msvc_environment.py", "generate_release_manifest.py",
+            "README.md", "package_windows.ps1", "build_llvm_libraries.py",
+            "generate_release_manifest.py",
             "validate_support_library.py", "probe_agent_compatibility.py",
             "benchmark_performance.py", "benchmark_editing.py", "benchmark_new_subroutine.py"
         )
@@ -152,5 +141,5 @@ try {
 }
 Write-Host "Portable package created at $OutputPath"
 if (-not $IncludeToolchain) {
-    Write-Host "未包含 MSVC。请按 docs/MSVC工具链下载与配置.md 单独下载并解压到 tools/msvc。"
+    Write-Host "未包含 LLVM-MinGW。请按 docs/LLVM迁移验证.md 安装完整工具包到 tools/llvm。"
 }

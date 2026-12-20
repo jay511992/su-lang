@@ -442,7 +442,7 @@ bool ExtSupport1AnsiToUtf8File(const std::string &text, const std::string &path)
         return false;
     }
     const std::vector<std::uint8_t> data = ExtSupport1AnsiToUtf8(text);
-    std::ofstream stream(ext_support_1::Utf8ToWide(path), std::ios::binary | std::ios::trunc);
+    std::ofstream stream(ext_support_1::Utf8ToWide(path).c_str(), std::ios::binary | std::ios::trunc);
     if (!stream) {
         return false;
     }

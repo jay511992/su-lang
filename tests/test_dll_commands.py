@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from compiler.build_manager import BuildManager
-from compiler.environment import detect_msvc_environment
+from compiler.environment import resolve_toolchain_configuration
 from model.ast import DataType, ModuleReference, Statement, Variable
 from model.build_configuration import BuildConfiguration
 from model.dll_commands import dll_signatures
@@ -114,9 +115,9 @@ def test_relative_support_header_reaches_completion_and_call_validation(qtbot, t
 @pytest.mark.skipif(os.name != "nt", reason="Windows DLL 构建")
 def test_wininet_dll_commands_build_and_run(tmp_path, platform):
     config = BuildConfiguration(platform=platform)
-    status = detect_msvc_environment(tmp_path, config)
-    if status["error"]:
-        pytest.skip(status["error"])
+    config = resolve_toolchain_configuration(config, tmp_path)
+    if not Path(config.compiler).is_file():
+        pytest.skip("未安装 LLVM 工具链")
     handle_type = "整数型" if platform == "Win32" else "长整数型"
     source = DLL_SOURCE
     document = ProjectDocument(create_project("console", "DLLRuntime"))
