@@ -9,6 +9,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from time import monotonic
+
+from debug.response_queue import ResponseQueue
 
 
 class DebugState(str, Enum):
@@ -30,6 +33,19 @@ class DebugSession:
     """Debugger protocol boundary used by UI; implementations must not own AST state."""
 
     state: DebugState = DebugState.IDLE
+    cancellation: threading.Event | None = None
+
+    def check_cancelled(self) -> None:
+        if self.cancellation is not None and self.cancellation.is_set():
+            raise ValueError("调试启动或重启已取消")
+
+    def cancel_pending(self) -> None:
+        """让正在等待响应的原生命令及时返回，进程仍由所属线程释放。"""
+        if self.cancellation is not None:
+            self.cancellation.set()
+        events = getattr(self, "_events", None)
+        if events is not None:
+            events.finish()
 
     def start(self, executable: str | Path, arguments: list[str], working_directory: str | Path,
               environment: dict[str, str], breakpoints: Iterable[tuple[str, int]] = ()) -> None:
@@ -86,11 +102,12 @@ class MiDebuggerSession(DebugSession):
         self.process: subprocess.Popen[str] | None = None
         self.state = DebugState.IDLE
         self._token = 0
-        self._events: queue.Queue[str] = queue.Queue()
+        self._late_insert = ""
+        self._events = ResponseQueue()
         # MI command responses and inferior output share one stream. A fast
         # console program can print and exit before the command token arrives;
         # keep asynchronous records read while waiting for that token.
-        self._deferred_events: list[str] = []
+        self._deferred_events = ResponseQueue()
         self._reader: threading.Thread | None = None
         self._breakpoint_numbers: dict[tuple[str, int], str] = {}
         self._breakpoint_errors: list[tuple[str, int, str]] = []
@@ -116,7 +133,9 @@ class MiDebuggerSession(DebugSession):
             with self._lock:
                 self.state = DebugState.FAILED
             raise ValueError(f"无法启动调试器：{error}") from error
-        self._reader = threading.Thread(target=self._read_output, daemon=True)
+        self._events = ResponseQueue()
+        self._deferred_events.clear()
+        self._reader = threading.Thread(target=self._read_output, args=(self.process, self._events), daemon=True)
         self._reader.start()
         # 尽早关闭交互确认、分页和在线符号拉取，避免 GDB 在启动阶段阻塞。
         setup_commands = ("-gdb-set confirm off", "-gdb-set pagination off",
@@ -149,15 +168,7 @@ class MiDebuggerSession(DebugSession):
                 pass
         for source_file, line in breakpoint_list:
             try:
-                path = self._breakpoint_location(source_file, self.working_directory)
-                response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
-                for line_text in response:
-                    number = self._mi_field(line_text, "number")
-                    if number:
-                        self._breakpoint_numbers[(source_file, line)] = number
-                        break
-                if (source_file, line) not in self._breakpoint_numbers:
-                    self._breakpoint_errors.append((str(source_file), line, "GDB 未返回断点编号"))
+                self.add_breakpoint(source_file, line)
             except (ValueError, TimeoutError) as error:
                 self._breakpoint_errors.append((str(source_file), line, str(error)))
         self._startup_command("-exec-arguments " + " ".join(self._quote(item) for item in arguments))
@@ -180,37 +191,52 @@ class MiDebuggerSession(DebugSession):
             self.close()
             raise
 
-    def _read_output(self) -> None:
-        assert self.process and self.process.stdout
-        for line in self.process.stdout:
-            self._events.put(line.rstrip("\r\n"))
+    @staticmethod
+    def _read_output(process: subprocess.Popen[str], events: ResponseQueue) -> None:
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                events.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            events.finish()
 
     def _command(self, command: str, wait: bool = True) -> list[str]:
-        if self.process is None or self.process.stdin is None:
+        events = self._events
+        self.check_cancelled()
+        process = self.process
+        if process is None or process.stdin is None:
             raise ValueError("调试会话未启动")
         self._token += 1
         token = self._token
         try:
-            self.process.stdin.write(f"{token}{command}\n")
-            self.process.stdin.flush()
+            process.stdin.write(f"{token}{command}\n")
+            process.stdin.flush()
         except (OSError, BrokenPipeError) as error:
             with self._lock:
                 self.state = DebugState.FAILED
             raise ValueError("调试器进程已断开") from error
         if not wait:
             return []
-        response: list[str] = []
+        # 无关输出不能无限续期，所有响应行共用同一命令期限。
+        deadline = monotonic() + 10
         while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("调试器响应超时")
             try:
-                line = self._events.get(timeout=10)
+                line = events.response(remaining)
             except queue.Empty as error:
                 raise TimeoutError("调试器响应超时") from error
-            response.append(line)
             if line.startswith(f"{token}^"):
                 if "^error" in line:
                     raise ValueError(self._mi_field(line, "msg") or line)
-                return response
-            self._deferred_events.append(line)
+                return [line]
+            if command == "-break-list" and line.startswith(f"{token - 1}^done,bkpt={{"):
+                self._late_insert = self._mi_field(line, "number")
+                continue
+            self._deferred_events.put(line)
 
     def _async(self, command: str) -> None:
         self._command(command, wait=False)
@@ -222,20 +248,18 @@ class MiDebuggerSession(DebugSession):
 
     def poll_events(self) -> list[DebugEvent]:
         events: list[DebugEvent] = []
-        pending = self._deferred_events
-        self._deferred_events = []
+        pending = list(self._deferred_events.available())
         for line in pending:
             self._parse_event_line(line, events)
-        while True:
-            try:
-                line = self._events.get_nowait()
-            except queue.Empty:
-                break
+        for line in self._events.available(512 - len(pending)):
             self._parse_event_line(line, events)
         with self._lock:
             process = self.process
             state = self.state
-        if process is not None and process.poll() is not None and state not in {DebugState.EXITED, DebugState.FAILED}:
+        if (process is not None and process.poll() is not None
+                and state not in {DebugState.EXITED, DebugState.FAILED}
+                and self._deferred_events.empty()
+                and (self._events.drained or self._reader is None and self._events.empty())):
             with self._lock:
                 self.state = DebugState.EXITED
             events.append(DebugEvent("exited", {"exit-code": str(process.returncode)}))
@@ -245,8 +269,8 @@ class MiDebuggerSession(DebugSession):
         if line.startswith("[调试输出] "):
             # Windows GDB 也会将被调试程序的 stdout 直接写到 MI 管道。
             events.append(DebugEvent("output", {"text": line}))
-        elif "*stopped" in line or "=thread-group-exited" in line:
-            if "*stopped" in line:
+        elif re.match(r"^\d*(?:\*stopped|=thread-group-exited)(?:,|$)", line):
+            if re.match(r"^\d*\*stopped", line):
                 payload = {}
                 for key in ("reason", "thread-id", "frame", "fullname", "line", "func", "signal-name"):
                     value = self._mi_field(line, key)
@@ -272,12 +296,12 @@ class MiDebuggerSession(DebugSession):
                 if exit_code:
                     payload["exit-code"] = exit_code
                 events.append(DebugEvent("exited", payload))
-        elif "*running" in line:
+        elif re.match(r"^\d*\*running(?:,|$)", line):
             with self._lock:
                 self.state = DebugState.RUNNING
             events.append(DebugEvent("running"))
-        elif '~"' in line or '@"' in line:
-            marker = '@"' if '@"' in line else '~"'
+        elif stream := re.match(r'^\d*([~@]")', line):
+            marker = stream[1]
             text = self._mi_stream_text(line, marker)
             if marker == '@"' or "[调试输出] " in text:
                 events.append(DebugEvent("output", {"text": text}))
@@ -289,9 +313,8 @@ class MiDebuggerSession(DebugSession):
                 events.append(DebugEvent("error", {"message": msg}))
 
     def pause(self) -> None:
+        # 命令写入不代表目标已暂停，等待 MI 的 *stopped 通知再切换状态。
         self._async("-exec-interrupt")
-        with self._lock:
-            self.state = DebugState.STOPPED
 
     def step_over(self) -> None:
         self._async("-exec-next")
@@ -325,19 +348,56 @@ class MiDebuggerSession(DebugSession):
                 values.append((name, value))
         return values
 
+    def _breakpoint_snapshot(self) -> dict[str, str]:
+        """只接受完整单位置断点表，多位置和缺行均不能证明删除成功。"""
+        try:
+            reply = self._command("-break-list")
+        except (ValueError, OSError) as error:
+            raise TimeoutError("断点命令超时，状态核对失败，请重启调试") from error
+        table = re.fullmatch(
+            r'\d*\^done,BreakpointTable=\{nr_rows="(\d+)",.*?body=\[(.*)\]\}', reply[-1] if reply else ""
+        )
+        if table:
+            body = table[2]
+            entries = re.findall(r'bkpt=\{(?:[^"{}]|"(?:\\.|[^"\\])*")*\}', body)
+            rows = {self._mi_field(row, "number"): self._mi_field(row, "enabled") for row in entries}
+            if (",".join(entries) == body and len(rows) == len(entries) == int(table[1])
+                    and all(key.isdecimal() and value in {"y", "n"} for key, value in rows.items())):
+                return rows
+        raise TimeoutError("断点命令超时，断点表不完整，请重启调试核对")
+
     def add_breakpoint(self, source_file: str, line: int) -> str:
         """向运行中的调试器插入断点，返回 GDB 分配的断点编号。"""
         path = self._breakpoint_location(source_file, self.working_directory)
-        response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
-        for line_text in response:
-            number = self._mi_field(line_text, "number")
+        try:
+            response = self._command(f"-break-insert {self._quote(f'{path}:{line}')}")
+        except TimeoutError:
+            # 只有上一令牌迟到的编号才能证明归属，同位置可能已有其他断点。
+            self._late_insert = ""
+            rows = self._breakpoint_snapshot()
+            number = self._late_insert
+            if not number or number in self._breakpoint_numbers.values() or rows.get(number) != "y":
+                raise TimeoutError("添加断点超时，无法确认新增编号，请重启调试核对") from None
+            self._breakpoint_numbers[(source_file, line)] = number
+            return number
+        # _command 以当前令牌对应的结果行收尾，之前的异步通知可能含有其他断点编号。
+        if response and re.match(r"^\d*\^done,", response[-1]):
+            number = self._mi_field(response[-1], "number")
             if number:
+                self._breakpoint_numbers[(source_file, line)] = number
                 return number
-        return ""
+        raise ValueError("GDB 未返回断点编号")
 
     def remove_breakpoint(self, breakpoint_number: str) -> None:
         """按 GDB 断点编号删除断点。"""
-        self._command(f"-break-delete {breakpoint_number}")
+        try:
+            self._command(f"-break-delete {breakpoint_number}")
+        except TimeoutError:
+            if breakpoint_number in self._breakpoint_snapshot():
+                raise TimeoutError("删除断点超时，核对后断点仍存在") from None
+        for location, number in list(self._breakpoint_numbers.items()):
+            if number == breakpoint_number:
+                del self._breakpoint_numbers[location]
 
     def enable_breakpoint(self, breakpoint_number: str) -> None:
         """启用指定编号的断点。"""
@@ -389,6 +449,7 @@ class MiDebuggerSession(DebugSession):
 
     def close(self) -> None:
         with self._lock:
+            self._events.finish()
             if self.process is None:
                 self.state = DebugState.EXITED
                 return
@@ -414,8 +475,12 @@ class MiDebuggerSession(DebugSession):
             try:
                 process.kill()
                 process.wait(timeout=0.5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            except (OSError, subprocess.TimeoutExpired) as error:
+                if process.poll() is None:
+                    with self._lock:
+                        self.process = process
+                        self.state = DebugState.FAILED
+                    raise ValueError("GDB 进程仍在运行，请重新停止调试") from error
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 try:

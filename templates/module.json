@@ -1,10 +1,9 @@
 {
   "id": "module",
   "name": "模块库",
-  "description": "生成可由宿主加载的 MODULE 动态库和 C ABI 示例入口。",
+  "description": "生成可由宿主加载的 MODULE 动态库和整数型启动子程序。",
   "target_kind": "module",
   "subsystem": "library",
-  "has_startup": false,
   "initial_content": "library",
   "assembly_name": "ModuleAssembly",
   "code_file_name": "程序启动",
@@ -16,4 +15,3 @@
   "file_embeds": [],
   "startup_embeds": []
 }
-

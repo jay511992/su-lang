@@ -133,7 +133,7 @@ class ModuleReferenceMixin:
             ]
             if issues:
                 raise ValueError("支持库清单不完整：\n" + "\n".join(issues))
-            configuration = self.document.get_build_configuration()
+            configuration = self._effective_build_configuration()
             toolchain = detect_toolchain(
                 configuration.compiler,
                 uses_dui=project_metadata.ui_framework(self.document.program.metadata) == "dui",

@@ -69,6 +69,29 @@ def test_match_indices_matches_legacy_implementation():
         assert match_indices(old, new, lambda item: item) == _legacy_match_indices(old, new, lambda item: item)
 
 
+def test_multiple_edits_preserve_ids_among_repeated_statements():
+    old = ["重复"] * 2000
+    new = old.copy()
+    new[450] = "改写"
+    new[900] = "另一处改写"
+    new[901] = "连续改写"
+    assert match_indices(old, new, str) == [(i, i) for i in range(2000)]
+
+
+def test_external_insert_after_formatting_preserves_manifest_ids(tmp_path):
+    document = ProjectDocument.create_default()
+    project = document.save(tmp_path / "demo.suproj")
+    routine = document.program.assemblies[0].subroutines[0]
+    original_ids = [statement.id for statement in routine.statements]
+    source = tmp_path / document.program.code_files[0].relative_path
+    text = source.read_text(encoding="utf-8")
+    first = document.serializer.statement_source(routine.statements[0])
+    assert first in text
+    source.write_text(text.replace(first, "' 插入注释\n" + first, 1), encoding="utf-8")
+    restored = ProjectDocument.load(project).get_subroutine(routine.id)
+    assert [item.id for item in restored.statements[1:]] == original_ids
+
+
 def test_match_indices_uses_each_index_at_most_once():
     """任何配对结果中，两侧索引都不可重复使用。"""
     old = ["a", "b", "a", "c"]

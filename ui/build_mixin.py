@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from compiler import BuildConfiguration, CProjectExporter, ExportProjectOptions
@@ -87,7 +87,9 @@ class BuildMixin:
         try:
             for combo, value in (
                 (self.configuration_combo, self.build_configuration.name),
-                (self.platform_combo, "32 位" if self.build_configuration.platform == "Win32" else "64 位"),
+                (self.platform_combo, {"Win32": "32 位", "x64": "64 位"}.get(
+                    self.build_configuration.platform, self.build_configuration.platform,
+                )),
             ):
                 if combo.findText(value) < 0:
                     combo.addItem(value)
@@ -111,10 +113,7 @@ class BuildMixin:
         if self._updating_build_controls or not value:
             return
         configuration = self.document.get_build_configuration()
-        if value == "32 位":
-            configuration.platform = "Win32"
-        else:
-            configuration.platform = "x64"
+        configuration.platform = {"32 位": "Win32", "64 位": "x64"}.get(value, value)
         self._apply_build_configuration(configuration)
 
     def _apply_build_configuration(self: BuildHostProtocol, configuration: BuildConfiguration) -> bool:
@@ -143,7 +142,7 @@ class BuildMixin:
             return
         dialog = BuildConfigurationDialog(self.document.get_build_configuration(), self, self._project_root(), tab)
         try:
-            dialog.auto_detect_tools()
+            dialog.detect_environment()
             if dialog.exec() == dialog.DialogCode.Accepted:
                 self._apply_build_configuration(dialog.values())
         except (OSError, ValueError, TypeError) as error:
@@ -155,9 +154,14 @@ class BuildMixin:
     def detect_build_environment(self: BuildHostProtocol) -> None:
         self.show_output_tab("输出")
         self.output_message(f"[IDE] Python {sys.version.split()[0]} · {sys.executable}")
-        for line in self.build_service.environment_report(
-            self.document.get_build_configuration(), self._project_root(), self.document.program,
-        ):
+        try:
+            report = self.build_service.environment_report(
+                self.document.get_build_configuration(), self._project_root(), self.document.program,
+            )
+        except (ValueError, OSError) as error:
+            self.output_message(f"[环境] {error}")
+            return
+        for line in report:
             self.output_message(f"[环境] {line}")
 
     def check_project(self: BuildHostProtocol) -> bool:
@@ -302,12 +306,11 @@ class BuildMixin:
         self._build_worker = None
         self._build_task_active = False
         self._update_debug_actions()
-        if getattr(self, "_launch_after_build", False):
-            self._launch_after_build = False
-            QTimer.singleShot(0, self.run_project)
-        elif getattr(self, "_start_debug_after_build", False):
+        self._launch_after_build = False
+        if getattr(self, "_start_debug_after_build", False):
             self._start_debug_after_build = False
-            QTimer.singleShot(0, self._start_debug_session)
+            # 已回到界面线程，直接提交后台启动任务，避免停止后仍有排队回调。
+            self._start_debug_session()
 
     def _build_diagnostic_lines(self: BuildHostProtocol, result) -> list[str]:
         """把构建结果里的结构化调用问题补成可定位的诊断行。"""
@@ -360,7 +363,7 @@ class BuildMixin:
     def _ensure_managed_tool_directory(self: BuildHostProtocol, configuration: BuildConfiguration, *, require_debugger: bool) -> bool:
         """确保自动托管模式下共享 IDE 工具目录可用。
 
-        在启动 CMake/GDB 之前检查便携工具包是否存在，若缺失则直接提示并给出环境对话框入口。
+        在启动编译器和调试器之前检查便携工具包是否存在，若缺失则直接提示并给出环境对话框入口。
         手动配置模式保留原有的 PATH/自定义工具行为。
         """
         available, message = self.build_service.inspect_toolchain(

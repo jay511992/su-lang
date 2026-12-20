@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>SuLang 管理后台</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><span>S</span>SuLang</div>
+      <small>管理控制台</small>
+      <nav>
+        <button data-view="overview">
+          <svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" /></svg>概览
+        </button>
+        <button data-view="library">
+          <svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7 5l9 5" /></svg
+          >支持库
+        </button>
+        <button data-view="ide">
+          <svg viewBox="0 0 24 24"><path d="M12 16V3m-6 6 6-6 6 6M3 15v5h18v-5" /></svg>软件更新
+        </button>
+        <button data-view="feedback">
+          <svg viewBox="0 0 24 24"><path d="M3 4h18v13H9l-6 4zM7 9h10M7 12h6" /></svg>用户反馈
+        </button>
+      </nav>
+      <footer><i></i>本机管理</footer>
+    </aside>
+    <main>
+      <header>
+        <h1>概览</h1>
+        <button id="refresh">刷新</button>
+      </header>
+      <div id="message" role="status"></div>
+      <section id="overview">
+        <div id="stats"></div>
+        <article>
+          <h2>最近发布</h2>
+          <div id="recent"></div>
+        </article>
+        <article>
+          <h2>最近反馈</h2>
+          <div id="inbox"></div>
+        </article>
+      </section>
+      <section id="release" hidden>
+        <article id="libraryPanel" hidden>
+          <div class="actions">
+            <h2>支持库列表 <small id="libraryCount"></small></h2>
+            <button class="primary" id="newLibrary">发布支持库</button>
+          </div>
+          <div class="libraryTools">
+            <input type="search" id="search" placeholder="搜索支持库名称或 ID" aria-label="搜索支持库" />
+            <select id="publication" aria-label="发布状态">
+              <option value="">全部状态</option>
+              <option>已发布</option>
+              <option>未发布</option>
+            </select>
+          </div>
+          <div id="libraries"></div>
+          <small>内置版本默认发布。手动下架后，重启服务不会自动恢复。</small>
+        </article>
+        <article id="publishPanel">
+          <h2 id="publishTitle"></h2>
+          <form id="publish">
+            <label id="keyField"
+              >支持库 ID<input id="key" maxlength="80" placeholder="与 .sulib 的 id 完全一致"
+            /></label>
+            <label>ZIP 文件<input type="file" accept=".zip" id="file" required /></label>
+            <label id="versionField"
+              >版本号<input id="version" maxlength="48" placeholder="例如 1.2.0"
+            /></label>
+            <label
+              >更新说明<textarea
+                id="notes"
+                rows="3"
+                maxlength="4000"
+                placeholder="本次发布的主要变化"
+              ></textarea>
+            </label>
+            <div class="actions"><small id="hint"></small><button class="primary">确认发布</button></div>
+          </form>
+        </article>
+        <article id="historyPanel">
+          <h2>发布记录</h2>
+          <div id="history"></div>
+        </article>
+      </section>
+      <section id="feedback" hidden>
+        <article>
+          <div class="actions">
+            <h2>反馈工单</h2>
+            <select id="filter" aria-label="筛选状态">
+              <option value="">全部状态</option>
+            </select>
+          </div>
+          <div id="tickets"></div>
+          <div class="pager">
+            <button id="prev">上一页</button><span id="pages"></span><button id="next">下一页</button>
+          </div>
+        </article>
+      </section>
+    </main>
+    <dialog id="versions">
+      <div class="actions">
+        <h2 id="libraryName"></h2>
+        <button id="closeVersions">关闭</button>
+      </div>
+      <p id="description"></p>
+      <div class="actions">
+        <h2>版本管理</h2>
+        <button class="primary" id="nextVersion">发布新版本</button>
+      </div>
+      <div id="libraryHistory"></div>
+      <div id="versionError" role="alert"></div>
+    </dialog>
+    <dialog id="editor">
+      <form id="respond">
+        <h2 id="category"></h2>
+        <small id="ticketInfo"></small>
+        <p id="body"></p>
+        <p id="contact"></p>
+        <label>工单状态<select id="state"></select></label>
+        <label
+          >最新回复<textarea rows="5" maxlength="2000" id="reply" placeholder="填写给用户的答复"></textarea>
+        </label>
+        <div class="actions">
+          <button type="button" id="close">取消</button><button class="primary">保存回复</button>
+        </div>
+        <div id="replyError" role="alert"></div>
+      </form>
+    </dialog>
+  </body>
+</html>

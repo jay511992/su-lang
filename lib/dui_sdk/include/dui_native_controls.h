@@ -765,7 +765,12 @@ protected:
 
     RECT native_bounds() const override {
         RECT rc = GetPos();
-        if (tabs_) rc.bottom = (std::min)(rc.bottom, rc.top + 28);
+#ifdef SULANG_DESIGNER_DPI
+        const int header = ::MulDiv(28, SULANG_DESIGNER_DPI, 96);
+#else
+        constexpr int header = 28;
+#endif
+        if (tabs_) rc.bottom = (std::min)(rc.bottom, rc.top + header);
         return rc;
     }
 

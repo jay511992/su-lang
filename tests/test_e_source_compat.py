@@ -52,6 +52,8 @@ def test_dot_comment_and_legacy_judge_command_are_accepted() -> None:
 
     assert any("判断循环首" in item for item in texts)
     assert any("判断开始断" in item for item in texts)
+    edited = SourceSerializer().deserialize_statements("\n".join(texts))
+    assert [item.text for item in edited] == texts
 
 
 def test_generic_type_is_resolvable() -> None:

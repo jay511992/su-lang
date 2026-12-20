@@ -592,7 +592,7 @@ def test_empty_variable_tables_only_render_header(qtbot, section):
 
 
 def test_empty_routine_declarations_offer_context_actions(qtbot):
-    """空参数和局部变量使用提示，函数声明保留底边。"""
+    """空参数和局部变量不占位，函数声明保留底边。"""
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     routine_id = AssemblyEditor(document, assembly.id).add_subroutine("EmptyRoutine")
@@ -606,17 +606,11 @@ def test_empty_routine_declarations_offer_context_actions(qtbot):
     assert declaration.isVisible()
     assert set(block.tables) == {"declaration"}
     assert declaration._show_bottom_border
-    hint = block._empty_declarations
-    assert hint is not None and hint.isVisible()
-    menu = editor.build_context_menu_for_widget(hint, hint.mapToGlobal(hint.rect().center()))
-    assert [action.text() for action in menu.actions()] == ["新建参数", "新建局部变量"]
-    menu.actions()[0].trigger()
-    assert block.tables["parameters"].model().rowCount() == 1
-    assert hint.text() == "局部变量 · 右键添加"
-    menu = hint.build_context_menu()
-    menu.actions()[0].trigger()
-    assert block.tables["variables"].model().rowCount() == 1
-    assert hint.isHidden()
+    assert declaration.parentWidget().height() == declaration.height()
+    for label, section in (("新建参数", "parameters"), ("新建局部变量", "variables")):
+        menu = editor.build_context_menu_for_widget(declaration, declaration.mapToGlobal(declaration.rect().center()))
+        next(action for action in menu.actions() if action.text() == label).trigger()
+        assert block.tables[section].model().rowCount() == 1
 
 
 def test_empty_assembly_offers_new_subroutine(qtbot):
@@ -626,12 +620,10 @@ def test_empty_assembly_offers_new_subroutine(qtbot):
     editor = StructuredCodeEditor(document, assembly.id)
     qtbot.addWidget(editor)
     editor.show()
-    hint = editor._empty_routines
-    assert hint is not None and hint.text() == "子程序 · 右键添加"
-    menu = editor.build_context_menu_for_widget(hint, hint.mapToGlobal(hint.rect().center()))
-    menu.actions()[0].trigger()
+    assert editor.content_layout.itemAt(1).spacerItem() is not None
+    menu = editor.build_context_menu_for_widget(editor.content, editor.content.mapToGlobal(editor.content.rect().center()))
+    next(action for action in menu.actions() if "新子程序" in action.text()).trigger()
     assert len(editor.blocks) == 1
-    assert not hint.text()
 
 
 @pytest.mark.parametrize("is_class", [False, True])
@@ -648,13 +640,11 @@ def test_structured_header_hides_empty_assembly_variable_table(qtbot, is_class):
     variables = editor.tables["assembly_variables"]
     assert not variables.isVisible()
     assert declaration._show_bottom_border
-    hint = editor._empty_assembly_variables
-    assert hint is not None and hint.isVisible()
-    menu = hint.build_context_menu()
-    assert menu.actions()[0].text() == ("新建类成员" if is_class else "新建程序集变量")
-    menu.actions()[0].trigger()
+    assert editor.header_layout.count() == 2
+    menu = editor.build_context_menu_for_widget(declaration, declaration.mapToGlobal(declaration.rect().center()))
+    label = "新建类成员" if is_class else "新建程序集变量"
+    next(action for action in menu.actions() if action.text() == label).trigger()
     assert variables.model().rowCount() == 1
-    assert hint.isHidden()
 
 
 def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
@@ -679,11 +669,9 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
     )
     initial_height = block.height()
 
-    hint = page._member_empty_hint(declaration)
-    assert hint.isVisible()
-    menu = page.build_context_menu(hint.mapToGlobal(hint.rect().center()), hint)
-    assert menu.actions()[0].text() == "新建成员"
-    menu.actions()[0].trigger()
+    assert initial_height == declaration.height()
+    menu = page.build_context_menu(declaration.mapToGlobal(declaration.rect().center()), declaration)
+    next(action for action in menu.actions() if action.text() == "新建成员").trigger()
     QApplication.processEvents()
     declaration = next(item for item in page.tables if item.model().section == "type_definitions")
     members = next(
@@ -691,7 +679,6 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
         if item.model().section == "members" and item.model().commands.node_id == definition_id
     )
     assert members.model().rowCount() == 1
-    assert hint.isHidden()
     assert members.geometry().top() == declaration.geometry().bottom() + 1
     assert declaration.parentWidget().height() > initial_height
 
@@ -709,7 +696,6 @@ def test_type_tables_are_contiguous_and_resize_with_members(qtbot):
         item for item in page.tables if item.model().section == "type_definitions"
     )
     assert final_declaration.parentWidget().height() == initial_height
-    assert hint.isVisible()
 
 
 def test_member_table_uses_shared_seam_border(qtbot):

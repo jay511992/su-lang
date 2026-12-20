@@ -262,8 +262,8 @@ class FormEditor:
 
         与逐组件修改合并到同一个文档事务，缩放一次只产生一条撤销记录。
         """
-        new_width = max(WindowForm.MIN_WIDTH, min(10000, int(width)))
-        new_height = max(WindowForm.MIN_HEIGHT, min(10000, int(height)))
+        new_width = max(WindowForm.MIN_WIDTH, min(WindowForm.MAX_DIMENSION, int(width)))
+        new_height = max(WindowForm.MIN_HEIGHT, min(WindowForm.MAX_DIMENSION, int(height)))
 
         def operation(program: Program) -> None:
             form = self._form(program)
@@ -452,6 +452,19 @@ class FormEditor:
             return False
 
         form = self.form
+        updated = self.preview_geometries(form, normalized)
+        if not updated:
+            return False
+        new_form = replace(form, components=[updated.get(component.id, component) for component in form.components])
+        index = next(index for index, item in enumerate(self.document.program.forms) if item is form)
+        self.document.commit_form_change(index, new_form, "批量调整窗体组件")
+        return True
+
+    @staticmethod
+    def preview_geometries(
+        form: WindowForm, normalized: Mapping[str, Mapping[str, int]],
+    ) -> dict[str, WindowComponent]:
+        """计算拖动后的组件快照，设计预览与事务提交共用边界和容器规则。"""
         components = {component.id: component for component in form.components}
         updated: dict[str, WindowComponent] = {}
         for component_id, values in normalized.items():
@@ -495,12 +508,7 @@ class FormEditor:
                 x=max(0, min(component.x + dx, form.width - component.width)),
                 y=max(0, min(component.y + dy, form.height - component.height)),
             )
-        if not updated:
-            return False
-        new_form = replace(form, components=[updated.get(component.id, component) for component in form.components])
-        index = next(index for index, item in enumerate(self.document.program.forms) if item is form)
-        self.document.commit_form_change(index, new_form, "批量调整窗体组件")
-        return True
+        return updated
 
     def set_components_locked(
         self,
@@ -580,3 +588,66 @@ class FormEditor:
         if component is None:
             raise KeyError(f"找不到窗体组件：{component_id}")
         return component
+
+
+def apply_form_property(document: ProjectDocument, kind: str, node_id: str, field: str, value: object) -> bool:
+    """属性面板提交和恢复副本共用同一套校验、坐标和事件规则。"""
+    form = document.program.find_form(node_id) if kind == "form" else next(
+        (item for item in document.program.forms if item.find_component(node_id)),
+        None,
+    )
+    if form is None:
+        raise KeyError(f"找不到窗体属性对象：{node_id}")
+    editor = FormEditor(document, form.id)
+    if kind == "form":
+        if field.startswith("property:"):
+            properties = dict(form.properties)
+            properties[field.split(":", 1)[1]] = value
+            changed = editor.update_form(properties=properties)
+        elif field in {"width", "height"}:
+            # 属性面板直接改尺寸与拖动边框走同一入口：缩小窗体时同步钳制组件。
+            numeric = int(float(str(value)))
+            changed = editor.resize_form(
+                numeric if field == "width" else form.width,
+                numeric if field == "height" else form.height,
+            )
+        else:
+            mapped_field = "title" if field == "text" else field
+            changed = editor.update_form(**{mapped_field: value})
+    elif kind == "form_component":
+        if field == "default_event":
+            component = form.find_component(node_id)
+            if component is None:
+                raise KeyError(f"找不到窗体组件：{node_id}")
+            events = dict(component.events)
+            supported_events = COMPONENT_DEFINITION_BY_KEY[component.kind].events
+            if supported_events:
+                if value:
+                    events[supported_events[0]] = str(value)
+                else:
+                    events.pop(supported_events[0], None)
+            changed = editor.update_component(node_id, events=events)
+        elif field.startswith("event:"):
+            event_name = field.split(":", 1)[1]
+            component = form.find_component(node_id)
+            if component is None:
+                raise KeyError(f"找不到窗体组件：{node_id}")
+            events = dict(component.events)
+            if value:
+                events[event_name] = str(value)
+            else:
+                events.pop(event_name, None)
+            changed = editor.update_component(node_id, events=events)
+        elif field.startswith("property:"):
+            property_name = field.split(":", 1)[1]
+            component = form.find_component(node_id)
+            if component is None:
+                raise KeyError(f"找不到窗体组件：{node_id}")
+            properties = dict(component.properties)
+            properties[property_name] = value
+            changed = editor.update_component(node_id, properties=properties)
+        else:
+            changed = editor.update_component(node_id, **{field: value})
+    else:
+        raise ValueError("未知窗体属性对象")
+    return changed

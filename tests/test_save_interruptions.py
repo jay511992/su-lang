@@ -79,24 +79,15 @@ def test_interrupted_save_keeps_backup_when_rollback_fails(tmp_path, monkeypatch
     assert "恢复材料保留" in "\n".join(getattr(failure.value, "__notes__", ())) + str(failure.value)
 
 
-def test_interrupted_aggregate_removal_restores_all_files(tmp_path, monkeypatch):
+def test_regular_save_preserves_exported_source(tmp_path):
     document = ProjectDocument.create_default()
     target = tmp_path / "project.suproj"
     document.save(target, write_source_sidecar=True)
-    originals = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    original_replace = Path.replace
-
-    def replace(source, destination):
-        result = original_replace(source, destination)
-        if source == target.with_suffix(".su"):
-            raise KeyboardInterrupt("移除汇总文件后中断")
-        return result
-
-    monkeypatch.setattr(Path, "replace", replace)
-    with pytest.raises(KeyboardInterrupt):
-        document.save(target)
-
-    assert {path: path.read_bytes() for path in originals} == originals
+    aggregate = target.with_suffix(".su")
+    original = aggregate.read_bytes()
+    document.program.assemblies[0].subroutines[0].remark = "仅更新受管文件"
+    document.save(target)
+    assert aggregate.read_bytes() == original
     assert not list(tmp_path.glob(".*.sulang-save-*"))
 
 

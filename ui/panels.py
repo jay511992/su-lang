@@ -56,7 +56,12 @@ from ui import themes
 from ui.breakpoint_panel import BreakpointPanel
 from ui.call_property_editor import CallPropertyEditor, CallPropertyTarget
 from ui.code_table_view import CodeTableView, ReferenceTableTabs
-from ui.diagnostic_panel import DiagnosticListWidget, DiagnosticTextEdit, configure_output_table_header
+from ui.diagnostic_panel import (
+    DiagnosticListWidget,
+    DiagnosticTextEdit,
+    PathColumnDelegate,
+    configure_output_table_header,
+)
 from ui.form_property_editor import FormPropertyEditor
 from ui.icons import SolutionIcons
 from ui.solution_tree import REFERENCE_CATEGORIES, SolutionNode, build_modern_solution_tree, source_path
@@ -2213,10 +2218,21 @@ class OutputPanel(QWidget):
             button.toggled.connect(lambda enabled, key=kind: self.errors.set_filter(key, enabled))
             self.error_filter_buttons[kind] = button
             self.error_filters.addWidget(button)
-        for title in ("终端", "输出", "调用表", "变量表"):
-            if title in {"调用表", "变量表"}:
+        debug_columns = {"调用栈": ["帧", "函数", "源码位置"], "变量表": ["名称", "值", "类别"]}
+        for title in ("终端", "输出", *debug_columns):
+            if title in debug_columns:
                 page = QTableWidget()
-                configure_table(page, ["名称", "值", "备注"])
+                configure_table(page, debug_columns[title])
+                page.setWordWrap(False)
+                page.horizontalHeader().setStretchLastSection(False)
+                page.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+                if title == "调用栈":
+                    page.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+                    page.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+                    page.setItemDelegateForColumn(2, PathColumnDelegate(page))
+                else:
+                    page.setColumnWidth(0, 180)
+                    page.setColumnWidth(2, 120)
             else:
                 page = DiagnosticTextEdit(timestamped=title == "输出")
                 page.setObjectName("OutputLog")
@@ -2242,8 +2258,8 @@ class OutputPanel(QWidget):
             configure_output_table_header(table.horizontalHeader())
         self.hints = self.tabs.widget(0)
         self.output.setPlainText("就绪。Ctrl+Shift+B 编译，Ctrl+Alt+F7 检查项目。\nF5 自动编译并启动调试；Ctrl+F5 运行已有程序。")
-        for table in (self.call_stack, self.variables):
-            table.setToolTip("调试适配器尚未接入，无运行时数据；不会用 AST 声明值模拟调试结果")
+        self.call_stack.setToolTip("调试暂停后显示调用顺序，#0 为当前帧")
+        self.variables.setToolTip("调试暂停后显示当前帧的变量和求值结果")
         self.clear_button = QToolButton()
         self.clear_button.setText("清空")
         self.clear_button.setObjectName("OutputClearButton")
@@ -2278,16 +2294,27 @@ class OutputPanel(QWidget):
         return page
 
     def show_tab(self, title: str) -> None:
+        if title == "调用表":
+            title = "调用栈"
         for index in range(self.tabs.count()):
             if self.tabs.tabText(index) == title:
                 self.tabs.setCurrentIndex(index)
                 return
 
     def set_variable_rows(self, rows: list[tuple[str, str, str]]) -> None:
-        self.variables.setRowCount(len(rows))
+        self._set_debug_rows(self.variables, rows)
+
+    def set_call_stack_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self._set_debug_rows(self.call_stack, rows)
+
+    @staticmethod
+    def _set_debug_rows(table: QTableWidget, rows: list[tuple[str, str, str]]) -> None:
+        table.setRowCount(len(rows))
         for row, values in enumerate(rows):
             for column, value in enumerate(values):
-                self.variables.setItem(row, column, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                table.setItem(row, column, item)
 
     def clear_execution_records(self) -> None:
         """清除一次编译或调试任务产生的全部运行记录。"""

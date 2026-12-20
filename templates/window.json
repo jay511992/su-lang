@@ -1,10 +1,13 @@
 {
   "id": "window",
   "name": "窗口程序",
-  "description": "使用 DUI 的 Windows 桌面应用，包含可拖拽的窗体设计器。",
+  "description": "使用 DUI 的 Windows 桌面应用，以 _启动窗口 为主窗体。",
   "target_kind": "executable",
   "subsystem": "windows",
   "ui_framework": "dui",
-  "has_startup": false,
-  "initial_content": "blank"
+  "window_width": 500,
+  "window_height": 500,
+  "initial_content": "blank",
+  "sample_statements": [],
+  "routine_name": ""
 }

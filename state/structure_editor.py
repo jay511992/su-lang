@@ -21,6 +21,13 @@ from model.ast import (
 from model.data_types import resolve_type
 from model.declarations import is_blank_name, named_declarations
 from model.identifiers import is_identifier
+from model.project_entry import (
+    STARTUP_NAME,
+    has_project_entry_rule,
+    is_window_project,
+    startup_candidates,
+    startup_routine,
+)
 from model.resources import RESOURCE_DIRECTIVE_KINDS, ProjectResource, normalize_resource_kind
 from state.document import ProjectDocument
 
@@ -870,30 +877,36 @@ class SubroutineEditor(StructureEditor):
         )
 
     def read_body(self) -> str:
+        return self._body_source(self.document.program)
+
+    def _body_source(self, program: Program) -> str:
         # 正文读取只做序列化，不会修改 AST；直接读取当前作用域，
         # 避免每次创建正文编辑器都深拷贝整个子程序。
-        routine = self._scope(self.document.program)
+        routine = self._scope(program)
         return "\n".join(
             self.document.serializer.statement_source(node)
             for node in routine.statements
         )
 
     def replace_body(self, text: str) -> bool:
+        return self._commit("编辑代码正文", lambda program: self.apply_body(program, text))
+
+    def apply_body(self, program: Program, text: str, *, baseline: str | None = None) -> None:
+        """在调用方的事务副本上应用一份正文，支持多份草稿共用一次校验。"""
         if not isinstance(text, str):
             raise ValueError("代码正文必须是字符串")  # noqa: TRY004
-
-        def operation(program: Program) -> None:
-            routine = self._scope(program)
-            if text == self.read_body():
-                return
-            statements = self.document.serializer.deserialize_statements(text)
-            for statement in statements:
-                self._assign(program, statement, "statements", "text", statement.text)
-                statement.source_position = None
-            self.document._preserve_statement_ids(routine.statements, statements)
-            routine.statements = statements
-
-        return self._commit("编辑代码正文", operation)
+        current = self._body_source(program)
+        if baseline is not None and current != baseline:
+            raise ValueError("正文已由其他操作修改")
+        if text == current:
+            return
+        routine = self._scope(program)
+        statements = self.document.serializer.deserialize_statements(text)
+        for statement in statements:
+            self._assign(program, statement, "statements", "text", statement.text)
+            statement.source_position = None
+        self.document._preserve_statement_ids(routine.statements, statements)
+        routine.statements = statements
 
 
 class AssemblyEditor(StructureEditor):
@@ -914,13 +927,12 @@ class AssemblyEditor(StructureEditor):
         used = {node.name for node in assembly.subroutines}
         offset = len(assembly.subroutines) if position is None else position
         requested_name = name.strip() if name is not None else ""
-        if (
-            name is None
-            and self.document.program.metadata.get("project_template") == "blank"
-            and project_metadata.target_kind(self.document.program.metadata) == "executable"
-            and not any(self.document.program.all_subroutines())
-        ):
-            requested_name = "_startup"
+        program = self.document.program
+        if not assembly.is_class and not is_window_project(program) and has_project_entry_rule(program):
+            if name is None and not startup_candidates(program):
+                requested_name = STARTUP_NAME
+            if requested_name == STARTUP_NAME:
+                routine = startup_routine(public=project_metadata.target_kind(program.metadata) != "executable")
         if name is not None or requested_name:
             if requested_name and requested_name in used:
                 raise ValueError(f"子程序名称重复：{requested_name}")

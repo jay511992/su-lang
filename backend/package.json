@@ -1,0 +1,26 @@
+{
+  "name": "sulang-server",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "compile": "tsc",
+    "build": "npm run compile && node .build/build.js",
+    "start": "npm run compile && node .build/server.js",
+    "start:dev": "npm run compile && node --watch .build/server.js",
+    "test": "npm run compile && node --test .build/test/service.test.js"
+  },
+  "dependencies": {
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/yauzl": "^3.4.0",
+    "@types/yazl": "^3.3.1",
+    "typescript": "5.9"
+  }
+}

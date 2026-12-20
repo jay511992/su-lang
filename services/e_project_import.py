@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from model.ast import Assembly, Constant, DataType, Program, Subroutine, TypeDefinition, Variable
+from model.ast import Assembly, Constant, DataType, Program, TypeDefinition, Variable
 from model.component_cursor import (
     CURSOR_CHOICES,
     CURSOR_PROPERTY,
@@ -145,9 +145,6 @@ E_FORM_EVENT_KEYS = {
     "被显示": "window_show",
     "被隐藏": "window_hide",
 }
-
-# 与 CppGenerator 的 DUI 入口约定保持一致；易项目缺少入口时用它补齐。
-DUI_STARTUP_NAMES = ("_启动子程序", "_window_created", "_启动窗口_创建完毕")
 
 _UNPACK_STATS_PATTERN = re.compile(
     r"unpack:\s*source_files=(\d+),\s*form_files=(\d+),\s*resources=(\d+),"
@@ -290,6 +287,17 @@ def unpack_e_project(
     target_dir = Path(work_dir).resolve() if work_dir is not None else Path(
         tempfile.mkdtemp(prefix="sulang-estage-")
     )
+    try:
+        return _unpack_into(source_path, target_dir, tool_path, e_language_dir)
+    except BaseException:
+        # 只有本次自动分配的暂存目录由本函数负责。调用方指定的目录保留诊断材料。
+        if work_dir is None:
+            shutil.rmtree(target_dir, ignore_errors=True)
+        raise
+
+
+def _unpack_into(source_path: Path, target_dir: Path, tool_path: Path,
+                 e_language_dir: str | Path | None) -> UnpackResult:
     if target_dir.exists() and any(target_dir.iterdir()):
         raise EProjectImportError(f"解包输出目录必须为空：{target_dir}")
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -814,8 +822,6 @@ def convert_unpacked_project(work_dir: str | Path, project_name: str) -> EProjec
     })
     program.ensure_code_files()
     _rename_code_files(program, page_names)
-    if subsystem == "windows":
-        _ensure_dui_startup(program, bindings, warnings)
     return EProjectConversion(
         program=program,
         warnings=warnings,
@@ -887,10 +893,11 @@ def _absorb_startup_component_literals(program: Program, warnings: list[str]) ->
     }
     if not components:
         return
+    creation_ids = {form.events.get("window_create") for form in program.forms}
     absorbed = 0
     for assembly in program.assemblies:
         for subroutine in assembly.subroutines:
-            if not subroutine.name.endswith("创建完毕"):
+            if subroutine.id not in creation_ids:
                 continue
             for statement in subroutine.statements:
                 if statement.kind != "raw":
@@ -984,33 +991,6 @@ def _flag_component_access(program: Program, warnings: list[str]) -> None:
             f"{flagged} 行代码使用了暂不支持的组件对象访问（如读取控件属性、调用控件方法），"
             "已注释保留在源码中，请手工改写"
         )
-
-
-def _ensure_dui_startup(program: Program, bindings: dict[str, str], warnings: list[str]) -> None:
-    """窗口项目缺少 DUI 入口时补一个“窗口名_创建完毕”空子程序。"""
-    if not program.forms or not program.assemblies:
-        return
-    form = program.forms[0]
-    startup_names = {name.lstrip("_") for name in DUI_STARTUP_NAMES}
-    startup_names.add(f"{form.name.lstrip('_')}_创建完毕")
-    if any(
-        item.name.lstrip("_") in startup_names
-        for assembly in program.assemblies
-        for item in assembly.subroutines
-    ):
-        return
-    class_name = bindings.get(form.name, "")
-    assembly = next(
-        (item for item in program.assemblies if item.name == class_name), None
-    ) or next((item for item in program.assemblies if not item.is_class), program.assemblies[0])
-    startup = Subroutine(name=f"{form.name}_创建完毕", return_type=DataType("无返回值"))
-    assembly.subroutines.append(startup)
-    form.events.setdefault("window_create", startup.id)
-    program.metadata.setdefault("e_project", {})["synthesized_startup"] = startup.name
-    warnings.append(
-        f"原工程没有 SuLang 可识别的启动子程序，已添加空子程序“{startup.name}”"
-        "并绑定窗口创建事件，请按原逻辑补充启动代码"
-    )
 
 
 def _read_meta(root: Path) -> dict[str, object]:

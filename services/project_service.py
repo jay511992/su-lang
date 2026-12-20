@@ -4,8 +4,9 @@ from pathlib import Path
 
 from model.ast import Program
 from project_formats import is_project_path, is_source_path, project_path
-from services.recovery_service import RecoveryService
+from services.recovery_service import RecoveryEdit, RecoveryService
 from state.document import ProjectDocument
+from storage.recovery_files import RecoveryFile
 from storage.source_serializer import SourceSerializer
 
 
@@ -71,14 +72,15 @@ class ProjectService:
         """
         return document.save(path)
 
-    def autosave(self, document: ProjectDocument) -> Path | None:
+    def autosave(self, document: ProjectDocument,
+                 edits: tuple[RecoveryEdit, ...] = ()) -> Path | None:
         """保存项目恢复副本。"""
-        return self.recovery.save(document)
+        return self.recovery.save(document, edits)
 
-    def recover(self, document: ProjectDocument) -> bool:
+    def recover(self, document: ProjectDocument, selected: RecoveryFile | None = None) -> bool:
         """从恢复副本恢复项目文档。"""
-        return self.recovery.recover(document)
+        return self.recovery.recover(document, selected)
 
-    def discard_recovery(self, document: ProjectDocument) -> None:
+    def discard_recovery(self, document: ProjectDocument, selected: RecoveryFile | None = None) -> None:
         """删除项目恢复副本。"""
-        self.recovery.discard(document)
+        self.recovery.discard(document, selected)

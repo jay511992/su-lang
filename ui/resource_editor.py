@@ -11,7 +11,6 @@ from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from state.structure_editor import ResourceEditor
 from storage.project_assets import copy_into_resources, relative_resource_path
-from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.table_code_page import TableCodePage
 from ui.table_editor import create_table_editor
 from ui.table_models import StructureTableModel
@@ -68,9 +67,7 @@ class ResourceEditorPage(TableCodePage):
         hint = QLabel("资源文件保存在项目 resources 目录；DUI 构建时自动写入资源脚本。")
         hint.setObjectName("PanelHint")
         layout.addWidget(hint)
-        empty_hint = DeclarationEmptyHint(self.content)
-        empty_hint.watch_model(self.model)
-        layout.addWidget(empty_hint, 1)
+        layout.addStretch()
         self._install_content(self.content)
         # 资源文件没有 C++ 声明预览，保留易源码查看并隐藏无效模式按钮。
         self.cpp_source_button.hide()

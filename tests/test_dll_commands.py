@@ -73,7 +73,8 @@ def test_dll_completion_refreshes_open_code_page(qtbot):
     page = window.current_page()
     assert page is not None
     dll_page = window.open_dll_declarations()
-    assert dll_page.commands.model().paste_source_rows(0, DLL_SOURCE)
+    assert dll_page.active_table().model().paste_source_rows(0, DLL_SOURCE)
+    assert [block.parameters.model().rowCount() for block in dll_page.blocks.values()] == [2, 5, 6]
     source = {entry[0]: entry for entry in page._source_base_entries}
     routine = next(window.document.program.all_subroutines())
     symbols, entries = page.structured._completion_provider(routine.id)
@@ -149,3 +150,119 @@ def test_wininet_dll_commands_build_and_run(tmp_path, platform):
     assert result.output_path is not None
     process = subprocess.run([str(result.output_path)], cwd=tmp_path, capture_output=True, timeout=15, check=False)
     assert process.returncode == 0, process.stderr
+
+
+def test_dll_block_enter_rename_move_and_undo(qtbot):
+    from PySide6.QtCore import Qt
+
+    from model.editor_settings import EditorSettings
+    from ui.dll_declaration_page import DllDeclarationPage
+
+    document = ProjectDocument.create_default()
+    document.program.metadata["dll_commands"] = [
+        {"name": "甲", "parameters": [{"name": "同名参数", "type": "文本型"}]},
+        {"name": "乙"},
+    ]
+    page = DllDeclarationPage(document, EditorSettings())
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.waitExposed(page)
+    first, second = page.blocks.values()
+    assert second.parameters is None
+    assert second.commands.edit_from_end(second.commands.model().index(0, 0))
+    cell = second.commands.cell_delegate.active_editor
+    cell.setText("改名")
+    qtbot.keyClick(cell, Qt.Key.Key_Return)
+    assert second.parameters is not None
+    assert second.parameters.cell_delegate.active_editor is not None
+    assert second.parameters.model().rowCount() == 1
+    assert len(document.history.past) == 1
+    second.parameters.cell_delegate.active_editor.setText("同名参数")
+    page.sync()
+    assert second.parameters.model().setData(second.parameters.model().index(0, 1), "整数型")
+    assert first.parameters.model().index(0, 1).data() == "文本型"
+    second.commands.select_rows([0])
+    second.commands.move_selected(-1)
+    assert list(page.blocks.values()) == [second, first]
+    assert [c.parameters[0].type_name for c in dll_signatures(document.program)] == ["整数型", "文本型"]
+    assert document.undo()
+    page.refresh_from_document()
+    assert list(page.blocks.values()) == [first, second]
+    second.parameters.select_rows([0])
+    second.parameters.delete_selected()
+    assert second.parameters is None and first.parameters.isVisible()
+    assert page.active_table() in page.tables
+    assert second.commands.model().paste_source_rows(0, ".参数 缓冲区, 字节型, 传址 数组, 输出")
+    assert second.parameters.model().index(0, 0).data() == "缓冲区"
+    assert first.parameters.model().index(0, 0).data() == "同名参数"
+
+
+def test_dll_block_clipboard_and_cross_command_selection(qtbot, monkeypatch):
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtWidgets import QApplication
+
+    from model.editor_settings import EditorSettings
+    from ui.dll_declaration_page import DllDeclarationPage
+
+    clipboard = QMimeData()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    document = ProjectDocument.create_default()
+    page = DllDeclarationPage(document, EditorSettings())
+    qtbot.addWidget(page)
+    page.show()
+    qtbot.waitExposed(page)
+    assert page.active_table().model().paste_source_rows(0, DLL_SOURCE)
+    first, second, third = page.blocks.values()
+    second.commands.select_all_rows()
+    second.commands.copy()
+    text = clipboard.text()
+    assert text.count(".DLL命令") == 3 and text.count(".参数") == 13
+    assert '.DLL命令 InternetOpenA, 整数型, "Wininet.dll", "InternetOpenA"' in text
+    assert '    .参数 lpdwFlags, 整数型, 传址' in text
+    copied = ProjectDocument.create_default()
+    DllDeclarationEditor(copied).paste_source_rows("dll_commands", 0, text)
+    assert dll_signatures(copied.program) == dll_signatures(document.program)
+    page.selection.clear()
+    page.selection._apply((first.parameters, 1), (second.commands, 0))
+    assert page.selection.delete_composite_selection()
+    assert list(page.blocks.values()) == [first, third]
+    assert first.parameters.model().rowCount() == 1
+    assert document.undo()
+    page.refresh_from_document()
+    assert dll_signatures(copied.program) == dll_signatures(document.program)
+    assert third.commands.model().paste_source_rows(0, '.DLL命令 新命令, , "A.dll", "B", 公开, "文本,备注"')
+    assert [item.name for item in dll_signatures(document.program)][2] == "新命令"
+    assert third.commands.model().paste_cells(0, 5, [["末尾"]])
+    assert dll_signatures(document.program)[-1].remark == "末尾"
+
+
+def test_dll_block_scroll_edit_and_insert_at_end(qtbot):
+    from model.editor_settings import EditorSettings
+    from ui.dll_declaration_page import DllDeclarationPage
+
+    document = ProjectDocument.create_default()
+    document.program.metadata["dll_commands"] = [
+        {"id": f"dll_{i}", "name": f"命令{i}", "parameters": [{"name": "参数", "type": "整数型"}]}
+        for i in range(80)
+    ]
+    page = DllDeclarationPage(document, EditorSettings())
+    qtbot.addWidget(page)
+    page.resize(900, 600)
+    page.show()
+    qtbot.waitExposed(page)
+    assert len(page.blocks) < 32 and "dll_79" not in page.blocks
+    bar = page.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    qtbot.waitUntil(lambda: "dll_79" in page.blocks)
+    last = page.blocks["dll_79"]
+    model = last.parameters.model()
+    assert model.setData(model.index(0, 1), "文本型")
+    rows = document.program.metadata["dll_commands"]
+    assert rows[-1]["parameters"][0]["type"] == "文本型"
+    assert rows[0]["parameters"][0]["type"] == "整数型"
+    page.selection._apply((last.commands, 0), (last.parameters, 0))
+    page.add_command(last)
+    newest = document.program.metadata["dll_commands"][-1]["id"]
+    assert len(page.display_index) == 81
+    assert page.active_table() is page.blocks[newest].commands
+    assert page.active_table().cell_delegate.active_editor is not None

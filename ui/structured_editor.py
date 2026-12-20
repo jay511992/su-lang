@@ -24,7 +24,6 @@ from modules.syntax_registry import SyntaxRegistry, build_syntax_registry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, SubroutineEditor
 from ui.code_editor import CodeEditor
-from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.editor_geometry import LINE_NUMBER_TRAILING_PADDING
 from ui.subroutine_body_editor import PlainBodyEditor
 from ui.table_background_selection import BackgroundTableGesture
@@ -291,9 +290,10 @@ class RoutineBlock(QWidget):
             QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Fixed,
         )
-        self._empty_declarations: DeclarationEmptyHint | None = None
         declarations_layout.addSpacerItem(self._variable_spacing)
         declaration = self.ensure_table("declaration")
+        declaration.add_child_action("新建参数", lambda: owner.add_row_for_routine(subroutine_id, "parameters"))
+        declaration.add_child_action("新建局部变量", lambda: owner.add_row_for_routine(subroutine_id, "variables"))
         self._ensure_populated_tables(routine)
         declaration.set_enter_add_callback(
             lambda _target, _row, owner=owner, routine_id=subroutine_id:
@@ -420,32 +420,9 @@ class RoutineBlock(QWidget):
             QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Fixed,
         )
-        self._update_empty_declarations(parameters_visible, variables_visible)
         self.declarations_layout.invalidate()
         self.tables["declaration"].set_outer_border_sides(bottom=not parameters_visible)
         self.body.setVisible(not self._collapsed and not self.owner.declaration_only)
-
-    def _update_empty_declarations(self, parameters_visible: bool, variables_visible: bool) -> None:
-        if self.owner.read_only or self._collapsed or (parameters_visible and variables_visible):
-            if self._empty_declarations is not None:
-                self._empty_declarations.hide()
-            return
-        if self._empty_declarations is None:
-            self._empty_declarations = DeclarationEmptyHint(self.declarations_layout.parentWidget())
-            self._empty_declarations.setContentsMargins(0, 4, 0, 4)
-            self.declarations_layout.addWidget(self._empty_declarations)
-            self.owner.register_context_menu_widget(self._empty_declarations)
-        missing = [
-            (section, label) for section, label, visible in (
-                ("parameters", "参数", parameters_visible), ("variables", "局部变量", variables_visible),
-            ) if not visible
-        ]
-        self._empty_declarations.set_empty(True, label="、".join(label for _section, label in missing))
-        self._empty_declarations.set_add_actions(*(
-            (f"新建{label}", lambda target=section: self.owner.add_row_for_routine(self.subroutine_id, target))
-            for section, label in missing
-        ))
-        self._empty_declarations.show()
 
     def refresh(self, routine: Subroutine) -> None:
         self._ensure_populated_tables(routine)
@@ -610,34 +587,17 @@ class StructuredCodeEditor(QScrollArea):
             self.tables[section] = table
             header_layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
         assembly_table = self.tables.get("assembly")
-        self._empty_assembly_variables: DeclarationEmptyHint | None = None
         if assembly_table is not None:
-            assembly_table.set_enter_add_callback(
-                lambda _target, _row: self._add_assembly_variable()
-            )
-            if not self.read_only:
-                label = "类成员" if self.tables["assembly_variables"].model().columns[0].title == "类成员" else "程序集变量"
-                self._empty_assembly_variables = DeclarationEmptyHint(assembly_header, label=label)
-                self._empty_assembly_variables.setContentsMargins(0, 4, 0, 4)
-                self._empty_assembly_variables.set_empty(True)
-                self._empty_assembly_variables.set_add_actions((
-                    f"新建{label}", lambda: self.add_row("assembly_variables"),
-                ))
-                header_layout.addWidget(self._empty_assembly_variables)
+            assembly_table.set_enter_add_callback(lambda _target, _row: self._add_assembly_variable())
+            label = "类成员" if self.commands._scope(self.document.program).is_class else "程序集变量"
+            assembly_table.add_child_action(f"新建{label}", lambda: self.add_row("assembly_variables"))
         self._update_header_table_seams()
         self.content_layout.addWidget(assembly_header)
         if self.declaration_only:
             assembly_header.hide()
         # 末尾的弹性空间吸收外层视口的多余高度，避免 RoutineBlock 被拉伸后
         # 其声明表格在块内居中，导致正文首尾出现不对称的空白行。
-        self._empty_routines: DeclarationEmptyHint | None = None
-        if not self.read_only:
-            self._empty_routines = DeclarationEmptyHint(self.content, label="子程序")
-            self._empty_routines.set_add_actions(("新建子程序", self.add_subroutine))
-            self.content_layout.addWidget(self._empty_routines, 1)
-            self._register_background_selection_widget(self._empty_routines)
-        else:
-            self.content_layout.addStretch(1)
+        self.content_layout.addStretch(1)
         self.setWidget(self.content)
         self._register_context_menu_descendants(self)
         self.refresh()
@@ -681,8 +641,6 @@ class StructuredCodeEditor(QScrollArea):
         self, widget: QWidget, global_position: QPoint
     ) -> QMenu | None:
         """根据右键来源构造统一菜单，不直接进入模态菜单循环。"""
-        if isinstance(widget, DeclarationEmptyHint) and widget.text():
-            return widget.build_context_menu()
         table = self._table_for_any_widget(widget)
         body = None
         if table is None:
@@ -1764,8 +1722,6 @@ class StructuredCodeEditor(QScrollArea):
             return
         variables_visible = variables.model().rowCount() > 0
         variables.setVisible(variables_visible)
-        if self._empty_assembly_variables is not None:
-            self._empty_assembly_variables.setVisible(not variables_visible)
         # 没有类成员或程序集变量时连同表头隐藏；存在数据时只由后一张
         # 表的顶边绘制接缝，与函数名和参数表的布局规则一致。
         assembly.set_outer_border_sides(bottom=not variables_visible)
@@ -1952,8 +1908,6 @@ class StructuredCodeEditor(QScrollArea):
     def _place_cached_blocks(self, assembly=None) -> None:
         """让已访问的缓存块保持模型顺序，未访问子程序不创建控件。"""
         assembly = assembly if assembly is not None else self.commands._scope(self.document.program)
-        if self._empty_routines is not None:
-            self._empty_routines.set_empty(not assembly.subroutines)
         position = 1
         for routine in assembly.subroutines:
             block = self.blocks.get(routine.id)

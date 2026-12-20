@@ -4,14 +4,14 @@
   "description": "生成可直接运行的命令行程序，并包含输出与等待输入示例。",
   "target_kind": "executable",
   "subsystem": "console",
-  "has_startup": true,
   "initial_content": "startup",
   "assembly_name": "MainAssembly",
   "code_file_name": "程序启动",
   "routine_name": "_启动子程序",
   "startup_statements": [
     "打印输出（“欢迎使用 SuLang（速语言）”）",
-    "等待输入（）"
+    "等待输入（）",
+    "返回（0）"
   ],
   "sample_statements": [
     "返回（0）"
@@ -19,4 +19,3 @@
   "file_embeds": [],
   "startup_embeds": []
 }
-

@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from model.ast import Program
+from model.ast import Program, Subroutine
 from model.data_types import effective_return_type, type_label
 from model.declarations import is_blank_name, named_declarations
 from model.flow_ast import FlowReturn, build_flow_ast
@@ -15,6 +15,7 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.project_entry import entry_issue, has_project_entry_rule, implicit_startup_zero
 from model.project_metadata import (
     KEY_SOURCE_FOLDERS,
     KEY_SPLIT_DECLARATION_FILES,
@@ -25,7 +26,7 @@ from model.project_metadata import (
 from model.reference_kinds import SUPPORTED_REFERENCE_KINDS
 from model.resources import RESOURCE_KINDS, ProjectResource
 from model.source_identity import decode_index_value
-from model.window_form import COMPONENT_DEFINITION_BY_KEY
+from model.window_form import component_definition as lookup_component
 from modules.call_validation import validate_function_calls
 from project_formats import is_source_path
 
@@ -72,6 +73,8 @@ class ModelValidator:
                 ids.add(node_id)
 
         self._check_project_core(program, check_id, issues)
+        if validate_return_values and has_project_entry_rule(program) and (issue := entry_issue(program)):
+            issues.append(ValidationIssue("error", *issue))
         self._check_code_files(program, check_id, issues)
         self._check_resources(program, project_root, check_id, issues)
         self._check_module_references(program, check_id, issues)
@@ -336,7 +339,7 @@ class ModelValidator:
                 check_id(component.id, "窗体组件")
                 self._check_name(component.name, "窗体组件", component.id, issues)
                 self._check_unique(component_names, component.name, "窗体组件", component.id, issues)
-                component_definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
+                component_definition = lookup_component(component.kind)
                 if component_definition is None:
                     issues.append(ValidationIssue("error", "invalid_component_kind", f"不支持的组件类型：{component.kind}", component.id))
                 if min(component.x, component.y) < 0 or component.width < 8 or component.height < 8:
@@ -450,48 +453,59 @@ class ModelValidator:
                     self._check_unique(variable_names, variable.name, "参数或局部变量", variable.id, issues)
                 for statement in subroutine.statements:
                     check_id(statement.id, "语句")
-                flow = build_flow_ast(subroutine.statements)
-                for diagnostic in flow.diagnostics:
+                issues.extend(self.validate_body(
+                    subroutine, validate_return_values=validate_return_values,
+                    implicit_zero=implicit_startup_zero(program, assembly, subroutine),
+                ))
+
+    @staticmethod
+    def validate_body(subroutine: Subroutine, *, validate_return_values: bool, implicit_zero: bool = False) -> list[ValidationIssue]:
+        """只检查当前正文的流程和返回语义，供批量草稿逐项筛查。"""
+        issues: list[ValidationIssue] = []
+        flow = build_flow_ast(subroutine.statements)
+        for diagnostic in flow.diagnostics:
+            issues.append(ValidationIssue(
+                diagnostic.level,
+                f"flow_{diagnostic.code}",
+                diagnostic.message,
+                diagnostic.statement_id or subroutine.id,
+            ))
+        return_type = type_label(effective_return_type(subroutine.return_type))
+        return_nodes = [
+            node for node in flow.walk() if isinstance(node, FlowReturn)
+        ]
+        if return_type == "无返回值":
+            # 编辑阶段也保留明确的“无返回值却返回值”错误，避免把
+            # 已经写出的语义冲突误认为只是暂未完成的正文。
+            for node in return_nodes:
+                if node.value.strip():
                     issues.append(ValidationIssue(
-                        diagnostic.level,
-                        f"flow_{diagnostic.code}",
-                        diagnostic.message,
-                        diagnostic.statement_id or subroutine.id,
+                        "error",
+                        "void_return_value",
+                        f"无返回值函数“{subroutine.name}”不能返回一个值",
+                        node.statement_id or subroutine.id,
                     ))
-                return_type = type_label(effective_return_type(subroutine.return_type))
-                return_nodes = [
-                    node for node in flow.walk() if isinstance(node, FlowReturn)
-                ]
-                if return_type == "无返回值":
-                    # 编辑阶段也保留明确的“无返回值却返回值”错误，避免把
-                    # 已经写出的语义冲突误认为只是暂未完成的正文。
-                    for node in return_nodes:
-                        if node.value.strip():
-                            issues.append(ValidationIssue(
-                                "error",
-                                "void_return_value",
-                                f"无返回值函数“{subroutine.name}”不能返回一个值",
-                                node.statement_id or subroutine.id,
-                            ))
-                elif validate_return_values:
-                    valued_returns = [
-                        node for node in return_nodes if node.value.strip()
-                    ]
-                    if not valued_returns:
-                        issues.append(ValidationIssue(
-                            "error",
-                            "missing_return_value",
-                            f"函数“{subroutine.name}”声明返回 {return_type}，但没有返回值语句",
-                            subroutine.id,
-                        ))
-                    for node in return_nodes:
-                        if not node.value.strip():
-                            issues.append(ValidationIssue(
-                                "error",
-                                "empty_return_value",
-                                f"函数“{subroutine.name}”的返回语句必须提供 {return_type} 值",
-                                node.statement_id or subroutine.id,
-                            ))
+        elif validate_return_values:
+            valued_returns = [
+                node for node in return_nodes if node.value.strip()
+            ]
+            # 启动子程序自然结束时生成器返回 0，显式的空返回仍需报错。
+            if not valued_returns and not implicit_zero:
+                issues.append(ValidationIssue(
+                    "error",
+                    "missing_return_value",
+                    f"函数“{subroutine.name}”声明返回 {return_type}，但没有返回值语句",
+                    subroutine.id,
+                ))
+            for node in return_nodes:
+                if not node.value.strip():
+                    issues.append(ValidationIssue(
+                        "error",
+                        "empty_return_value",
+                        f"函数“{subroutine.name}”的返回语句必须提供 {return_type} 值",
+                        node.statement_id or subroutine.id,
+                    ))
+        return issues
 
     def _check_class_dependencies(self, program: Program, issues: list[ValidationIssue]) -> None:
         """类继承/取值依赖环检查。"""

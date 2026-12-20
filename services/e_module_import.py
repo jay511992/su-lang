@@ -11,7 +11,8 @@ from typing import Any
 
 from model import project_metadata
 from model.ast import Assembly, CodeFile, Constant, ModuleReference, Program
-from model.flow_ast import FlowAstBuilder
+from model.project_entry import STARTUP_NAME
+from services.e_module_flow import repair_disabled_conditions
 from services.e_project_import import (
     EProjectConversion,
     convert_unpacked_project,
@@ -20,12 +21,6 @@ from services.e_project_import import (
 from storage.source_serializer import SourceSerializer
 
 MODULE_DIRECTORY = "modules"
-MODULE_ENTRY_NAMES = frozenset({
-    "_启动子程序",
-    "_启动窗口_创建完毕",
-    "__启动窗口_创建完毕",
-    "_window_created",
-})
 
 
 @dataclass(slots=True)
@@ -148,7 +143,7 @@ def merge_e_module(
         seen_in_assembly: set[str] = set()
         for routine in assembly.subroutines:
             key = routine.name.casefold()
-            if routine.name in MODULE_ENTRY_NAMES:
+            if not assembly.is_class and routine.name == STARTUP_NAME:
                 warnings.append(f"{routine.name}：模块启动入口不会并入当前项目")
                 continue
             if routine.name in handlers:
@@ -205,7 +200,7 @@ def merge_e_module(
         if not (assembly.subroutines or assembly.assembly_variables or assembly.is_class):
             warnings.append(f"{assembly.name}：过滤后没有可执行代码，已跳过")
             continue
-        _repair_orphan_flow_tails(assembly, warnings)
+        repair_disabled_conditions(assembly, warnings)
         existing_assemblies.add(assembly.name.casefold())
 
         file_stem = _safe_file_stem(assembly.name, f"模块{len(imported_assemblies) + 1}")
@@ -347,47 +342,6 @@ def _declaration_target(program: Program, kind: str) -> Assembly:
         file_kind=kind,
     ))
     return assembly
-
-
-def _repair_orphan_flow_tails(assembly: Assembly, warnings: list[str]) -> None:
-    """把因源码注释导致的无首部流程尾改为注释，避免导入后项目无法保存。
-
-    e-packager 对部分被混淆的原生流程会输出 ``.' 如果真 (...)`` 形式的
-    注释行，而对应的 ``.如果真结束`` 仍是有效语句。这里按流程 AST 的
-    诊断结果逐条取消这些孤立尾，注释内容原样保留，只多加一个引号。
-    """
-    codes = {
-        "unexpected_flow_tail",
-        "mismatched_flow_tail",
-        "unexpected_branch",
-    }
-    builder = FlowAstBuilder()
-    repaired = 0
-    for routine in assembly.subroutines:
-        for _ in range(50):
-            diagnostics = [
-                item
-                for item in builder.build(routine.statements).diagnostics
-                if item.level == "error" and item.code in codes and item.statement_id
-            ]
-            if not diagnostics:
-                break
-            by_id = {item.id: item for item in routine.statements}
-            changed = False
-            for diagnostic in diagnostics:
-                statement = by_id.get(diagnostic.statement_id)
-                if statement is None or statement.text.lstrip().startswith("'"):
-                    continue
-                statement.text = "' " + statement.text.lstrip()
-                statement.kind = "raw"
-                repaired += 1
-                changed = True
-            if not changed:
-                break
-    if repaired:
-        warnings.append(
-            f"{assembly.name}：{repaired} 条无首部的流程尾已按易源码注释保留"
-        )
 
 
 def _form_handlers(program: Program) -> set[str]:

@@ -81,6 +81,11 @@ class PlainBodyEditor(TableCodeEditor):
             return None
         return draft
 
+    @property
+    def baseline_source(self) -> str:
+        """返回编辑起点，用于在恢复副本上检测并发改写。"""
+        return self._baseline
+
     def sync(self) -> bool:
         """把当前草稿提交到子程序正文。"""
         if self.isReadOnly():

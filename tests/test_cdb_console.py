@@ -14,6 +14,8 @@ import pytest
 from compiler.debug_output_runtime import RUNTIME_HEADER
 from compiler.msvc_bundle import inspect_msvc_bundle, portable_msvc_environment
 from debug.cdb_session import CdbDebuggerSession
+from services.build_service import BuildService
+from services.debug_service import DebugService
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "tools" / "msvc"
@@ -149,11 +151,58 @@ def test_cdb_console_input_breakpoint_and_unicode_output(platform, architecture)
         session = CdbDebuggerSession(str(BUNDLE / "debuggers" / architecture / "cdb.exe"))
         events = []
         try:
-            session.start(executable, [], folder, environment, [(str(source), 8)])
+            session.start(executable, [], folder, environment, [(str(source), 8), (str(source), 999)])
+            assert session._breakpoint_numbers == {(str(source), 8): "0"}
+            assert [(path, line) for path, line, _ in session._breakpoint_errors] == [(str(source), 999)]
             _wait_for(session, events, lambda items: any(item.kind == "output" for item in items))
             assert "console-input>" in _send_console_input(session._debuggee_pid)
             _wait_for(session, events, lambda items: any(item.kind == "stopped" for item in items))
             assert ("value", "0n37") in session.list_variables()
+            original_command = session._command
+            lost = {"bc 0", "bu3"}
+
+            def lose_confirmation(command):
+                rows = original_command(command)
+                name = command.split(" ")[0] if command.startswith("bu") else command
+                if name in lost:
+                    lost.remove(name)
+                    raise TimeoutError
+                return rows
+
+            session._command = lose_confirmation
+            session.remove_breakpoint("0")
+            assert not session._breakpoint_numbers
+            with pytest.raises(ValueError, match="未能解析"):
+                session.add_breakpoint(str(source), 999)
+            number = session.add_breakpoint(str(source), 8)
+            assert not lost
+            session._command = original_command
+            assert session._breakpoint_numbers == {(str(source), 8): number}
+            service = DebugService(BuildService())
+            service.session = session
+            service.breakpoint_numbers[("源文件", 12)] = number
+            original_process = session.process
+            service.request_restart()
+            assert service.transition.done.wait(15)
+            assert not service.take_transition().error
+            assert original_process.poll() is not None
+            assert service.breakpoint_numbers == {("源文件", 12): "0"}
+            events.clear()
+            _wait_for(session, events, lambda items: any(item.kind == "output" for item in items))
+            assert "console-input>" in _send_console_input(session._debuggee_pid)
+            _wait_for(session, events, lambda items: any(item.kind == "stopped" for item in items))
+            service.remove_breakpoint("源文件", 12)
+            assert not session._breakpoint_numbers
+            assert session.evaluate("value") == "int 0n37"
+            session.set_value("value", "0n38")
+            assert ("value", "0n38") in session.list_variables()
+            with pytest.raises(ValueError):
+                session.set_value("value", "0n39xyz")
+            assert session.evaluate("value") == "int 0n38"
+            session.set_value("value", "37")
+            session.step_over()
+            _wait_for(session, events, lambda items: sum(item.kind == "stopped" for item in items) == 2)
+            assert session.evaluate("value") == "int 0n37"
             session.continue_execution()
             _wait_for(session, events, lambda items: any(item.kind == "exited" for item in items))
             assert [item.payload["text"] for item in events if item.kind == "output"] == [

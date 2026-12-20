@@ -8,6 +8,30 @@ on:
   pull_request:
 
 jobs:
+  backend:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+      - run: npm run build
+        working-directory: backend
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: sulang-server
+          path: backend/dist/sulang-server.zip
+
   test:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -26,6 +50,11 @@ jobs:
           # 验证发行兼容下限；本地开发使用 Python 3.14 的项目虚拟环境。
           python-version: "3.10"
           cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm --prefix backend ci
 
       - name: 安装项目与开发依赖
         run: python -m pip install -e ".[dev]"

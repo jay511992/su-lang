@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from threading import Event
 
@@ -219,11 +218,8 @@ def _prepare_source_changes(
     if document.program.id != proposal.project_id:
         raise ValueError("项目已发生变化或已切换，不能应用其他项目的 Agent 变更")
     current_revision = revision_of(document)
-    all_hunks = tuple(
-        hunk
-        for change in proposal.changes
-        for hunk in source_hunks(change.path, change.before, change.after)
-    )
+    grouped = [source_hunks(change.path, change.before, change.after) for change in proposal.changes]
+    all_hunks = tuple(hunk for group in grouped for hunk in group)
     all_ids = {item.id for item in all_hunks}
     selected = all_ids if selected_hunks is None else set(selected_hunks)
     if selected - all_ids:
@@ -234,18 +230,19 @@ def _prepare_source_changes(
     changed_files: list[str] = []
     seen: set[str] = set()
     current_files = {item.path.casefold(): item for item in workspace.list_files()}
-    for change in proposal.changes:
+    for change, file_hunks in zip(proposal.changes, grouped, strict=True):
         path = source_path(change.path)
         folded = path.casefold()
         if folded in seen:
             raise ValueError(f"重复变更：{path}")
         seen.add(folded)
-        file_hunks = source_hunks(path, change.before, change.after)
         file_ids = {item.id for item in file_hunks}
         chosen = selected & file_ids
         if not chosen:
             continue
-        selected_source, _hunks = apply_hunk_selection(path, change.before, change.after, chosen)
+        selected_source = change.after
+        if chosen != file_ids:
+            selected_source, _hunks = apply_hunk_selection(change.path, change.before, change.after, chosen)
         if change.file_id:
             try:
                 item = document.get_code_file(change.file_id)
@@ -311,10 +308,9 @@ def _selection_dependency_diagnostics(
     """识别引用了未选中新增声明的变更，补足语法校验无法判断的组合依赖。"""
     if not all_hunks or len(selected) == len(all_hunks):
         return ()
-    hunk_by_path = {
-        change.path: source_hunks(change.path, change.before, change.after)
-        for change in proposal.changes
-    }
+    hunk_by_path: dict[str, list[ChangeHunk]] = {}
+    for hunk in all_hunks:
+        hunk_by_path.setdefault(hunk.path, []).append(hunk)
     selected_additions: list[str] = []
     missing: dict[str, str] = {}
     for change in proposal.changes:
@@ -325,7 +321,7 @@ def _selection_dependency_diagnostics(
             for line in before_lines
             if (match := _DECLARATION_NAME.match(line)) is not None
         }
-        hunks = hunk_by_path[change.path]
+        hunks = hunk_by_path.get(change.path, [])
         for line_number, line in enumerate(after_lines, 1):
             match = _DECLARATION_NAME.match(line)
             if match is None or match.group(1).casefold() in before_names:
@@ -336,16 +332,11 @@ def _selection_dependency_diagnostics(
             )), None)
             if owner is not None and owner.id not in selected:
                 missing[match.group(1).casefold()] = match.group(1)
-        matcher = SequenceMatcher(None, before_lines, after_lines, autojunk=False)
-        for tag, _start, _end, new_start, new_end in matcher.get_opcodes():
-            if tag == "equal":
-                continue
-            owner = next((item for item in hunks if (
-                item.after_start - 1 <= new_start
-                and new_end <= item.after_start - 1 + item.after_count
-            )), None)
-            if owner is not None and owner.id in selected:
-                selected_additions.extend(after_lines[new_start:new_end])
+        # 审批块不含上下文，直接按已审核的行范围检查依赖，避免二次匹配产生坐标偏差。
+        for hunk in hunks:
+            if hunk.id in selected:
+                start = hunk.after_start - 1
+                selected_additions.extend(after_lines[start:start + hunk.after_count])
     added_text = "\n".join(selected_additions)
     dependencies = [name for folded, name in missing.items()
                     if re.search(rf"(?<![\w\u4e00-\u9fff]){re.escape(name)}(?![\w\u4e00-\u9fff])", added_text,

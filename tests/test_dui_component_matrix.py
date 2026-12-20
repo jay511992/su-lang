@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -387,6 +388,10 @@ def _grid_native_checks(component):
 def _interactive_checks(program):
     names = {component.kind: component.name for component in program.forms[0].components}
     return r"""
+        // 文件对话框可改变工作目录，必须在打开前固定本次测试的输出位置。
+        wchar_t pdf_path[MAX_PATH]{};
+        const DWORD path_length = ::GetFullPathNameW(L"component-matrix.pdf", MAX_PATH, pdf_path, nullptr);
+        if (!path_length || path_length >= MAX_PATH) ::ExitProcess(4);
         control = sulang::dui::find_control(L"@hyperlink@");
         property("hyperlink", "url", "\"\"");
         char ignored[128]{};
@@ -407,29 +412,36 @@ def _interactive_checks(program):
         public:
             sulang::dui::GridData data{{L"甲", L"乙"}, {{L"一", L"二"}}};
             std::wstring path;
-            bool available = false;
+            // 探测和实际作业使用同一设备上下文，所有权交给表格打印流程。
+            HDC printer = ::CreateDCW(L"WINSPOOL", L"Microsoft Print to PDF", nullptr, nullptr);
             sulang::dui::GridData& grid_data() override { return data; }
             HDC create_grid_printer_dc() override {
-                const auto dc = ::CreateDCW(L"WINSPOOL", L"Microsoft Print to PDF", nullptr, nullptr);
-                available = dc != nullptr;
+                if (!printer) ::ExitProcess(3);
+                const auto dc = printer;
+                printer = nullptr;
                 return dc;
             }
             const wchar_t* grid_print_output() const override { return path.c_str(); }
         } source;
-        wchar_t output[MAX_PATH]{};
-        ::GetFullPathNameW(L"component-matrix.pdf", MAX_PATH, output, nullptr);
-        source.path = output;
-        if (const auto dc = source.create_grid_printer_dc()) {
+        source.path = pdf_path;
+        if (source.printer) {
             std::fprintf(report, "running grid.print\n");
-            ::DeleteDC(dc);
+            // 表格只接受同一窗口管理器的数据源，否则打印会回退到系统默认设备。
+            source.SetManager(control->GetManager(), nullptr, false);
             sulang::dui::register_control(&source, L"print_test");
             property("grid", "data_source", "\"print_test\"");
+            const auto print_start = ::GetTickCount64();
+            std::fprintf(report, "enter grid.print method\n");
             method("grid", "print", "[false,\"接口矩阵\"]", "\"\"");
+            probe(source.printer == nullptr, "grid.print.custom_device");
+            std::fprintf(report, "finished grid.print in %llu ms\n", ::GetTickCount64() - print_start);
             property("grid", "data_source", "\"\"");
             sulang::dui::unregister_control(&source);
+            source.SetManager(nullptr, nullptr, false);
         } else {
             std::fprintf(report, "skip grid.print: Microsoft Print to PDF unavailable\n");
         }
+        std::fprintf(report, "running grid clipboard checks\n");
         property("grid", "rows", "\"一|二\\n三|四\"");
         method("grid", "copy_all", "[]", "null");
         probe(su_test_clipboard_text() == L"一\t二\r\n三\t四", "grid.copy_all.tsv");
@@ -458,7 +470,7 @@ def _instrument_application(monkeypatch, checks):
     invoke = DuiProjectGenerator._event_subroutine_invocation
 
     def render_application(self, *args, **kwargs):
-        # 实际 SDK 仍执行 TSV 编解码和内存转移。剪贴板 API 只在这一编译单元替换。
+        # 仅在测试编译单元隔离剪贴板和默认打印机，打印必须使用显式指定的 PDF 设备。
         clipboard = r"""
 #include <string>
 static HGLOBAL su_test_clipboard = nullptr;
@@ -489,7 +501,10 @@ static std::wstring su_test_clipboard_text() {
 #define EmptyClipboard su_test_empty_clipboard
 #define GetClipboardData su_test_get_clipboard
 #define SetClipboardData su_test_set_clipboard
+#define PrintDlgW(...) su_test_no_default_printer()
+static BOOL su_test_no_default_printer() { return FALSE; }
 #include <dui_component_sdk.h>
+#undef PrintDlgW
 #undef OpenClipboard
 #undef CloseClipboard
 #undef EmptyClipboard
@@ -634,3 +649,17 @@ def test_all_dui_components_build_and_dispatch_interfaces(tmp_path, monkeypatch,
     assert report.is_file(), f"组件进程在验证前退出，返回 {run.returncode}"
     print(report.read_text(encoding="utf-8").strip())
     assert run.returncode == 0, report.read_text(encoding="utf-8")
+    if "enter grid.print method" in report.read_text(encoding="utf-8"):
+        # EndDoc 返回后后台打印服务仍可能正在生成文件，等待完整 PDF 尾标。
+        pdf = tmp_path / "component-matrix.pdf"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                data = pdf.read_bytes()
+            except (FileNotFoundError, PermissionError):
+                data = b""
+            if data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF"):
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(f"打印作业未生成完整 PDF，已读 {len(data)} 字节")

@@ -1,15 +1,16 @@
 {
   "id": "blank",
   "name": "空白项目",
-  "description": "不预建程序集、源码文件或入口，适合从零组织工程结构。",
+  "description": "仅创建整数型启动子程序和基础声明文件。",
   "target_kind": "executable",
   "subsystem": "console",
-  "has_startup": false,
-  "initial_content": "blank",
-  "assembly_name": "",
-  "code_file_name": "",
+  "initial_content": "startup",
+  "assembly_name": "MainAssembly",
+  "code_file_name": "程序启动",
   "routine_name": "_启动子程序",
-  "startup_statements": [],
+  "startup_statements": [
+    "返回（0）"
+  ],
   "sample_statements": [],
   "file_embeds": [],
   "startup_embeds": []

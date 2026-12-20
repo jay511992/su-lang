@@ -1,4 +1,4 @@
-"""大型类型声明页的轻量占位与可见范围调度。"""
+"""大型声明页的轻量占位与可见范围调度。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ class TypeBlockViewport(QObject):
 
     THRESHOLD = 32
 
-    def __init__(self, page):
+    def __init__(self, page, *, scroll=None):
         super().__init__(page)
         self.page = page
         self.placeholders: dict[tuple, QWidget] = {}
@@ -23,8 +23,9 @@ class TypeBlockViewport(QObject):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
-        page.content_scroll.verticalScrollBar().valueChanged.connect(self.schedule)
-        page.content_scroll.viewport().installEventFilter(self)
+        self.scroll = scroll if scroll is not None else page.content_scroll
+        self.scroll.verticalScrollBar().valueChanged.connect(self.schedule)
+        self.scroll.viewport().installEventFilter(self)
 
     def eventFilter(self, watched, event):
         if event.type() in {QEvent.Type.Resize, QEvent.Type.Show}:
@@ -40,12 +41,14 @@ class TypeBlockViewport(QObject):
             return
         self.updating = True
         try:
-            self.page._reconcile_tables(set(self.page.code_file.assembly_ids), refresh_tables=False)
+            self._refresh_visible()
         finally:
             self.updating = False
 
+    def _refresh_visible(self):
+        self.page._reconcile_tables(set(self.page.code_file.assembly_ids), refresh_tables=False)
+
     def wanted(self, desired, existing) -> set[tuple]:
-        """使用当前布局坐标计算预加载区，并固定编辑/选区所属块。"""
         self.enabled = self.page.file_kind == "types" and len(desired) > self.THRESHOLD
         if self.enabled:
             self._member_counts = {
@@ -54,6 +57,10 @@ class TypeBlockViewport(QObject):
                 if assembly.id in self.page.code_file.assembly_ids
                 for definition in assembly.type_definitions
             }
+        return self._wanted_keys(desired, existing)
+
+    def _wanted_keys(self, desired, existing) -> set[tuple]:
+        """使用当前布局坐标计算预加载区，并固定编辑/选区所属块。"""
         valid = {key for key, _members in desired}
         for key in list(self.placeholders):
             if key not in valid:
@@ -62,8 +69,8 @@ class TypeBlockViewport(QObject):
                 obsolete.deleteLater()
         if not self.enabled or self.all_selected:
             return valid
-        scroll = self.page.content_scroll.verticalScrollBar().value()
-        height = max(500, self.page.content_scroll.viewport().height())
+        scroll = self.scroll.verticalScrollBar().value()
+        height = max(500, self.scroll.viewport().height())
         wanted = set()
         estimated_top = 8
         for key, _members in desired:
@@ -127,6 +134,11 @@ class TypeBlockViewport(QObject):
         ids = [definition.id for assembly in self.page.document.program.assemblies
                if assembly.id in self.page.code_file.assembly_ids for definition in assembly.type_definitions]
         endpoints = [table.model().commands.node_id for table in (anchor, target)]
+        self._ensure_range(ids, endpoints)
+
+    def _ensure_range(self, ids, endpoints):
+        if not self.enabled:
+            return
         if all(node in ids for node in endpoints):
             first, last = sorted(ids.index(node) for node in endpoints)
             self.forced.update(ids[first:last + 1])
@@ -136,3 +148,18 @@ class TypeBlockViewport(QObject):
         self.all_selected = False
         self.forced.clear()
         self.schedule()
+
+
+class DllBlockViewport(TypeBlockViewport):
+    """使用工程命令顺序和参数行数估算屏外声明高度。"""
+
+    def _refresh_visible(self):
+        self.page.reconcile_blocks()
+
+    def wanted(self, desired, existing) -> set[tuple]:
+        self.enabled = len(desired) > self.THRESHOLD
+        self._member_counts = {key[1]: count for key, count in desired}
+        return self._wanted_keys(desired, existing)
+
+    def ensure_range(self, anchor, target):
+        self._ensure_range(list(self.page.display_index), [t.model().commands.command_id for t in (anchor, target)])

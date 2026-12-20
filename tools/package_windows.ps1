@@ -116,6 +116,10 @@ try {
             "validate_support_library.py", "probe_agent_compatibility.py",
             "benchmark_performance.py", "benchmark_editing.py", "benchmark_new_subroutine.py"
         )
+        # 原生设计宿主静态链接，未附带 MSVC 的便携包也能使用。
+        if (Test-Path -LiteralPath (Join-Path $ToolSource "SuDuiDesigner-v2.exe") -PathType Leaf) {
+            $ToolFiles += "SuDuiDesigner-v2.exe"
+        }
         foreach ($ToolFile in $ToolFiles) {
             Copy-Item -LiteralPath (Join-Path $ToolSource $ToolFile) -Destination $ToolStage
         }

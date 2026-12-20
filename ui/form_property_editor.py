@@ -580,9 +580,49 @@ class FormPropertyEditor(QWidget):
             self.x_spin.setEnabled(component is not None)
             self.y_spin.setEnabled(component is not None)
             self._refresh_dynamic_properties()
+            self._draft_baseline = self._draft_fields()
             return title
         finally:
             self._updating = False
+
+    def _draft_fields(self) -> dict[str, tuple[QWidget, str]]:
+        controls: list[tuple[str, QWidget]] = [
+            ("name", self.name_edit), ("text", self.text_edit),
+            ("x", self.x_spin), ("y", self.y_spin),
+            ("width", self.width_spin), ("height", self.height_spin),
+            ("property:remark", self._component_remark_edit), ("property:tag", self._component_tag_edit),
+            ("property:tab_order", self._tab_order_spin), ("property:items", self._items_edit),
+            ("property:current_index", self._current_index_spin), ("property:image", self._image_edit),
+            ("property:font_size", self._font_size_spin),
+        ]
+        controls.extend((f"property:{key}", widget) for (key, _), widget in self._custom_property_controls.items())
+        fields = {}
+        for field, widget in controls:
+            if not widget.isEnabled() or not widget.isVisibleTo(self):
+                continue
+            if isinstance(widget, (QLineEdit, QSpinBox)):
+                fields[field] = (widget, widget.text())
+            elif isinstance(widget, QPlainTextEdit):
+                fields[field] = (widget, widget.toPlainText())
+        return fields
+
+    def pending_properties(self) -> list[tuple[str, object, bool]]:
+        """只读显示文本，避免读取草稿时触发失焦提交或数字纠正。"""
+        if self.selection is None or self._updating:
+            return []
+        changes: list[tuple[str, object, bool]] = []
+        for field, (widget, raw) in self._draft_fields().items():
+            if self._draft_baseline.get(field) == (widget, raw):
+                continue
+            value: object = raw
+            if isinstance(widget, QSpinBox) and widget.hasAcceptableInput():
+                value = widget.valueFromText(raw)
+                if field in {"x", "y"}:
+                    value += self._component_parent_origin()[int(field == "y")]
+            elif field == "property:items":
+                value = raw.splitlines()
+            changes.append((field, value, not isinstance(widget, QSpinBox) or isinstance(value, int)))
+        return changes
 
     def _refresh_target_selector(self, form: WindowForm) -> None:
         """按易语言属性栏列出窗体与全部组件，并同步当前对象。"""

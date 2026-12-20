@@ -461,3 +461,57 @@ def test_mingw_simple_shared_library_does_not_copy_unused_runtime_dlls(tmp_path:
     assert result.output_path is not None
     published = {path.name.casefold() for path in result.output_path.parent.iterdir()}
     assert not published & {item.casefold() for item in MINGW_RUNTIME_DLLS}
+
+
+@pytest.mark.parametrize(("platform", "architecture"), [("Win32", "x86"), ("x64", "x64")])
+def test_windows_environment_dialog_uses_msvc_pair(qtbot, portable_msvc_tools, platform, architecture):
+    from ui.build_environment_dialog import BuildConfigurationDialog
+
+    dialog = BuildConfigurationDialog(BuildConfiguration(platform=platform), tab="environment")
+    qtbot.addWidget(dialog)
+    dialog.detect_environment()
+    report = dialog.detection_output.toPlainText()
+    assert "cl.exe" in report and "cdb.exe" in report
+    assert "GDB" not in report and "CMake" not in report
+    assert not dialog.auto_button.isEnabled()
+    assert dialog.values().compiler == dialog.values().debugger == ""
+    dialog.managed_toolchain_check.setChecked(False)
+    assert dialog.auto_button.isEnabled()
+    assert not dialog.detection_output.toPlainText()
+    dialog.auto_detect_tools()
+    config = dialog.values()
+    assert Path(config.compiler).parts[-2:] == (architecture, "cl.exe")
+    assert Path(config.debugger).parts[-2:] == (architecture, "cdb.exe")
+    dialog.compiler_edit.setText("custom/cl.exe")
+    dialog.platform_edit.setCurrentText("Win32" if platform == "x64" else "x64")
+    assert dialog.compiler_edit.text() == "custom/cl.exe"
+    assert not dialog.debugger_edit.text()
+    assert not dialog.detection_output.toPlainText()
+
+
+def test_project_compatibility_uses_managed_configuration(qtbot, portable_msvc_tools):
+    from modules.compatibility import detect_toolchain
+    from state.document import ProjectDocument
+    from ui.main_window import MainWindow
+
+    assert detect_toolchain("", operating_system="windows") == "msvc"
+    window = MainWindow()
+    qtbot.addWidget(window)
+    document = ProjectDocument.create_default()
+    window._activate_project_document(document)
+    assert document.program.module_references
+    assert not any("mingw" in line.lower() for line in window._support_library_diagnostics())
+    assert window._effective_build_configuration().compiler.endswith("cl.exe")
+    assert not document.get_build_configuration().compiler
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 托管平台检查")
+def test_unmanaged_platform_keeps_source_generation_available(tmp_path):
+    config = BuildConfiguration(platform="ARM64")
+    available, message = BuildService().inspect_toolchain(config, project_root=tmp_path)
+    assert not available and "ARM64" in message
+    program = create_project("console", "生成测试")
+    result = BuildManager().build(program, tmp_path, config)
+    assert not result.success and message in result.output
+    _, paths = BuildManager().generate(program, tmp_path, config)
+    assert paths

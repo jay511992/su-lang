@@ -144,7 +144,7 @@ def detect_toolchain(
     if name in {"gcc", "gcc.exe", "g++", "g++.exe", "c++", "c++.exe"}:
         return "mingw" if system_name in {"windows", "win32"} else "gcc"
     if not name:
-        return "mingw" if system_name in {"windows", "win32"} else "gcc"
+        return "msvc" if system_name in {"windows", "win32"} else "gcc"
     return name.removesuffix(".exe")
 
 

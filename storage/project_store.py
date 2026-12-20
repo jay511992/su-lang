@@ -29,7 +29,7 @@ from storage.source_identity import (
     encode_index_value,
     name_fingerprint,
     resource_fingerprint,
-    statement_fingerprint,
+    serialized_statement_key,
 )
 
 
@@ -87,8 +87,12 @@ class ProjectStore:
 
     def load_autosave(self, path: str | Path) -> Program:
         """读取崩溃恢复使用的完整项目快照。"""
+        return self.parse_autosave(Path(path).read_text(encoding="utf-8"))
+
+    def parse_autosave(self, text: str) -> Program:
+        """解析用于校验版本归属的同一份恢复文本。"""
         try:
-            payload = self._object(json.loads(Path(path).read_text(encoding="utf-8")), "自动保存草稿")
+            payload = self._object(json.loads(text), "自动保存草稿")
         except json.JSONDecodeError as error:
             raise ValueError(f"自动保存草稿不是有效 JSON：第 {error.lineno} 行") from error
         if payload.get("format") != self.FORMAT or payload.get("version") != self.VERSION:
@@ -136,8 +140,12 @@ class ProjectStore:
 
     def load_manifest(self, path: str | Path) -> Program:
         """载入当前项目清单及源码索引。"""
+        return self.parse_manifest(Path(path).read_text(encoding="utf-8"))
+
+    def parse_manifest(self, text: str) -> Program:
+        """直接解析已读取的清单，保证保存基线与载入内容一致。"""
         try:
-            payload = self._object(json.loads(Path(path).read_text(encoding="utf-8")), "项目清单")
+            payload = self._object(json.loads(text), "项目清单")
         except json.JSONDecodeError as error:
             raise ValueError(f"项目清单不是有效 JSON：第 {error.lineno} 行") from error
         if payload.get("format") != self.FORMAT:
@@ -220,7 +228,7 @@ class ProjectStore:
                         for variable in subroutine.variables
                     ],
                     "statements": [
-                        {"id": statement.id, "fingerprint": statement_fingerprint(statement.text)}
+                        {"id": statement.id, "fingerprint": serialized_statement_key(statement.text)}
                         for statement in subroutine.statements
                     ],
                 }

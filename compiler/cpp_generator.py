@@ -46,6 +46,13 @@ from model.module_fields import (
     validate_library_name,
     validate_package_name,
 )
+from model.project_entry import (
+    entry_issue,
+    has_startup_type,
+    implicit_startup_zero,
+    is_window_project,
+    startup_candidates,
+)
 from model.resources import resource_reference_names
 from model.window_form import (
     BUILTIN_COMPONENT_KEYS,
@@ -75,7 +82,6 @@ _RE_STRING_CONCAT = re.compile(r'("(?:\\.|[^"\\])*")\s*\+')
 _RE_BYTE_SET_LITERAL = re.compile(r'\{(?:\s*\d+\s*,?)*\s*\}')
 _RE_IDENTIFIER = re.compile(r'[A-Za-z_]\w*')
 _RE_DOUBLE_EQUAL = re.compile(r'(?<![=!<>])=(?!=)')
-_RE_MAIN_ENTRY = re.compile(r'\b(?:main|wmain|WinMain|wWinMain)\s*\(')
 _RE_DRIVE_PATH = re.compile(r'^[A-Za-z]:[\\/]')
 _RE_TOKEN_SANITIZE = re.compile(r'[^0-9A-Za-z_]')
 
@@ -169,8 +175,6 @@ class CppProject:
 class CppGenerator:
     """按预览或构建用途生成结构一致的 C++ 项目。"""
 
-    STARTUP_SUBROUTINE_NAME: ClassVar[str] = "_startup"
-
     CPP_KEYWORDS: ClassVar[set[str]] = {
         "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
         "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
@@ -258,9 +262,10 @@ class CppGenerator:
         diagnostics = self._build_flow_cache(program.assemblies)
         files: list[GeneratedCppFile] = []
         generated_paths: set[str] = set()
-        has_embedded_main = self._has_embedded_main(program, root)
-        startup_candidates = self._find_startups(program)
-        startup = startup_candidates[0] if len(startup_candidates) == 1 else None
+        issue = entry_issue(program)
+        if issue:
+            diagnostics.append(issue[1])
+        startup = self._find_startup(program) if not issue else None
         if self._shared_header_name:
             files.append(GeneratedCppFile(self._shared_header_name, self._render_shared_header(program)))
         for code_file in program.code_files:
@@ -276,13 +281,7 @@ class CppGenerator:
                 assemblies,
                 root,
                 output_root,
-                include_startup=(
-                    self._target_kind == "executable"
-                    and self._ui_framework != "dui"
-                    and startup is not None
-                    and startup[0] in assemblies
-                    and not has_embedded_main
-                ),
+                startup=startup,
             )
             generated.relative_path = self._deduplicate_generated_path(
                 generated.relative_path,
@@ -290,13 +289,6 @@ class CppGenerator:
                 generated_paths,
             )
             files.append(generated)
-        if self._target_kind == "executable" and not has_embedded_main:
-            if len(startup_candidates) > 1:
-                entry_label = self._startup_label(program)
-                diagnostics.append(f"项目存在多个{entry_label}，可执行项目只能有一个默认入口")
-            elif startup is None and self._ui_framework != "dui":
-                entry_label = self._startup_label(program)
-                diagnostics.append(f"项目没有名为{entry_label}的默认入口，也没有嵌入 C++ main() 入口")
         if any("#include \"eide_debug_output.hpp\"" in item.content for item in files):
             files.append(GeneratedCppFile("eide_debug_output.hpp", RUNTIME_HEADER))
         cmake = self._render_cmake(program, files, root, output_root)
@@ -339,7 +331,7 @@ class CppGenerator:
             assemblies,
             root,
             output_root,
-            include_startup=True,
+            startup=self._find_startup(program),
             include_source_mappings=include_source_mappings,
         )
 
@@ -709,7 +701,7 @@ class CppGenerator:
         root: Path | None,
         output_root: Path | None,
         *,
-        include_startup: bool,
+        startup: tuple[Assembly, Subroutine] | None,
         include_source_mappings: bool = True,
     ) -> GeneratedCppFile:
         self._source_marker_counter = 0
@@ -722,15 +714,7 @@ class CppGenerator:
         )
         self._collect_source_mappings = include_source_mappings
         content = self._render_code_file(program, code_file, assemblies, root, output_root)
-        startup = self._find_startup(program)
-        if (
-            startup is not None
-            and include_startup
-            and self._target_kind == "executable"
-            and self._ui_framework != "dui"
-            and startup[0] in assemblies
-            and not self._has_embedded_main(program, root)
-        ):
+        if startup is not None and self._target_kind == "executable" and startup[0] in assemblies:
             content = content.rstrip() + "\n\n" + self._render_main(*startup)
         content, source_mappings = self._finalize_code_file_content(content)
         return GeneratedCppFile(
@@ -1435,6 +1419,10 @@ class CppGenerator:
             ]
             flow = build_flow_ast(flow_statements)
         lines.extend(self._render_flow_nodes(flow.nodes, indent=1))
+        if (implicit_startup_zero(self._program, assembly, subroutine)
+                and (not flow.nodes or not isinstance(flow.nodes[-1], (FlowReturn, FlowEnd)))):
+            # 条件分支未覆盖的路径也要有确定的退出码。
+            lines.append("    return 0;")
         self._flow_statement_map = {}
         self._current_return_type = None
         lines.append("}")
@@ -1785,15 +1773,7 @@ class CppGenerator:
                 arguments.append(argument)
             else:
                 arguments.append(self._default_value(parameter.type))
-        call = f"    {namespace}::{name}({', '.join(arguments)});"
-        if self._subsystem == "windows":
-            return "\n".join([
-                "int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {",
-                *declarations,
-                call,
-                "    return 0;",
-                "}",
-            ])
+        call = f"{namespace}::{name}({', '.join(arguments)});"
         return "\n".join([
             "int main() {",
             "#if defined(_WIN32)",
@@ -1801,8 +1781,7 @@ class CppGenerator:
             "    SetConsoleCP(CP_UTF8);",
             "#endif",
             *declarations,
-            call,
-            "    return 0;",
+            f"    return {call}",
             "}",
         ])
 
@@ -2890,84 +2869,14 @@ class CppGenerator:
                 result.setdefault(definition.name, f"{namespace}::{name}")
         return result
 
-    @classmethod
-    def _startup_names(cls, program: Program) -> tuple[str, ...]:
-        """DUI 同时兼容旧项目入口和窗口模板的创建完毕事件。"""
-        if project_metadata.ui_framework(program.metadata) == "dui":
-            return cls.STARTUP_SUBROUTINE_NAME, "_window_created", "_启动子程序", "_启动窗口_创建完毕"
-        return (cls.STARTUP_SUBROUTINE_NAME, "_启动子程序")
-
-    @classmethod
-    def _startup_label(cls, program: Program) -> str:
-        return "或".join(f"“{name}”" for name in cls._startup_names(program))
-
-    @classmethod
-    def _is_startup_name(cls, name: str, program: Program) -> bool:
-        """判断子程序名是否为默认入口。
-
-        易语言里窗口名本身带下划线时，创建完毕事件名会出现双下划线
-        ``__启动窗口_创建完毕``；导入层已按去掉前导下划线的规则识别，
-        这里必须同样归一化，否则生成器会判定"没有默认入口"。
-        """
-        startup_names = cls._startup_names(program)
-        if name in startup_names:
-            return True
-        if not name.endswith("_创建完毕"):
-            return False
-        normalized = name.lstrip("_")
-        return any(
-            candidate.endswith("_创建完毕") and candidate.lstrip("_") == normalized
-            for candidate in startup_names
-        )
-
-    @classmethod
-    def _find_startups(cls, program: Program) -> list[tuple[Assembly, Subroutine]]:
-        """查找系统约定的默认入口，普通“启动”函数不参与入口推导。"""
-        bound_creation_ids = {
-            form.events.get("window_create") for form in program.forms
-        } if project_metadata.ui_framework(program.metadata) == "dui" else set()
-        window_assembly_ids = {
-            form.assembly_id for form in program.forms if form.assembly_id
-        } if program.metadata.get("project_template") == "window" else set()
-        return [
-            (assembly, subroutine)
-            for assembly in program.assemblies
-            if not assembly.is_class
-            for subroutine in named_declarations(assembly.subroutines)
-            # 窗口程序集的创建事件由绑定触发。解除绑定后保留下来的代码也不能隐式执行。
-            if subroutine.id not in bound_creation_ids
-            and not (assembly.id in window_assembly_ids and subroutine.name.endswith("_创建完毕"))
-            and cls._is_startup_name(subroutine.name, program)
-        ]
-
-    @classmethod
-    def _find_startup(cls, program: Program) -> tuple[Assembly, Subroutine] | None:
-        startups = cls._find_startups(program)
-        if len(startups) == 1:
-            return startups[0]
-        return None
-
     @staticmethod
-    def _has_embedded_main(program: Program, project_root: Path | None = None) -> bool:
-        return any(
-            embed.enabled and _RE_MAIN_ENTRY.search(CppGenerator._embed_content(embed, project_root))
-            for code_file in program.code_files
-            for embed in code_file.cpp_embeds
-        )
-
-    @staticmethod
-    def _embed_content(embed: CppEmbed, project_root: Path | None) -> str:
-        if embed.mode == "inline":
-            return embed.content
-        if not project_root or not embed.path.strip():
-            return ""
-        candidate = Path(embed.path)
-        if not candidate.is_absolute():
-            candidate = project_root / candidate
-        try:
-            return candidate.resolve().read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            return ""
+    def _find_startup(program: Program) -> tuple[Assembly, Subroutine] | None:
+        if is_window_project(program):
+            return None
+        candidates = startup_candidates(program)
+        if len(candidates) != 1 or not has_startup_type(candidates[0][1]):
+            return None
+        return candidates[0]
 
     def target_name(self, program: Program) -> str:
         """返回构建产物的稳定 ASCII 标识（公开 API）。

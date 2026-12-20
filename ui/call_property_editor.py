@@ -123,7 +123,9 @@ class _ParameterRow(QWidget):
     def set_argument(self, value: str) -> None:
         """接收源码刷新；自身回写的确认不重设输入框，保留光标和未完成转义。"""
         if self._source_value == value:
-            self._pending_value = None
+            # 同一次调用的其他参数刷新时，尚未写回的输入仍保留在本行。
+            if self._pending_value == value:
+                self._pending_value = None
             return
         self._source_value = value
         if self._pending_value == value:
@@ -277,6 +279,18 @@ class CallPropertyEditor(QWidget):
             self._set_info(target)
         finally:
             self._loading = False
+
+    def pending_arguments(self) -> list[str]:
+        """未获源码确认的参数只保留原文，不能把半个表达式写入正文。"""
+        target = self.target
+        if target is None:
+            return []
+        return [
+            f"第 {target.block_number + 1} 行「{target.expression.name}」参数"
+            f"「{row.name_label.text()}」输入为「{row.editor.text()}」"
+            for row in self._rows
+            if row._pending_value is not None and row._pending_value != row._source_value
+        ]
 
     def _set_info(self, target: CallPropertyTarget) -> None:
         for label, text in ((self.source, target.source or "未提供来源"),

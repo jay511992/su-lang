@@ -270,7 +270,8 @@ def test_table_line_edit_suppresses_popup_in_text_and_remarks(qtbot, source):
 
 
 @pytest.mark.parametrize("section", ["global_variables", "members", "parameters", "variables", "declaration"])
-def test_type_cells_load_candidates_after_typing_and_match_initials(qtbot, section):
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Space])
+def test_type_cells_load_candidates_after_typing_and_match_initials(qtbot, section, key):
     document = ProjectDocument.create_default()
     assembly = document.program.assemblies[0]
     assembly.global_variables = [Variable(name="全局1")]
@@ -322,7 +323,7 @@ def test_type_cells_load_candidates_after_typing_and_match_initials(qtbot, secti
         if completer.completionModel().index(row, 0).data() == "文本型"
     )
     completer.popup().setCurrentIndex(candidate)
-    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    qtbot.keyClick(editor, key)
     assert table.cell_delegate.active_editor is editor
     assert editor.text() == "文本型"
     assert not completer.popup().isVisible()
@@ -352,5 +353,30 @@ def test_resource_kind_matches_initials_and_keeps_underlying_key(qtbot):
         for row in range(completer.completionModel().rowCount())
         if completer.completionModel().index(row, 0).data() == "图片"
     )
-    completer._accept_index(candidate)
+    completer.popup().setCurrentIndex(candidate)
+    qtbot.keyClick(completer.popup(), Qt.Key.Key_Space)
     assert editor.currentData() == "bitmap"
+    assert line.text() == "图片"
+    assert not completer.popup().isVisible()
+
+
+def test_space_confirms_highlighted_source_candidate_only_when_open(qtbot):
+    editor = CodeEditor()
+    qtbot.addWidget(editor)
+    editor.show()
+    editor.setFocus()
+    editor.set_completion_words(["targetOne", "targetTwo"])
+    editor.setPlainText("target")
+    editor.moveCursor(editor.textCursor().MoveOperation.End)
+    qtbot.keyClick(editor, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+    popup = editor._completer.popup()
+    assert popup.isVisible()
+    assert editor.toPlainText() == "target"
+    model = editor._completer.completionModel()
+    index = next(model.index(i, 0) for i in range(model.rowCount()) if model.index(i, 0).data() == "targetTwo")
+    popup.setCurrentIndex(index)
+    qtbot.keyClick(popup, Qt.Key.Key_Space)
+    assert editor.toPlainText() == "targetTwo"
+    assert not popup.isVisible()
+    qtbot.keyClick(editor, Qt.Key.Key_Space)
+    assert editor.toPlainText() == "targetTwo "

@@ -14,7 +14,6 @@ from model.editor_settings import EditorSettings
 from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from state.structure_editor import AssemblyEditor, DeclarationFileEditor, TypeDefinitionEditor
-from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.declaration_selection import DeclarationSelectionController
 from ui.table_background_selection import BackgroundTableGesture
 from ui.table_code_page import TableCodePage
@@ -62,9 +61,7 @@ class DeclarationFilePage(TableCodePage):
         # 类型声明表和成员表在块内相接；不同数据类型块之间保留与函数块
         # 一致的窗口间隔，便于区分相邻声明。
         self.content_layout.setSpacing(TYPE_DEFINITION_BLOCK_SPACING)
-        self._empty_hint = DeclarationEmptyHint(self.content)
-        self.content_layout.addWidget(self._empty_hint, 1)
-        self._register_background_selection_widget(self._empty_hint)
+        self.content_layout.addStretch(1)
         self.content_scroll = QScrollArea()
         self.content_scroll.setObjectName("DeclarationContentScrollArea")
         self.content_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -97,8 +94,6 @@ class DeclarationFilePage(TableCodePage):
         self, position: QPoint, source: QWidget | None = None
     ) -> QMenu | None:
         """构建声明页空白区域的精简菜单。"""
-        if isinstance(source, DeclarationEmptyHint) and (menu := source.build_context_menu()) is not None:
-            return menu
         table = source
         while table is not None and not isinstance(table, StructureTableView):
             table = table.parentWidget()
@@ -212,7 +207,6 @@ class DeclarationFilePage(TableCodePage):
             # 外部提交可能替换声明对象，当前编辑中的表仍由视图保护。
             for table in self.tables:
                 table.refresh_from_document()
-            self._update_empty_hint()
             return
         self._refresh_declaration_layout(assembly_ids, layout_key)
 
@@ -284,7 +278,6 @@ class DeclarationFilePage(TableCodePage):
                 current_node_id=current_node_id,
             )
         self._table_layout_key = layout_key
-        self._update_empty_hint()
         if (editing is not None and self._active_table is not None
                 and self._active_table.cell_delegate.active_editor is None):
             table = self._active_table
@@ -353,7 +346,6 @@ class DeclarationFilePage(TableCodePage):
                 elif not has_members and len(group) == 2:
                     self._remove_table(group.pop())
                 declaration.set_outer_border_sides(bottom=not has_members)
-                self._member_empty_hint(declaration).setVisible(not has_members)
                 self._synchronize_type_block_height(declaration.parentWidget())
             ordered_tables.extend(group)
             ordered_widgets.append(group[0].parentWidget() if is_type else group[0])
@@ -379,11 +371,6 @@ class DeclarationFilePage(TableCodePage):
         self._synchronize_type_table_widths()
         self.content_layout.activate()
 
-    def _update_empty_hint(self) -> None:
-        self._empty_hint.set_empty(
-            not self._type_viewport.placeholders and not any(table.model().rowCount() for table in self.tables)
-        )
-
     def _remove_table(self, table: StructureTableView) -> None:
         """移除失效表格，同时清理选择锚点和活动位置。"""
         table.cell_delegate.cancel()
@@ -403,16 +390,9 @@ class DeclarationFilePage(TableCodePage):
             declaration.model().commands, "members", self._table_locations[declaration][0],
             parent=block, target_layout=block.layout(),
         )
-        self._member_empty_hint(declaration).hide()
         declaration.set_outer_border_sides(bottom=False)
         self._synchronize_type_block_height(block)
         return table
-
-    @staticmethod
-    def _member_empty_hint(declaration: StructureTableView) -> DeclarationEmptyHint:
-        hint = declaration.parentWidget().findChild(DeclarationEmptyHint)
-        assert hint is not None
-        return hint
 
     @staticmethod
     def _synchronize_type_block_height(block: QWidget) -> None:
@@ -424,14 +404,13 @@ class DeclarationFilePage(TableCodePage):
         for index in range(layout.count()):
             item = layout.itemAt(index)
             widget = item.widget() if item is not None else None
-            if isinstance(widget, StructureTableView) or (widget is not None and not widget.isHidden()):
+            if isinstance(widget, StructureTableView):
                 widgets.append(widget)
         if not widgets:
             return
         margins = layout.contentsMargins()
         height = (margins.top() + margins.bottom()
-                  + sum(widget.height() if isinstance(widget, StructureTableView) else widget.sizeHint().height()
-                        for widget in widgets)
+                  + sum(widget.height() for widget in widgets)
                   + layout.spacing() * (len(widgets) - 1))
         if block.height() != height:
             block.setFixedHeight(height)
@@ -496,12 +475,7 @@ class DeclarationFilePage(TableCodePage):
             "members",
             lambda _node_id, _position: self._reveal_first_member(declaration),
         )
-        hint = DeclarationEmptyHint(block, label="成员")
-        hint.set_empty(True)
-        hint.setContentsMargins(0, 4, 0, 4)
-        hint.set_add_actions(("新建成员", lambda: self.add_member_for_type(definition_id)))
-        block_layout.addWidget(hint)
-        self._register_context_menu_widget(hint)
+        declaration.add_child_action("新建成员", lambda: self.add_member_for_type(definition_id))
         tables = [declaration]
         if has_members:
             tables.append(self._create_member_table(declaration))
@@ -700,13 +674,11 @@ class DeclarationFilePage(TableCodePage):
             table = self.active_table() or next(iter(self.tables), None)
             if table is not None:
                 table.add_row()
-                self._update_empty_hint()
             return
         if self.code_file.file_kind == "globals":
             table = self.active_table() or next(iter(self.tables), None)
             if table is not None:
                 table.add_row(self._next_table_row(table))
-                self._update_empty_hint()
             return
         table = self.active_table()
         commands = AssemblyEditor(self.document, assembly_id)
@@ -743,7 +715,6 @@ class DeclarationFilePage(TableCodePage):
                             if self.content_layout.indexOf(item.parentWidget()) > layout_index), len(self.tables))
         self.tables.insert(table_index, added)
         self._table_layout_key = layout_key
-        self._update_empty_hint()
         added.parentWidget().show()
         self.content_layout.activate()
         self._set_active_table(added)
@@ -866,8 +837,6 @@ class DeclarationFilePage(TableCodePage):
         layout_key = self._declaration_layout_key(assembly_ids)
         if layout_key != self._table_layout_key:
             self._refresh_declaration_layout(assembly_ids, layout_key)
-        else:
-            self._update_empty_hint()
         navigation_changed = self._navigation_refresh_needed
         self._navigation_refresh_needed = False
         self.navigation_changed.emit(navigation_changed)

@@ -3171,9 +3171,8 @@ class CodeEditor(QPlainTextEdit):
             return
         popup = self._completer.popup()
         if popup.isVisible():
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
-                self._completer.accept_current_completion()
-                popup.hide()
+            if self._completer.accept_key(event):
+                event.accept()
                 return
             if event.key() == Qt.Key.Key_Escape:
                 popup.hide()

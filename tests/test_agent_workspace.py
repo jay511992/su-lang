@@ -149,6 +149,26 @@ def test_overlapping_change_review_exposes_base_current_and_agent(document):
     assert "Agent版本" in conflict.agent
 
 
+def test_overlapping_deletions_cannot_remove_unselected_statement(document):
+    workspace = SourceWorkspaceService(document)
+    path = code_path(workspace)
+    lines = [f'打印输出 ("{letter}")\n' for letter in "abcd"]
+    workspace.stage_source(path, workspace.read_source(path) + "\n" + "".join(lines))
+    assert apply_source_changes(document, workspace.changes())
+    agent = SourceWorkspaceService(document)
+    baseline = agent.read_source(path)
+    agent.stage_source(path, baseline.replace(lines[1] + lines[2], ""))
+    human = SourceWorkspaceService(document)
+    human.stage_source(path, baseline.replace(lines[1], ""))
+    assert apply_source_changes(document, human.changes())
+    current = document.read_source()
+    assert review_source_changes(document, agent.changes()).conflicts
+    with pytest.raises(ValueError, match="合并冲突"):
+        apply_source_changes(document, agent.changes())
+    assert document.read_source() == current and lines[3] in current
+    assert document.undo() and lines[1] in document.read_source()
+
+
 def test_selected_hunks_are_rebuilt_and_applied_in_one_transaction(document):
     workspace = SourceWorkspaceService(document)
     path = code_path(workspace)

@@ -143,6 +143,25 @@ def resolve_executable(command: str, project_root: str | Path, environment: dict
     return shutil.which(command, path=os.pathsep.join(entries)) or ""
 
 
+def managed_platform_error(config: BuildConfiguration) -> str:
+    """托管平台限制只用于实际编译和环境检测，生成源码仍可跨平台。"""
+    if os.name == "nt" and config.auto_toolchain and config.platform not in {"Win32", "x64"}:
+        return f"IDE 托管的 MSVC/CDB 不支持 {config.platform}，请选择 Win32 或 x64，或手动指定工具链。"
+    return ""
+
+
+def _windows_tool_paths(platform: str) -> tuple[str, str]:
+    """编译器和调试器必须来自同一目标平台。缺少便携工具时由本机环境解析。"""
+    architecture = {"Win32": "x86", "x64": "x64"}.get(platform)
+    if architecture:
+        root = ide_tools_root() / "msvc"
+        compiler = root / "compiler" / "bin" / "HostX64" / architecture / "cl.exe"
+        debugger = root / "debuggers" / architecture / "cdb.exe"
+        if compiler.is_file() and debugger.is_file():
+            return str(compiler), str(debugger)
+    return "cl.exe", "cdb.exe"
+
+
 def detect_toolchain(project_root: str | Path = ".", configuration: BuildConfiguration | None = None) -> dict[str, str]:
     config = configuration or BuildConfiguration()
     root = Path(project_root).resolve()
@@ -152,11 +171,25 @@ def detect_toolchain(project_root: str | Path = ".", configuration: BuildConfigu
         return next((resolved for candidate in candidates
                      if (resolved := resolve_executable(candidate, root, environment))), "")
 
+    if os.name == "nt":
+        # 托管配置按平台解析，手动填充也只推荐与该位数匹配的 MSVC/CDB。
+        compiler_path, debugger_path = _windows_tool_paths(config.platform)
+        compiler = resolve_executable(compiler_path, root, environment)
+        debugger = resolve_executable(debugger_path, root, environment)
+        if not config.auto_toolchain:
+            if config.compiler:
+                compiler = resolve_executable(config.compiler, root, environment)
+            if config.debugger:
+                debugger = resolve_executable(config.debugger, root, environment)
+            elif Path(config.compiler).name.casefold() not in {"", "cl.exe", "cl"}:
+                debugger = ""
+    else:
+        compiler = first_available([config.compiler, "g++", "clang++", "c++"])
+        debugger = first_available([config.debugger, "gdb", "lldb-mi"])
     return {
         "cmake_path": first_available([config.cmake_path, "cmake", "cmake.exe"]),
-        "compiler": first_available([config.compiler, "g++", "g++.exe", "clang++", "cl.exe", "c++"]),
-        # The regular lldb executable does not implement GDB/MI.
-        "debugger": first_available([config.debugger, "gdb", "gdb.exe", "lldb-mi", "lldb-mi.exe"]),
+        "compiler": compiler,
+        "debugger": debugger,
         "ninja_path": first_available(["ninja", "ninja.exe"]),
     }
 
@@ -177,8 +210,9 @@ def managed_toolchain_status(
     # Auto-managed mode is intentionally strict: readiness reflects the
     # canonical shared directory, never an unrelated executable on PATH.
     # This keeps builds reproducible on machines with multiple toolchains.
-    bundle = inspect_bundled_toolchain(root)
-    if config.auto_toolchain and os.name == "nt" and config.platform in {"Win32", "x64"}:
+    if config.auto_toolchain and os.name == "nt":
+        if error := managed_platform_error(config):
+            raise ValueError(error)
         # Windows 普通项目的托管工具链是 MSVC/CDB，不再要求已经移除的
         # CMake、Ninja 和 MinGW 目录存在。
         msvc = inspect_msvc_bundle(root / "msvc")
@@ -192,7 +226,7 @@ def managed_toolchain_status(
         }
     # Manual profiles are allowed to use user supplied paths; shared bundle
     # readiness is therefore informational and must not mark them unusable.
-    missing = tuple(bundle["missing"]) if config.auto_toolchain else ()
+    missing = tuple(inspect_bundled_toolchain(root)["missing"]) if config.auto_toolchain else ()
     return {"root": root, "exists": root.is_dir(), "ready": not missing,
             "detected": detected, "missing": missing}
 
@@ -204,25 +238,11 @@ def resolve_toolchain_configuration(configuration: BuildConfiguration, project_r
     if not config.auto_toolchain:
         return config
     if os.name == "nt" and config.platform in {"Win32", "x64"}:
-        # 普通 Windows 项目按目标位数使用 IDE 随附的 MSVC/CDB。项目只保存
-        # 平台和托管模式，实际安装路径在运行时解析，随 IDE 移动后仍然有效。
-        architecture = "x86" if config.platform == "Win32" else "x64"
-        portable_root = ide_tools_root() / "msvc"
-        compiler = portable_root / "compiler" / "bin" / "HostX64" / architecture / "cl.exe"
-        debugger = portable_root / "debuggers" / architecture / "cdb.exe"
-        if compiler.is_file() and debugger.is_file():
-            return replace(config, compiler=str(compiler), debugger=str(debugger))
-        # 自动 Windows 配置不再回退到内置 MinGW；若便携 MSVC 不完整，
-        # 交给 detect_msvc_environment() 尝试本机 Visual Studio 并返回诊断。
-        return replace(config, compiler="cl.exe", debugger="cdb.exe")
-    # Bundle GCC and GDB together; do not pair a MSVC build with GDB merely
-    # because the debugger is found on PATH.
-    for root in (ide_tools_root(), Path(project_root).resolve() / ".sulang/tools"):
-        bundled = bundled_tool_paths(root)
-        if os.name == "nt" and bundled["compiler"].is_file():
-            return replace(config,
-                           compiler=str(bundled["compiler"]),
-                           debugger=str(bundled["debugger"]) if bundled["debugger"].is_file() else config.debugger)
+        compiler, debugger = _windows_tool_paths(config.platform)
+        return replace(config, compiler=compiler, debugger=debugger)
+    if os.name == "nt":
+        # 非托管目标仍允许生成源码和清理产物，实际编译前由服务检查架构。
+        return config
     detected = detect_toolchain(project_root, config)
     if not config.debugger:
         config.debugger = detected.get("debugger", "")
@@ -468,15 +488,20 @@ def environment_report(configuration: BuildConfiguration, project_root: str | Pa
     debugger_summary = (
         "断点/单步/变量：CDB/PDB；环境仅用于子进程，不修改系统 PATH。"
         if Path(config.compiler).name.casefold() == "cl.exe"
-        else "断点/单步/变量：GDB 或 lldb-mi；环境仅用于子进程，不修改系统 PATH。"
+        else "手动配置请确认编译器与调试器匹配。环境仅用于子进程，不修改系统 PATH。"
     )
+    export_tools = [] if os.name == "nt" else [
+        f"CMake：{detected['cmake_path'] or '未找到'}", f"生成器：{config.cmake_generator}",
+    ]
+    compiler_label = detected["compiler"] or (f"未找到 {config.compiler}" if config.compiler else "未指定")
+    debugger_label = detected["debugger"] or (f"未找到 {config.debugger}" if config.debugger else "未指定")
     return [f"IDE 工具目录：{tools_root}（{tools_status}）",
             f"工具链模式：{'IDE 自动管理' if config.auto_toolchain else '项目自定义'}",
             f"构建符号：{'稳定 ID 哈希' if config.hash_build_symbols else '可读源码名称'}",
-            f"CMake：{detected['cmake_path'] or '未找到'}", f"生成器：{config.cmake_generator}",
+            *export_tools,
             f"目标：{config.name} · {config.platform}",
-            f"C++ 编译器：{detected['compiler'] or '由生成器选择'}",
-            f"调试器：{detected['debugger'] or '未找到，请使用“收集本机 MSVC/CDB 环境”'}",
+            f"C++ 编译器：{compiler_label}",
+            f"调试器：{debugger_label}",
             f"生成目录：{source}", f"构建目录：{build}",
             f"运行工作目录：{config.resolve_working_directory(project_root)}",
             debugger_summary]

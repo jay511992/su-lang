@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from model.project_entry import STARTUP_FORM, STARTUP_NAME, STARTUP_TYPE
 from model.project_template_catalog import ProjectTemplate
 from model.project_templates import load_templates, validate_project_name
 from project_formats import PROJECT_SUFFIX
@@ -202,20 +203,13 @@ class ProjectTemplateDialog(QDialog):
                 source = Path(self.source_edit.text().strip())
                 self.name_edit.setText(source.stem if source.name else "易项目导入_项目1")
             return
-        initial_text = {
-            "blank": (
-                "初始内容：创建空的全局变量.su、数据类型.su、资源.su\n\n"
-                "首次新建子程序时，再创建默认源码文件和可执行入口。"
-            ),
-            "startup": (
-                f"初始结构：{template.assembly_name}  ·  "
-                f"{template.code_file_name}.su  ·  {template.routine_name or '_启动子程序'}"
-            ),
-            "library": (
-                f"初始结构：{template.assembly_name}  ·  "
-                f"{template.code_file_name}.su  ·  {template.routine_name or '示例函数'}"
-            ),
-        }.get(template.initial_content, "")
+        if template.ui_framework == "dui":
+            initial_text = f"启动窗体：{STARTUP_FORM}（可在设计器中修改标题）"
+        else:
+            initial_text = (
+                f"启动子程序：{STARTUP_NAME}（返回{STARTUP_TYPE}）\n"
+                f"源码文件：{template.code_file_name or template.assembly_name or 'MainAssembly'}.su"
+            )
         self.template_info_description.setText(
             template.description + (f"\n\n{initial_text}" if initial_text else "")
         )

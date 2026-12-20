@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from model import project_metadata
-from model.ast import Assembly, CppEmbed, DataType, Program, Statement, Subroutine
+from model.ast import Assembly, CppEmbed, Program, Statement
+from model.project_entry import STARTUP_NAME, startup_routine
 from model.project_template_catalog import (
     DEFAULT_TEMPLATES,
     PROJECT_METADATA_KEYS,
@@ -38,13 +39,12 @@ TEMPLATE_DIRECTORY = (
 
 
 def _to_dict(template: ProjectTemplate) -> dict[str, object]:
-    return {
+    data: dict[str, object] = {
         "id": template.id,
         "name": template.name,
         "description": template.description,
         "target_kind": template.target_kind,
         "subsystem": template.subsystem,
-        "has_startup": template.has_startup,
         "startup_statements": list(template.startup_statements),
         "sample_statements": list(template.sample_statements),
         "file_embeds": list(template.file_embeds),
@@ -55,6 +55,18 @@ def _to_dict(template: ProjectTemplate) -> dict[str, object]:
         "code_file_name": template.code_file_name,
         "routine_name": template.routine_name,
     }
+    if template.ui_framework == "dui":
+        data.update(window_width=template.window_width, window_height=template.window_height)
+    return data
+
+
+def _window_size(width: object, height: object) -> tuple[int, int]:
+    """按设计器的尺寸范围校验模板中的启动窗口宽高。"""
+    if type(width) is not int or not WindowForm.MIN_WIDTH <= width <= WindowForm.MAX_DIMENSION:
+        raise ValueError(f"窗口宽度必须是 {WindowForm.MIN_WIDTH} 至 {WindowForm.MAX_DIMENSION} 的整数")
+    if type(height) is not int or not WindowForm.MIN_HEIGHT <= height <= WindowForm.MAX_DIMENSION:
+        raise ValueError(f"窗口高度必须是 {WindowForm.MIN_HEIGHT} 至 {WindowForm.MAX_DIMENSION} 的整数")
+    return width, height
 
 
 def _from_dict(data: object, path: Path) -> ProjectTemplate:
@@ -82,8 +94,7 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
             if isinstance(item, dict) and item.get("content")
         )
 
-    has_startup = bool(data.get("has_startup", True))
-    initial_content = str(data.get("initial_content", "startup" if has_startup else "library")).strip()
+    initial_content = str(data.get("initial_content", "")).strip()
     if initial_content not in {"blank", "startup", "library"}:
         raise ValueError(f"模板初始内容无效：{path.name}")
     issues = project_metadata.target_metadata_issues(data)
@@ -93,27 +104,38 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
     if initial_content == "blank":
         default_assembly, default_code_file, default_routine = "", "", ""
     elif target_kind == "module":
-        default_assembly, default_code_file, default_routine = "ModuleAssembly", "模块入口", "ModuleEntry"
+        default_assembly, default_code_file, default_routine = "ModuleAssembly", "程序启动", STARTUP_NAME
     elif initial_content == "library":
-        default_assembly, default_code_file, default_routine = "LibraryAssembly", "库接口", "ExampleFunction"
+        default_assembly, default_code_file, default_routine = "LibraryAssembly", "库接口", STARTUP_NAME
     else:
-        default_assembly, default_code_file, default_routine = "MainAssembly", "程序启动", "_startup"
+        default_assembly, default_code_file, default_routine = "MainAssembly", "程序启动", STARTUP_NAME
+    window = target_kind == "executable" and project_metadata.subsystem(data) == "windows"
+    routine_name = str(data.get("routine_name", default_routine))
+    if window and (initial_content != "blank" or routine_name):
+        raise ValueError(f"窗口模板必须使用启动窗体：{path.name}")
+    if not window and routine_name != STARTUP_NAME:
+        raise ValueError(f"模板入口必须为{STARTUP_NAME}：{path.name}")
+    width, height = _window_size(
+        data.get("window_width", WindowForm.DEFAULT_WIDTH),
+        data.get("window_height", WindowForm.DEFAULT_HEIGHT),
+    )
     return ProjectTemplate(
+        window_width=width,
+        window_height=height,
         id=template_id,
         name=str(data.get("name", template_id)),
         description=str(data.get("description", "")),
         target_kind=target_kind,
         subsystem=project_metadata.subsystem(data),
-        has_startup=has_startup,
         startup_statements=strings("startup_statements"),
         sample_statements=strings("sample_statements", ("返回（0）",)),
         file_embeds=embeds("file_embeds"),
         startup_embeds=embeds("startup_embeds"),
-        ui_framework=project_metadata.ui_framework(data),
+        ui_framework="dui" if window else project_metadata.ui_framework(data),
         initial_content=initial_content,
         assembly_name=str(data.get("assembly_name", default_assembly)),
         code_file_name=str(data.get("code_file_name", default_code_file)),
-        routine_name=str(data.get("routine_name", default_routine)),
+        routine_name=routine_name,
     )
 
 
@@ -174,28 +196,17 @@ def validate_project_name(name: str) -> str:
 def create_project(template_id: str = "console", name: str = "未命名项目") -> Program:
     template = template_by_id(template_id)
     name = validate_project_name(name)
-    content_kind = template.initial_content or ("startup" if template.has_startup else "library")
-    routines: list[Subroutine]
-    if content_kind == "blank":
-        routines = []
-        assemblies: list[Assembly] = []
-    elif content_kind == "startup":
-        statements = [Statement(kind="raw", text=x) for x in template.startup_statements]
+    content_kind = template.initial_content
+    assemblies: list[Assembly] = []
+    if template.ui_framework != "dui":
+        library = template.target_kind != "executable"
+        routine = startup_routine(public=library)
+        lines = template.sample_statements if content_kind == "library" else template.startup_statements
+        statements = [Statement(text=line) for line in lines]
         statements.extend(Statement(kind="cpp_embed", metadata={"cpp_embed": x}) for x in template.startup_embeds)
-        routines = [Subroutine(
-            name=template.routine_name or "_startup",
-            return_type=DataType("无返回值"),
-            statements=statements,
-        )]
-        assemblies = [Assembly(name=template.assembly_name or "Assembly1", subroutines=routines)]
-    else:
-        routines = [Subroutine(
-            name=template.routine_name or "ExampleFunction",
-            return_type=DataType("整数型"),
-            is_public=True,
-            statements=[Statement(kind="raw", text=x) for x in template.sample_statements],
-        )]
-        assemblies = [Assembly(name=template.assembly_name or "Assembly1", subroutines=routines)]
+        if statements:
+            routine.statements = statements
+        assemblies.append(Assembly(name=template.assembly_name or "MainAssembly", subroutines=[routine]))
     program = Program(name=name, assemblies=assemblies)
     program.metadata.update({
         project_metadata.KEY_PROJECT_TEMPLATE: template.id,
@@ -206,7 +217,7 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     if template.ui_framework:
         program.metadata[project_metadata.KEY_UI_FRAMEWORK] = template.ui_framework
     if template.ui_framework == "dui":
-        program.forms.append(WindowForm(title=name))
+        program.forms.append(WindowForm(title=name, width=template.window_width, height=template.window_height))
     program.ensure_code_files()
     # 新建项目使用模板约定的初始源码文件名；已有项目打开时保留原文件名。
     if program.code_files and template.code_file_name:

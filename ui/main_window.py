@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QStatusBar,
-    QStyle,
     QTabWidget,
     QToolBar,
     QToolButton,
@@ -42,7 +41,7 @@ from model.ast import Assembly, Parameter, Program, TypeDefinition, Variable
 from model.dll_commands import dll_signatures
 from model.editor_settings import EditorSettings
 from model.reference_kinds import MODULE_CATEGORY, SUPPORT_LIBRARY_CATEGORY, reference_category
-from model.window_form import COMPONENT_DEFINITION_BY_KEY, WindowForm
+from model.window_form import WindowForm
 from modules.core_syntax import syntax_by_name
 from modules.loader import ModuleLoader
 from modules.manifest import ModuleManifest
@@ -51,7 +50,7 @@ from project_formats import SOURCE_SUFFIX
 from services.build_service import BuildService
 from services.debug_service import DebugService
 from services.project_service import ProjectService
-from state.form_editor import FormEditor
+from state.form_editor import FormEditor, apply_form_property
 from state.structure_editor import AssemblyEditor, SubroutineEditor, TypeDefinitionEditor
 from storage.editor_settings import EditorSettingsStore
 from storage.project_assets import (
@@ -153,8 +152,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self._last_run_request: tuple[list[list[str]], Path, dict[str, str]] | None = None
         self.breakpoints = BreakpointManager()
         self.debug_session = None
+        self._close_after_debug = False
         self.debug_source_map = self.debug_service.source_map
-        self._gdb_breakpoint_numbers = self.debug_service.breakpoint_numbers
         self.debug_poll_timer = QTimer(self)
         self.debug_poll_timer.setInterval(80)
         self.debug_poll_timer.timeout.connect(self._poll_debug_events)
@@ -180,6 +179,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
         self.setDockNestingEnabled(True)
         self.setStatusBar(QStatusBar())
+        self.statusBar().messageChanged.connect(self.statusBar().setToolTip)
         self._create_workspace()
         self._create_status_widgets()
         self._create_actions()
@@ -229,7 +229,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.home_tab_button = QToolButton(self.code_tabs)
         self.home_tab_button.setObjectName("HomeTabButton")
         self.home_tab_button.setAutoRaise(True)
-        self.home_tab_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirHomeIcon))
+        self.home_tab_button.setIcon(self._code_tab_icons.icon("home"))
         self.home_tab_button.setIconSize(QSize(14, 14))
         self.home_tab_button.setToolTip("首页")
         self.home_tab_button.setAccessibleName("首页")
@@ -452,11 +452,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def _create_status_widgets(self) -> None:
         self.debug_status = QLabel("调试就绪")
         self.debug_status.setObjectName("RuntimeLabel")
-        self.debug_status.setToolTip("不调试运行可用；断点和单步需要原生调试适配器")
+        self.debug_status.setToolTip("F5 启动调试，Ctrl+F5 直接运行，Shift+F5 停止")
         self.document_status = QLabel("未保存到文件")
         self.cursor_status = QLabel("未打开代码页")
         self.encoding_status = QLabel("UTF-8")
         self.runtime_status = QLabel(f"Python {sys.version_info.major}.{sys.version_info.minor}")
+        self.runtime_status.setToolTip("IDE 使用的 Python 版本")
         for label in (self.debug_status, self.document_status, self.cursor_status, self.encoding_status, self.runtime_status):
             self.statusBar().addPermanentWidget(label)
 
@@ -590,7 +591,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.environment_action = self._action("项目环境…", self.configure_build_environment, "Alt+Enter")
         self.detect_environment_action = self._action("检测开发环境", self.detect_build_environment)
         self.options_action = self._action("选项…", self.show_options)
-        self.show_call_stack_action = self._action("调用表", lambda: self.show_output_tab("调用表"))
+        self.show_call_stack_action = self._action("调用栈", lambda: self.show_output_tab("调用栈"))
         self.show_variables_action = self._action("变量表", lambda: self.show_output_tab("变量表"))
         self.show_breakpoints_action = self._action("断点", lambda: self.show_output_tab("断点"), "Ctrl+Alt+B")
         self.evaluate_action = self._action("求值表达式…", self.evaluate_debug_expression)
@@ -611,6 +612,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.next_page_action = self._action("下一个标签", lambda: self.cycle_page(1), "Ctrl+Tab")
         self.previous_page_action = self._action("上一个标签", lambda: self.cycle_page(-1), "Ctrl+Shift+Tab")
         self.agent_action = self._action("AI Agent", self.show_agent, "Ctrl+Alt+A")
+        self.library_center_action = self._action("支持库中心…", self.show_library_center)
+        self.update_action = self._action("检查更新", self.check_for_updates)
+        self.feedback_action = self._action("意见反馈", self.show_feedback)
         self.about_action = self._action("关于", self.show_about)
         self.project_panel_action = self.project_dock.toggleViewAction()
         self.project_panel_action.setShortcut("Ctrl+B")
@@ -630,6 +634,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.startup_action: "home", self.agent_action: "agent", self.reset_layout_action: "panel",
             self.new_form_action: "form", self.import_e_module_action: "library",
             self.close_page_action: "clear", self.next_page_action: "forward", self.previous_page_action: "back",
+            self.library_center_action: "library", self.update_action: "restart", self.feedback_action: "agent",
             self.evaluate_action: "watch", self.set_value_action: "rename", self.about_action: "info",
             self.cancel_build_action: "stop",
             self.undo_action: "undo", self.redo_action: "redo",
@@ -759,8 +764,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             (self.breakpoint_action, self.remove_breakpoints_action),
             (self.evaluate_action, self.set_value_action),
         )
-        add_menu_groups(menu("工具(&T)"), (self.detect_environment_action, self.options_action))
-        menu("帮助(&H)").addAction(self.about_action)
+        add_menu_groups(menu("工具(&T)"), (self.library_center_action,), (self.detect_environment_action, self.options_action))
+        add_menu_groups(menu("帮助(&H)"), (self.update_action, self.feedback_action), (self.about_action,))
 
         self._action_icon_names.update({
             self.toolbars_menu.menuAction(): "panel",
@@ -803,9 +808,8 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.platform_combo.setToolTip("选择目标平台")
         self.platform_combo.setAccessibleName("目标平台")
         self.platform_combo.currentTextChanged.connect(self._platform_changed)
-        self.toolbar.addSeparator()
 
-        for action in (self.build_action, self.rebuild_action, self.clean_action, self.check_action):
+        for action in (self.rebuild_action, self.clean_action, self.check_action):
             self.toolbar.addAction(action)
         self.toolbar.addSeparator()
         for action in (self.environment_action, self.detect_environment_action):
@@ -826,6 +830,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.debug_toolbar.addWidget(self.configuration_combo)
         self.debug_toolbar.addWidget(self.platform_combo)
         self.debug_toolbar.addSeparator()
+        self.debug_toolbar.addAction(self.build_action)
         self.debug_toolbar.addAction(self.run_action)
         self.debug_toolbar.addAction(self.continue_debug_action)
         self.debug_toolbar.addAction(self.break_debug_action)
@@ -838,8 +843,6 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.step_out_action,
         ):
             self.debug_toolbar.addAction(action)
-        self.debug_toolbar.addSeparator()
-        self.debug_toolbar.addAction(self.build_action)
         self.debug_toolbar.addSeparator()
         for action in (
             self.breakpoint_action,
@@ -855,6 +858,18 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.debug_toolbar)
         self._sync_build_controls()
         self._update_debug_actions()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if not hasattr(self, "debug_toolbar"):
+            return
+        # 依据当前字体、缩放与配置名称的实际宽度换行，保留断点与单步入口。
+        required = self.toolbar.sizeHint().width() + self.debug_toolbar.sizeHint().width()
+        wrapped = self.toolBarBreak(self.debug_toolbar)
+        if event.size().width() < required and not wrapped:
+            self.insertToolBarBreak(self.debug_toolbar)
+        elif wrapped and event.size().width() >= required:
+            self.removeToolBarBreak(self.debug_toolbar)
 
     def show_startup_page(self) -> None:
         self.editor_stack.setCurrentWidget(self.startup_page)
@@ -1215,8 +1230,9 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         run_target = bool(self.build_configuration.executable) or executable
         self.cancel_build_action.setEnabled(self._build_task_active)
         self.stop_action.setEnabled(active)
+        inspecting = self.debug_service.inspecting
         self.restart_debug_action.setEnabled(
-            project_open
+            project_open and not inspecting
             and (not active or self._process_kind in {"run", "debug"})
             and run_target
         )
@@ -1237,9 +1253,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             debug_active
             and self.debug_session is not None
             and self.debug_session.state == DebugState.STOPPED
+            and not inspecting
         )
         self.continue_debug_action.setEnabled(stopped)
-        self.break_debug_action.setEnabled(debug_active and not stopped)
+        self.break_debug_action.setEnabled(debug_active and not stopped and not inspecting)
         self.evaluate_action.setEnabled(stopped)
         self.set_value_action.setEnabled(stopped)
         for action in (self.step_over_action, self.step_into_action, self.step_out_action):
@@ -1313,9 +1330,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             self.configuration_combo.setEnabled(project_open and not active)
             self.platform_combo.setEnabled(project_open and not active)
         if hasattr(self, "debug_status"):
+            self.debug_status.setVisible(project_open)
             self.debug_status.setText("未打开项目" if not project_open else "调试已暂停" if stopped else "调试运行中" if debug_active
                                       else "程序运行中（未调试）" if active and self._process_kind == "run"
-                                      else "构建执行中" if active else "调试就绪")
+                                      else "正在构建" if active else "调试就绪")
 
     def on_tree_item_clicked(self, item, _column):
         data = item.data(0, NODE_ROLE)
@@ -2242,64 +2260,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
     def _on_form_property_changed(self, kind: str, node_id: str, field: str, value: object) -> None:
         """通过文档事务提交右侧属性面板中的窗体修改。"""
         try:
-            form = self.document.program.find_form(node_id) if kind == "form" else next(
-                (item for item in self.document.program.forms if item.find_component(node_id)),
-                None,
-            )
-            if form is None:
-                raise KeyError(f"找不到窗体属性对象：{node_id}")
-            editor = FormEditor(self.document, form.id)
-            if kind == "form":
-                if field.startswith("property:"):
-                    properties = dict(form.properties)
-                    properties[field.split(":", 1)[1]] = value
-                    changed = editor.update_form(properties=properties)
-                elif field in {"width", "height"}:
-                    # 属性面板直接改尺寸与拖动边框走同一入口：缩小窗体时同步钳制组件。
-                    numeric = int(float(str(value)))
-                    changed = editor.resize_form(
-                        numeric if field == "width" else form.width,
-                        numeric if field == "height" else form.height,
-                    )
-                else:
-                    mapped_field = "title" if field == "text" else field
-                    changed = editor.update_form(**{mapped_field: value})
-            elif kind == "form_component":
-                if field == "default_event":
-                    component = form.find_component(node_id)
-                    if component is None:
-                        raise KeyError(f"找不到窗体组件：{node_id}")
-                    events = dict(component.events)
-                    supported_events = COMPONENT_DEFINITION_BY_KEY[component.kind].events
-                    if supported_events:
-                        if value:
-                            events[supported_events[0]] = str(value)
-                        else:
-                            events.pop(supported_events[0], None)
-                    changed = editor.update_component(node_id, events=events)
-                elif field.startswith("event:"):
-                    event_name = field.split(":", 1)[1]
-                    component = form.find_component(node_id)
-                    if component is None:
-                        raise KeyError(f"找不到窗体组件：{node_id}")
-                    events = dict(component.events)
-                    if value:
-                        events[event_name] = str(value)
-                    else:
-                        events.pop(event_name, None)
-                    changed = editor.update_component(node_id, events=events)
-                elif field.startswith("property:"):
-                    property_name = field.split(":", 1)[1]
-                    component = form.find_component(node_id)
-                    if component is None:
-                        raise KeyError(f"找不到窗体组件：{node_id}")
-                    properties = dict(component.properties)
-                    properties[property_name] = value
-                    changed = editor.update_component(node_id, properties=properties)
-                else:
-                    changed = editor.update_component(node_id, **{field: value})
-            else:
-                return
+            changed = apply_form_property(self.document, kind, node_id, field, value)
         except (KeyError, TypeError, ValueError) as error:
             self.property_panel.show_node(self.document.program, kind, node_id)
             self.statusBar().showMessage(str(error), 7000)
@@ -2695,6 +2656,12 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 self.support_library_page.show_empty()
             self.on_code_tab_changed(self.code_tabs.currentIndex())
             return
+        if isinstance(page, ConstantTablePage) and page.has_pending:
+            try:
+                page.sync()
+            except ValueError as error:
+                QMessageBox.warning(self, "关闭常量表失败", str(error))
+                return
         if isinstance(page, (TableCodePage, DllDeclarationPage)) and page.has_pending:
             result = QMessageBox.question(
                 self, "关闭代码页", f"代码页“{page.page_name}”有尚未同步的输入，是否保存项目？\n放弃仅丢弃当前草稿；已提交到项目的结构修改仍然保留。",
@@ -2788,7 +2755,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         page = self.current_page()
         designer = self.current_form_designer()
         declaration = self.current_declaration_page()
-        self.cursor_status.setText(
+        cursor_text = (
             page.cursor_text() if page else
             f"窗体设计 · {designer.editor.form.name}" if designer else
             "资源编辑" if self.current_resource_editor() is not None else
@@ -2799,6 +2766,10 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             }.get(declaration.mode, "声明表格") if declaration is not None else
             "未打开代码页"
         )
+        self.cursor_status.setToolTip(cursor_text)
+        self.cursor_status.setText(self.cursor_status.fontMetrics().elidedText(
+            cursor_text, Qt.TextElideMode.ElideMiddle, 210,
+        ))
         self._update_debug_actions()
 
     def on_page_modified(self, page: TableCodePage, changed: bool):
@@ -3039,13 +3010,11 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             if target.exists():
                 raise ValueError(f"代码文件已存在，不能覆盖：{target}")
             relative_path = target.relative_to(root).as_posix()
-            code_file_id = self.document.create_code_file(relative_path=relative_path, is_class=is_class)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            self.document.save_code_file_source(code_file_id, target)
+            code_file_id = self.document.create_source_on_disk(root, relative_path, is_class=is_class)
             self.refresh_project_tree()
             self.open_code_file(code_file_id)
             self.output_message(f"已新建代码文件：{self.document.get_code_file(code_file_id).name}")
-        except (KeyError, ValueError) as error:
+        except (OSError, KeyError, ValueError) as error:
             QMessageBox.critical(self, "新建代码文件失败", str(error))
 
     def new_subroutine(self):
@@ -3065,12 +3034,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 item for item in self.document.program.assemblies
                 if item.id in code_file.assembly_ids
             )
-            routine_name = (
-                "_startup"
-                if project_metadata.target_kind(self.document.program.metadata) == "executable"
-                else None
-            )
-            node_id = AssemblyEditor(self.document, assembly.id).add_subroutine(routine_name)
+            node_id = AssemblyEditor(self.document, assembly.id).add_subroutine()
             self._open_new_subroutine_for_edit(node_id)
             return
         # 空白项目可以先录入全局变量或数据类型，此时程序集已经存在，
@@ -3085,11 +3049,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                 relative_path="程序启动.su",
                 assembly_id=declaration_assembly.id,
             )
-            node_id = AssemblyEditor(self.document, declaration_assembly.id).add_subroutine(
-                "_startup"
-                if project_metadata.target_kind(self.document.program.metadata) == "executable"
-                else None
-            )
+            node_id = AssemblyEditor(self.document, declaration_assembly.id).add_subroutine()
             self._open_new_subroutine_for_edit(node_id)
             return
         commands = AssemblyEditor(self.document, self.document.program.assemblies[0].id)
@@ -3199,16 +3159,60 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.setUpdatesEnabled(enabled)
         self.update()
 
+    def show_library_center(self) -> None:
+        from ui.service_center import LibraryDialog
+
+        def versions() -> dict[str, str]:
+            return {m.id: m.version for m in self.module_registry.modules.values()}
+
+        def refresh() -> None:
+            self._module_registry_bootstrap_root = None
+            self._reload_support_library_registry(self.current_file.parent if self.current_file else None)
+            self._refresh_project_syntax_registry()
+            dialog.versions = versions()
+
+        dialog = LibraryDialog(self, versions())
+        dialog.installed.connect(refresh)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def check_for_updates(self) -> None:
+        from ui.service_center import UpdateDialog
+
+        dialog = UpdateDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def show_feedback(self) -> None:
+        from ui.service_center import FeedbackDialog
+
+        dialog = FeedbackDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def show_about(self):
+        from modules.compatibility import IDE_VERSION
+
         QMessageBox.about(self, "关于",
-                          f"SuLang（速语言）IDE\nPython {sys.version_info.major}.{sys.version_info.minor} + PySide6\nAST 驱动项目编辑器")
+                          f"SuLang（速语言）IDE {IDE_VERSION}\nPython {sys.version_info.major}.{sys.version_info.minor} + PySide6\nAST 驱动项目编辑器")
 
     def closeEvent(self, event):
+        if self._close_after_debug:
+            event.ignore()
+            return
         if self._execution_active():
             answer = QMessageBox.question(self, "退出 IDE", "仍有构建或程序运行，停止并退出？",
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                           QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._clear_pending_debug()
+            self._launch_after_build = False
+            self._start_debug_after_build = False
+            if self.debug_service.transition is not None or self.debug_service.session is not None:
+                self._close_after_debug = True
+                self._request_debug_stop()
                 event.ignore()
                 return
             # 统一走构建线程的生命周期入口：中断、等待并在安全时释放引用。
@@ -3241,6 +3245,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         )
         self.theme_palette = palette
         self._refresh_action_icons()
+        self.home_tab_button.setIcon(self._code_tab_icons.icon("home"))
         self.property_panel.apply_editor_settings(self.editor_settings)
         self.support_library_page.apply_editor_settings(self.editor_settings)
         for index in range(self.code_tabs.count()):

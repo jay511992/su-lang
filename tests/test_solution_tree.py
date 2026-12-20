@@ -62,6 +62,26 @@ def test_constants_table_does_not_expand_constant_nodes() -> None:
     assert "点击查看常量列表" in constants.tooltip
 
 
+def test_invalid_constant_draft_blocks_tab_close(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from ui.constant_table_page import ConstantTablePage
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.autosave_timer.stop()
+    window.document = window.project_service.create(_program())
+    page = window._open_constant_table()
+    index = window.code_tabs.indexOf(page)
+    monkeypatch.setattr(ConstantTablePage, "has_pending", property(lambda self: True))
+    monkeypatch.setattr(page.table, "submit", lambda: False)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    window.close_code_tab(index)
+    assert warnings and window.code_tabs.widget(index) is page
+
+
 def test_dll_node_opens_compact_code_tab_with_declarations(qtbot):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QTabBar
@@ -90,12 +110,13 @@ def test_dll_node_opens_compact_code_tab_with_declarations(qtbot):
     page = tabs.currentWidget()
     assert isinstance(page, DllDeclarationPage)
     assert window.editor_stack.currentWidget() is tabs
-    commands = page.commands.model()
-    assert commands.rowCount() == 2
+    first, second = page.blocks.values()
+    commands = first.commands.model()
+    assert commands.rowCount() == second.commands.model().rowCount() == 1
+    assert first.parameters is None
     assert commands.index(0, 3).data() == "GetTickCount"
     assert commands.index(0, 4).data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
-    page.commands.setCurrentIndex(commands.index(1, 0))
-    params = page.parameters.model()
+    params = second.parameters.model()
     assert [params.index(0, i).data() for i in range(2)] == ["缓冲区", "字节型"]
     assert params.index(0, 2).data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
     assert params.index(0, 3).data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
@@ -145,7 +166,8 @@ def test_declaration_tables_open_context_menus_and_paint_bottom_border(qtbot, mo
     assert [action.text() for action in dll_menu.actions()][:2] == ["打开 DLL 命令表", "新建 DLL 命令"]
     dll_menu.actions()[0].trigger()
     page = window.code_tabs.currentWidget()
-    qtbot.waitUntil(lambda: page.parameters.isVisible())
+    first, second = page.blocks.values()
+    qtbot.waitUntil(lambda: first.parameters.isVisible())
 
     captured = []
     monkeypatch.setattr(StructureTableView, "show_context_menu", lambda table, pos: captured.append(
@@ -161,21 +183,22 @@ def test_declaration_tables_open_context_menus_and_paint_bottom_border(qtbot, mo
         assert len(captured) == count + 1
         return captured[-1]
 
-    for table, label in ((page.commands, "新建 DLL 命令"), (page.parameters, "新建参数")):
+    for table, label in ((first.commands, "新建 DLL 命令"), (first.parameters, "新建参数")):
         for target in (table.viewport(), table.horizontalHeader().viewport()):
             actions = right_click(target).actions()
             assert label in actions[0].text() and actions[0].isEnabled()
             assert any("删除行" in action.text() and action.isEnabled() for action in actions)
         assert table.height() <= table.horizontalHeader().height() + table.model().rowCount() * table.rowHeight(0) + 2
-        assert table.grab().toImage().pixelColor(5, table.height() - 1) == QColor(window.editor_settings.table_grid)
-    page.commands.clearSelection()
-    point = page.commands.visualRect(page.commands.model().index(1, 0)).center()
-    menu = page.commands.build_context_menu(point)
+    assert first.parameters.grab().toImage().pixelColor(5, first.parameters.height() - 1) == QColor(window.editor_settings.table_grid)
+    assert first.parameters.y() == first.commands.geometry().bottom() + 1
+    assert first.parameters.width() == first.commands.width()
+    assert second.y() == first.geometry().bottom() + 1 + page.content_layout.spacing()
+    assert second.parameters is None
+    point = second.commands.visualRect(second.commands.model().index(0, 0)).center()
+    menu = second.commands.build_context_menu(point)
     next(action for action in menu.actions() if "复制" in action.text()).trigger()
     assert QApplication.clipboard().text().startswith(".DLL命令 无参命令,")
-    page.commands.setCurrentIndex(page.commands.model().index(1, 0))
-    qtbot.waitUntil(lambda: page.parameters.height() == page.parameters.horizontalHeader().height() + page.parameters.frameWidth())
-    assert page.parameters.model().rowCount() == 0
+    assert first.parameters.isVisible()
 
     constant_node = window.project_panel._nodes["constants_root", program.id]
     constant_menu = window.project_panel.build_context_menu(constant_node)
@@ -183,14 +206,11 @@ def test_declaration_tables_open_context_menus_and_paint_bottom_border(qtbot, mo
     constant_menu.actions()[0].trigger()
     constants = window.current_constant_page()
     assert constants is not None
-    from ui.declaration_empty_hint import DeclarationEmptyHint
-
-    hint = constants.findChild(DeclarationEmptyHint)
-    assert hint.text() == "右键添加"
+    assert constants.layout().itemAt(1).spacerItem() is not None
+    assert constants.table.y() == constants.layout().contentsMargins().top()
     menu = right_click(constants)
     next(action for action in menu.actions() if "新建常量" in action.text()).trigger()
     assert constants.model.rowCount() == 1
-    assert not hint.text()
     cell = constants.table.cell_delegate.active_editor
     assert cell is not None
     assert any("新建常量" in action.text() for action in right_click(cell).actions())
@@ -198,7 +218,6 @@ def test_declaration_tables_open_context_menus_and_paint_bottom_border(qtbot, mo
 
 def test_dll_context_actions_edit_save_and_restore_declarations(qtbot, tmp_path, monkeypatch):
     from PySide6.QtCore import QMimeData, QPoint, Qt
-    from PySide6.QtGui import QContextMenuEvent
     from PySide6.QtWidgets import QApplication
 
     from state.document import ProjectDocument
@@ -221,55 +240,40 @@ def test_dll_context_actions_edit_save_and_restore_declarations(qtbot, tmp_path,
     clipboard = QMimeData()
     monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
     page = window.open_dll_declarations()
-    commands = page.commands.model()
-    parameters = page.parameters.model()
-    assert not action(page.parameters, "新建参数").isEnabled()
-    hint = page._empty_hint
-    assert hint.text() == "右键添加"
-
-    def hint_menu():
-        menus = []
-        position = hint.geometry().center()
-        with monkeypatch.context() as patch:
-            patch.setattr(type(page.commands), "show_context_menu", lambda table, point: menus.append(
-                table.build_context_menu(table.viewport().mapFromGlobal(point))
-            ))
-            QApplication.sendEvent(page, QContextMenuEvent(
-                QContextMenuEvent.Reason.Mouse, position, page.mapToGlobal(position)
-            ))
-        return menus[0]
-
-    assert "新建 DLL 命令" in hint_menu().actions()[0].text()
+    empty = page.active_table()
+    assert empty.model().rowCount() == 0
+    assert not any("新建参数" in a.text() for a in empty.build_context_menu(QPoint()).actions())
+    assert action(empty, "新建 DLL 命令").isEnabled()
 
     dll_node = window.project_panel._nodes["dll_commands_root", program.id]
     menu = window.project_panel.build_context_menu(dll_node)
     next(item for item in menu.actions() if "新建 DLL 命令" in item.text()).trigger()
+    block = next(iter(page.blocks.values()))
+    commands = block.commands.model()
     assert commands.rowCount() == 1
-    editor = page.commands.cell_delegate.active_editor
+    editor = block.commands.cell_delegate.active_editor
     assert editor is not None
     editor.setText("测试命令")
-    assert page.commands.submit()
+    assert block.commands.submit()
     assert not commands.setData(commands.index(0, 0), "模块命令")
     assert commands.setData(commands.index(0, 2), "kernel32.dll")
     assert commands.setData(commands.index(0, 3), "GetTickCount")
     assert commands.setData(commands.index(0, 4), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
 
-    assert hint.text() == "右键添加"
-    menu = hint_menu()
-    menu.actions()[0].trigger()
-    assert not hint.text()
-    editor = page.parameters.cell_delegate.active_editor
+    action(block.commands, "新建参数").trigger()
+    parameters = block.parameters.model()
+    editor = block.parameters.cell_delegate.active_editor
     assert editor is not None
     editor.setText("长度")
     qtbot.keyClick(editor, Qt.Key.Key_Return)
     assert parameters.rowCount() == 2
     assert parameters.index(0, 0).data() == "长度"
-    page.parameters.cell_delegate.cancel()
-    action(page.parameters, "删除行", parameters.index(1, 0)).trigger()
+    block.parameters.cell_delegate.cancel()
+    action(block.parameters, "删除行", parameters.index(1, 0)).trigger()
     assert parameters.rowCount() == 1
     assert parameters.setData(parameters.index(0, 2), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
-    action(page.parameters, "编辑当前行", parameters.index(0, 4)).trigger()
-    editor = page.parameters.cell_delegate.active_editor
+    action(block.parameters, "编辑当前行", parameters.index(0, 4)).trigger()
+    editor = block.parameters.cell_delegate.active_editor
     assert editor is not None
     editor.setText("尚未失焦的备注")
     assert page.has_pending
@@ -286,18 +290,19 @@ def test_dll_context_actions_edit_save_and_restore_declarations(qtbot, tmp_path,
 
     with monkeypatch.context() as blocked:
         blocked.setattr(QMimeData, "setText", lambda *_args: None)
-        action(page.commands, "剪切", commands.index(0, 0)).trigger()
+        action(block.commands, "剪切", commands.index(0, 0)).trigger()
         assert commands.rowCount() == parameters.rowCount() == 1
-    action(page.commands, "剪切", commands.index(0, 0)).trigger()
-    assert commands.rowCount() == parameters.rowCount() == 0
-    assert hint.text() == "右键添加"
+    action(block.commands, "剪切", commands.index(0, 0)).trigger()
+    assert page.active_table().model().rowCount() == 0
     assert window.document.program.metadata["dll_commands"] == [module_command]
     window.undo_current()
-    assert commands.rowCount() == parameters.rowCount() == 1
+    restored_block = next(iter(page.blocks.values()))
+    assert restored_block.commands.model().rowCount() == restored_block.parameters.model().rowCount() == 1
     window.redo_current()
-    assert commands.rowCount() == parameters.rowCount() == 0
-    action(page.commands, "粘贴").trigger()
-    assert commands.rowCount() == parameters.rowCount() == 1
+    assert page.active_table().model().rowCount() == 0
+    action(page.active_table(), "粘贴").trigger()
+    pasted = next(iter(page.blocks.values()))
+    assert pasted.commands.model().rowCount() == pasted.parameters.model().rowCount() == 1
     restored = window.document.program.metadata["dll_commands"][1]
     assert restored["name"] == saved[1]["name"]
     assert restored["parameters"][0]["remark"] == saved[1]["parameters"][0]["remark"]

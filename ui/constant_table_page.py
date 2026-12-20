@@ -9,7 +9,6 @@ from model.editor_settings import EditorSettings
 from modules.syntax_registry import SyntaxRegistry
 from state.document import ProjectDocument
 from state.structure_editor import ProjectConstantEditor
-from ui.declaration_empty_hint import DeclarationEmptyHint
 from ui.table_models import StructureTableModel
 from ui.table_view import StructureTableView
 
@@ -58,10 +57,7 @@ class ConstantTablePage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.addWidget(self.table, 1)
-        empty_hint = DeclarationEmptyHint(self)
-        empty_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        empty_hint.watch_model(self.model)
-        layout.addWidget(empty_hint, 1)
+        layout.addStretch()
 
         self.model.changed.connect(self._on_model_changed)
         self.model.validation_failed.connect(self.validation_failed)

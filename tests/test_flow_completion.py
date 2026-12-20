@@ -12,7 +12,7 @@ from ui.table_code_editor import TableCodeEditor
 
 @pytest.mark.parametrize("command", ["无参函数", "返回", "结束", "输出调试文本"])
 @pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Tab])
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Tab, Qt.Key.Key_Space])
 def test_call_candidates_place_cursor_inside_parentheses(qtbot, command, existing, key):
     """真实候选确认覆盖无参函数、普通系统命令和已有参数括号。"""
     from modules.code_punctuation import empty_call_completion
@@ -50,7 +50,7 @@ def test_call_candidates_place_cursor_inside_parentheses(qtbot, command, existin
     ("如果", "如果结束"), ("如果真", "如果真结束"), ("判断", "判断结束"),
     ("计次循环首", "计次循环尾"),
 ])
-@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Tab])
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Tab, Qt.Key.Key_Space])
 @pytest.mark.parametrize("existing", [False, True])
 def test_accept_flow_candidate_builds_one_pair(qtbot, command, tail, key, existing):
     editor = TableCodeEditor(embedded=True)

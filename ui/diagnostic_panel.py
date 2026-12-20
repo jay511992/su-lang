@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QPlainTextEdit,
     QStyle,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
 )
@@ -129,6 +130,14 @@ class DiagnosticTextEdit(QPlainTextEdit):
         super().mouseMoveEvent(event)
 
 
+class PathColumnDelegate(QStyledItemDelegate):
+    """只在绘制时省略长目录，保留文件名、完整路径和跳转位置。"""
+
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        option.textElideMode = Qt.TextElideMode.ElideMiddle
+
+
 class DiagnosticListWidget(QTableWidget):
     """按类型筛选的诊断表格，布局接近 Visual Studio 错误列表。"""
 
@@ -145,16 +154,23 @@ class DiagnosticListWidget(QTableWidget):
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setAlternatingRowColors(False)
-        self.setWordWrap(True)
+        self.setWordWrap(False)
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.verticalHeader().setMinimumSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         self.verticalHeader().setDefaultSectionSize(DIAGNOSTIC_ROW_HEIGHT)
         header = self.horizontalHeader()
         configure_output_table_header(header)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        # 按字体预算数字列宽，避免每次追加都重新测量已有的所有单元格。
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        metrics = header.fontMetrics()
+        self.setColumnWidth(0, max(metrics.horizontalAdvance("序号"), metrics.horizontalAdvance("88888") + 20) + 12)
+        self.setColumnWidth(1, max(metrics.horizontalAdvance("错误行"), metrics.horizontalAdvance("8888888")) + 12)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.setItemDelegateForColumn(3, PathColumnDelegate(self))
+        self._resize_file_column()
+        self._counts = {"error": 0, "warning": 0, "message": 0}
         self.setMouseTracking(True)
         self._records: list[dict[str, object]] = []
         self._filters = {"error": True, "warning": True, "message": True}
@@ -162,6 +178,14 @@ class DiagnosticListWidget(QTableWidget):
         # 单击仅选中诊断；双击只跳转一次，避免先选文件再选函数时反复滚动项目树。
         self.itemDoubleClicked.connect(lambda item, *_args: self._activate_item(item))
         self._document = QTextDocument(self)
+        self._document.setUndoRedoEnabled(False)
+
+    def _resize_file_column(self) -> None:
+        self.setColumnWidth(3, max(72, min(320, self.viewport().width() // 4)))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._resize_file_column()
 
     def document(self) -> QTextDocument:
         """保留旧文本页测试和扩展调用所需的文档访问入口。"""
@@ -174,12 +198,17 @@ class DiagnosticListWidget(QTableWidget):
 
     def appendPlainText(self, text: str) -> None:
         """将日志文本按行拆分为诊断行。"""
-        lines = str(text).splitlines() or [""]
-        for line in lines:
-            self._append_line(line, rebuild=False)
-        # 构建器经常一次写入多行诊断；批量更新避免每行都重建 Qt 表格。
-        self._rebuild()
-        self.scrollToBottom()
+        scroll = self.verticalScrollBar()
+        follow = scroll.value() == scroll.maximum()
+        start = len(self._records)
+        for line in str(text).splitlines() or [""]:
+            self._append_line(line)
+        if start:
+            self._render_rows(self._records[start:], self.rowCount())
+        else:
+            self._rebuild()
+        if follow:
+            self.scrollToBottom()
 
     def set_location_resolver(self, resolver: Callable[[str, int], tuple[str, int] | None] | None) -> None:
         self._location_resolver = resolver
@@ -214,10 +243,10 @@ class DiagnosticListWidget(QTableWidget):
 
     def clear(self) -> None:
         self._records.clear()
+        self._counts = dict.fromkeys(self._filters, 0)
         self._rebuild()
-        self._document.clear()
 
-    def _append_line(self, text: str, *, rebuild: bool = True) -> None:
+    def _append_line(self, text: str) -> None:
         link = diagnostic_link(text, 0, entire_line=True)
         kind = self._kind(text)
         line_text = str(link.line) if link is not None else ""
@@ -237,8 +266,7 @@ class DiagnosticListWidget(QTableWidget):
         self._records.append({"kind": kind, "line": line_text, "message": message,
                               "file": file_text, "raw": text,
                               "location": location})
-        if rebuild:
-            self._rebuild()
+        self._counts[kind] += 1
 
     @staticmethod
     def _kind(text: str) -> str:
@@ -255,19 +283,21 @@ class DiagnosticListWidget(QTableWidget):
             self._rebuild()
 
     def counts(self) -> dict[str, int]:
-        return {kind: sum(record["kind"] == kind for record in self._records)
-                for kind in self._filters}
+        return self._counts.copy()
 
     def _rebuild(self) -> None:
-        visible = [record for record in self._records if self._filters.get(str(record["kind"]), True)]
+        self._render_rows(self._records, 0)
+
+    def _render_rows(self, records: list[dict[str, object]], start: int) -> None:
+        """连续追加只创建新增行。筛选和源码映射改变时重建可见记录。"""
+        visible = [record for record in records if self._filters.get(str(record["kind"]), True)]
         self.setUpdatesEnabled(False)
         try:
-            self.setRowCount(len(visible))
-            for row, record in enumerate(visible, 1):
+            self.setRowCount(start + len(visible))
+            for row, record in enumerate(visible, start + 1):
                 kind = str(record["kind"])
                 icon = {"error": "错误", "warning": "警告", "message": "消息"}[kind]
                 number = QTableWidgetItem(str(row))
-                number.setToolTip(icon)
                 number.setIcon(QApplication.style().standardIcon(
                     {"error": QStyle.StandardPixmap.SP_MessageBoxCritical,
                      "warning": QStyle.StandardPixmap.SP_MessageBoxWarning,
@@ -276,22 +306,23 @@ class DiagnosticListWidget(QTableWidget):
                 values = (number, QTableWidgetItem(str(record["line"])),
                           QTableWidgetItem(str(record["message"])), QTableWidgetItem(str(record["file"])))
                 for column, item in enumerate(values):
-                    item.setToolTip(str(record["raw"]))
+                    tooltip = str(record["file"] if column == 3 else record["raw"])
+                    item.setToolTip(f"{icon} · {tooltip}" if column == 0 else tooltip)
                     self.setItem(row - 1, column, item)
                 if record["location"]:
                     location_item = self.item(row - 1, 0)
                     if location_item is not None:
                         location_item.setData(Qt.ItemDataRole.UserRole, record["location"])
-            for index in range(len(visible)):
-                self.setRowHeight(index, DIAGNOSTIC_ROW_HEIGHT)
         finally:
             self.setUpdatesEnabled(True)
+        messages = "\n".join(str(record["message"]) for record in visible)
+        if not start:
+            self._document.setPlainText(messages)
+        elif visible:
+            cursor = QTextCursor(self._document)
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText("\n" + messages)
         self.records_changed.emit()
-        messages: list[str] = []
-        for index in range(self.rowCount()):
-            message_item = self.item(index, 2)
-            messages.append(message_item.text() if message_item is not None else "")
-        self._document.setPlainText("\n".join(messages))
 
     def _activate_item(self, item: QTableWidgetItem) -> None:
         if item is None or item.row() < 0 or item.row() >= self.rowCount():

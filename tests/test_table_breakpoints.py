@@ -136,6 +136,16 @@ def test_source_map_prefers_statement_identity_for_table_breakpoint():
     assert source_map.generated_for_breakpoint("file", 7) == [source_map.entries[0]]
 
 
+def test_breakpoint_normalization_only_reads_referenced_files(monkeypatch):
+    document = ProjectDocument(create_project("console", name="SplitSources"))
+    code = next(item for item in document.program.code_files if item.file_kind == "code")
+    node, (line, _) = next(iter(document.get_statement_line_ranges(code.id).items()))
+    ranges = Mock(wraps=document.serializer.statement_line_ranges)
+    monkeypatch.setattr(document.serializer, "statement_line_ranges", ranges)
+    document.set_debug_breakpoints([{"file_id": code.id, "line": line, "statement_id": node}])
+    assert [call.args[1] for call in ranges.call_args_list] == [code.id]
+
+
 def test_declaration_files_do_not_override_code_file_statement_locations():
     """拆分声明文件复用程序集时，不得覆盖可执行代码的断点来源。"""
     program = create_project("console", name="SplitSources")
@@ -191,6 +201,14 @@ def test_debug_target_uses_statement_id_and_reports_unmapped_breakpoint(
     assert service.breakpoint_errors == [
         ("file", 1000, "未找到对应的可执行代码"),
     ]
+    session = Mock()
+    session._breakpoint_numbers = {("generated.cpp", 42): "7"}
+    service.session_factory = lambda _: session
+    service.start(target)
+    assert service.breakpoint_numbers == {("file", 999): "7"}
+    service.remove_breakpoint("file", 999)
+    session.remove_breakpoint.assert_called_once_with("7")
+    service.stop()
 
 
 def test_runtime_breakpoint_uses_statement_identity(tmp_path: Path):
@@ -213,14 +231,10 @@ def test_runtime_breakpoint_uses_statement_identity(tmp_path: Path):
         service.add_breakpoint("file", 999, "missing-statement")
 
 
-def test_table_breakpoint_with_moved_line_reaches_real_gdb(tmp_path: Path):
-    """表格行移动后仍按语句 ID 安装断点，并由随附 GDB 实际命中。"""
-    tool_root = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin"
-    compiler = tool_root / "g++.exe"
-    debugger = tool_root / "gdb.exe"
-    if not compiler.is_file() or not debugger.is_file():
-        pytest.skip("未安装 IDE C++ 调试工具链")
-
+def test_table_breakpoint_with_moved_line_reaches_real_cdb(tmp_path: Path, msvc_tools):
+    """表格行移动后仍按语句 ID 安装断点，并由随附 CDB 实际命中。"""
+    configuration, _ = msvc_tools
+    configuration.working_directory = "."
     program = create_project("console", name="TableBreakpoint")
     routine = program.assemblies[0].subroutines[0]
     routine.statements = [
@@ -234,12 +248,6 @@ def test_table_breakpoint_with_moved_line_reaches_real_gdb(tmp_path: Path):
         statement_id: (code_file.id, start)
         for statement_id, (start, _end) in ranges.items()
     }
-    configuration = BuildConfiguration(
-        compiler=str(compiler),
-        debugger=str(debugger),
-        auto_toolchain=False,
-        working_directory=".",
-    )
     manager = BuildManager()
     result = manager.build(program, tmp_path, configuration, operation="debug")
     assert result.success, result.output
@@ -264,13 +272,15 @@ def test_table_breakpoint_with_moved_line_reaches_real_gdb(tmp_path: Path):
         stopped = False
         while time.monotonic() < deadline:
             events = service.poll_events()
-            if any(event.kind == "stopped" and event.payload.get("reason") == "breakpoint-hit"
+            if any(event.kind == "stopped" and event.payload.get("reason") == "breakpoint-or-step"
+                   and event.payload.get("fullname") == target.breakpoints[0][0]
+                   and event.payload.get("line") == str(target.breakpoints[0][1])
                    for event in events):
                 stopped = True
                 break
             if any(event.kind == "exited" for event in events):
                 break
             time.sleep(0.02)
-        assert stopped, "GDB 未命中表格语句断点"
+        assert stopped, "CDB 未命中表格语句断点"
     finally:
         service.stop()

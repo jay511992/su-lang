@@ -73,26 +73,21 @@ def test_declaration_page_keeps_one_empty_table_when_no_declarations(qtbot):
 
 
 @pytest.mark.parametrize("kind,label", [("globals", "全局变量"), ("types", "数据类型")])
-def test_empty_declaration_hint_adds_and_returns_after_undo(qtbot, kind, label):
-    from ui.declaration_empty_hint import DeclarationEmptyHint
-
+def test_empty_declaration_background_add_and_undo(qtbot, kind, label):
     document = ProjectDocument.create_default()
     page = DeclarationFilePage(document, document.code_file_for_kind(kind).id)
     qtbot.addWidget(page)
     page.resize(800, 520)
     page.show()
-    hint = page.content.findChild(DeclarationEmptyHint)
-    assert hint.text() == "右键添加"
-    position = hint.rect().center()
-    assert abs(hint.mapTo(page, position).y() - page.rect().center().y()) < 45
-    menu = page.build_context_menu(hint.mapToGlobal(position), hint)
+    assert page.content_layout.itemAt(page.content_layout.count() - 1).spacerItem() is not None
+    menu = page.build_context_menu(page.content.mapToGlobal(page.content.rect().center()), page.content)
     next(action for action in menu.actions() if f"新建{label}" in action.text()).trigger()
-    qtbot.waitUntil(lambda: hint.text() == "")
+    qtbot.waitUntil(lambda: any(table.model().rowCount() for table in page.tables))
     for table in page.tables:
         table.cell_delegate.cancel()
     assert document.undo()
     page.refresh_from_document()
-    assert hint.text() == "右键添加"
+    assert not any(table.model().rowCount() for table in page.tables)
 
 
 @pytest.fixture(params=[

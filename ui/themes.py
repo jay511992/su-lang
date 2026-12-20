@@ -502,6 +502,7 @@ def render_stylesheet(palette: ThemePalette, assets_dir: Path | str | None = Non
     chevron = f'url("{assets}/{chevron_file}")'
     table_arrow = f'url("{assets}/{table_file}")'
     close_file = "tab_close.svg" if dark else "tab_close_light.svg"
+    suffix = "" if dark else "_light"
     tab_close = f'url("{assets}/{close_file}")'
     sections = [
         f"""/* 顶层窗口与通用文字 */
@@ -536,10 +537,10 @@ QToolBar#MainToolbar QToolButton[popupMode="1"], QToolBar#DebugToolbar QToolButt
 QToolBar#MainToolbar QToolButton::menu-button, QToolBar#DebugToolbar QToolButton::menu-button {{ subcontrol-origin: padding; subcontrol-position: top right; width: 14px; border-left: 1px solid {p.border_light}; }}
 QToolBar#MainToolbar QToolButton::menu-button:hover, QToolBar#DebugToolbar QToolButton::menu-button:hover {{ background: {p.accent_hover_bg}; }}
 QToolBar#MainToolbar QToolButton::menu-arrow, QToolBar#DebugToolbar QToolButton::menu-arrow {{ image: {chevron}; width: 8px; height: 5px; }}
-QToolBar#MainToolbar QComboBox {{ padding: 1px 4px; min-height: 18px; combobox-popup: 0; }}
-QToolBar#MainToolbar QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border-left: 1px solid {p.border_light}; }}
-QToolBar#MainToolbar QComboBox::down-arrow {{ image: {chevron}; width: 8px; height: 5px; }}
-QToolBar#MainToolbar QComboBox QAbstractItemView::item {{ padding: 3px 6px; }}
+QToolBar#DebugToolbar QComboBox {{ padding: 1px 4px; min-height: 18px; combobox-popup: 0; }}
+QToolBar#DebugToolbar QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border-left: 1px solid {p.border_light}; }}
+QToolBar#DebugToolbar QComboBox::down-arrow {{ image: {chevron}; width: 8px; height: 5px; }}
+QToolBar#DebugToolbar QComboBox QAbstractItemView::item {{ padding: 3px 6px; }}
 QToolBar QComboBox {{ padding: 2px 6px; min-height: 20px; border-radius: 0; }}
 QToolBar QLabel {{ padding: 0 5px; }}
 QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 0; padding: 4px 7px; }}
@@ -561,7 +562,9 @@ QDialogButtonBox QPushButton {{ min-width: 72px; }}
 QCheckBox, QRadioButton {{ spacing: 5px; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px; }}
 QCheckBox::indicator {{ border: 1px solid {p.input_border}; background: {p.input_bg}; }}
-QCheckBox::indicator:checked {{ background: {p.accent}; border-color: {p.accent}; }}
+QCheckBox::indicator:checked {{ background: {p.accent}; border-color: {p.accent}; image: url("{assets}/check_mark.svg"); }}
+QCheckBox::indicator:disabled {{ border-color: {p.border}; }}
+QCheckBox::indicator:checked:disabled {{ background: {p.text_disabled}; }}
 QRadioButton::indicator {{ border: 1px solid {p.input_border}; border-radius: 7px; background: {p.input_bg}; }}
 QRadioButton::indicator:checked {{ background: {p.accent}; border-color: {p.accent}; }}""",
         f"""/* 输入控件 */
@@ -595,7 +598,9 @@ QLineEdit#ProjectSearch {{ background: {p.input_bg}; }}""",
         f"""/* 停靠面板与分割条 */
 QDockWidget {{ background: {p.panel_bg}; color: {p.text}; }}
 QDockWidget::title {{ background: {p.toolbar_bg}; padding: 6px 8px; border-bottom: 1px solid {p.border}; font-weight: 600; }}
-QDockWidget::close-button, QDockWidget::float-button {{ padding: 3px; border: none; }}
+QDockWidget::close-button, QDockWidget::float-button {{ padding: 0; border: none; }}
+QDockWidget::close-button {{ image: url("{assets}/dock_close{suffix}.svg"); }}
+QDockWidget::float-button {{ image: url("{assets}/dock_float{suffix}.svg"); }}
 QDockWidget::close-button:hover, QDockWidget::float-button:hover {{ background: {p.accent_hover_bg}; }}
 QMainWindow::separator {{ background: {p.separator}; width: 4px; height: 4px; }}
 QMainWindow::separator:hover {{ background: {p.accent_indicator}; }}
@@ -607,10 +612,10 @@ QTabBar {{ background: {p.panel_bg}; }}
 QTabBar::tab {{ background: {p.tab_bg}; color: {p.tab_text}; padding: 6px 12px; border: 1px solid {p.border}; border-bottom: 0; margin-right: 1px; }}
 QTabBar::tab:selected {{ background: {p.tab_selected_bg}; color: {p.text_bright}; }}
 QTabBar::tab:hover:!selected {{ background: {p.tab_hover_bg}; }}
-QTabBar::tab:top:selected {{ border-top: 1px solid {p.tab_selected_bg}; }}
-QTabBar::tab:bottom:selected {{ border-bottom: 1px solid {p.tab_selected_bg}; }}
+QTabBar::tab:top:selected {{ border-top: 2px solid {p.accent_indicator}; }}
+QTabBar::tab:bottom:selected {{ border-bottom: 2px solid {p.accent_indicator}; }}
 QTabWidget#WorkspaceTabs QTabBar::tab {{ min-width: 0; padding-left: 4px; padding-right: 4px; }}
-QTabWidget#CodeTabs QTabBar::tab {{ padding: 2px 7px; min-height: 16px; }}
+QTabWidget#CodeTabs QTabBar::tab {{ padding: 1px 7px; min-height: 16px; }}
 QTabWidget#CodeTabs QTabBar::close-button,
 QTabWidget#CodeTabs QTabBar::close-button:hover,
 QTabWidget#CodeTabs QTabBar::close-button:pressed {{ image: {tab_close}; width: 12px; height: 12px; border: 0; background: transparent; }}
@@ -629,9 +634,9 @@ QScrollArea {{ background: {p.content_bg}; border: 0; }}""",
         f"""/* 状态栏与提示 */
 QStatusBar {{ border-top: 1px solid {p.border}; }}
 QStatusBar::item {{ border: none; }}
-QStatusBar QLabel {{ padding: 2px 10px; color: {p.text_subtle}; }}
+QStatusBar QLabel {{ padding: 3px 7px; color: {p.text_subtle}; }}
 QToolTip {{ background: {p.tooltip_bg}; color: {p.tooltip_text}; border: 1px solid {p.tooltip_border}; padding: 4px; }}
-QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel, QLabel#DeclarationEmptyHint {{ color: {p.text_muted}; }}
+QLabel#MutedLabel, QLabel#PanelHint, QLabel#RuntimeLabel {{ color: {p.text_muted}; }}
 QLabel#PanelHint {{ padding: 4px 0; }}
 QLabel#PendingNotice {{ color: {p.pending_text}; }}
 QLabel#DiagnosticCount {{ color: {p.text_subtle}; padding: 0 4px; }}
@@ -691,11 +696,11 @@ QLabel#StartupVersion {{ color: {p.text_muted}; font-size: 11px; }}
 QLabel#StartupHeading {{ font-size: 22px; font-weight: 600; color: {p.text_bright}; padding-bottom: 2px; }}
 QLabel#StartupSectionTitle {{ font-size: 15px; font-weight: 600; color: {p.pending_text}; padding-top: 12px; }}
 QListWidget#RecentProjects {{ background: {p.startup_card_bg}; border: 1px solid {p.startup_card_border}; border-radius: 0; padding: 5px; outline: none; color: {p.startup_text}; }}
-QListWidget#RecentProjects::item {{ padding: 12px 10px; border-bottom: 1px solid {p.startup_card_border}; border-radius: 0; }}
+QListWidget#RecentProjects::item {{ padding: 7px 10px; border-bottom: 1px solid {p.startup_card_border}; border-radius: 0; }}
 QListWidget#RecentProjects::item:selected {{ background: {p.startup_selection_bg}; color: {p.startup_text}; }}
 QListWidget#RecentProjects::item:hover:!selected {{ background: {p.option_list_hover}; }}
-QFrame#StartupActionCard {{ background: {p.startup_card_bg}; border: 1px solid {p.startup_card_border}; border-radius: 0; }}
-QFrame#StartupActionCard:hover {{ background: {p.startup_card_hover_bg}; border-color: {p.startup_card_hover_border}; }}
+QFrame[startupAction="true"] {{ background: {p.startup_card_bg}; border: 1px solid {p.startup_card_border}; border-radius: 0; }}
+QFrame[startupAction="true"]:hover, QFrame[startupAction="true"]:focus {{ background: {p.startup_card_hover_bg}; border-color: {p.startup_card_hover_border}; }}
 QPushButton#StartupActionButton {{ background: transparent; border: 0; color: {p.text_bright}; font-size: 15px; font-weight: 600; padding: 0; }}
 QPushButton#StartupActionButton[primary="true"] {{ color: {p.startup_accent}; }}
 QLabel#StartupActionHint {{ color: {p.startup_text_muted}; font-size: 11px; }}

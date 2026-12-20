@@ -18,13 +18,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
 
 from storage.recent_projects import RecentProjects
 from ui import themes
+from ui.icons import SolutionIcons
 
 
 class _ActionCard(QFrame):
@@ -32,7 +32,9 @@ class _ActionCard(QFrame):
 
     def __init__(self, title: str, description: str, primary: bool = False, parent=None):
         super().__init__(parent)
-        self.setObjectName("StartupActionCard")
+        self.setProperty("startupAction", True)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(description)
         self.setProperty("primary", primary)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -42,6 +44,8 @@ class _ActionCard(QFrame):
         button.setObjectName("StartupActionButton")
         button.setProperty("primary", primary)
         button.setToolTip(description)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setIcon(SolutionIcons().icon("new_session" if primary else "source_folder"))
         button.setAccessibleName(title)
         button.clicked.connect(self.clicked)
         hint = self.hint = QLabel(description)
@@ -102,7 +106,7 @@ class StartupPage(QWidget):
         subtitle.setObjectName("StartupSubtitle")
         brand_layout.addWidget(subtitle)
         brand_layout.addSpacing(12)
-        description = QLabel("面向易语言项目迁移与 C++ 构建的现代化 IDE。\n源码以纯文本保存，结构可视化编辑。")
+        description = QLabel("在表格与源码视图之间切换，\n迁移易语言项目，构建 C++ 程序。")
         description.setObjectName("StartupDescription")
         description.setWordWrap(True)
         brand_layout.addWidget(description)
@@ -116,18 +120,18 @@ class StartupPage(QWidget):
         content_layout = self.content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(36, 32, 42, 30)
         content_layout.setSpacing(10)
-        heading = QLabel("欢迎使用 SuLang IDE")
+        heading = QLabel("开始工作")
         heading.setObjectName("StartupHeading")
         heading.setWordWrap(True)
         content_layout.addWidget(heading)
-        welcome = self.welcome = QLabel("开始一个项目，或继续处理最近使用的项目。")
+        welcome = self.welcome = QLabel("新建项目，或打开已有项目和源码。")
         welcome.setObjectName("MutedLabel")
         welcome.setWordWrap(True)
         content_layout.addWidget(welcome)
 
         actions = self.actions_layout = QHBoxLayout()
         actions.setSpacing(10)
-        new_card = _ActionCard("新建项目", "空白、控制台、窗口、静态库、动态库或模块库", True, self)
+        new_card = _ActionCard("新建项目", "选择控制台、窗口或库等模板", True, self)
         new_card.setObjectName("StartupNewProjectCard")
         open_card = _ActionCard("打开项目", "打开 .suproj 项目或 .su 源码", False, self)
         open_card.setObjectName("StartupOpenProjectCard")
@@ -141,6 +145,9 @@ class StartupPage(QWidget):
         self.projects = QListWidget()
         self.projects.setObjectName("RecentProjects")
         self.projects.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.projects.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.projects.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._icons = SolutionIcons()
         self.projects.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.projects.itemActivated.connect(self._open_item)
         self.projects.customContextMenuRequested.connect(self._show_context_menu)
@@ -168,7 +175,7 @@ class StartupPage(QWidget):
         environment_button.clicked.connect(self.check_environment_requested)
         footer.addWidget(environment_button)
         footer.addStretch(1)
-        self.shortcut_hint = QLabel("双击项目打开 · Enter 打开 · Ctrl+N 新建")
+        self.shortcut_hint = QLabel("双击或按 Enter 打开 · Ctrl+N 新建")
         footer.addWidget(self.shortcut_hint)
         content_layout.addWidget(self.projects, 1)
         content_layout.addLayout(footer)
@@ -212,10 +219,10 @@ class StartupPage(QWidget):
             label = f"{'★ ' if entry.get('pinned') else ''}{path.stem or path.name}"
             if not path.exists():
                 label += "  · 文件不存在"
-            item = QListWidgetItem(label)
+            item = QListWidgetItem(f"{label}\n{path.parent}")
             item.setData(Qt.ItemDataRole.UserRole, str(path))
             item.setToolTip(f"{path}\n双击或按 Enter 打开")
-            item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+            item.setIcon(self._icons.icon("source_folder"))
             self.projects.addItem(item)
             if selected_path and str(path).casefold() == selected_path.casefold():
                 self.projects.setCurrentItem(item)
@@ -308,6 +315,7 @@ class StartupWindow(QMainWindow):
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.workspace = None
         self._handoff_to_workspace = False
+        themes.set_current_semantic(themes.load_theme_id())
         self.page = StartupPage(RecentProjects(), self)
         self.page.new_project_requested.connect(self._new_project)
         self.page.open_project_requested.connect(self._open_project)

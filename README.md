@@ -97,7 +97,22 @@ py -3.14 -m venv .venv
 
 AI 助手通过“视图 → AI Agent”（Ctrl+Alt+A）打开，在设置中填写服务地址、模型和 API Key。相关源码上下文会发送到指定服务，费用和数据政策由服务商决定，详见[隐私说明](docs/隐私与数据说明.md)。
 
+配置好 MSVC 后，运行 `.\.venv\Scripts\python.exe -B -m compiler.build_designer` 生成原生 DUI 设计宿主。详见[窗体设计与预览](docs/用户指南.md#窗体设计与预览)。
+
+## 命令行编译
+
+在源码根目录中安装命令入口后，用 `suc.exe` 编译已保存的项目。编译结束自动退出，全程无需打开 IDE。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\suc.exe "D:\项目\测试.suproj" --release --x64 -o "D:\输出\测试.exe"
+```
+
+也可以直接使用 `.\.venv\Scripts\python.exe -m compiler.cli "D:\项目\测试.suproj"`。参数和退出码见[用户指南](docs/用户指南.md#命令行编译)。
+
 ## 社区与反馈
+
+在 Windows、Linux、macOS 安装 Node.js 22.13+ 后，首次执行 `npm --prefix backend ci`，再运行 `npm --prefix backend start` 启动[Web 管理后台与 IDE 服务](docs/后端服务.md)。IDE 的“工具 → 支持库中心”和“帮助 → 检查更新 / 意见反馈”由部署方统一配置，默认连接本机。
 
 欢迎加入 QQ 群 1124418524，讨论项目开发、使用问题与建议反馈。
 

@@ -309,13 +309,7 @@ class _CompletionPopup(QListView):
         return super().viewportEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space:
-            self.completer.popup().hide()
-            self.completer.insert_separator(event.text() or " ")
-            event.accept()
-            return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
-            self.completer.accept_current_completion()
+        if self.completer.accept_key(event):
             event.accept()
             return
         if event.key() in (
@@ -442,20 +436,7 @@ class SmartCompleter(QCompleter):
     def eventFilter(self, watched, event):
         if watched is self.widget() and event.type() == QEvent.Type.FontChange:
             self._sync_popup_font()
-        if (
-            watched is self.popup()
-            and event.type() == QEvent.Type.KeyPress
-            and event.key() == Qt.Key.Key_Space
-        ):
-            self.popup().hide()
-            self.insert_separator(event.text() or " ")
-            return True
-        if (
-            event.type() == QEvent.Type.KeyPress
-            and self.popup().isVisible()
-            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab)
-        ):
-            self.accept_current_completion()
+        if event.type() == QEvent.Type.KeyPress and self.accept_key(event):
             return True
         if (
             watched is self.popup()
@@ -475,13 +456,19 @@ class SmartCompleter(QCompleter):
             return True
         return super().eventFilter(watched, event)
 
-    def insert_separator(self, text: str) -> None:
-        """正文与声明单元格使用各自的插入接口，保留局部撤销历史。"""
-        widget = self.widget()
-        if isinstance(widget, QLineEdit):
-            widget.insert(text)
-        elif widget is not None:
-            widget.insertPlainText(text)
+    def accept_key(self, event) -> bool:
+        """候选列表和输入控件共用确认键，组合空格键交回编辑器。"""
+        if not self.popup().isVisible():
+            return False
+        if event.key() == Qt.Key.Key_Space:
+            if event.modifiers() != Qt.KeyboardModifier.NoModifier:
+                return False
+        elif event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            return False
+        if not self.completionModel().rowCount():
+            return False
+        self.accept_current_completion()
+        return True
 
     def _schedule_detail(self, index: QModelIndex, global_position: QPoint) -> None:
         """延迟显示候选详情；只有切换候选行时才调用。"""
@@ -539,7 +526,7 @@ class SmartCompleter(QCompleter):
         self._accepted_index = None
 
     def accept_current_completion(self) -> None:
-        """提交当前候选，兼容 popup 获取焦点后的回车事件。"""
+        """提交当前候选，未选中时使用第一项。"""
         index = self.popup().currentIndex()
         if not index.isValid() and self.page_model.rowCount():
             index = self.completionModel().index(0, 0)

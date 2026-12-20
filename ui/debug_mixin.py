@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication, QInputDialog, QTableWidgetItem
+from PySide6.QtWidgets import QApplication, QInputDialog
 
 from debug.breakpoints import BreakpointManager
 from debug.session import DebugEvent, DebugState
@@ -22,7 +22,32 @@ from ui.code_page import CodePage
 if TYPE_CHECKING:
     from debug.session import DebugSession
     from model.build_configuration import BuildConfiguration
+    from services.debug_inspection import BreakpointBatch
     from ui.main_window_protocol import DebugHostProtocol
+
+
+def _batch_outputs(events: Sequence[DebugEvent]) -> list[DebugEvent]:
+    """连续输出只刷新一次面板，遇到状态通知则先显示此前的输出。"""
+    result: list[DebugEvent] = []
+    messages: list[str] = []
+
+    def flush() -> None:
+        if messages:
+            result.append(DebugEvent("output", {"text": "\n".join(messages)}))
+            messages.clear()
+
+    for event in events:
+        if event.kind != "output":
+            flush()
+            result.append(event)
+        elif event.payload.get("text"):
+            message = event.payload["text"].rstrip()
+            # 输出面板按块回收，单条超长记录也需要限制布局和历史占用。
+            if len(message) > 4096:
+                message = message[:4096] + f"…（已省略 {len(message) - 4096} 个字符）"
+            messages.append(message if message.startswith("[调试输出] ") else f"[程序输出] {message}")
+    flush()
+    return result
 
 
 class DebugMixin:
@@ -34,8 +59,7 @@ class DebugMixin:
     debug_session: DebugSession | None
 
     def _debug_session_active(self: DebugHostProtocol) -> bool:
-        return (self.debug_session is not None and
-                self.debug_session.state not in {DebugState.IDLE, DebugState.EXITED, DebugState.FAILED})
+        return self.debug_service.transition is not None or self.debug_session is not None
 
     def _execution_active(self: DebugHostProtocol) -> bool:
         """构建、运行和原生调试共享同一项目及工具链。"""
@@ -48,6 +72,9 @@ class DebugMixin:
                 bool(getattr(self, "_build_task_active", False)) or service_active)
 
     def _on_breakpoint_requested(self: DebugHostProtocol, file_id: str, line: int) -> None:
+        if self.debug_service.inspecting:
+            self.statusBar().showMessage("调试器正忙，请稍后再修改断点", 3000)
+            return
         try:
             ranges = self.document.get_statement_line_ranges(file_id)
         except (KeyError, ValueError):
@@ -57,15 +84,21 @@ class DebugMixin:
             self.statusBar().showMessage("请在子程序代码行设置断点", 3000)
             return
         line = ranges[statement_id][0]
-        self.breakpoints = BreakpointManager.from_list(self.document.get_debug_breakpoints())
-        breakpoint = self.breakpoints.toggle(file_id, line, statement_id)
-        self.document.set_debug_breakpoints(self.breakpoints.to_list())
-        self._sync_runtime_breakpoint(
-            file_id,
-            line,
-            breakpoint is not None,
-            statement_id,
-        )
+        manager = BreakpointManager.from_list(self.document.get_debug_breakpoints())
+        breakpoint = manager.toggle(file_id, line, statement_id)
+        if self._debug_session_active():
+            try:
+                if breakpoint:
+                    self.debug_service.request_breakpoints(add=(file_id, line, statement_id))
+                else:
+                    self.debug_service.request_breakpoints(remove=[(file_id, line)])
+                self._update_debug_actions()
+                self.statusBar().showMessage("正在同步断点…", 3000)
+            except ValueError as error:
+                self.output_message(f"[调试] 断点同步失败：{error}")
+            return
+        self.breakpoints = manager
+        self.document.set_debug_breakpoints(manager.to_list())
         self._refresh_breakpoint_markers()
         self._activate_breakpoint_page(file_id, line)
         self._update_window_title()
@@ -82,31 +115,6 @@ class DebugMixin:
         page.set_breakpoint_lines([item.line for item in self.breakpoints.for_file(file_id) if item.enabled])
         self.raise_()
         self.activateWindow()
-
-    def _sync_runtime_breakpoint(
-        self: DebugHostProtocol,
-        file_id: str,
-        line: int,
-        added: bool,
-        statement_id: str = "",
-    ) -> None:
-        """当调试会话处于停止状态时，将断点变更同步到 GDB。"""
-        if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
-            return
-        key = (file_id, line)
-        if added:
-            try:
-                number = self.debug_service.add_breakpoint(file_id, line, statement_id)
-                if number:
-                    self._gdb_breakpoint_numbers[key] = number
-            except (ValueError, TimeoutError) as error:
-                self.output_message(f"[调试] 断点同步失败：{error}")
-        else:
-            if key in self._gdb_breakpoint_numbers:
-                try:
-                    self.debug_service.remove_breakpoint(file_id, line)
-                except (ValueError, TimeoutError) as error:
-                    self.output_message(f"[调试] 断点删除失败：{error}")
 
     def _refresh_breakpoint_markers(self: DebugHostProtocol) -> None:
         for index in range(self.code_tabs.count()):
@@ -174,21 +182,22 @@ class DebugMixin:
             page.request_current_breakpoint()
 
     def remove_all_breakpoints(self: DebugHostProtocol) -> None:
+        if self.debug_service.inspecting:
+            self.statusBar().showMessage("调试器正忙，请稍后再修改断点", 3000)
+            return
         if not self.has_open_project:
             return
         breakpoints = self.breakpoints.all()
         if not breakpoints:
             return
-        if self.debug_session and self.debug_session.state == DebugState.STOPPED:
-            for breakpoint in breakpoints:
-                try:
-                    self.debug_service.remove_breakpoint(
-                        breakpoint.file_id,
-                        breakpoint.line,
-                    )
-                except (ValueError, TimeoutError) as error:
-                    self.output_message(f"[调试] 断点删除失败：{error}")
-        self._gdb_breakpoint_numbers.clear()
+        if self._debug_session_active():
+            try:
+                self.debug_service.request_breakpoints(remove=[(item.file_id, item.line) for item in breakpoints])
+                self._update_debug_actions()
+                self.statusBar().showMessage("正在删除断点…", 3000)
+            except ValueError as error:
+                self.output_message(f"[调试] 断点删除失败：{error}")
+            return
         self.breakpoints.clear()
         self.document.set_debug_breakpoints([])
         self._refresh_breakpoint_markers()
@@ -281,26 +290,51 @@ class DebugMixin:
         self._pending_debug_source_map = None
 
     def _start_debug_session(self: DebugHostProtocol):
-        if not self.has_open_project or self._execution_active():
+        if self._pending_debug_configuration is None or not self.has_open_project or self._execution_active():
             return
         self.show_output_tab("输出")
         self.output_message(f"[调试] 正在启动：{self.document.program.name}")
         try:
-            configuration = self._pending_debug_configuration or self._effective_build_configuration()
+            configuration = self._pending_debug_configuration
             self.output_message(f"[调试] 配置：{configuration.name} · {configuration.platform}")
             if not self._ensure_managed_tool_directory(configuration, require_debugger=True):
                 self._clear_pending_debug()
                 return
-            self._terminate_debug_residue("")
+            service = self.debug_service
+            root = self._project_root()
+            program = self.document.snapshot()
+            breakpoints = self.breakpoints.all()
             source_map = self._pending_debug_source_map
-            target = self.debug_service.prepare_target(
-                self.document.program, self._project_root(), configuration, self.breakpoints.all(), {},
-                generated_project=None,
-                source_map=source_map,
-                debug_build=True,
-            )
-            self.debug_session = self.debug_service.start(target)
-            self.debug_source_map = self.debug_service.source_map
+            # 后台任务只持有模型快照和普通数据，不能捕获主窗口。
+            service.request_start(lambda: service.prepare_target(
+                program, root, configuration, breakpoints, {}, source_map=source_map, debug_build=True,
+            ))
+            self.debug_poll_timer.start()
+            self._update_debug_actions()
+        except (OSError, KeyError, ValueError) as error:
+            self._report_execution_error(f"无法启动调试器：{error}")
+        finally:
+            self._clear_pending_debug()
+
+    def _poll_debug_transition(self: DebugHostProtocol) -> None:
+        task = self.debug_service.take_transition()
+        if task is None:
+            return
+        service = self.debug_service
+        self.debug_session = service.session
+        self.debug_source_map = service.source_map
+        if service.session is None:
+            self.debug_poll_timer.stop()
+            if self._process_kind == "debug":
+                self._process_kind = ""
+        if task.cancelled.is_set():
+            self.output_message("[调试] 已取消调试操作。")
+        elif task.error:
+            self._report_execution_error(f"调试器{task.action}失败：{task.error}")
+        elif task.action in {"启动", "重启"} and service.target is not None:
+            self._process_kind = "debug"
+            self.output_panel.set_variable_rows([])
+            self.output_panel.call_stack.setRowCount(0)
             loaded = self.debug_service.loaded_breakpoint_count
             failed = len(self.debug_service.breakpoint_errors)
             if loaded:
@@ -311,47 +345,38 @@ class DebugMixin:
                     code_file = self.document.program.find_code_file(source_file)
                     source_name = code_file.relative_path if code_file is not None else Path(source_file).name
                     self.output_message(f"[调试] 断点失败：{source_name}:{source_line}（{reason}）")
-            self.debug_poll_timer.start()
-            self._process_kind = "debug"
-            self.output_message(f"[调试] 调试目标已启动：{Path(target.executable).name}")
-            self._update_debug_actions()
-            self._clear_pending_debug()
-        except (OSError, KeyError, ValueError, TimeoutError) as error:
-            self._close_debug_session()
-            self._clear_pending_debug()
-            self._report_execution_error(f"无法启动调试器：{error}")
+            self.output_message(f"[调试] 调试目标已{task.action}：{Path(service.target.executable).name}")
+        self._update_debug_actions()
+        if self._close_after_debug and task.error and not task.cancelled.is_set():
+            self._close_after_debug = False
+        elif self._close_after_debug and service.session is None:
+            self._close_after_debug = False
+            QTimer.singleShot(0, self.close)
 
-    def _terminate_debug_residue(self: DebugHostProtocol, executable: str) -> None:
-        """End any previous debugger/target process before a new session."""
-        current = self.debug_session
-        self.debug_session = None
-        if current is not None:
-            try:
-                current.close()
-            except (OSError, ValueError, TimeoutError) as error:
-                self.output_message(f"[错误] 清理调试会话失败：{error}")
-        # A previous run launched by ProcessRunner owns a process tree.
-        if self.process_runner.active:
-            try:
-                self.process_runner.stop()
-            except (OSError, ValueError) as error:
-                self.output_message(f"[错误] 清理运行进程失败：{error}")
-        # The current session is always tracked above; stale external target
-        # processes are intentionally not killed by name to avoid touching an
-        # unrelated user process.
+    def _request_debug_stop(self: DebugHostProtocol) -> None:
+        try:
+            self.debug_service.request_stop()
+        except ValueError as error:
+            self._close_after_debug = False
+            self._report_execution_error(f"无法停止调试器：{error}")
+            return
+        if self.debug_service.transition is not None:
+            self.debug_poll_timer.start()
+            self.statusBar().showMessage("正在停止调试…", 3000)
+        self._update_debug_actions()
 
     def stop_project(self: DebugHostProtocol):
         self._restart_requested = False
         self._launch_debug_after_config = False
         self._clear_pending_debug()
+        self._launch_after_build = False
+        self._start_debug_after_build = False
         worker = getattr(self, "_build_worker", None)
         if worker is not None and worker.isRunning():
             # 取消令牌由工作线程消费，界面线程不等待 taskkill 或编译器退出。
-            self._launch_after_build = False
-            self._start_debug_after_build = False
             worker.requestInterruption()
             self.statusBar().showMessage("正在停止后台编译…", 3000)
-        self._close_debug_session()
+        self._request_debug_stop()
         self.process_runner.stop()
 
     def _close_debug_session(self: DebugHostProtocol) -> None:
@@ -360,7 +385,6 @@ class DebugMixin:
         self.debug_service.stop()
         self.debug_session = None
         self.debug_source_map = self.debug_service.source_map
-        self._gdb_breakpoint_numbers = self.debug_service.breakpoint_numbers
         if self._process_kind == "debug":
             self._process_kind = ""
         self._update_debug_actions()
@@ -368,7 +392,7 @@ class DebugMixin:
     def break_debug(self: DebugHostProtocol) -> None:
         if self.debug_service.session:
             try:
-                self.debug_service.pause()
+                self.debug_service.request_pause()
             except (ValueError, TimeoutError) as error:
                 self.output_message(f"[调试] 中断失败：{error}")
             self._update_debug_actions()
@@ -404,13 +428,13 @@ class DebugMixin:
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
             self.statusBar().showMessage("请先启动调试并暂停程序", 4000)
             return
+        session = self.debug_session
         expression, accepted = QInputDialog.getText(self, "求值表达式", "C/C++ 表达式：")
-        if not accepted or not expression.strip():
+        if not accepted or not expression.strip() or session is not self.debug_service.session:
             return
         try:
-            value = self.debug_service.evaluate(expression.strip())
-            self.output_panel.set_variable_rows([(expression.strip(), value, "当前暂停帧")])
-            self.show_output_tab("变量表")
+            self.debug_service.inspect_expression(expression)
+            self._update_debug_actions()
         except (ValueError, TimeoutError) as error:
             self._report_execution_error(f"求值失败：{error}")
 
@@ -418,23 +442,81 @@ class DebugMixin:
         if not self.debug_session or self.debug_session.state != DebugState.STOPPED:
             self.statusBar().showMessage("只有程序暂停时才能修改变量", 4000)
             return
+        session = self.debug_session
         expression, accepted = QInputDialog.getText(self, "修改变量值", "变量或表达式：")
-        if not accepted or not expression.strip():
+        if not accepted or not expression.strip() or session is not self.debug_service.session:
             return
         value, accepted = QInputDialog.getText(self, "修改变量值", "新值：")
-        if not accepted:
+        if not accepted or session is not self.debug_service.session:
             return
         try:
-            self.debug_service.set_value(expression.strip(), value)
-            self.output_message(f"[调试] 已写入 {expression.strip()} = {value}")
+            self.debug_service.inspect_expression(expression, value)
+            self._update_debug_actions()
         except (ValueError, TimeoutError) as error:
             self._report_execution_error(f"修改失败：{error}")
 
+    def _apply_breakpoint_batch(self: DebugHostProtocol, batch: BreakpointBatch) -> None:
+        """在事件轮询切换暂停帧之前，一次提交已确认的断点变更。"""
+        manager = BreakpointManager.from_list(self.document.get_debug_breakpoints())
+        for file_id, line in batch.removed:
+            manager.remove(file_id, line)
+        for key in batch.added:
+            node = batch.additions[key][2]
+            if manager.get(*key) is None and manager.for_statement(key[0], node) is None:
+                manager.toggle(*key, node)
+        if batch.added or batch.removed:
+            self.document.set_debug_breakpoints(manager.to_list())
+            self.breakpoints = manager
+            self._refresh_breakpoint_markers()
+            self._update_window_title()
+        for error in batch.errors:
+            self.output_message(f"[调试] {error}")
+        if batch.errors:
+            self.statusBar().showMessage("断点同步未完成，未确认的断点保持原状，请查看输出", 5000)
+        else:
+            self.statusBar().showMessage("断点已同步", 3000)
+
     def _poll_debug_events(self: DebugHostProtocol) -> None:
+        if self.debug_service.transition is not None:
+            self._poll_debug_transition()
+            return
         if not self.debug_service.session:
             return
-        for event in self.debug_service.poll_events():
+        request = self.debug_service.take_inspection()
+        if self.debug_service.inspecting:
+            return
+        if request is not None and request.breakpoints is not None:
+            self._apply_breakpoint_batch(request.breakpoints)
+            request = None
+        for event in _batch_outputs(self.debug_service.poll_events()):
             self._handle_debug_event(event)
+        if request is not None and request.interrupt:
+            if request.session is self.debug_service.session and request.command_error:
+                self.output_message(f"[调试] {request.command_error}")
+            self._update_debug_actions()
+            return
+        if (request is not None and request.session is self.debug_service.session
+                and not self.debug_service.inspecting and request.session.state == DebugState.STOPPED):
+            if request.command_error:
+                self._report_execution_error(request.command_error)
+                self._update_debug_actions()
+                return
+            if request.expression is not None:
+                if request.new_value is None:
+                    self.output_panel.set_variable_rows([(request.expression, request.result or "", "当前暂停帧")])
+                    self.show_output_tab("变量表")
+                    self._update_debug_actions()
+                    return
+                self.output_message(f"[调试] 已写入 {request.expression} = {request.new_value}")
+            rows = []
+            for name, value in request.variables:
+                symbol = self.debug_service.symbol(name)
+                rows.append((symbol.source_name if symbol else name, value, symbol.kind if symbol else "局部变量"))
+            self.output_panel.set_variable_rows(rows)
+            if request.expression is None:
+                self._refresh_call_stack(request.frames)
+            for error in request.errors:
+                self.output_message(f"[调试] {error}")
         self._update_debug_actions()
 
     def _handle_debug_event(self: DebugHostProtocol, event: DebugEvent) -> None:
@@ -446,7 +528,7 @@ class DebugMixin:
             if event.payload.get("text"):
                 message = event.payload["text"].rstrip()
                 self.show_output_tab("输出")
-                if message.startswith("[调试输出] "):
+                if message.startswith(("[调试输出] ", "[程序输出] ")):
                     self.output.appendPlainText(message)
                 else:
                     self.output.appendPlainText(f"[程序输出] {message}")
@@ -460,38 +542,19 @@ class DebugMixin:
                 self.output_message(f"[调试] 程序收到信号：{signal}")
             else:
                 self.output_message("[调试] 已暂停：" + reason)
-            try:
-                rows = []
-                if self.debug_service.session:
-                    for name, value in self.debug_service.list_variables():
-                        symbol = self.debug_service.symbol(name)
-                        rows.append((
-                            symbol.source_name if symbol is not None else name,
-                            value,
-                            symbol.kind if symbol is not None else "局部变量",
-                        ))
-                self.output_panel.set_variable_rows(rows)
-            except (ValueError, TimeoutError):
-                self.output_panel.set_variable_rows([])
-            self._refresh_call_stack()
+            self.output_panel.set_variable_rows([])
+            self.output_panel.call_stack.setRowCount(0)
+            self.debug_service.inspect_stop()
             self._locate_debug_frame(event.payload)
         elif event.kind == "exited":
             code = event.payload.get("exit-code", "")
             suffix = f"（退出码 {code}）" if code else ""
             self.output_message(f"[调试] 进程已退出{suffix}")
             self.output_message("[调试] 调试会话已结束。")
-            self._close_debug_session()
+            self._request_debug_stop()
 
-    def _refresh_call_stack(self: DebugHostProtocol) -> None:
-        """获取并展示当前线程的调用栈。"""
-        if not self.debug_session:
-            self.output_panel.call_stack.setRowCount(0)
-            return
-        try:
-            frames = self.debug_service.list_frames()
-        except (ValueError, TimeoutError):
-            self.output_panel.call_stack.setRowCount(0)
-            return
+    def _refresh_call_stack(self: DebugHostProtocol, frames: list[dict[str, str]]) -> None:
+        """仅在界面线程映射并展示后台返回的调用栈。"""
         rows = []
         for frame in frames:
             level = frame.get("level", "")
@@ -517,10 +580,7 @@ class DebugMixin:
             if location and line:
                 location = f"{location}:{line}"
             rows.append((f"#{level}", func, location))
-        self.output_panel.call_stack.setRowCount(len(rows))
-        for row, values in enumerate(rows):
-            for column, value in enumerate(values):
-                self.output_panel.call_stack.setItem(row, column, QTableWidgetItem(value))
+        self.output_panel.set_call_stack_rows(rows)
 
     def _debug_display_location(self: DebugHostProtocol, entry) -> tuple[str, int]:
         """将调试源码位置转换为当前表格显示文件和行号。"""
@@ -590,8 +650,9 @@ class DebugMixin:
     def restart_debug(self: DebugHostProtocol) -> None:
         if self._debug_session_active():
             try:
-                self.debug_service.restart()
-                self.output_message("[调试] 已重新启动程序")
+                self.debug_service.request_restart()
+                self.debug_poll_timer.start()
+                self._update_debug_actions()
             except (ValueError, TimeoutError) as error:
                 self.output_message(f"[调试] 重启失败：{error}")
         elif self.process_runner.active and self._process_kind == "run":

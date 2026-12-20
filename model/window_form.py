@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from threading import RLock
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -12,6 +14,9 @@ from model.component_events import (
     ComponentEventDefinition,
     EventParameterDefinition,
     event_definition,
+    event_registry,
+    isolated_events,
+    replace_events,
 )
 from model.component_font import FONT_MEMBERS, FONT_TYPE_NAME
 
@@ -357,14 +362,23 @@ def component_preview_properties(kind: str, source: dict[str, Any]) -> dict[str,
     return props
 
 
+_registry_lock = RLock()
+_local_components: ContextVar[dict[str, ComponentDefinition] | None] = ContextVar("components", default=None)
+
+
+def _components() -> dict[str, ComponentDefinition]:
+    local = _local_components.get()
+    return local if local is not None else COMPONENT_DEFINITION_BY_KEY
+
+
 def component_definitions() -> tuple[ComponentDefinition, ...]:
     """返回当前已注册的组件接口定义。"""
-    return tuple(COMPONENT_DEFINITIONS)
+    return tuple(_components().values())
 
 
 def component_definition(kind: str) -> ComponentDefinition | None:
     """按稳定组件 key 查找组件接口定义。"""
-    return COMPONENT_DEFINITION_BY_KEY.get(kind)
+    return _components().get(kind)
 
 
 def component_event_definitions(kind: str) -> tuple[ComponentEventDefinition, ...]:
@@ -388,38 +402,44 @@ def register_component_definition(
     key = str(definition.key).strip()
     if not key:
         raise ValueError("组件 key 不能为空")
-    if key in COMPONENT_DEFINITION_BY_KEY and not replace:
+    definitions = _components()
+    if key in definitions and not replace:
         raise ValueError(f"组件已存在：{key}")
-    COMPONENT_DEFINITION_BY_KEY[key] = definition
-    if any(item.key == key for item in COMPONENT_DEFINITIONS):
-        index = next(index for index, item in enumerate(COMPONENT_DEFINITIONS) if item.key == key)
-        COMPONENT_DEFINITIONS[index] = definition
-    else:
-        COMPONENT_DEFINITIONS.append(definition)
+    definitions[key] = definition
+    if definitions is COMPONENT_DEFINITION_BY_KEY:
+        COMPONENT_DEFINITIONS[:] = definitions.values()
+
+
+def _replace_components(items: dict[str, ComponentDefinition]) -> None:
+    definitions = _components()
+    definitions.clear()
+    definitions.update(items)
+    if definitions is COMPONENT_DEFINITION_BY_KEY:
+        COMPONENT_DEFINITIONS[:] = definitions.values()
 
 
 def reset_component_definitions() -> None:
     """清除上一次支持库扫描的动态组件，恢复内置组件集合。"""
-    COMPONENT_DEFINITION_BY_KEY.clear()
-    COMPONENT_DEFINITION_BY_KEY.update({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS})
-    COMPONENT_DEFINITIONS[:] = _BUILTIN_COMPONENT_DEFINITIONS
+    _replace_components({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS})
 
 
 @contextmanager
-def isolated_component_definitions():
-    """临时隔离组件注册表的变更，退出时自动恢复到进入时的状态。
+def isolated_component_definitions(*, publish: bool = False):
+    """构建使用独立注册表，只有完整扫描成功后才向上层发布。"""
+    with _registry_lock:
+        components = _components().copy()
+        events = event_registry().copy()
+    with isolated_events(events):
+        token = _local_components.set(components)
+        try:
+            yield
+        finally:
+            _local_components.reset(token)
+    if publish:
+        with _registry_lock:
+            _replace_components(components)
+            replace_events(events)
 
-    供项目切换与测试使用，避免依赖手动调用 :func:`reset_component_definitions`
-    造成状态泄漏。进入时保存快照；退出时无论正常或异常都精确还原。
-    """
-    snapshot = tuple(COMPONENT_DEFINITIONS)
-    saved_by_key = dict(COMPONENT_DEFINITION_BY_KEY)
-    try:
-        yield
-    finally:
-        COMPONENT_DEFINITIONS[:] = snapshot
-        COMPONENT_DEFINITION_BY_KEY.clear()
-        COMPONENT_DEFINITION_BY_KEY.update(saved_by_key)
 
 DEFAULT_FORM_PROPERTIES: dict[str, Any] = {
     "resizable": True,
@@ -431,7 +451,7 @@ DEFAULT_FORM_PROPERTIES: dict[str, Any] = {
 
 def default_component_properties(kind: str) -> dict[str, Any]:
     """只使用支持库清单声明的默认属性，文本由组件主字段单独保存。"""
-    definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+    definition = _components().get(kind)
     if definition is None:
         return {}
     return {
@@ -446,7 +466,7 @@ def component_property_names(
     definition: ComponentDefinition | None = None,
 ) -> tuple[str, ...]:
     """返回支持库清单为组件声明的属性，不由 IDE 推断额外接口。"""
-    definition = definition or COMPONENT_DEFINITION_BY_KEY.get(kind)
+    definition = definition or _components().get(kind)
     return tuple(definition.properties) if definition is not None else ()
 
 
@@ -564,6 +584,9 @@ class WindowComponent:
 class WindowForm:
     """独立于 Qt/DUI 的窗体文档模型。"""
 
+    DEFAULT_WIDTH: ClassVar[int] = 960
+    DEFAULT_HEIGHT: ClassVar[int] = 640
+    MAX_DIMENSION: ClassVar[int] = 10000
     MIN_WIDTH: ClassVar[int] = 240
     MIN_HEIGHT: ClassVar[int] = 160
     DEFAULT_NAME: ClassVar[str] = "_启动窗口"
@@ -571,8 +594,8 @@ class WindowForm:
     id: str = field(default_factory=lambda: _new_id("form"))
     name: str = DEFAULT_NAME
     title: str = "SuLang 窗口程序"
-    width: int = 960
-    height: int = 640
+    width: int = DEFAULT_WIDTH
+    height: int = DEFAULT_HEIGHT
     components: list[WindowComponent] = field(default_factory=list)
     properties: dict[str, Any] = field(default_factory=default_form_properties)
     events: dict[str, str] = field(default_factory=dict)
@@ -605,8 +628,8 @@ class WindowForm:
         if not isinstance(events, dict):
             raise ValueError("窗体事件必须是对象")  # noqa: TRY004
         try:
-            width = int(data.get("width", 960))
-            height = int(data.get("height", 640))
+            width = int(data.get("width", cls.DEFAULT_WIDTH))
+            height = int(data.get("height", cls.DEFAULT_HEIGHT))
         except (TypeError, ValueError) as error:
             raise ValueError("窗体尺寸必须是整数") from error
         normalized_properties = default_form_properties()
@@ -631,7 +654,7 @@ class WindowForm:
         return next((item for item in self.components if item.id == component_id), None)
 
     def next_component_name(self, kind: str) -> str:
-        definition = COMPONENT_DEFINITION_BY_KEY[kind]
+        definition = _components()[kind]
         names = {item.name.casefold() for item in self.components}
         index = 1
         while f"{definition.name_prefix}{index}".casefold() in names:
@@ -639,7 +662,7 @@ class WindowForm:
         return f"{definition.name_prefix}{index}"
 
     def create_component(self, kind: str, x: int, y: int) -> WindowComponent:
-        definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+        definition = _components().get(kind)
         if definition is None:
             raise ValueError(f"不支持的窗体组件类型：{kind}")
         return WindowComponent(

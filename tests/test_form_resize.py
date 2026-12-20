@@ -87,7 +87,7 @@ def test_drag_placement_previews_sizes_below_default_before_commit(qtbot):
 
 
 def test_toolbox_display_modes_preserve_component_and_placement(qtbot):
-    from PySide6.QtWidgets import QListView, QToolButton
+    from PySide6.QtWidgets import QLabel, QListView, QStyleOptionViewItem, QToolButton
 
     document, editor = _editor()
     page = FormDesignerPage(document, editor.form.id)
@@ -102,22 +102,31 @@ def test_toolbox_display_modes_preserve_component_and_placement(qtbot):
     item = toolbox.item(row)
     qtbot.mouseClick(toolbox.viewport(), Qt.MouseButton.LeftButton, pos=toolbox.visualItemRect(item).center())
     assert page.canvas.pending_component_kind == "button"
-    icon_mode = page.findChild(QToolButton, "FormToolboxIconMode")
-    qtbot.mouseClick(icon_mode, Qt.MouseButton.LeftButton)
-    assert icon_mode.isChecked() and toolbox.viewMode() == QListView.ViewMode.IconMode
+    toggle = page.findChild(QToolButton, "FormToolboxMode")
+    assert page.toolbox_panel.findChildren(QToolButton) == [toggle]
+    assert not page.toolbox_panel.findChildren(QLabel)
+    option = QStyleOptionViewItem()
+    toolbox.itemDelegate().initStyleOption(option, toolbox.indexFromItem(item))
+    assert option.text == "按钮"
+    assert toggle.toolTip() == "切换到图标模式"
+    qtbot.mouseClick(toggle, Qt.MouseButton.LeftButton)
+    assert toggle.toolTip() == "切换到列表模式"
+    assert toolbox.viewMode() == QListView.ViewMode.IconMode
     assert toolbox.currentItem() is item and page.canvas.pending_component_kind == "button"
+    toolbox.itemDelegate().initStyleOption(option, toolbox.indexFromItem(item))
+    assert not option.text and not option.icon.isNull()
+    assert item.toolTip().startswith("按钮")
     qtbot.waitUntil(lambda: toolbox.visualItemRect(toolbox.item(0)).top() == toolbox.visualItemRect(toolbox.item(1)).top())
     page.reload_components()
     assert toolbox.currentItem().data(Qt.ItemDataRole.UserRole) == "button"
-    assert toolbox.display_mode == "icon" and icon_mode.isChecked()
+    assert toolbox.display_mode == "icon" and toolbox.gridSize().height() == 38
     assert [(toolbox.item(i).data(Qt.ItemDataRole.UserRole), toolbox.item(i).text())
             for i in range(toolbox.count())] == components
     qtbot.mouseClick(page.canvas, Qt.MouseButton.LeftButton, pos=QPoint(110, 90))
     assert editor.form.components[-1].kind == "button"
     assert not page.canvas.pending_component_kind
-    list_mode = page.findChild(QToolButton, "FormToolboxListMode")
-    qtbot.mouseClick(list_mode, Qt.MouseButton.LeftButton)
-    assert list_mode.isChecked() and toolbox.viewMode() == QListView.ViewMode.ListMode
+    qtbot.mouseClick(toggle, Qt.MouseButton.LeftButton)
+    assert toggle.toolTip() == "切换到图标模式" and toolbox.viewMode() == QListView.ViewMode.ListMode
     assert toolbox.visualItemRect(toolbox.item(0)).top() < toolbox.visualItemRect(toolbox.item(1)).top()
 
 

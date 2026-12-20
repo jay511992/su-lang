@@ -1,14 +1,13 @@
 {
   "id": "static_library",
   "name": "静态库",
-  "description": "生成静态链接库目标和一个示例公开函数。",
+  "description": "生成静态链接库目标和公开的整数型启动子程序。",
   "target_kind": "static",
   "subsystem": "library",
-  "has_startup": false,
   "initial_content": "library",
   "assembly_name": "LibraryAssembly",
   "code_file_name": "库接口",
-  "routine_name": "ExampleFunction",
+  "routine_name": "_启动子程序",
   "startup_statements": [],
   "sample_statements": [
     "返回（0）"
@@ -16,4 +15,3 @@
   "file_embeds": [],
   "startup_embeds": []
 }
-

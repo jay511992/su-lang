@@ -219,6 +219,7 @@ class CellDelegate(QStyledItemDelegate):
         self._colored_words: dict[str, QColor] = {}
         self._color_pattern: re.Pattern[str] | None = None
         self.active_editor: QLineEdit | QComboBox | None = None
+        self.editing_index = QPersistentModelIndex()
         self._submitting = False
         self._pressed_check_index = QPersistentModelIndex()
         self._cursor_at_start_requested = False
@@ -506,6 +507,7 @@ class CellDelegate(QStyledItemDelegate):
                 editor.setValidator(DeclarationNameValidator(editor))
                 editor.inputRejected.connect(lambda: QApplication.beep())
         self.active_editor = editor
+        self.editing_index = QPersistentModelIndex(index)
         editor.setProperty("cursor_at_start", self._cursor_at_start_requested)
         editor.setProperty("cursor_at_end", self._cursor_at_end_requested)
         self.clear_cursor_request()
@@ -834,6 +836,7 @@ class StructureTableView(QTableView):
         self._header_selection_requested = False
         self._bottom_selection_active = False
         self._context_add_callback = None
+        self._child_actions: list[tuple[str, Callable[[], object]]] = []
         self._context_menu_registrar = None
         self._context_add_handles_rows = False
         self._context_delete_callback = None
@@ -959,6 +962,10 @@ class StructureTableView(QTableView):
         if callable(register):
             register(self)
             register(self.viewport())
+
+    def add_child_action(self, label: str, callback: Callable[[], object]) -> None:
+        """在父声明表上提供新增子项的入口，空子表无需占位。"""
+        self._child_actions.append((label, callback))
 
     def set_context_add_callback(
         self,
@@ -2396,6 +2403,9 @@ class StructureTableView(QTableView):
                 )
             else:
                 new_action.setEnabled(False)
+        if body is None and allow_insert:
+            for label, callback in self._child_actions:
+                add_menu_action(menu, label, callback)
         menu.addAction("U.撤销\tCtrl+Z", lambda: self._trigger_history(False))
         menu.addAction("C.复制\tCtrl+C", self.copy)
         menu.addAction("T.剪切\tCtrl+X", self.cut)

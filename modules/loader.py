@@ -12,6 +12,7 @@ from model.window_form import (
     BUNDLED_COMPONENT_MODULE_ID,
     ComponentDefinition,
     component_definition,
+    isolated_component_definitions,
     register_component_definition,
     reset_component_definitions,
 )
@@ -77,9 +78,16 @@ class ModuleRegistry:
         组件接口直接从支持库头文件读取，解析过程不会执行 DLL。平台参数为空时仅按能力加载，
         便于启动阶段建立工具箱；构建阶段可传入完整环境重新过滤。
         """
-        if register_global:
-            reset_component_definitions()
-            reset_event_definitions()
+        with isolated_component_definitions(publish=register_global):
+            return self._load_components(target_platform, configuration, toolchain, operating_system, register_global)
+
+    def _load_components(self, target_platform: str | None, configuration: str, toolchain: str,
+                         operating_system: str | None, register_global: bool) -> tuple[ComponentDefinition, ...]:
+        reset_component_definitions()
+        reset_event_definitions()
+        self.component_definitions.clear()
+        self.component_module_ids.clear()
+        self.component_sources.clear()
         loaded: list[ComponentDefinition] = []
         self.component_event_definitions.clear()
         self.component_event_module_ids.clear()
@@ -252,9 +260,6 @@ class ModuleLoader:
         return result
 
     def discover(self, directories: Sequence[str | Path]) -> ModuleRegistry:
-        # 每次扫描都从内置定义开始，避免项目切换后残留旧项目私有组件。
-        reset_component_definitions()
-        reset_event_definitions()
         registry = ModuleRegistry()
         for directory in directories:
             root = Path(directory).resolve()

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QFileDialog
+from PySide6.QtWidgets import QDialog, QFileDialog, QSpinBox
 
 from ui.project_template_dialog import ProjectTemplateDialog
 
@@ -98,3 +98,51 @@ def test_browsing_existing_folder_does_not_close_dialog(
         assert dialog.location_edit.text() == str(existing)
     finally:
         dialog.deleteLater()
+
+
+def test_window_size_from_template_survives_reopen(qtbot, monkeypatch, tmp_path):
+    import json
+    from unittest.mock import Mock
+
+    from model import project_templates
+    from services.project_service import ProjectService
+    from ui import project_lifecycle
+
+    monkeypatch.setattr(project_templates, "TEMPLATE_DIRECTORY", tmp_path / "templates")
+    directory = project_templates.ensure_template_directory()
+    path = directory / "window.json"
+    data = json.loads(path.read_text(encoding="utf8"))
+    assert (data["window_width"], data["window_height"]) == (960, 640)
+    data.update(window_width=1280, window_height=720)
+    path.write_text(json.dumps(data), encoding="utf8")
+    form = project_templates.create_project("window").forms[0]
+    assert (form.width, form.height) == (1280, 720)
+    dialog = _make_dialog(qtbot, monkeypatch, tmp_path)
+    dialog.show()
+    _select_template(dialog, "window")
+    assert not dialog.findChildren(QSpinBox)
+    dialog.name_edit.setText("窗口测试")
+    monkeypatch.setattr(dialog, "exec", lambda: QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(project_lifecycle, "ProjectTemplateDialog", lambda _parent: dialog)
+    monkeypatch.setattr(project_lifecycle, "initialize_default_support_libraries", lambda p, _registry: (p, []))
+    host = Mock(project_service=ProjectService())
+    host._execution_active.return_value = False
+    assert project_lifecycle.ProjectLifecycleMixin.new_project_from_template(host)
+    loaded = host.project_service.open(tmp_path / "窗口测试" / "窗口测试.suproj")
+    assert (loaded.program.forms[0].width, loaded.program.forms[0].height) == (1280, 720)
+    assert json.loads(path.read_text(encoding="utf8")) == data
+
+
+def test_window_template_invalid_dimensions_fall_back(monkeypatch, tmp_path):
+    import json
+
+    from model import project_templates
+
+    monkeypatch.setattr(project_templates, "TEMPLATE_DIRECTORY", tmp_path)
+    path = project_templates.ensure_template_directory() / "window.json"
+    data = json.loads(path.read_text(encoding="utf8"))
+    for width, height in [(239, 720), (1280, 159), (10001, 720), (1280, True), (1280, 500.5)]:
+        data.update(window_width=width, window_height=height)
+        path.write_text(json.dumps(data), encoding="utf8")
+        form = project_templates.create_project("window").forms[0]
+        assert (form.width, form.height) == (960, 640)

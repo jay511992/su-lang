@@ -256,6 +256,8 @@ def test_pending_hover_rechecks_mouse_before_showing(editor, monkeypatch, move_a
     current = QPoint(editor.viewport().width() - 5, point.y()) if move_away else point
     monkeypatch.setattr(QCursor, "pos", lambda: editor.viewport().mapToGlobal(current))
     monkeypatch.setattr(QApplication, "widgetAt", lambda _point: editor.viewport())
+    # 与上面的无按键悬停事件保持一致，隔离其他拖选测试留下的全局按键状态。
+    monkeypatch.setattr(QApplication, "mouseButtons", lambda: Qt.MouseButton.NoButton)
     show = Mock()
     monkeypatch.setattr(QToolTip, "showText", show)
     editor._show_pending_completion_detail()

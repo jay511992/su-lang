@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from model.ast import Assembly, CodeFile, Program, Statement, TypeDefinition, Variable
@@ -63,11 +64,13 @@ def test_save_unchanged_sources_are_not_published(tmp_path):
     document.save(target)
     assert all(path.stat().st_mtime_ns == 1000000000 for path in paths)
     paths[0].write_bytes(b"external modification")
-    document.save(target)
-    assert paths[0].read_bytes() != b"external modification"
+    with pytest.raises(ValueError, match="外部"):
+        document.save(target)
+    assert paths[0].read_bytes() == b"external modification"
     paths[0].unlink()
-    document.save(target)
-    assert paths[0].is_file()
+    with pytest.raises(ValueError, match="外部"):
+        document.save(target)
+    assert not paths[0].exists()
 
 
 def test_statement_serialization_does_not_share_metadata():

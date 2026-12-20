@@ -41,6 +41,41 @@ def _module_program(*, include_startup: bool = False) -> Program:
     return program
 
 
+def test_disabled_nested_conditions_preserve_outer_tail_and_indent(tmp_path):
+    module = _module_program()
+    lines = [
+        ".如果真 (真)", "    .' 如果真 ( ≥ 2)", "        .' 如果 ( ≠ 0)",
+        "            ' 保留", "        .否则", "        .如果结束",
+        "    .如果真结束", ".如果真结束",
+    ]
+    module.assemblies[0].subroutines[0].statements = [Statement(text=line) for line in lines]
+    result = merge_e_module(create_project("blank", "主项目"), EProjectConversion(program=module), "测试", tmp_path)
+    assert any("取模块文本（3）" in message for message in result.warnings)
+    expected = lines[:4] + ["        ' .否则", "        ' .如果结束", "    ' .如果真结束", ".如果真结束"]
+    project = ProjectDocument(result.program).save(tmp_path / "demo.suproj")
+    reopened = ProjectDocument.load(project)
+    assert not reopened.load_diagnostics
+    assert [s.text for s in reopened.program.assemblies[1].subroutines[0].statements] == expected
+
+
+@pytest.mark.parametrize("lines", [
+    [".否则", ".如果结束"],
+    [".' 如果 (真)", ".否则"],
+    [".' 如果 (真)", ".否则", "    返回 ()", ".如果结束"],
+    [".' 如果真 (真)", "    .如果真结束"],
+    [".' 如果真 (真)", ".如果结束"],
+    [".' 如果真 (真)", "    .如果真 (真)", "    .如果真结束", ".如果真结束"],
+])
+def test_ambiguous_module_conditions_remain_for_validation(lines):
+    from services.e_module_flow import repair_disabled_conditions
+
+    routine = Subroutine(statements=[Statement(text=line) for line in lines])
+    warnings = []
+    repair_disabled_conditions(Assembly(subroutines=[routine]), warnings)
+    assert not warnings
+    assert [s.text for s in routine.statements] == lines
+
+
 def test_merge_module_adds_code_reference_and_source(tmp_path: Path) -> None:
     project = create_project("blank", "主项目")
     conversion = EProjectConversion(program=_module_program())
@@ -51,7 +86,7 @@ def test_merge_module_adds_code_reference_and_source(tmp_path: Path) -> None:
     assert result.reference.path == "modules/文本模块"
     assert result.reference.module_id == "e-module-文本模块"
     assert result.reference in result.program.module_references
-    assert [item.name for item in result.program.assemblies] == ["模块程序集"]
+    assert [item.name for item in result.program.assemblies] == ["MainAssembly", "模块程序集"]
     imported = next(
         item for item in result.program.code_files if item.id in result.code_file_ids
     )
@@ -66,11 +101,13 @@ def test_merge_module_adds_code_reference_and_source(tmp_path: Path) -> None:
 def test_merge_module_skips_startup_entry(tmp_path: Path) -> None:
     project = create_project("blank", "主项目")
     conversion = EProjectConversion(program=_module_program(include_startup=True))
+    conversion.program.assemblies[0].subroutines.append(Subroutine(name="_startup"))
 
     result = merge_e_module(project, conversion, "带启动模块", tmp_path)
 
-    names = [item.name for item in result.program.assemblies[0].subroutines]
-    assert names == ["取模块文本"]
+    assert [item.name for item in result.program.assemblies[0].subroutines] == ["_启动子程序"]
+    names = [item.name for item in result.program.assemblies[1].subroutines]
+    assert names == ["取模块文本", "_startup"]
     assert any("模块启动入口" in line for line in result.warnings)
 
 
@@ -81,7 +118,7 @@ def test_merge_module_rebuilds_ids_and_round_trips_source(tmp_path: Path) -> Non
 
     result = merge_e_module(project, conversion, "文本模块", tmp_path)
 
-    assert result.program.assemblies[0].id != original_assembly_id
+    assert result.program.assemblies[1].id != original_assembly_id
     source = result.files[0][1]
     parsed = SourceSerializer().deserialize(source)
     assert [item.name for item in parsed.assemblies] == ["模块程序集"]
@@ -316,7 +353,7 @@ def test_module_function_selection_shows_declarations_without_code(qtbot, tmp_pa
     qtbot.addWidget(window)
     window.autosave_timer.stop()
     window.document.replace_program(result.program, "test")
-    routine = next(result.program.all_subroutines())
+    routine = next(item for item in result.program.all_subroutines() if item.name == "取模块文本")
     before = [
         window.code_tabs.widget(index)
         for index in range(window.code_tabs.count())
@@ -566,8 +603,8 @@ def test_merged_module_survives_project_round_trip(tmp_path: Path) -> None:
     ProjectDocument(result.program).save(project_file)
 
     loaded = ProjectDocument.load(project_file).program
-    assert [item.name for item in loaded.assemblies] == ["模块程序集"]
-    assert [item.name for item in loaded.assemblies[0].subroutines] == ["取模块文本"]
+    assert [item.name for item in loaded.assemblies] == ["MainAssembly", "模块程序集"]
+    assert [item.name for item in loaded.assemblies[1].subroutines] == ["取模块文本"]
     assert loaded.module_references[0].path == "modules/文本模块"
 
 

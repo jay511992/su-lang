@@ -37,9 +37,23 @@ def _indexed_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 class DllDeclarationEditor(StructureEditor):
-    def __init__(self, document: ProjectDocument):
+    def __init__(self, document: ProjectDocument, command_id: str | None = None):
         super().__init__(document, document.program.id)
-        self.command_id: str | None = None
+        self.command_id = command_id
+        # 页面批量刷新时共用一次索引；编辑事务仍在工作副本中定位记录。
+        self.display_index: dict[str, dict[str, Any]] | None = None
+
+    def command_index(self, program: Program) -> dict[str, dict[str, Any]]:
+        return _indexed_rows(project_dll_commands(program, include_unnamed=True))
+
+    def _command_position(self, program: Program, row: int) -> int:
+        """将声明块内的行号转换为工程命令列表中的位置。"""
+        if self.command_id is None:
+            return row
+        ids = list(self.command_index(program))
+        if self.command_id not in ids:
+            raise ValueError("DLL 命令已被删除")
+        return ids.index(self.command_id) + row
 
     def _scope(self, program: Program) -> Program:
         return program
@@ -53,12 +67,22 @@ class DllDeclarationEditor(StructureEditor):
         return [item for item in parameters if isinstance(item, dict)] if isinstance(parameters, list) else []
 
     def _rows(self, routine: Program, section: str) -> list[SimpleNamespace]:
+        if self.command_id is None:
+            indexed = _indexed_rows(self._records(routine, section))
+        else:
+            commands = self.display_index if self.display_index is not None else self.command_index(routine)
+            record = commands.get(self.command_id)
+            if section == "dll_commands":
+                indexed = {self.command_id: record} if record is not None else {}
+            else:
+                params = record.get("parameters") if record else None
+                indexed = _indexed_rows([item for item in params if isinstance(item, dict)] if isinstance(params, list) else [])
         return [
             SimpleNamespace(id=row_id, **{
                 field: bool(row.get(field)) if field in _BOOLEAN_FIELDS else str(row.get(field, "") or "")
                 for field in SECTION_FIELDS[section]
             })
-            for row_id, row in _indexed_rows(self._records(routine, section)).items()
+            for row_id, row in indexed.items()
         ]
 
     def _edit(
@@ -158,6 +182,8 @@ class DllDeclarationEditor(StructureEditor):
         def operation(program: Program, rows: list[dict[str, Any]]) -> None:
             nonlocal inserted_id
             offset = len(rows) if position is None else position
+            if section == "dll_commands" and position is not None:
+                offset = self._command_position(program, position)
             if not 0 <= offset <= len(rows):
                 raise ValueError("插入位置超出表格范围")
             row = self._new_record(program, section, rows, blank_name=blank_name)
@@ -168,8 +194,9 @@ class DllDeclarationEditor(StructureEditor):
         return inserted_id
 
     def update_name_and_insert(self, section: str, node_id: str, name: str, target_section: str, position: int) -> str:
-        if target_section != section:
-            raise ValueError("DLL 声明只能在当前表格中插入行")
+        add_parameter = section == "dll_commands" and target_section == "dll_parameters"
+        if target_section != section and not add_parameter:
+            raise ValueError("DLL 声明插入位置无效")
         inserted_id = ""
 
         def operation(program: Program, rows: list[dict[str, Any]]) -> None:
@@ -178,12 +205,30 @@ class DllDeclarationEditor(StructureEditor):
             self._set_field(row, "name", name)
             self._check_name(program, section, rows, row)
             row.setdefault("id", node_id)
-            inserted = self._new_record(program, section, rows, blank_name=True)
-            rows.insert(position, inserted)
+            if add_parameter:
+                # 名称与首个参数同一次提交，撤销时同时恢复。
+                target = list(row.get("parameters") or [])
+                row["parameters"] = target
+            else:
+                target = rows
+            inserted = self._new_record(program, target_section, target, blank_name=True)
+            target.insert(position, inserted)
             inserted_id = inserted["id"]
 
         self._edit(section, "修改名称并新建 DLL 声明行", operation)
         return inserted_id
+
+    def delete_selection(self, commands: set[str], parameters: dict[str, set[str]]) -> bool:
+        """一次事务删除跨表选区，保留部分选中命令的其余参数。"""
+        def operation(_program: Program, rows: list[dict[str, Any]]) -> None:
+            indexed = _indexed_rows(rows)
+            for command_id, selected in parameters.items():
+                record = indexed[command_id]
+                items = _indexed_rows(record.get("parameters") or [])
+                record["parameters"] = [item for key, item in items.items() if key not in selected]
+            rows[:] = [record for key, record in indexed.items() if key not in commands]
+
+        return self._edit("dll_commands", "删除 DLL 声明选区", operation)
 
     def delete_rows(self, section: str, node_ids: Sequence[str]) -> bool:
         def operation(_program: Program, rows: list[dict[str, Any]]) -> None:
@@ -213,6 +258,8 @@ class DllDeclarationEditor(StructureEditor):
 
     def paste_cells(self, section: str, row: int, column: int, matrix: Sequence[Sequence[Any]]) -> bool:
         fields = SECTION_FIELDS[section]
+        if section == "dll_commands":
+            row = self._command_position(self.document.program, row)
 
         def operation(program: Program, rows: list[dict[str, Any]]) -> None:
             if not 0 <= row <= len(rows) or not 0 <= column < len(fields):
@@ -237,14 +284,21 @@ class DllDeclarationEditor(StructureEditor):
         return self._edit(section, "粘贴 DLL 声明单元格", operation)
 
     def serialize_rows(self, section: str, node_ids: Sequence[str]) -> str:
-        buffer = io.StringIO(newline="")
-        writer = csv.writer(buffer, lineterminator="\r\n")
+        lines: list[str] = []
 
-        def write_parameter(parameter: dict[str, Any]) -> None:
+        def slot(value: str, *, quoted: bool = False) -> str:
+            value = str(value or "")
+            if value and (quoted or value != value.strip() or any(c in value for c in ',"\r\n')):
+                return '"' + value.replace('"', '""') + '"'
+            return value
+
+        def write_parameter(parameter: dict[str, Any], indent: str = "") -> None:
             flags = " ".join(label for field, label in (("by_ref", "传址"), ("is_array", "数组"))
                              if parameter.get(field))
-            writer.writerow([f".参数 {parameter.get('name', '')}", parameter.get("type", ""), flags,
-                             parameter.get("remark", "")])
+            lines.append(indent + ", ".join((
+                f".参数 {parameter.get('name', '')}", parameter.get("type") or "", flags,
+                slot(parameter.get("remark", "")),
+            )))
 
         selected = set(node_ids)
         for row_id, record in _indexed_rows(self._records(self.document.program, section)).items():
@@ -253,15 +307,18 @@ class DllDeclarationEditor(StructureEditor):
             if section == "dll_parameters":
                 write_parameter(record)
                 continue
-            writer.writerow([f".DLL命令 {record.get('name', '')}", record.get("return_type", ""),
-                             record.get("library", ""), record.get("function", ""),
-                             "公开" if record.get("is_public") else "", record.get("remark", "")])
-            parameters = record.get("parameters")
-            if isinstance(parameters, list):
-                for parameter in parameters:
-                    if isinstance(parameter, dict):
-                        write_parameter(parameter)
-        return buffer.getvalue().removesuffix("\r\n")
+            if lines:
+                lines.append("")
+            lines.append(", ".join((
+                f".DLL命令 {record.get('name', '')}", record.get("return_type") or "",
+                slot(dll_source_slot(record.get("library") or ""), quoted=True),
+                slot(dll_source_slot(record.get("function") or ""), quoted=True),
+                "公开" if record.get("is_public") else "", slot(record.get("remark", "")),
+            )))
+            for parameter in record.get("parameters") or []:
+                if isinstance(parameter, dict):
+                    write_parameter(parameter, "    ")
+        return "\r\n".join(lines)
 
     def paste_source_rows(self, section: str, position: int, source: str) -> list[str]:
         inserted: list[dict[str, Any]] = []
@@ -270,6 +327,11 @@ class DllDeclarationEditor(StructureEditor):
             for directive, *values in (line for line in csv.reader(io.StringIO(source), strict=True,
                                                                  skipinitialspace=True) if line):
                 kind, _, name = directive.strip().partition(" ")
+                if kind == ".参数" and commands and not inserted and self.command_id is not None:
+                    # 无参数时没有子表，允许在命令行直接粘贴参数声明。
+                    commands = False
+                    section = "dll_parameters"
+                    position = len(self._records(self.document.program, section))
                 if kind == ".DLL命令" and commands:
                     result, library, function, public, *remark = values + [""] * max(0, 5 - len(values))
                     inserted.append({"id": new_id("dll"), "name": name.strip(), "return_type": result.strip(),
@@ -287,7 +349,8 @@ class DllDeclarationEditor(StructureEditor):
             raise ValueError(f"DLL 声明格式不正确：{error}") from error
 
         def operation(program: Program, rows: list[dict[str, Any]]) -> None:
-            rows[position:position] = inserted
+            offset = self._command_position(program, position) if commands else position
+            rows[offset:offset] = inserted
             for record in inserted:
                 self._check_name(program, section, rows, record)
                 for parameter in record.get("parameters", []):

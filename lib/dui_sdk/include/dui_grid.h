@@ -971,7 +971,9 @@ inline std::wstring GridControl::print_grid(const std::wstring& title, bool show
     const int pages = (std::max)(1, (rows + rows_per_page - 1) / rows_per_page);
     std::wstring error;
     if (::StartDocW(dc, &document) <= 0) {
-        if (!state.closed && ::GetLastError() != ERROR_CANCELLED) error = L"无法开始打印作业。";
+        const DWORD code = ::GetLastError();
+        if (!state.closed && code != ERROR_CANCELLED)
+            error = L"无法开始打印作业。系统错误码：" + std::to_wstring(code);
     } else {
         for (int index = 0; index < pages && !state.closed; ++index) {
             if (window) {

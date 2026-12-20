@@ -13,15 +13,15 @@
 - `target_kind`：`executable`、`static`、`shared` 或 `module`。
 - `subsystem`：`console`、`windows` 或 `library`。
 - `ui_framework`：可选 UI 框架；`dui` 表示项目使用 DUI 窗体模型和 MSVC 构建链。
-- `initial_content`：初始结构，可为 `blank`、`startup` 或 `library`；未填写时兼容旧版 `has_startup`。
+- `window_width`、`window_height` 为启动窗口宽度和高度，单位为像素。缺省时使用内置回退值 960 和 640。宽度范围为 240 到 10000，高度范围为 160 到 10000，均须填写整数。修改模板仅影响之后新建的项目。
+- `initial_content`：必填。窗口程序使用 `blank`，其余内置模板使用 `startup` 或 `library`。
 - `assembly_name`、`code_file_name`、`routine_name`：初始程序集、源码文件和子程序名称。
-- `has_startup`：旧版兼容字段；未填写 `initial_content` 时，`true` 选择 `startup`，`false` 选择 `library`，实际名称由 `routine_name` 决定。
 - `startup_statements`：启动子程序中的速语言语句数组。
 - `sample_statements`：库项目示例函数中的语句数组。
 - `file_embeds`：代码文件级 C++ 嵌入，元素包含 `name` 和 `content`。
 - `startup_embeds`：启动子程序内的 C++ 嵌入，元素包含 `name` 和 `content`。
 
-JSON 不支持注释，字段说明统一维护在本文件中。内置窗口模板使用 `_启动窗口_创建完毕` 作为入口，构建同时兼容旧 `_启动子程序`；同一窗口项目不要同时声明两个入口。
+JSON 不支持注释，字段说明统一维护在本文件中。窗口程序以 `_启动窗口` 为主窗体，可按需绑定创建事件。其余项目均创建返回整数型的 `_启动子程序`，包括空白项目。三类库默认公开此函数，加载库时不会自动调用。窗口模板的 `routine_name` 必须为空，其他模板只能使用 `_启动子程序`。
 
 模板数据结构、内置回退和显示顺序位于 `model/project_template_catalog.py`，文件加载与项目创建位于 `model/project_templates.py`。
 修改内置模板时同步对应 JSON 与内置回退；新增自定义模板使用独立 ID，会排在内置模板之后。

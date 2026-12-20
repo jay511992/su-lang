@@ -11,7 +11,7 @@ from ui.table_view import StructureTableView
 
 
 class DeclarationSelectionController:
-    """在独立的类型名称表和成员表之间维护连续选区。"""
+    """在声明与子项表格之间维护连续选区。"""
 
     def __init__(self, page):
         self.page = page
@@ -23,6 +23,10 @@ class DeclarationSelectionController:
         self.selection_range: tuple[
             tuple[StructureTableView, int], tuple[StructureTableView, int]
         ] | None = None
+
+    @property
+    def viewport(self):
+        return self.page._type_viewport
 
     def _tables(self) -> list[StructureTableView]:
         return [table for table in self.page.tables if table.isVisible() and table.model().rowCount()]
@@ -43,7 +47,7 @@ class DeclarationSelectionController:
         return table, table._row_at_global_position(position)
 
     def clear(self) -> None:
-        self.page._type_viewport.clear_selection()
+        self.viewport.clear_selection()
         for table in self.page.tables:
             if table.selectedIndexes():
                 table.selectionModel().clearSelection()
@@ -54,7 +58,7 @@ class DeclarationSelectionController:
         self._suppress_native_drag = False
 
     def _apply(self, anchor: tuple[StructureTableView, int], target: tuple[StructureTableView, int]) -> None:
-        self.page._type_viewport.ensure_range(anchor[0], target[0])
+        self.viewport.ensure_range(anchor[0], target[0])
         tables = self._tables()
         if anchor[0] not in tables or target[0] not in tables:
             return
@@ -89,7 +93,7 @@ class DeclarationSelectionController:
         self.anchor = None
         self.selection_range = None
         self.mouse_anchor = None
-        self.page._type_viewport.clear_selection()
+        self.viewport.clear_selection()
 
     def selection_mouse_press(self, _table, position: QPoint, modifiers) -> None:
         point = self._point(position)
@@ -129,8 +133,8 @@ class DeclarationSelectionController:
         return self.selection_range is not None
 
     def select_all_content(self) -> None:
-        self.page._type_viewport.all_selected = True
-        self.page._type_viewport.refresh()
+        self.viewport.all_selected = True
+        self.viewport.refresh()
         tables = self._tables()
         if tables and all(table.submit() for table in tables):
             self._apply((tables[0], -1), (tables[-1], tables[-1].model().rowCount() - 1))
@@ -217,3 +221,58 @@ class DeclarationSelectionController:
 
     def should_handle_composite_paste(self, _table, _text: str) -> bool:
         return False
+
+
+class DllSelectionController(DeclarationSelectionController):
+    """跨命令选区按命令及其参数分组，父行已包含的参数只处理一次。"""
+
+    @property
+    def viewport(self):
+        return self.page.block_viewport
+
+    def _selected(self):
+        for block in self.page.blocks.values():
+            if block.commands.selected_rows():
+                yield block.commands
+            elif block.parameters is not None and block.parameters.selected_rows():
+                yield block.parameters
+
+    def copy_composite_selection(self) -> bool:
+        # 连续选区只有开头可能缺少父命令，其余命令一次按文档顺序序列化。
+        parts = []
+        command_ids = []
+        for table in self._selected():
+            model = table.model()
+            if model.section == "dll_commands":
+                command_ids.append(model.commands.command_id)
+            else:
+                parts.append(model.serialize_rows(table.selected_rows()))
+        if command_ids:
+            parts.append(self.page.editor.serialize_rows("dll_commands", command_ids))
+        if not parts:
+            return False
+        text = "\r\n".join(parts)
+        clipboard = QApplication.clipboard()
+        clipboard.setText(text)
+        if clipboard.text().replace("\r\n", "\n") != text.replace("\r\n", "\n"):
+            self.page.validation_failed.emit("无法写入剪贴板，请重试")
+            return False
+        return True
+
+    def delete_composite_selection(self) -> bool:
+        commands: set[str] = set()
+        parameters: dict[str, set[str]] = {}
+        for table in self._selected():
+            model = table.model()
+            ids = {model.node_id(row) for row in table.selected_rows()}
+            if model.section == "dll_commands":
+                commands.update(ids)
+            else:
+                parameters[model.commands.command_id] = ids
+        if not commands and not parameters:
+            return False
+        if not self.page.editor.delete_selection(commands, parameters):
+            return False
+        self.clear()
+        self.page.declaration_changed()
+        return True

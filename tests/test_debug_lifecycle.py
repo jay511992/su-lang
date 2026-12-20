@@ -16,6 +16,17 @@ from model.project_templates import create_project
 from services.debug_service import DebugService
 
 
+def test_mi_command_deadline_includes_unrelated_output(monkeypatch):
+    session = MiDebuggerSession()
+    session.process = Mock()
+    session._events.put("~输出")
+    session._events.put("1^done")
+    monkeypatch.setattr("debug.session.monotonic", Mock(side_effect=[1, 2, 12]))
+    with pytest.raises(TimeoutError):
+        session._command("-stack-list-frames")
+    assert list(session._deferred_events) == ["~输出"]
+
+
 @pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("taskkill", 0.5), OSError("无法停止进程树")])
 def test_close_finishes_cleanup_after_tree_termination_fails(monkeypatch, failure):
     session = MiDebuggerSession()
@@ -38,6 +49,23 @@ def test_close_finishes_cleanup_after_tree_termination_fails(monkeypatch, failur
         stream.close.assert_called_once()
     session.close()
     process.kill.assert_called_once()
+
+
+def test_mi_breakpoint_number_ignores_interleaved_notifications():
+    session = MiDebuggerSession()
+    session.process = Mock()
+    session._events.put('=breakpoint-modified,bkpt={number="9"}')
+    session._events.put('1^done,bkpt={number="3"}')
+    assert session.add_breakpoint("a.cpp", 12) == "3"
+    assert session._breakpoint_numbers == {("a.cpp", 12): "3"}
+    session._events.put('2^done')
+    session.remove_breakpoint("3")
+    assert not session._breakpoint_numbers
+    session._events.put('=breakpoint-created,bkpt={number="8"}')
+    session._events.put('3^done')
+    with pytest.raises(ValueError, match="未返回断点编号"):
+        session.add_breakpoint("a.cpp", 13)
+    assert not session._breakpoint_numbers
 
 
 def test_start_installs_breakpoints_from_one_shot_iterator(tmp_path, monkeypatch):
@@ -68,6 +96,7 @@ def test_cdb_start_separates_interactive_target_console_from_debugger_pipes(tmp_
     popen = Mock(return_value=process)
     monkeypatch.setattr("debug.cdb_session.subprocess.Popen", popen)
     monkeypatch.setattr("debug.cdb_session.threading.Thread", Mock())
+    monkeypatch.setattr(session, "_command", Mock(return_value=[" 0 e 00000001"]))
     source = str(tmp_path / "generated.cpp")
 
     session.start(tmp_path / "program.exe", ["--test"], tmp_path, {}, [(source, 12)])

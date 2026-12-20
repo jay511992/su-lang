@@ -5,7 +5,7 @@
 从 ``ProjectDocument`` 抽为无状态纯函数，使其可独立测试与复用，同时提供
 重复键歧义诊断，帮助定位同名节点被错绑的风险。
 
-算法保持既有语义不变，分三轮配对且每个索引至多使用一次：
+相同序列或无移动的等长改写直接按位置配对，其余情况分三轮且每个索引至多使用一次：
 
 1. ``SequenceMatcher`` 的 ``equal`` 块按顺序直接配对；
 2. 在两侧都恰好出现一次的内容键做全局唯一配对，捕获跨块的移动；
@@ -18,8 +18,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from difflib import SequenceMatcher
 from typing import TypeVar
+
+from state.sequence_changes import replacement_ranges, sequence_opcodes
 
 T = TypeVar("T")
 K = TypeVar("K")
@@ -34,7 +35,9 @@ def match_indices(old_items: Sequence[T], new_items: Sequence[T],
     """
     old_keys = [key(item) for item in old_items]
     new_keys = [key(item) for item in new_items]
-    matcher = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
+    if replacement_ranges(old_keys, new_keys) is not None:
+        return [(i, i) for i in range(len(old_keys))]
+    opcodes = sequence_opcodes(old_keys, new_keys)
     pairs: list[tuple[int, int]] = []
     matched_old: set[int] = set()
     matched_new: set[int] = set()
@@ -46,7 +49,7 @@ def match_indices(old_items: Sequence[T], new_items: Sequence[T],
         matched_new.add(new_index)
         pairs.append((old_index, new_index))
 
-    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+    for tag, old_start, old_end, new_start, new_end in opcodes:
         if tag == "equal":
             for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):
                 add_pair(old_index, new_index)
@@ -62,7 +65,7 @@ def match_indices(old_items: Sequence[T], new_items: Sequence[T],
         if len(old_indexes) == 1 and len(new_indexes) == 1:
             add_pair(old_indexes[0], new_indexes[0])
 
-    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+    for tag, old_start, old_end, new_start, new_end in opcodes:
         if tag != "replace":
             continue
         for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end)):

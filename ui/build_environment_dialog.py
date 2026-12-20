@@ -26,6 +26,7 @@ from compiler.environment import (
     detect_toolchain,
     environment_report,
     ide_tools_root,
+    managed_platform_error,
     resolve_toolchain_configuration,
 )
 from model.build_configuration import BuildConfiguration
@@ -72,11 +73,13 @@ class BuildConfigurationDialog(QDialog):
 
         self.tabs = QTabWidget()
         self.name_edit = self._combo(BuildConfiguration.CONFIGURATIONS, configuration.name)
-        self.platform_edit = self._combo(BuildConfiguration.PLATFORMS, configuration.platform)
-        self.managed_toolchain_check = QCheckBox("使用 IDE 管理的工具链（推荐）")
+        self.platform_edit = self._combo(tuple(p for p in BuildConfiguration.PLATFORMS if p != "native"), configuration.platform)
+        self._filled_paths: dict[QLineEdit, str] = {}
+        self.platform_edit.currentTextChanged.connect(self._platform_changed)
+        self.managed_toolchain_check = QCheckBox("使用 IDE 管理的 MSVC / CDB")
         self.managed_toolchain_check.setChecked(configuration.auto_toolchain)
         self.compiler_edit = QLineEdit(configuration.compiler)
-        self.compiler_edit.setPlaceholderText("留空由 IDE 自动选择；也可指定 cl.exe、g++ 或 clang++")
+        self.compiler_edit.setPlaceholderText("选择 MSVC 编译器 cl.exe")
         self.compiler_field = self._path_field(self.compiler_edit)
 
         build_page = QWidget()
@@ -87,7 +90,7 @@ class BuildConfigurationDialog(QDialog):
         build_form.addRow("目标平台", self.platform_edit)
         build_form.addRow("自定义 C++ 编译器", self.compiler_field)
         build_hint = QLabel(
-            "IDE 直接管理源码生成、缓存和产物目录。启用托管工具链时会自动选择与项目类型匹配的编译器。"
+            "托管模式按目标平台选择 MSVC 和 CDB。Win32 生成 32 位程序，x64 生成 64 位程序。"
         )
         build_hint.setWordWrap(True)
         build_hint.setObjectName("PanelHint")
@@ -97,7 +100,7 @@ class BuildConfigurationDialog(QDialog):
         self.executable_edit = QLineEdit(configuration.executable)
         self.executable_edit.setPlaceholderText("留空使用当前项目构建目标")
         self.debugger_edit = QLineEdit(configuration.debugger)
-        self.debugger_edit.setPlaceholderText("留空自动选择 CDB、GDB 或 lldb-mi")
+        self.debugger_edit.setPlaceholderText("选择与目标平台匹配的 cdb.exe")
         self.debugger_field = self._path_field(self.debugger_edit)
         self.working_directory_edit = QLineEdit(configuration.working_directory)
         self.working_directory_edit.setPlaceholderText("留空使用 IDE 运行目录")
@@ -126,7 +129,8 @@ class BuildConfigurationDialog(QDialog):
         self.environment_edit.setPlaceholderText("每行 NAME=VALUE；只覆盖子进程环境")
         self.detection_output = QPlainTextEdit()
         self.detection_output.setReadOnly(True)
-        self.detection_output.setMaximumHeight(155)
+        self.detection_output.setPlaceholderText("点击“检测本机环境”查看编译器、调试器和输出目录")
+        self.detection_output.setMinimumHeight(140)
         self.detect_button = QPushButton("检测本机环境")
         self.detect_button.clicked.connect(self.detect_environment)
         self.auto_button = QPushButton("自动填充工具路径")
@@ -140,14 +144,12 @@ class BuildConfigurationDialog(QDialog):
         notice.setWordWrap(True)
         environment_layout.addWidget(notice)
         environment_layout.addWidget(self.environment_edit, 1)
-        environment_layout.addWidget(self.detect_button)
-        environment_layout.addWidget(self.auto_button)
-        environment_layout.addWidget(self.install_button)
-        self.tool_directory_label = QLabel(f"IDE 工具目录：{ide_tools_root()}")
-        self.tool_directory_label.setWordWrap(True)
-        self.tool_directory_label.setObjectName("PanelHint")
-        environment_layout.addWidget(self.tool_directory_label)
-        environment_layout.addWidget(self.detection_output)
+        actions = QHBoxLayout()
+        for button in (self.detect_button, self.auto_button, self.install_button):
+            actions.addWidget(button)
+        environment_layout.addLayout(actions)
+        self.install_button.setToolTip(f"收集到 {ide_tools_root() / 'msvc'}")
+        environment_layout.addWidget(self.detection_output, 2)
         self.tabs.addTab(environment_page, "环境")
         self.tabs.setCurrentIndex({"build": 0, "run": 1, "environment": 2}.get(tab, 0))
 
@@ -158,6 +160,8 @@ class BuildConfigurationDialog(QDialog):
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         self.buttons.accepted.connect(self._accept_values)
         self.buttons.rejected.connect(self.reject)
         runtime = QLabel(
@@ -173,6 +177,12 @@ class BuildConfigurationDialog(QDialog):
         layout.addWidget(self.error_label)
         layout.addWidget(runtime)
         layout.addWidget(self.buttons)
+        # 改动目标平台或路径后，旧检测结果会误导用户判断当前工具链。
+        for control in (self.platform_edit, self.name_edit):
+            control.currentTextChanged.connect(self.detection_output.clear)
+        for editor in (self.compiler_edit, self.debugger_edit, self.working_directory_edit):
+            editor.textChanged.connect(self.detection_output.clear)
+        self.environment_edit.textChanged.connect(self.detection_output.clear)
         self.managed_toolchain_check.toggled.connect(self._toolchain_mode_changed)
         self._toolchain_mode_changed(configuration.auto_toolchain)
 
@@ -201,7 +211,17 @@ class BuildConfigurationDialog(QDialog):
         if selected:
             editor.setText(selected)
 
+    def _platform_changed(self, _platform: str) -> None:
+        # 只清除本次自动填入且未经改写的路径，不覆盖手动输入或项目保存的路径。
+        for editor, value in self._filled_paths.items():
+            if editor.text() == value:
+                editor.clear()
+        self._filled_paths.clear()
+
     def _toolchain_mode_changed(self, managed: bool) -> None:
+        self.detection_output.clear()
+        self.auto_button.setEnabled(not managed)
+        self.auto_button.setToolTip("手动模式可自动填充工具路径" if managed else "按目标平台查找 MSVC 和 CDB")
         self.compiler_field.setEnabled(not managed)
         self.debugger_field.setEnabled(not managed)
 
@@ -233,6 +253,8 @@ class BuildConfigurationDialog(QDialog):
             auto_toolchain=managed,
         )
         if validate:
+            if issue := managed_platform_error(configuration):
+                raise ValueError(issue)
             configuration.resolve_directories(self.project_root)
             configuration.resolve_debug_directory(self.project_root)
         return configuration
@@ -262,10 +284,10 @@ class BuildConfigurationDialog(QDialog):
         try:
             configuration = resolve_toolchain_configuration(self.values(validate=False), self.project_root)
             detected = detect_toolchain(self.project_root, configuration)
-            if detected.get("compiler"):
-                self.compiler_edit.setText(detected["compiler"])
-            if detected.get("debugger"):
-                self.debugger_edit.setText(detected["debugger"])
+            for name, editor in (("compiler", self.compiler_edit), ("debugger", self.debugger_edit)):
+                if detected.get(name) and not editor.text().strip():
+                    editor.setText(detected[name])
+                    self._filled_paths[editor] = detected[name]
             self.detect_environment()
         except (OSError, TypeError, ValueError, AttributeError) as error:
             self.error_label.setText(str(error))
@@ -279,7 +301,7 @@ class BuildConfigurationDialog(QDialog):
         self.detection_output.setPlainText(f"正在准备 IDE 工具目录：{ide_tools_root()}")
         self.tabs.setEnabled(False)
         self.buttons.setEnabled(False)
-        self.install_button.setText("正在安装，请稍候…")
+        self.install_button.setText("正在收集，请稍候…")
         self._install_result = None
         thread = _ToolchainInstallThread(ide_tools_root(), self)
         self._install_thread = thread
@@ -301,11 +323,11 @@ class BuildConfigurationDialog(QDialog):
         self.install_button.setText("收集本机 MSVC/CDB 环境")
         successful, message = self._install_result or (False, "安装任务未返回结果，请重试")
         if successful:
-            self.auto_detect_tools()
+            self.detect_environment()
             self.detection_output.appendPlainText(message)
         else:
             self.detection_output.appendPlainText(message)
-            self.error_label.setText(f"环境安装失败：{message}。可点击安装按钮重试。")
+            self.error_label.setText(f"环境收集失败：{message}。请检查本机开发环境后重试。")
             self.error_label.show()
 
     def done(self, result: int) -> None:

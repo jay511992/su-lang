@@ -5,6 +5,23 @@ import pytest
 from state.document import ProjectDocument
 
 
+def test_save_reuses_isolated_published_snapshot(tmp_path, monkeypatch):
+    document = ProjectDocument.create_default()
+    snapshots = []
+    snapshot = document.snapshot
+
+    def capture():
+        snapshots.append(snapshot())
+        return snapshots[-1]
+
+    monkeypatch.setattr(document, "snapshot", capture)
+    document.save(tmp_path / "demo.suproj")
+    assert len(snapshots) == 1
+    assert document._clean_program is snapshots[0]
+    document.program.assemblies[0].name = "未保存"
+    assert document._clean_program.assemblies[0].name != "未保存"
+
+
 def test_build_configuration_preserves_extensions_through_save_and_undo(tmp_path):
     program = ProjectDocument.create_default().program
     raw_config = {

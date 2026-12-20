@@ -457,7 +457,11 @@ inline int apply_font(DuiLib::CControlUI& control, const SuDuiFont& value) {
         return kInvalidValue;
     }
     LOGFONTW font{};
+#ifdef SULANG_DESIGNER_DPI
+    const int dpi = SULANG_DESIGNER_DPI;
+#else
     const int dpi = manager->GetPaintDC() ? ::GetDeviceCaps(manager->GetPaintDC(), LOGPIXELSY) : 96;
+#endif
     font.lfHeight = -(std::max)(1, ::MulDiv(value.point_size, dpi, 72));
     font.lfEscapement = font.lfOrientation = value.angle % 3600;
     font.lfWeight = value.bold ? FW_BOLD : FW_NORMAL;

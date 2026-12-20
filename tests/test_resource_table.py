@@ -176,8 +176,6 @@ def test_resource_path_double_click_opens_picker_and_copies_file(tmp_path, qtbot
 
 
 def test_resource_import_inserts_row_without_resetting_table(tmp_path, qtbot, monkeypatch):
-    from ui.declaration_empty_hint import DeclarationEmptyHint
-
     document = make_document(tmp_path)
     document.program.resources.clear()
     selected = tmp_path / "sample.bmp"
@@ -190,13 +188,12 @@ def test_resource_import_inserts_row_without_resetting_table(tmp_path, qtbot, mo
     resets = []
     page.model.modelReset.connect(lambda: resets.append(True))
 
-    hint = page.findChild(DeclarationEmptyHint)
-    assert hint.text() == "右键添加"
-    menu = page.build_context_menu(hint.mapToGlobal(hint.rect().center()), hint)
+    assert page.content.layout().itemAt(2).spacerItem() is not None
+    assert page.table.y() == page.content.layout().contentsMargins().top()
+    menu = page.build_context_menu(page.table.mapToGlobal(page.table.rect().center()), page.table)
     next(action for action in menu.actions() if "新建资源" in action.text()).trigger()
 
     assert not resets
-    assert not hint.text()
     assert page.model.rowCount() == 1
     assert page.table.currentIndex().row() == 0
     assert page.table.cell_delegate.active_editor.text() == "sample"

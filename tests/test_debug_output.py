@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import time
@@ -18,7 +17,6 @@ from compiler.debug_output_runtime import RUNTIME_HEADER
 from debug.cdb_session import CdbDebuggerSession
 from debug.session import DebugEvent, MiDebuggerSession
 from model.ast import DataType, Statement, Variable
-from model.build_configuration import BuildConfiguration
 from model.project_templates import create_project
 from modules.call_validation import validate_function_calls
 from modules.core_syntax import CORE_SYNTAX
@@ -215,11 +213,8 @@ def test_debug_command_suffix_keeps_runtime_translation(suffix, generated_suffix
     assert "输出调试文本" not in source
 
 
-def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot):
-    compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
-    debugger = compiler.with_name("gdb.exe")
-    if not compiler.is_file():
-        pytest.skip("未安装 IDE C++ 工具链")
+def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot, msvc_tools):
+    config, environment = msvc_tools
     program = _program(
         '输出调试文本（"甲", "乙"）', '调试输出（1, 真, "丙"）',
         '调试输出("文本"，123)', '调试输出("123", -12, 3.5)',
@@ -231,7 +226,6 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot)
         '[调试输出] "123"   |   -12   |   3.5',
     ]
     manager = BuildManager()
-    config = BuildConfiguration(compiler=str(compiler), auto_toolchain=False)
     panel = OutputPanel()
     qtbot.addWidget(panel)
     panel.output.clear()
@@ -241,43 +235,38 @@ def test_debug_output_runs_and_normal_build_has_no_output(tmp_path: Path, qtbot)
         assert result.success, result.output
         executable = result.output_path
         assert executable is not None
-        environment = os.environ.copy()
-        environment["PATH"] = str(compiler.parent) + os.pathsep + environment.get("PATH", "")
         execution = subprocess.run([str(executable)], check=True, capture_output=True,
                                    text=True, encoding="utf-8", env=environment, timeout=10)
         if debug:
             assert execution.stdout.splitlines() == expected_lines
-            if debugger.is_file():
-                session = MiDebuggerSession(str(debugger))
-                exited = False
-                try:
-                    session.start(executable, [], tmp_path, environment)
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        events = session.poll_events()
-                        for event in events:
-                            if event.kind == "output":
-                                DebugMixin._handle_debug_event(host, event)
-                        if any(event.kind == "exited" for event in events):
-                            exited = True
-                            break
-                        time.sleep(0.02)
-                finally:
-                    session.close()
-                assert exited, "调试程序未在规定时间内正常退出"
-                lines = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", line)
-                         for line in panel.output.toPlainText().splitlines()]
-                assert lines == expected_lines
-                assert panel.tabs.tabText(panel.tabs.currentIndex()) == "输出"
+            session = CdbDebuggerSession(config.debugger)
+            exited = False
+            try:
+                session.start(executable, [], tmp_path, environment)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    events = session.poll_events()
+                    for event in events:
+                        if event.kind == "output":
+                            DebugMixin._handle_debug_event(host, event)
+                    if any(event.kind == "exited" for event in events):
+                        exited = True
+                        break
+                    time.sleep(0.02)
+            finally:
+                session.close()
+            assert exited, "调试程序未在规定时间内正常退出"
+            lines = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", line)
+                     for line in panel.output.toPlainText().splitlines()]
+            assert lines == expected_lines
+            assert panel.tabs.tabText(panel.tabs.currentIndex()) == "输出"
         else:
             assert "[调试输出]" not in execution.stdout
 
 
-def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path):
+def test_runtime_formats_text_by_type_and_separates_arguments(tmp_path: Path, msvc_tools):
     """实际编译运行适配器，覆盖文本变量、泛型文本、数字和特殊字符。"""
-    compiler = Path(__file__).resolve().parents[1] / "tools" / "mingw64" / "bin" / "g++.exe"
-    if not compiler.is_file():
-        pytest.skip("未安装 IDE C++ 工具链")
+    config, environment = msvc_tools
     (tmp_path / "eide_debug_output.hpp").write_text(RUNTIME_HEADER, encoding="utf-8")
     source = tmp_path / "debug_format.cpp"
     source.write_text(r'''#include "eide_debug_output.hpp"
@@ -291,14 +280,13 @@ int main() {
     eide_debug_output::any("含\"引号\"\n换行\t制表\\路径", static_cast<unsigned char>(7));
 }
 ''', encoding="utf-8")
-    environment = os.environ.copy()
-    environment["PATH"] = str(compiler.parent) + os.pathsep + environment.get("PATH", "")
     executable = tmp_path / "debug_format.exe"
     build = subprocess.run(
-        [str(compiler), "-std=c++20", "-finput-charset=UTF-8", "-fexec-charset=UTF-8", str(source), "-o", str(executable)],
+        [config.compiler, "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/MT", source.name, f"/Fe:{executable.name}"],
+        cwd=tmp_path,
         check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=45,
     )
-    assert build.returncode == 0, build.stderr
+    assert build.returncode == 0, build.stdout + build.stderr
     execution = subprocess.run(
         [str(executable)], check=True, capture_output=True, text=True,
         encoding="utf-8", env=environment, timeout=10,

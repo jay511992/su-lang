@@ -981,7 +981,7 @@ class SourceSerializer:
             if cpp_begin is not None:
                 current_cpp = CppEmbed(name=stripped[len(cpp_begin):].strip() or "NativeCode")
                 continue
-            if stripped.startswith(".") and not self._is_statement_directive(stripped):
+            if stripped.startswith(".") and not stripped.startswith(".'") and not self._is_statement_directive(stripped):
                 raise ValueError(f"不支持的子程序指令：{stripped}")
             statements.append(Statement(kind=self._statement_kind(stripped), text=line,
                                         source_position=SourcePosition(line_number, 1)))
@@ -1060,10 +1060,15 @@ class SourceSerializer:
         """按显式流程结构输出稳定的四空格缩进。"""
         lines: list[str] = []
         stack: list[tuple[str, int]] = []
+        # 解包器输出的禁用流程不进入活动流程栈，注释的层次只能从原文保留。
+        disabled_flow = any(item.text.lstrip().startswith(".'") for item in statements)
         for statement in statements:
             embed_data = statement.metadata.get("cpp_embed") if statement.kind == "cpp_embed" else None
             if isinstance(embed_data, dict):
                 lines.extend(self._statement_lines(statement))
+                continue
+            if disabled_flow and statement.text.lstrip().startswith((".'", "'")):
+                lines.append(statement.text)
                 continue
             line = self._statement_line(statement)
             if not line.strip():

@@ -214,3 +214,30 @@ def test_generic_expression_can_be_replaced_with_typed_text(qtbot):
     editor.insert("继续")
     assert call_expression_at(body.toPlainText(), 1).arguments == ('"新内容继续"',)
     assert "重新" not in window.statusBar().currentMessage()
+
+
+def test_unfinished_argument_saved_as_raw_input(qtbot, tmp_path):
+    from services.recovery_service import RecoveryService
+    from ui.recovery_inputs import pending_edits
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    doc = ProjectDocument.create_default()
+    project = doc.save(tmp_path / "demo.suproj")
+    source = CodeEditor()
+    qtbot.addWidget(source)
+    source.setPlainText("测试函数 (1)")
+    panel = window.property_panel
+    panel.show_call(CallPropertyTarget(
+        source, 0, call_expression_at(source.toPlainText(), 1),
+        (ParameterField("数量", "整数型", ""),), "", "", "",
+    ))
+    edit = panel.call_editor._editors[0]
+    edit.setText("求和(")
+    edit.textEdited.emit(edit.text())
+    panel.show_call(panel.call_editor.target)
+    RecoveryService().save(doc, pending_edits(window.code_tabs, panel))
+    assert source.toPlainText() == "测试函数 (1)" and edit.text() == "求和("
+    recovered = ProjectDocument.load(project)
+    assert recovered.load_autosave()
+    assert all(part in recovered.recovered_inputs[0] for part in ("测试函数", "数量", "求和("))

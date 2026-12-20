@@ -141,6 +141,7 @@ def test_main_window_execution_state_includes_agent_build_check():
 
     window = Window()
     window.process_runner = SimpleNamespace(active=False)
+    window.debug_service = SimpleNamespace(transition=None)
     window.debug_session = None
     window._build_task_active = False
     window.build_service = SimpleNamespace(task=BuildTask(BuildStatus.RUNNING, 0.0, 0.0))

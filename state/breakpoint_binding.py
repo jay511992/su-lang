@@ -64,7 +64,11 @@ class BreakpointBinding:
         if not isinstance(raw, list) or not raw:
             return
         ranges: dict[str, dict[str, tuple[int, int]]] = {}
+        # 切换断点时只序列化实际含断点的文件，避免遍历整个项目的正文。
+        requested = {str(item.get("file_id", "")) for item in raw if isinstance(item, dict)}
         for code_file in program.code_files:
+            if code_file.id not in requested:
+                continue
             try:
                 ranges[code_file.id] = self.serializer.statement_line_ranges(serialization, code_file.id)
             except (KeyError, ValueError):

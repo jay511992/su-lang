@@ -35,7 +35,7 @@ ASSEMBLY_SOURCE = """.版本 2
 .程序集 MainAssembly
 .程序集变量 对象, 类1
 
-.子程序 _startup, 无返回值, 公开
+.子程序 _启动子程序, 整数型, 公开
 .局部变量 code, 整数型, 静态
 """
 
@@ -91,7 +91,7 @@ def test_object_method_validation_is_scoped_to_declared_class():
     main = Assembly(
         name="主",
         assembly_variables=[Variable(name="对象", type=DataType("类A", "类A", True))],
-        subroutines=[Subroutine(name="_startup", statements=[Statement(text="对象.执行（1）")])],
+        subroutines=[Subroutine(name="_启动子程序", return_type=DataType("整数型"), statements=[Statement(text="对象.执行（1）")])],
     )
     program = Program(assemblies=[main, class_assembly])
     program.code_files = [CodeFile(name="主", relative_path="主.su", assembly_ids=[main.id]),
@@ -341,7 +341,7 @@ def test_derived_class_cpp_uses_public_inheritance():
     assert "class 派生类 : public 基类" in content
 
 
-def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Path):
+def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Path, msvc_tools):
     """类构造、析构和对象成员调用生成可编译的 C++。"""
     class_assembly = Assembly(name="类A", is_class=True, assembly_variables=[
         Variable(name="成员", type=DataType("整数型")),
@@ -353,15 +353,13 @@ def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Pat
     ])
     main = Assembly(name="主", assembly_variables=[
         Variable(name="对象", type=DataType("类A", "类A", True)),
-    ], subroutines=[Subroutine(name="_startup", statements=[Statement(text="对象.执行（1）")])])
+    ], subroutines=[Subroutine(name="_启动子程序", return_type=DataType("整数型"), statements=[Statement(text="对象.执行（1）")])])
     program = Program(assemblies=[main, class_assembly])
     program.code_files = [CodeFile(name="主", relative_path="主.su", assembly_ids=[main.id]),
                           CodeFile(name="类A", relative_path="类A.su", assembly_ids=[class_assembly.id])]
     generated = CppGenerator().generate(program)
     assert any("类A::类A()" in item.content for item in generated.files)
-    compiler = Path("tools/mingw64/bin/g++.exe").resolve()
-    if not compiler.is_file():
-        return
+    config, environment = msvc_tools
     sources = []
     for item in generated.files:
         if item.relative_path.endswith((".cpp", ".hpp")):
@@ -369,7 +367,9 @@ def test_class_cpp_generation_compiles_when_toolchain_is_available(tmp_path: Pat
             target.write_text(item.content, encoding="utf-8")
             if target.suffix == ".cpp":
                 sources.append(str(target))
-    result = subprocess.run([str(compiler), "-std=c++17", "-I", str(tmp_path), *sources,
-                             "-o", str(tmp_path / "class.exe")], capture_output=True, text=True,
-                            check=False)
-    assert result.returncode == 0, result.stderr
+    result = subprocess.run(
+        [config.compiler, "/nologo", "/utf-8", "/EHsc", "/std:c++20", "/MT", *sources, "/Fe:class.exe"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=45, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

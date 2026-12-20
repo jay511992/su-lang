@@ -91,7 +91,7 @@ class DuiProjectGenerator:
         if project_metadata.target_kind(program.metadata) != "executable":
             raise ValueError("DUI 窗体当前只支持可执行项目")
         if not program.forms:
-            raise ValueError("DUI 项目至少需要一个窗体")
+            raise ValueError("DUI 项目至少需要一个窗体，请创建“_启动窗口”")
         if len(program.forms) > 1:
             raise ValueError("当前 DUI 生成器暂只支持一个主窗体")
         project = self.cpp_generator.generate(
@@ -123,12 +123,6 @@ class DuiProjectGenerator:
         components = sorted(form.components, key=lambda item: item.z_order)
         declarations, calls = self._event_targets(program, components)
         form_event_declarations, form_event_calls = self._form_event_targets(program, form)
-        startup = self.cpp_generator._find_startup(program)
-        startup_declaration = ""
-        startup_call: list[str] = []
-        if startup is not None:
-            startup_declaration = self._subroutine_declaration(*startup)
-            startup_call = self._subroutine_invocation(startup[0], startup[1], "    ", "startup")
         form_class = f"SuFrame_{self._token(form.id)}"
         dynamic_ids = {
             item.id for item in components if self._is_dynamic_component(program, item)
@@ -207,7 +201,6 @@ class DuiProjectGenerator:
             "",
             "using namespace DuiLib;",
             "",
-            startup_declaration,
             *declarations,
             *form_event_declarations,
             "",
@@ -269,7 +262,7 @@ class DuiProjectGenerator:
             "",
             *self._render_final_message(form_class, components, dynamic_ids),
             "",
-            *self._render_main(program, form, form_class, startup_call),
+            *self._render_main(form, form_class),
             "",
         ]).replace("\n\n\n", "\n\n")
 
@@ -912,14 +905,7 @@ class DuiProjectGenerator:
         lines.extend(["    CWindowWnd::OnFinalMessage(hWnd);", "}"])
         return lines
 
-    def _render_main(
-        self,
-        program: Program,
-        form,
-        form_class: str,
-        startup_call: list[str],
-    ) -> list[str]:
-        del program
+    def _render_main(self, form, form_class: str) -> list[str]:
         return [
             "int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {",
             "    CPaintManagerUI::SetInstance(hInstance);",
@@ -932,7 +918,6 @@ class DuiProjectGenerator:
             ),
             *( ["    frame.CenterWindow();"] if form.properties.get("start_centered", True) else [] ),
             "    frame.ShowWindow(true, true);",
-            *startup_call,
             "    return CPaintManagerUI::MessageLoop();",
             "}",
         ]

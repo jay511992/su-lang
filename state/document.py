@@ -45,7 +45,10 @@ from state.breakpoint_binding import BreakpointBinding
 from state.history import History, HistoryEntry
 from state.node_matching import match_indices
 from storage.atomic_file import atomic_write_text
+from storage.project_baseline import ProjectBaseline, text_digest
+from storage.project_lock import project_write_lock
 from storage.project_store import ProjectStore
+from storage.recovery_files import RecoveryFile, recovery_files
 from storage.source_file_cache import SourceFileCache
 from storage.source_file_store import SourceFileStore
 from storage.source_identity import (
@@ -53,10 +56,9 @@ from storage.source_identity import (
     decode_index_value,
     mask_index_values,
     name_match_key,
-    normalize_statement_text,
     resource_fingerprint,
     resource_match_key,
-    statement_match_key,
+    serialized_statement_key,
 )
 from storage.source_serializer import SourceSerializer
 
@@ -77,6 +79,12 @@ class ProjectDocument:
         self.path: Path | None = None
         self.history = History(limit=50)
         self.store = ProjectStore()
+        self._disk = ProjectBaseline()
+        self._draft_owner = uuid4().hex
+        self._owned_draft: tuple[Path, bytes] | None = None
+        self._restored_draft: RecoveryFile | None = None
+        self._restore_conflict: Path | None = None
+        self.recovered_inputs: list[str] = []
         self.source_store = SourceFileStore()
         self.serializer = SourceSerializer()
         self._source_file_cache = SourceFileCache()
@@ -88,6 +96,7 @@ class ProjectDocument:
         self._migrate_debug_breakpoints()
         # 保存检查点独立于撤销栈；撤销回该状态时应恢复“已保存”标记。
         self._clean_program = self.snapshot()
+        self._clean_digest: str | None = None
 
     def _append_load_diagnostic(self, message: str) -> None:
         """按文件载入批次去重诊断，避免同一错误在界面重复刷屏。"""
@@ -105,11 +114,16 @@ class ProjectDocument:
         project_file = Path(path)
         if not is_project_path(project_file):
             raise ValueError("SuLang 项目清单必须使用 .suproj 扩展名")
-        document.program = document.store.load_manifest(project_file)
-        document.program.ensure_code_files()
-        document.path = project_file
-        document._migrate_debug_breakpoints()
-        document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
+        if not project_file.parent.is_dir():
+            raise FileNotFoundError(f"找不到项目目录：{project_file.parent}")
+        with project_write_lock(project_file.parent):
+            manifest = project_file.read_text(encoding="utf-8")
+            document.program = document.store.parse_manifest(manifest)
+            document._disk.remember(project_file, manifest)
+            document.program.ensure_code_files()
+            document.path = project_file
+            document._migrate_debug_breakpoints()
+            document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
         document.history.clear()
         document._mark_clean()
         return document
@@ -119,76 +133,131 @@ class ProjectDocument:
 
     @staticmethod
     def _program_hash(data: dict) -> str:
-        """用 SHA256 摘要替代完整字典比较，避免大项目下 O(n) 遍历。"""
+        """生成确定性摘要，序列化仍需遍历全部数据。"""
         return hashlib.sha256(
             json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
 
-    def _mark_clean(self) -> None:
+    def _mark_clean(self, saved: Program | None = None) -> None:
         """把当前项目记为磁盘一致状态。"""
-        self._clean_program = self.snapshot()
+        self._clean_program = self.snapshot() if saved is None else saved
+        self._clean_digest = None
         self.dirty = False
 
-    def _refresh_dirty_state(self) -> None:
-        """根据保存检查点刷新修改标记。
+    @classmethod
+    def _content_digest(cls, data: dict) -> str:
+        """标签会话不参与内容比较，不修改历史快照中的元数据。"""
+        if KEY_WORKSPACE_SESSION in data["metadata"]:
+            metadata = dict(data["metadata"])
+            metadata.pop(KEY_WORKSPACE_SESSION)
+            data = {**data, "metadata": metadata}
+        return cls._program_hash(data)
 
-        工作区标签会话（``workspace_session``）虽随项目持久化以便恢复界面，
-        但属于纯 UI 状态，不应让"仅切换标签页"把项目标记为未保存。比较时
-        忽略该键，其余字段保持不变。
-        """
-        if self.program.metadata.get(KEY_WORKSPACE_SESSION) == \
-                self._clean_program.metadata.get(KEY_WORKSPACE_SESSION):
-            self.dirty = self._program_hash(self.program.to_dict()) != \
-                self._program_hash(self._clean_program.to_dict())
-            return
-        # 会话发生变化：在副本上剔除该键后比较，避免污染活动项目与检查点。
-        current_data = self.program.to_dict()
-        baseline_data = self._clean_program.to_dict()
-        current_data["metadata"].pop(KEY_WORKSPACE_SESSION, None)
-        baseline_data["metadata"].pop(KEY_WORKSPACE_SESSION, None)
-        self.dirty = self._program_hash(current_data) != self._program_hash(baseline_data)
+    def _refresh_dirty_state(self, data: dict | None = None) -> None:
+        if self._clean_digest is None:
+            self._clean_digest = self._content_digest(self._clean_program.to_dict())
+        self.dirty = self._content_digest(data if data is not None else self.program.to_dict()) != self._clean_digest
+        if not self.dirty and not self.recovered_inputs:
+            self.discard_owned_draft()
+
+    def discard_owned_draft(self) -> None:
+        """仅清理本窗口写入或明确恢复的版本，保留后续写入。"""
+        targets = []
+        if self._owned_draft:
+            targets.append(self._owned_draft)
+        if self._restored_draft:
+            targets.append((self._restored_draft.path, self._restored_draft.digest))
+        for path, digest in targets:
+            try:
+                with project_write_lock(path.parent):
+                    if text_digest(path.read_text(encoding="utf-8")) == digest:
+                        path.unlink()
+            except (OSError, UnicodeError):
+                continue
+        self._owned_draft = None
+        self._restored_draft = None
+        self._restore_conflict = None
+        self.recovered_inputs.clear()
 
     def autosave_path(self) -> Path | None:
-        """Return a sidecar used for crash recovery, when the project has a path."""
         if not self.path:
             return None
-        return self.path.with_name(f".{self.path.name}.autosave")
+        return self.path.with_name(f".{self.path.name}.{self._draft_owner}.autosave")
 
-    def autosave(self) -> Path | None:
-        """Persist a recovery copy without changing the document's clean state."""
+    def recovery_candidates(self) -> list[RecoveryFile]:
+        return recovery_files(self.path, self.program.id) if self.path else []
+
+    def autosave(self, *, snapshot: Program | None = None, pending: tuple[str, ...] = ()) -> Path | None:
+        """每个窗口独立写入，不覆盖其他窗口的草稿。"""
         target = self.autosave_path()
-        if target is None or not self.dirty:
+        if target is None:
+            return None
+        if not self.dirty and snapshot is None and not pending and not self.recovered_inputs:
+            self.discard_owned_draft()
             return None
         payload = {"format": self.store.FORMAT, "version": self.store.VERSION,
-                   "program": self.program.to_dict()}
-        self._atomic_write(target, json.dumps(payload, ensure_ascii=False, indent=2))
+                   "program": (snapshot or self.program).to_dict(), "draft_id": uuid4().hex,
+                   "pending_inputs": [*self.recovered_inputs, *pending],
+                   "baseline": self._disk.fingerprint(target.parent),
+                   "restore_conflict": self._restore_conflict is not None}
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        with project_write_lock(target.parent):
+            self._atomic_write(target, text)
+        self._owned_draft = (target, text_digest(text))
         return target
 
-    def clear_autosave(self) -> None:
-        target = self.autosave_path()
-        if target and target.exists():
-            target.unlink()
+    def clear_autosave(self, selected: RecoveryFile | None = None) -> None:
+        if not self.path:
+            return
+        with project_write_lock(self.path.parent):
+            candidates = self.recovery_candidates()
+            if selected is None:
+                selected = next((item for item in candidates if item.path == self.autosave_path()), None)
+                if selected is None and len(candidates) == 1:
+                    selected = candidates[0]
+            if selected is not None:
+                if selected not in candidates:
+                    raise ValueError("草稿已更新，请重新选择")
+                selected.path.unlink()
 
     def has_autosave(self) -> bool:
-        target = self.autosave_path()
-        if not target or not target.is_file():
-            return False
-        # 保存已成功但旧恢复副本因占用无法删除时，不能在下次打开时
-        # 再次提示恢复。相同文件系统的纳秒时间可稳定识别先后顺序。
-        if self.path and self.path.is_file():
-            try:
-                return target.stat().st_mtime_ns > self.path.stat().st_mtime_ns
-            except OSError:
-                return True
-        return True
+        return bool(self.recovery_candidates())
 
-    def load_autosave(self) -> bool:
-        target = self.autosave_path()
-        if not target or not self.has_autosave():
+    def load_autosave(self, selected: RecoveryFile | None = None) -> bool:
+        if not self.path:
             return False
-        restored = self.store.load_autosave(target)
+        with project_write_lock(self.path.parent):
+            return self._restore_locked(selected)
+
+    def _restore_locked(self, selected: RecoveryFile | None) -> bool:
+        """在发布内存状态前固定本窗口的恢复副本，避免其他窗口清理原稿。"""
+        candidates = self.recovery_candidates()
+        if selected is not None and selected not in candidates:
+            raise ValueError("草稿已更新，请重新选择")
+        target = self.autosave_path()
+        if not candidates or target is None:
+            return False
+        selected = selected or candidates[0]
+        text = selected.read()
+        restored = self.store.parse_autosave(text)
+        restored.ensure_code_files()
+        payload = json.loads(text)
+        inputs = payload.get("pending_inputs")
+        baseline = self._disk.fingerprint(target.parent)
+        changed = payload.get("baseline", baseline) != baseline
+        if target != selected.path:
+            if target.exists():
+                raise ValueError("当前窗口已有草稿，请先保存或放弃修改")
+            # 保留原始基线和未合并输入，旧格式也从本次恢复开始跟踪磁盘版本。
+            payload.setdefault("baseline", baseline)
+            payload["draft_id"] = uuid4().hex
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            self._atomic_write(target, text)
+        self._owned_draft = (target, text_digest(text))
+        self.recovered_inputs = [item for item in inputs if isinstance(item, str)] if isinstance(inputs, list) else []
+        self._restore_conflict = target.parent.resolve() if changed or payload.get("restore_conflict") else None
+        self._restored_draft = selected if selected.path != target else None
         self.program = restored
-        self.program.ensure_code_files()
         self.dirty = True
         self.history.clear()
         return True
@@ -208,16 +277,14 @@ class ProjectDocument:
             raise
         after = working
         after_data = after.to_dict()
-        if self._program_hash(after_data) == self._program_hash(before_data):
+        if after_data == before_data and self._program_hash(after_data) == self._program_hash(before_data):
             self.program = before
             return False
         # 历史不持有可变 AST，避免工作区会话等直接修改污染旧记录。
         self.history.record_data(before_data, after_data, description)
         self.program = after
         self.program.ensure_code_files()
-        # 用哈希比较替代完整对象比较，保留修改回原值即恢复干净状态的语义。
-        self.dirty = self._program_hash(after.to_dict()) != \
-            self._program_hash(self._clean_program.to_dict())
+        self._refresh_dirty_state(after_data)
         return True
 
     def commit_form_change(self, index: int, form: WindowForm, description: str) -> None:
@@ -235,6 +302,8 @@ class ProjectDocument:
             self.program, forms=clean.forms,
             metadata={key: value for key, value in self.program.metadata.items() if key != KEY_WORKSPACE_SESSION},
         ) != replace(clean, metadata={key: value for key, value in clean.metadata.items() if key != KEY_WORKSPACE_SESSION})
+        if not self.dirty and not self.recovered_inputs:
+            self.discard_owned_draft()
 
     def append_form_event(self, form: WindowForm, routine: Subroutine) -> None:
         """原子记录新建事件和绑定，复用其余项目对象。"""
@@ -340,9 +409,10 @@ class ProjectDocument:
         if assembly is not None and KEY_DEBUG_BREAKPOINTS in current.metadata:
             updated = replace(updated, metadata=deepcopy(current.metadata))
             self._normalize_debug_breakpoints(updated)
-        self.history.record_data(before, {**before, **changes, "metadata": deepcopy(updated.metadata)}, description)
+        after_data = {**before, **changes, "metadata": deepcopy(updated.metadata)}
+        self.history.record_data(before, after_data, description)
         self.program = updated
-        self.dirty = True
+        self._refresh_dirty_state(after_data)
 
     def _commit_subroutine_change(
         self, assembly_id: str, routine: Subroutine, position: int, description: str, *, insert: bool,
@@ -373,40 +443,42 @@ class ProjectDocument:
         metadata = deepcopy(program.metadata) if program.metadata.get(KEY_DEBUG_BREAKPOINTS) else program.metadata
         after = replace(program, assemblies=assemblies, metadata=metadata)
         self._normalize_debug_breakpoints(after)
-        self.history.record_data(before, {
-            **before, "assemblies": after_assemblies, "metadata": deepcopy(after.metadata),
-        }, description)
+        after_data = {**before, "assemblies": after_assemblies, "metadata": deepcopy(after.metadata)}
+        self.history.record_data(before, after_data, description)
         self.program = after
-        self.dirty = True
+        self._refresh_dirty_state(after_data)
 
     def commit_validated(self, description: str, operation: Callable[[Program], None]) -> bool:
-        project_root = self.path.parent if self.path is not None else None
-        previous_names = invalid_declaration_names(self.program)
-
         def validated(program: Program) -> None:
             operation(program)
-            program.ensure_code_files()
-            remaining_names = invalid_declaration_names(program) if previous_names else {}
-            errors = [
-                issue.message
-                for issue in self.validator.validate(
-                    program,
-                    project_root,
-                    validate_calls=False,
-                    # 编辑声明或正文时允许用户暂时还没有写完返回语句；
-                    # 文档检查、构建和导出仍使用严格的默认校验。
-                    validate_return_values=False,
-                )
-                if issue.level == "error" and not (
-                    issue.code == "invalid_name"
-                    and issue.node_id in previous_names
-                    and remaining_names.get(issue.node_id) == previous_names[issue.node_id]
-                )
-            ]
-            if errors:
-                raise ValueError("\n".join(errors))
+            self.validate_edit(self.program, program)
 
         return self.commit(description, validated)
+
+    def validate_edit(self, previous: Program, program: Program) -> None:
+        """按编辑期规则校验候选项目，允许原有的未命名声明。"""
+        project_root = self.path.parent if self.path is not None else None
+        previous_names = invalid_declaration_names(previous)
+        program.ensure_code_files()
+        remaining_names = invalid_declaration_names(program) if previous_names else {}
+        errors = [
+            issue.message
+            for issue in self.validator.validate(
+                program,
+                project_root,
+                validate_calls=False,
+                # 编辑声明或正文时允许用户暂时还没有写完返回语句；
+                # 文档检查、构建和导出仍使用严格的默认校验。
+                validate_return_values=False,
+            )
+            if issue.level == "error" and not (
+                issue.code == "invalid_name"
+                and issue.node_id in previous_names
+                and remaining_names.get(issue.node_id) == previous_names[issue.node_id]
+            )
+        ]
+        if errors:
+            raise ValueError("\n".join(errors))
 
     def coalesce_history_after(self, previous: HistoryEntry | None, description: str) -> bool:
         """把指定位置之后的多个相关修改合并为一个撤销步骤。"""
@@ -586,9 +658,11 @@ class ProjectDocument:
 
     def save(self, path: str | Path | None = None, write_source_sidecar: bool = False, *, validate: bool = True) -> Path:
         target = project_path(path or self.path or f"{self.program.name}{PROJECT_SUFFIX}")
-        before = self.snapshot()
+        if self._restore_conflict == target.parent.resolve():
+            raise ValueError("草稿保存后项目已被外部修改，请另存到新目录，再核对两份项目")
+        # 回滚只需要隔离的数据，失败时再重建项目对象。
+        before = self.program.to_dict()
         previous_path = self.path
-        previous_autosave = self.autosave_path()
         previous_dirty = self.dirty
         try:
             self.program.ensure_code_files()
@@ -607,29 +681,21 @@ class ProjectDocument:
                 if errors:
                     details = "\n".join(f"{issue.code}: {issue.message}" for issue in errors)
                     raise ValueError(f"项目校验失败：\n{details}")
-            self._save_project_transaction(target, write_source_sidecar)
+            with project_write_lock(target.parent):
+                self._disk, saved = self._save_project_transaction(target, write_source_sidecar)
         except BaseException:
             # 断点规范化属于保存事务；失败或中断都要恢复内存状态，
             # 然后原样抛出异常，不把用户中断转换成保存成功。
-            self.program = before
+            self.program = Program.from_dict(before)
             self.path = previous_path
             self.dirty = previous_dirty
             raise
         self.path = target
-        self._mark_clean()
-        autosaves = {candidate for candidate in (previous_autosave, self.autosave_path()) if candidate is not None}
-        for autosave in autosaves:
-            if not autosave.exists():
-                continue
-            try:
-                autosave.unlink()
-            except OSError:
-                # 项目文件已经完整发布，恢复副本清理失败不能把成功保存
-                # 误报成失败；has_autosave 会忽略早于项目文件的旧副本。
-                pass
+        self._mark_clean(saved)
+        self.discard_owned_draft()
         return target
 
-    def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> None:
+    def _save_project_transaction(self, target: Path, write_source_sidecar: bool) -> tuple[ProjectBaseline, Program]:
         root = target.parent.resolve()
         root.mkdir(parents=True, exist_ok=True)
         # 稳定 ID 来自项目数据，不能直接进入临时目录名；随机后缀同时避免并发保存冲突。
@@ -640,15 +706,24 @@ class ProjectDocument:
         try:
             temporary_project = temporary_root / target.name
             stored_program = self.snapshot()
-            self._save_code_file_sidecars(temporary_project, stored_program, existing_root=root)
+            baseline = ProjectBaseline()
+            self._save_code_file_sidecars(temporary_project, stored_program, existing_root=root, baseline=baseline)
             # 汇总源码只由“导出源码”显式生成；普通项目保存仅发布清单和
             # code_files 中列出的单文件源码。该参数仅保留给兼容调用方。
             if write_source_sidecar:
+                aggregate = root / target.with_suffix(SOURCE_SUFFIX).name
+                if any(root / item.relative_path == aggregate for item in stored_program.code_files):
+                    raise ValueError("汇总源码与项目代码文件同名，不能覆盖")
+                exported = self.serializer.serialize(stored_program)
+                self._disk.check(aggregate, exported)
                 self._atomic_write(
                     temporary_project.with_suffix(SOURCE_SUFFIX),
-                    self.serializer.serialize(stored_program),
+                    exported,
                 )
             self.store.save_manifest(stored_program, temporary_project)
+            manifest = temporary_project.read_text(encoding="utf-8")
+            self._disk.check(target, manifest)
+            baseline.remember(target, manifest)
             staged_files = sorted(
                 (path for path in temporary_root.rglob("*") if path.is_file()),
                 key=lambda path: (
@@ -670,6 +745,10 @@ class ProjectDocument:
                         raise ValueError(f"保存目标路径超出项目目录：{relative.as_posix()}")
                     created_directories.update(self._missing_parent_directories(root, destination.parent))
                     destination.parent.mkdir(parents=True, exist_ok=True)
+                    # 暂存期间磁盘仍可能变化，发布前再次核对将被替换的文件。
+                    if staged == temporary_project:
+                        baseline.verify_sources(target)
+                    self._disk.check(destination, staged.read_text(encoding="utf-8"))
                     if destination.exists() or destination.is_symlink():
                         backup = backup_root / relative
                         backup.parent.mkdir(parents=True, exist_ok=True)
@@ -685,20 +764,7 @@ class ProjectDocument:
                     else:
                         published.append((destination, None))
                     staged.replace(destination)
-                if not write_source_sidecar:
-                    aggregate = root / target.with_suffix(SOURCE_SUFFIX).name
-                    source_targets = self._code_file_source_targets(target, stored_program)
-                    if aggregate.resolve(strict=False) not in source_targets and (
-                        aggregate.exists() or aggregate.is_symlink()
-                    ):
-                        relative = aggregate.relative_to(root)
-                        backup = backup_root / relative
-                        backup.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            aggregate.replace(backup)
-                        finally:
-                            if backup.exists() or backup.is_symlink():
-                                published.append((aggregate, backup))
+                return baseline, stored_program
             except BaseException as error:
                 # 开始恢复前先保留材料；回滚本身再次被中断，也不能让 finally
                 # 删除尚未恢复的唯一备份。只有全部恢复成功才允许清理。
@@ -788,7 +854,12 @@ class ProjectDocument:
 
     def save_source(self, path: str | Path) -> Path:
         target = source_path(path)
-        self.source_store.write(target, self.read_source())
+        if self.path is not None:
+            managed = {(self.path.parent / item.relative_path).resolve() for item in self.program.code_files}
+            if target.resolve() in managed:
+                raise ValueError("导出汇总源码不能覆盖项目代码文件，请选择其他路径")
+        with project_write_lock(self.path.parent if self.path else target.parent):
+            self.source_store.write(target, self.read_source())
         return target
 
     def read_code_file_source(self, code_file_id: str) -> str:
@@ -1153,6 +1224,7 @@ class ProjectDocument:
         changed = candidate.to_dict() != self.program.to_dict()
         if changed:
             self.program = candidate
+        self._disk.remember(source_path, source)
         return changed
 
     def reload_code_file(self, code_file_id: str, path: str | Path, *, strict: bool = True) -> bool:
@@ -1160,6 +1232,7 @@ class ProjectDocument:
 
     def reload_all_code_files(self, project_root: str | Path, require_all: bool = False, *, strict: bool = True) -> None:
         before = self.snapshot()
+        loaded: dict[Path, str] = {}
         previous_diagnostics = list(self.load_diagnostics)
         self.load_diagnostics.clear()
         try:
@@ -1186,6 +1259,7 @@ class ProjectDocument:
                         base_program=candidate,
                         resolve_types=False,
                     )
+                    loaded[source_path] = source
                 except (OSError, UnicodeError, ValueError, KeyError) as error:
                     if strict:
                         raise
@@ -1208,6 +1282,8 @@ class ProjectDocument:
                 for issue in errors:
                     self._append_load_diagnostic(issue.message)
             self.program = candidate
+            for path, text in loaded.items():
+                self._disk.remember(path, text)
         except Exception:
             self.program = before
             self.load_diagnostics[:] = previous_diagnostics
@@ -1215,14 +1291,74 @@ class ProjectDocument:
 
     def save_code_file_source(self, code_file_id: str, path: str | Path) -> Path:
         target = source_path(path)
-        self.source_store.write(target, self.read_code_file_source(code_file_id))
+        source = self.read_code_file_source(code_file_id)
+        with project_write_lock(self.path.parent if self.path else target.parent):
+            self._disk.check(target, source)
+            self.source_store.write(target, source)
+            self._disk.remember(target, source)
         return target
+
+    def publish_module_sources(self, root: Path, files: Iterable[tuple[str, str]]) -> None:
+        """导入模块也必须检查已有声明文件的磁盘版本，整批成功后才更新基线。"""
+        with project_write_lock(root):
+            self._publish_module_sources(root, files)
+
+    def _publish_module_sources(self, root: Path, files: Iterable[tuple[str, str]]) -> None:
+        root = root.resolve()
+        pending: dict[Path, str] = {}
+        for relative, source in files:
+            target = (root / relative).resolve()
+            if root not in target.parents or target.suffix.lower() != SOURCE_SUFFIX:
+                raise ValueError(f"模块源码路径无效：{relative}")
+            if target in pending and pending[target] != source:
+                raise ValueError(f"模块源码重复：{relative}")
+            self._disk.check(target, source)
+            pending[target] = source
+        written: list[tuple[Path, str | None]] = []
+        try:
+            for target, source in pending.items():
+                if self._disk.check(target, source):
+                    continue
+                previous = target.read_text(encoding="utf-8") if target.is_file() else None
+                self._atomic_write(target, source)
+                written.append((target, previous))
+        except BaseException:
+            for target, previous in reversed(written):
+                if previous is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    self._atomic_write(target, previous)
+            raise
+        for target, source in pending.items():
+            self._disk.remember(target, source)
 
     def get_code_file(self, code_file_id: str) -> CodeFile:
         code_file = self.program.find_code_file(code_file_id)
         if code_file is None:
             raise KeyError(f"找不到代码文件：{code_file_id}")
         return code_file
+
+    def create_source_on_disk(self, root: Path, relative_path: str, *, is_class: bool = False) -> str:
+        """新文件提交和写盘共用目录锁，写入失败恢复原有撤销和重做记录。"""
+        with project_write_lock(root):
+            before = self.program
+            dirty = self.dirty
+            past, future = self.history.past.copy(), self.history.future.copy()
+            try:
+                file_id = self.create_code_file(relative_path=relative_path, is_class=is_class)
+                target = self.source_path_for_code_file(file_id, root)
+                if target.exists() or target.is_symlink():
+                    raise ValueError(f"代码文件已存在，不能覆盖：{target}")
+                source = self.read_code_file_source(file_id)
+                self.source_store.write(target, source)
+                self._disk.remember(target, source)
+                return file_id
+            except BaseException:
+                self.program = before
+                self.dirty = dirty
+                self.history.past[:] = past
+                self.history.future[:] = future
+                raise
 
     def code_file_for_node(self, node_id: str) -> CodeFile | None:
         code_file = self.program.find_code_file(node_id)
@@ -1827,7 +1963,8 @@ class ProjectDocument:
             number += 1
         return f"Assembly{number}"
 
-    def _save_code_file_sidecars(self, project_path: Path, program: Program, *, existing_root: Path) -> None:
+    def _save_code_file_sidecars(self, project_path: Path, program: Program, *, existing_root: Path,
+                                 baseline: ProjectBaseline) -> None:
         root = project_path.parent.resolve()
         self._source_file_cache.prune(program)
         assemblies_by_file = self._source_file_cache.index_assemblies_by_file(program)
@@ -1838,23 +1975,15 @@ class ProjectDocument:
             source = self._source_file_cache.serialize(
                 self.serializer, program, code_file, assemblies_by_file.get(code_file.id, ()),
             )
-            source_bytes = source.encode("utf-8")
             target = (root / relative).resolve()
             if root not in target.parents:
                 raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
             existing = existing_root / relative
             if existing_root not in existing.resolve(strict=False).parents:
                 raise ValueError(f"代码文件路径超出项目目录：{code_file.relative_path}")
-            # 比较实际内容而非时间戳，外部修改或删除后仍会正确恢复文件。
-            if existing.is_file() and existing.read_bytes().replace(b"\r\n", b"\n") == source_bytes:
-                continue
-            self._atomic_write(target, source)
-
-    @staticmethod
-    def _code_file_source_targets(project_path: Path, program: Program) -> set[Path]:
-        """返回项目保存会发布的全部单文件源码绝对路径。"""
-        root = project_path.parent.resolve()
-        return {(root / code_file.relative_path).resolve() for code_file in program.code_files}
+            baseline.remember(existing, source)
+            if not self._disk.check(existing, source):
+                self._atomic_write(target, source)
 
     @staticmethod
     def _remove_tree(path: Path) -> None:
@@ -2018,4 +2147,4 @@ class ProjectDocument:
     @staticmethod
     def _statement_match_key(statement: Statement) -> str:
         """按规范化源码匹配语句，避免括号样式变化导致 ID 丢失。"""
-        return statement_match_key(normalize_statement_text(statement.text))
+        return serialized_statement_key(statement.text)

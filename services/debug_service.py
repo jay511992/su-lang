@@ -16,11 +16,13 @@ from compiler.environment import (
     tool_environment,
 )
 from debug.cdb_session import CdbDebuggerSession
-from debug.session import DebugEvent, DebugSession, MiDebuggerSession
+from debug.session import DebugEvent, DebugSession, DebugState, MiDebuggerSession
 from debug.source_map import SourceMap
 from model.ast import Program
 from model.build_configuration import BuildConfiguration
 from services.build_service import BuildService
+from services.debug_inspection import BreakpointBatch, DebugInspection
+from services.debug_transition import DebugTransition
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +39,7 @@ class DebugTarget:
     backend: str = "mi"
     breakpoint_errors: tuple[tuple[str, int, str], ...] = ()
     symbols: dict[str, GeneratedSymbol] = field(default_factory=dict)
+    breakpoint_sources: dict[tuple[str, int], tuple[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +85,8 @@ class DebugService:
         self.session_factory = session_factory
         self.process_runner = process_runner
         self.session: DebugSession | None = None
+        self._inspection: DebugInspection | None = None
+        self.transition: DebugTransition | None = None
         self.source_map = SourceMap()
         self.breakpoint_numbers: dict[tuple[str, int], str] = {}
         self.target: DebugTarget | None = None
@@ -147,6 +152,7 @@ class DebugService:
         symbols = self._project_symbols(generated_project) if generated_project is not None else dict(self.symbols)
         output_root, _build_root = configuration.resolve_directories(root, debug_build=debug_build)
         pairs: list[tuple[str, int]] = []
+        sources: dict[tuple[str, int], tuple[str, int]] = {}
         breakpoint_errors: list[tuple[str, int, str]] = []
         generated_root = output_root
         for item in breakpoints:
@@ -166,7 +172,9 @@ class DebugService:
                 # 身份可区分不同目录下的同名文件，也不会把中文项目根路径带入 MI。
                 generated_file = Path(match.generated_file)
                 debugger_file = generated_root / generated_file if uses_msvc else generated_file
-                pairs.append((str(debugger_file).replace("\\", "/") if uses_msvc else generated_file.as_posix(), match.generated_line))
+                pair = (debugger_file.as_posix(), match.generated_line)
+                pairs.append(pair)
+                sources[pair] = (file_id, source_line)
             else:
                 breakpoint_errors.append((file_id, source_line, "未找到对应的可执行代码"))
         target = DebugTarget(
@@ -180,6 +188,7 @@ class DebugService:
             backend="cdb" if uses_msvc else "mi",
             breakpoint_errors=tuple(breakpoint_errors),
             symbols=symbols,
+            breakpoint_sources=sources,
         )
         self.source_map = source_map
         self.target = target
@@ -295,6 +304,66 @@ class DebugService:
         return RunTarget(executable, list(configuration.arguments), directory, environment)
 
 
+    def _begin_transition(self, task: DebugTransition, operation: Callable[[], None]) -> None:
+        if self.transition is not None:
+            raise ValueError("调试器正在切换状态")
+        self.transition = task
+        try:
+            task.start(operation)
+        except RuntimeError as error:
+            self.transition = None
+            raise ValueError(f"无法创建调试线程：{error}") from error
+
+    def request_start(self, prepare: Callable[[], DebugTarget]) -> None:
+        if self.session is not None:
+            raise ValueError("调试会话已经启动")
+        task = DebugTransition("启动")
+
+        def launch() -> None:
+            if task.cancelled.is_set():
+                return
+            target = prepare()
+            if not task.cancelled.is_set():
+                self.start(target)
+
+        self._begin_transition(task, launch)
+
+    def request_restart(self) -> None:
+        session = self._require_session()
+        task = DebugTransition("重启")
+
+        def restart() -> None:
+            session.cancellation = task.cancelled
+            if not task.cancelled.is_set():
+                self._restart_session(session)
+
+        self._begin_transition(task, restart)
+
+    def request_stop(self) -> None:
+        task = self.transition
+        if task is not None:
+            if task.action != "停止":
+                task.cancelled.set()
+                session = self.session
+                if session is not None and isinstance(session, DebugSession):
+                    session.cancel_pending()
+            return
+        if self._inspection is not None:
+            self._inspection.cancelled.set()
+        if self.session is not None:
+            self._begin_transition(DebugTransition("停止"), self.stop)
+
+    def take_transition(self) -> DebugTransition | None:
+        task = self.transition
+        if task is None or not task.done.is_set():
+            return None
+        self.transition = None
+        # 停止可能晚于原生启动成功、早于界面轮询。仍须释放尚未发布的进程。
+        if task.cancelled.is_set() and self.session is not None:
+            self.request_stop()
+            return None
+        return task
+
     def start(self, target: DebugTarget) -> DebugSession:
         """启动调试会话并记录源断点对应的调试器编号。
 
@@ -316,6 +385,10 @@ class DebugService:
         self.source_map = target.source_map
         self.symbols = dict(target.symbols or {})
         try:
+            if self.transition is not None:
+                session.cancellation = self.transition.cancelled
+                if self.transition.cancelled.is_set():
+                    raise ValueError("调试启动已取消")
             session.start(
                 target.executable,
                 target.arguments,
@@ -323,13 +396,14 @@ class DebugService:
                 target.environment,
                 target.breakpoints,
             )
-        except Exception:
-            self.session = None
+        except Exception as startup_error:
             self.breakpoint_numbers.clear()
             try:
                 session.close()
-            except (OSError, ValueError, TimeoutError):
-                pass
+            except (OSError, ValueError) as cleanup_error:
+                # 启动失败也可能已经创建子进程。清理失败时保留引用供界面重试。
+                raise ValueError(f"{startup_error}，清理调试器失败：{cleanup_error}") from startup_error
+            self.session = None
             raise
         debugger_numbers = getattr(session, "_breakpoint_numbers", {})
         self.breakpoint_numbers.clear()
@@ -337,27 +411,88 @@ class DebugService:
             number = debugger_numbers.get((generated_path, generated_line))
             if not number:
                 continue
-            entry = self.map_location(generated_path, generated_line)
+            # 语句 ID 对应的生成位置可能与持久化行号不同，删除时须使用原请求坐标。
+            source = target.breakpoint_sources.get((generated_path, generated_line))
+            if source is not None:
+                self.breakpoint_numbers[source] = number
+                continue
+            entry = self.map_location(generated_path, generated_line, exact=True)
             if entry is not None:
                 self.breakpoint_numbers[(entry.source_file_id, entry.source_line)] = number
         return session
 
     def stop(self) -> None:
         """关闭当前调试会话并清理运行期断点编号；无参数，无返回值。"""
-        session, self.session = self.session, None
-        self.breakpoint_numbers.clear()
-        self._breakpoint_resolution_errors.clear()
+        session = self.session
+        if self._inspection is not None:
+            self._inspection.cancelled.set()
+            self._inspection = None
         if session is not None:
             session.close()
+        self.session = None
+        self.breakpoint_numbers.clear()
+        self._breakpoint_resolution_errors.clear()
+
+    @property
+    def inspecting(self) -> bool:
+        return self._inspection is not None or self.transition is not None
+
+    def inspect_stop(self) -> None:
+        session = self.session
+        if session is None or session.state != DebugState.STOPPED or self.inspecting:
+            return
+        self._begin_inspection(DebugInspection(session))
+
+    def inspect_expression(self, expression: str, new_value: str | None = None) -> None:
+        """求值或赋值独占当前暂停会话，赋值后在同一线程重新读取变量。"""
+        session = self._require_session()
+        if session.state != DebugState.STOPPED:
+            raise ValueError("调试会话未暂停")
+        if not expression.strip() or (new_value is not None and not new_value.strip()):
+            raise ValueError("表达式和新值不能为空")
+        self._begin_inspection(DebugInspection(session, expression.strip(), new_value))
+
+    def _begin_inspection(self, request: DebugInspection) -> None:
+        self._inspection = request
+        try:
+            request.start()
+        except RuntimeError as error:
+            self._inspection = None
+            raise ValueError(f"无法启动调试查询：{error}") from error
+
+    def take_inspection(self) -> DebugInspection | None:
+        request = self._inspection
+        if request is None or not request.done.is_set():
+            return None
+        self._inspection = None
+        if self.session is None or request.session is not self.session:
+            return None
+        if not request.interrupt and self.session.state != DebugState.STOPPED:
+            return None
+        if request.breakpoints is not None:
+            self.breakpoint_numbers.update(request.breakpoints.added)
+            for key in request.breakpoints.removed:
+                self.breakpoint_numbers.pop(key, None)
+        return request
 
     def poll_events(self) -> list[DebugEvent]:
         """轮询当前会话事件；无会话时返回空列表。"""
+        # 命令响应和通知共用调试器输出队列，查询未完成时不能并行消费。
+        if self.inspecting:
+            return []
         return self.session.poll_events() if self.session is not None else []
+
+    def request_pause(self) -> None:
+        """中断工具可能等待数秒，收到真正的停止事件后才允许读取暂停帧。"""
+        session = self._require_session()
+        if session.state != DebugState.RUNNING:
+            raise ValueError("程序未在运行")
+        self._begin_inspection(DebugInspection(session, interrupt=True))
 
     def pause(self) -> None:
         """暂停当前调试会话；无参数，无返回值。"""
         if self.session is not None:
-            self.session.pause()
+            self._require_session().pause()
 
     def continue_execution(self) -> None:
         """继续执行当前暂停的调试会话；无参数，无返回值。"""
@@ -366,17 +501,17 @@ class DebugService:
     def step_over(self) -> None:
         """在当前会话执行单步跳过；无参数，无返回值。"""
         if self.session is not None:
-            self.session.step_over()
+            self._require_session().step_over()
 
     def step_into(self) -> None:
         """在当前会话执行单步进入；无参数，无返回值。"""
         if self.session is not None:
-            self.session.step_into()
+            self._require_session().step_into()
 
     def step_out(self) -> None:
         """在当前会话执行跳出函数；无参数，无返回值。"""
         if self.session is not None:
-            self.session.step_out()
+            self._require_session().step_out()
 
     def evaluate(self, expression: str) -> str:
         """计算表达式；参数为表达式文本，返回调试器格式化后的值。"""
@@ -397,7 +532,27 @@ class DebugService:
 
     def restart(self) -> None:
         """重新启动当前调试会话并保留断点；无参数，无返回值。"""
-        self._require_session().restart()
+        self._restart_session(self._require_session())
+
+    def _restart_session(self, session: DebugSession) -> None:
+        if not isinstance(session, CdbDebuggerSession):
+            session.restart()
+            return
+        # CDB 重建进程会重新分配编号，按生成位置把新编号绑定回原源码坐标。
+        previous = {number: location for location, number in session._breakpoint_numbers.items()}
+        try:
+            session.restart()
+        except (OSError, ValueError):
+            if session.process is None:
+                self.session = None
+                self.breakpoint_numbers.clear()
+            raise
+        updated = {
+            key: session._breakpoint_numbers[previous[number]]
+            for key, number in self.breakpoint_numbers.items()
+            if number in previous and previous[number] in session._breakpoint_numbers
+        }
+        self.breakpoint_numbers = updated
 
     def map_location(
         self,
@@ -445,6 +600,21 @@ class DebugService:
             entry.node_id,
         )
 
+    def request_breakpoints(
+        self, *, add: tuple[str, int, str] | None = None, remove: Iterable[tuple[str, int]] = (),
+    ) -> None:
+        """批量删除和单项切换共享调试器命令队列，结果由轮询线程提交。"""
+        session = self._require_session()
+        if session.state != DebugState.STOPPED:
+            raise ValueError("请先暂停程序再修改断点")
+        batch = BreakpointBatch()
+        if add is not None:
+            file_id, line, node = add
+            path, generated_line = self._breakpoint_target(session, file_id, line, node)
+            batch.additions[(file_id, line)] = (path, generated_line, node)
+        batch.removals = {key: self.breakpoint_numbers.get(key, "") for key in remove}
+        self._begin_inspection(DebugInspection(session, breakpoints=batch))
+
     def add_breakpoint(
         self,
         source_file_id: str,
@@ -453,6 +623,15 @@ class DebugService:
     ) -> str:
         """将源断点加入当前会话，优先按稳定语句 ID 查找生成位置。"""
         session = self._require_session()
+        path, line = self._breakpoint_target(session, source_file_id, source_line, statement_id)
+        number = session.add_breakpoint(path, line)
+        if number:
+            self.breakpoint_numbers[(source_file_id, source_line)] = number
+        return number
+
+    def _breakpoint_target(
+        self, session: DebugSession, source_file_id: str, source_line: int, statement_id: str,
+    ) -> tuple[str, int]:
         matches = self.source_map.generated_for_breakpoint(
             source_file_id,
             source_line,
@@ -465,20 +644,15 @@ class DebugService:
         match = matches[0]
         generated_path = Path(match.generated_file)
         if isinstance(session, CdbDebuggerSession):
-            if self._output_root is None:
-                return ""
             generated_path = self._output_root / generated_path
-        debugger_path = generated_path.as_posix()
-        number = session.add_breakpoint(debugger_path, match.generated_line)
-        if number:
-            self.breakpoint_numbers[(source_file_id, source_line)] = number
-        return number
+        return generated_path.as_posix(), match.generated_line
 
     def remove_breakpoint(self, source_file_id: str, source_line: int) -> None:
         """从当前会话删除源断点；参数为源文件 ID 和行号，无返回值。"""
-        number = self.breakpoint_numbers.pop((source_file_id, source_line), "")
+        number = self.breakpoint_numbers.get((source_file_id, source_line), "")
         if number:
             self._require_session().remove_breakpoint(number)
+            self.breakpoint_numbers.pop((source_file_id, source_line), None)
 
     def start_process(self, target: RunTarget) -> None:
         """通过注入的进程委托启动普通运行目标；参数为运行目标，无返回值。"""
@@ -507,7 +681,11 @@ class DebugService:
         return directory
 
     def _require_session(self) -> DebugSession:
-        """返回当前会话；无参数，无会话时抛出 ValueError。"""
+        """返回允许接收新命令的当前会话。"""
+        if self.transition is not None:
+            raise ValueError("调试器正在切换状态")
+        if self.inspecting:
+            raise ValueError("正在处理暂停帧命令，请稍后重试")
         if self.session is None:
             raise ValueError("调试会话未启动")
         return self.session

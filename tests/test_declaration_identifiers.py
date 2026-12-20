@@ -219,7 +219,8 @@ def test_new_declarations_use_valid_unique_defaults():
 def test_editing_return_type_allows_body_to_be_completed_later():
     """设置返回类型时允许正文暂时没有返回语句，最终检查仍需返回值。"""
     document = ProjectDocument.create_default()
-    routine = next(document.program.all_subroutines())
+    routine_id = AssemblyEditor(document, document.program.assemblies[0].id).add_subroutine()
+    routine = document.get_subroutine(routine_id)
     editor = SubroutineEditor(document, routine.id)
 
     assert editor.update_field("declaration", routine.id, "return_type", "整数型")

@@ -17,6 +17,7 @@ from compiler.dui_generator import DuiProjectGenerator
 from compiler.environment import (
     detect_msvc_environment,
     ide_application_root,
+    managed_platform_error,
     process_environment,
     resolve_executable,
     resolve_toolchain_configuration,
@@ -30,6 +31,7 @@ from compiler.msvc_cache import (
     tree_signature,
 )
 from compiler.object_cache import ObjectBuildCache, dependencies_unchanged
+from compiler.output_integrity import output_digests
 from compiler.picture_assets import materialize_picture_resources
 from compiler.process_executor import (
     BuildCancelled,
@@ -82,6 +84,8 @@ class BuildResult:
     # 调用预检的结构化问题；由界面补齐源码文件/行号，避免错误列表只剩
     # 纯文本消息而无法定位和双击打开。
     diagnostics: tuple[object, ...] = ()
+    # 主产物及实际发布的依赖文件，供命令行导出使用。
+    published_files: tuple[Path, ...] = ()
 
 
 class BuildCommands(list[list[str]]):
@@ -134,10 +138,14 @@ class BuildManager:
         self.generator.debug_output = debug_output
         try:
             if project_metadata.ui_framework(program.metadata) == "dui":
-                self._ensure_dui_component_metadata()
-                project = DuiProjectGenerator(self.generator).generate(
-                    program, root, source_dir, symbol_mode=symbol_mode,
-                )
+                from model.window_form import isolated_component_definitions
+
+                # 单独导出也可以直接调用 generate，不经过 build 的上下文。
+                with isolated_component_definitions():
+                    self._ensure_dui_component_metadata()
+                    project = DuiProjectGenerator(self.generator).generate(
+                        program, root, source_dir, symbol_mode=symbol_mode,
+                    )
             else:
                 project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
         finally:
@@ -393,6 +401,8 @@ class BuildManager:
         publish_output: bool = True,
     ) -> BuildResult:
         """生成 C++ 工程并协调直接编译流程。"""
+        if platform_issue := managed_platform_error(config):
+            return BuildResult(False, False, output=platform_issue)
         # 支持库的 include、源码和链接参数以当前 .sulib 为准。旧项目可能
         # 保存过不完整快照，构建时必须先刷新，不能要求用户删除后重新添加。
         token = cancellation or CancellationToken()
@@ -544,11 +554,13 @@ class BuildManager:
             and config.name in {"Debug", "RelWithDebInfo"}
         )
         has_debug_symbols = not needs_debug_symbols or output_path.with_suffix(".pdb").is_file()
+        cached_files: list[Path] = []
         if publish_output and not force_rebuild and has_debug_symbols and self._can_reuse_build(
             build_dir,
             output_path,
             runtime_files,
             fingerprint,
+            cached_files=cached_files,
         ):
             token.seal()
             reused = BuildResult(
@@ -561,11 +573,13 @@ class BuildManager:
                 output_path=output_path,
                 source_files=sources,
                 generated_project=project,
+                published_files=tuple(cached_files),
             )
             if target_kind == "module":
                 try:
                     package_path = self._publish_module_package(
                         program, root, output_path, generated, config, compiler, source_dir=source_dir,
+                        result=reused,
                     )
                 except (OSError, TypeError, ValueError) as error:
                     reused.success = False
@@ -626,6 +640,7 @@ class BuildManager:
                 try:
                     package_path = self._publish_module_package(
                         program, root, output_path, generated, config, compiler, source_dir=source_dir,
+                        result=result,
                     )
                 except (OSError, TypeError, ValueError) as error:
                     result.success = False
@@ -633,7 +648,7 @@ class BuildManager:
                 else:
                     result.output = f"{result.output}\n模块包已生成：{package_path}".strip()
             if result.success and publish_output:
-                self._write_build_state(build_dir, fingerprint, object_cache, runtime_files)
+                self._write_build_state(build_dir, fingerprint, output_path, object_cache, runtime_files)
             result.generated_project = project
             return result
         finally:
@@ -807,6 +822,7 @@ class BuildManager:
         output_path: Path,
         runtime_files: list[tuple[Path, str]],
         fingerprint: str,
+        *, cached_files: list[Path] | None = None,
     ) -> bool:
         if not output_path.is_file():
             return False
@@ -817,40 +833,52 @@ class BuildManager:
             return False
         if not isinstance(state, dict) or state.get("fingerprint") != fingerprint:
             return False
-        if state.get("dependencies_complete") is False:
+        if state.get("dependencies_complete") is not True:
             return False
         if state.get("dependencies") and not dependencies_unchanged(state["dependencies"]):
             return False
         state_runtime_files = state.get("runtime_files")
-        if isinstance(state_runtime_files, list) and all(isinstance(item, str) for item in state_runtime_files):
-            required_runtime_files = state_runtime_files
-        else:
-            required_runtime_files = [target_name for _source, target_name in runtime_files]
-        return all((output_path.parent / target_name).is_file() for target_name in required_runtime_files)
+        if not isinstance(state_runtime_files, list) or not all(isinstance(item, str) for item in state_runtime_files):
+            return False
+        if any(name not in state_runtime_files for _, name in runtime_files):
+            return False
+        try:
+            verified = output_digests(output_path.absolute(), state_runtime_files)
+            if state.get("outputs") != verified:
+                return False
+            if cached_files is not None:
+                cached_files.extend(output_path.parent / name for name in verified)
+            return True
+        except (OSError, ValueError):
+            return False
 
     @classmethod
     def _write_build_state(
         cls,
         build_dir: Path,
         fingerprint: str,
+        output_path: Path,
         object_cache: ObjectBuildCache | None = None,
         runtime_files: list[tuple[Path, str]] | None = None,
     ) -> None:
         """写入小型构建状态文件，失败不影响已经成功的产物。"""
         try:
             build_dir.mkdir(parents=True, exist_ok=True)
-            cls._build_state_path(build_dir).write_text(
+            names = [target for _source, target in (runtime_files or [])]
+            atomic_write_text(
+                cls._build_state_path(build_dir),
                 json.dumps({"fingerprint": fingerprint,
+                            "outputs": output_digests(output_path.absolute(), names),
                             "dependencies_complete": (
                                 object_cache is None
                                 or bool(getattr(object_cache, "dependencies_complete", False))
                             ),
                             "dependencies": list(getattr(object_cache, "dependencies", {}).values()) if object_cache else [],
-                            "runtime_files": [target for _source, target in (runtime_files or [])]},
+                            "runtime_files": names},
                            ensure_ascii=False),
                 encoding="utf-8",
             )
-        except OSError:
+        except (OSError, ValueError):
             return
 
     @staticmethod
@@ -883,7 +911,7 @@ class BuildManager:
         """按目标类型推导最终产物路径。"""
         suffix = ".exe" if os.name == "nt" and target_kind == "executable" else ""
         if target_kind == "static":
-            return build_dir / "lib" / f"lib{target_name}.a"
+            return build_dir / "lib" / (f"{target_name}.lib" if os.name == "nt" else f"lib{target_name}.a")
         if target_kind in {"shared", "module"}:
             return build_dir / "lib" / (f"{target_name}.dll" if os.name == "nt" else f"lib{target_name}.so")
         return build_dir / f"{target_name}{suffix}"
@@ -1544,7 +1572,9 @@ class BuildManager:
                     *compile_flags, *translated_definitions,
                     "/I.", *translated_includes, source, f"/Fo{object_name}",
                 ])
-            commands.append(["lib.exe", "/nologo", f"/OUT:{output_path.name}", *objects])
+            # Windows 创建子进程时不会用子进程的 PATH 查找程序，直接选用同一架构的归档器。
+            librarian = Path(compiler).with_name("lib.exe")
+            commands.append([str(librarian), "/nologo", f"/OUT:{output_path.name}", *objects])
             return commands
         # Debug 的 /Zi 会让逐文件编译共享 vc140.pdb；改为 /Z7 把调试信息
         # 写进对象文件，最后链接时统一生成目标 PDB。
@@ -1707,6 +1737,7 @@ class BuildManager:
             if platform_error:
                 success = False
                 build_output = "\n".join(item for item in (build_output, platform_error) if item)
+        publish_files: list[tuple[Path, Path]] = []
         if success and publish_output:
             try:
                 selected_toolchain_runtime = self._select_toolchain_runtime_files(
@@ -1731,10 +1762,10 @@ class BuildManager:
                 if debug_symbols.is_file():
                     publish_files.append((debug_symbols, output_path.with_suffix(".pdb")))
                 import_library = compile_output.with_suffix(".lib")
-                if import_library.is_file():
+                if import_library != compile_output and import_library.is_file():
                     # 模块/动态库的导入库必须先于宿主项目发布，否则引用方链接失败。
                     publish_files.append((import_library, output_path.with_suffix(".lib")))
-                self._publish_build_outputs(publish_files)
+                self.publish_build_outputs(publish_files)
             except (OSError, ValueError) as error:
                 success = False
                 publish_message = f"无法发布构建产物或模块运行时文件：{error}"
@@ -1752,15 +1783,19 @@ class BuildManager:
                     toolchain_runtime_files or [],
                 )
         shutil.rmtree(compile_root, ignore_errors=True)
-        return BuildResult(success, False, active_command, build_output, generated, commands, output_path=output_path, source_files=sources)
+        return BuildResult(
+            success, False, active_command, build_output, generated, commands,
+            output_path=output_path, source_files=sources,
+            published_files=tuple(target for _, target in publish_files) if success else (),
+        )
 
     @staticmethod
     def _publish_compile_output(compile_output: Path, output_path: Path) -> None:
         """通过同目录临时文件原子发布产物，失败时不留下半成品。"""
-        BuildManager._publish_build_outputs([(compile_output, output_path)])
+        BuildManager.publish_build_outputs([(compile_output, output_path)])
 
     @staticmethod
-    def _publish_build_outputs(files: list[tuple[Path, Path]]) -> None:
+    def publish_build_outputs(files: list[tuple[Path, Path]]) -> None:
         """事务式发布构建产物和运行时资源，任一失败时恢复整组旧文件。"""
         normalized_targets: set[str] = set()
         for _source, target in files:
@@ -1817,6 +1852,7 @@ class BuildManager:
         compiler: str,
         *,
         source_dir: Path | None = None,
+        result: BuildResult | None = None,
     ) -> Path:
         """把模块目标打包成可直接引用的 ``.sulib`` 目录。
 
@@ -1885,6 +1921,8 @@ class BuildManager:
         }
         manifest_path = package_dir / f"{module_id}.sulib"
         atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        if result is not None:
+            result.published_files += (manifest_path, *sorted(copied_headers))
         return manifest_path
 
     @staticmethod
@@ -1920,7 +1958,7 @@ class BuildManager:
     @staticmethod
     def _publish_runtime_files(files: list[tuple[Path, str]], output_dir: Path) -> None:
         """兼容独立发布调用，底层复用整组事务发布。"""
-        BuildManager._publish_build_outputs([
+        BuildManager.publish_build_outputs([
             (source, output_dir / target_name)
             for source, target_name in files
         ])

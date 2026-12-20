@@ -1,5 +1,7 @@
 """Core AST models for the e_ide project."""
 
+from typing import TYPE_CHECKING
+
 from .ast import (
     Assembly,
     CodeFile,
@@ -40,15 +42,6 @@ from .flow_ast import (
     FlowWhile,
     build_flow_ast,
 )
-from .project_templates import (
-    PROJECT_METADATA_KEYS,
-    PROJECT_TEMPLATES,
-    ProjectTemplate,
-    create_project,
-    load_templates,
-    template_by_id,
-    validate_project_name,
-)
 from .validator import ModelValidator, ValidationIssue
 from .window_form import (
     COMPONENT_DEFINITION_BY_KEY,
@@ -67,6 +60,32 @@ from .window_form import (
     register_component_definition,
     reset_component_definitions,
 )
+
+# 服务端只需清单模型，导入时不应创建桌面 IDE 的模板目录。
+if TYPE_CHECKING:
+    from .project_templates import (
+        PROJECT_METADATA_KEYS,
+        PROJECT_TEMPLATES,
+        ProjectTemplate,
+        create_project,
+        load_templates,
+        template_by_id,
+        validate_project_name,
+    )
+
+
+def __getattr__(name: str):
+    if name not in {
+        "PROJECT_METADATA_KEYS", "PROJECT_TEMPLATES", "ProjectTemplate", "create_project",
+        "load_templates", "template_by_id", "validate_project_name",
+    }:
+        raise AttributeError(name)
+    from . import project_templates
+
+    value = getattr(project_templates, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "COMPONENT_DEFINITIONS",

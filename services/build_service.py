@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -21,6 +20,7 @@ from compiler.environment import (
 from compiler.environment import (
     inspect_bundled_toolchain as _inspect_bundled_toolchain,
 )
+from compiler.environment import managed_platform_error
 from compiler.environment import (
     resolve_toolchain_configuration as _resolve_toolchain_configuration,
 )
@@ -181,20 +181,8 @@ class BuildService:
             `(是否可用, 诊断信息)`。
         """
         effective = _resolve_toolchain_configuration(configuration, project_root)
-        if (
-            effective.auto_toolchain
-            and os.name == "nt"
-            and effective.platform in {"Win32", "x64"}
-            and Path(effective.compiler).name.casefold() != "cl.exe"
-        ):
-            # 内置 MSVC 缺失时给出 MSVC/CDB 诊断，不把已移除的 MinGW
-            # 目录误报成当前托管工具链的必需依赖。
-            msvc = _detect_msvc_environment(project_root, effective)
-            if msvc["error"]:
-                return False, msvc["error"]
-            if require_debugger and not msvc.get("debugger", ""):
-                return False, "MSVC 调试需要 CDB；IDE 的 tools/msvc/debuggers 中未找到对应位数的 cdb.exe。"
-            return True, ""
+        if issue := managed_platform_error(effective):
+            return False, issue
         if (
             program is not None and project_metadata.ui_framework(program.metadata) == "dui"
         ) or Path(effective.compiler).name.casefold() == "cl.exe":
@@ -208,8 +196,7 @@ class BuildService:
             return True, ""
         if effective.platform != "x64":
             return False, (
-                f"普通 C++ 项目选择了 {effective.platform}，但 IDE 当前随附的 MinGW 仅支持 x64。"
-                "当前也未找到可用的 IDE x86 MSVC；请选择 x64，或配置对应架构的编译器和调试器。"
+                f"当前托管工具链不支持 {effective.platform}，请手动配置对应架构的编译器和调试器。"
             )
         tools_root = _ide_tools_root().resolve()
         bundle = _inspect_bundled_toolchain(tools_root)

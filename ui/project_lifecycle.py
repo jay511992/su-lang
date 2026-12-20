@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMessageBox
 
 from compiler.environment import ide_application_root
 from model import project_metadata
@@ -25,11 +26,12 @@ from services.e_project_import import (
     import_e_project,
 )
 from state.document import ProjectDocument
-from storage.atomic_file import atomic_write_text
+from storage.project_staging import staged_new_project
 from ui.constant_table_page import ConstantTablePage
 from ui.dll_declaration_page import DllDeclarationPage
 from ui.form_designer import FormDesignerPage
 from ui.project_template_dialog import ProjectTemplateDialog, project_target_error
+from ui.recovery_inputs import pending_edits
 from ui.resource_editor import ResourceEditorPage
 from ui.table_code_page import TableCodePage
 
@@ -104,7 +106,7 @@ class ProjectLifecycleMixin:
             message for message in self.module_registry.diagnostics
             if not message.startswith("支持库目录不存在")
         ]
-        configuration = self.document.get_build_configuration()
+        configuration = self._effective_build_configuration()
         toolchain = detect_toolchain(
             configuration.compiler,
             uses_dui=project_metadata.ui_framework(self.document.program.metadata) == "dui",
@@ -135,11 +137,11 @@ class ProjectLifecycleMixin:
         return messages
 
     def _autosave_document(self: MainWindowProtocol) -> None:
-        if not self.has_open_project or not self.document.dirty:
+        if not self.has_open_project or self.document.path is None:
             return
         try:
-            self.project_service.autosave(self.document)
-        except OSError as error:
+            self.project_service.autosave(self.document, pending_edits(self.code_tabs, self.property_panel))
+        except (OSError, ValueError) as error:
             self.statusBar().showMessage(f"自动保存失败：{error}", 5000)
 
     def open_project_path(self: MainWindowProtocol, file_name: str) -> bool:
@@ -155,20 +157,40 @@ class ProjectLifecycleMixin:
         """打开已确认存在的项目，并处理恢复草稿和界面激活。"""
         try:
             document = self.project_service.open(path)
-            if document.has_autosave():
+            candidates = document.recovery_candidates()
+            selected = candidates[0] if candidates else None
+            if len(candidates) > 1:
+                labels = [
+                    f"{datetime.fromtimestamp(item.modified_ns / 1e9, timezone.utc).astimezone():%Y-%m-%d %H:%M:%S}  {item.path.name}"
+                    for item in candidates
+                ]
+                label, accepted = QInputDialog.getItem(
+                    self, "选择恢复版本", "按保存时间排列。取消可直接打开磁盘版本并保留所有草稿。",
+                    labels, 0, False,
+                )
+                selected = candidates[labels.index(label)] if accepted else None
+            if selected:
                 answer = QMessageBox.question(
                     self,
                     "发现自动保存草稿",
-                    f"检测到项目存在自动保存草稿，是否恢复？\n{document.autosave_path()}",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    f"是否恢复此草稿？选择“否”会删除此版本，取消则保留草稿并打开磁盘版本。\n{selected.path}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Yes,
                 )
                 if answer == QMessageBox.StandardButton.Yes:
-                    self.project_service.recover(document)
-                    self.statusBar().showMessage("已恢复自动保存草稿，请保存项目", 5000)
-                else:
-                    self.project_service.discard_recovery(document)
+                    if self.project_service.recover(document, selected):
+                        self.statusBar().showMessage("已恢复自动保存草稿，请保存项目", 5000)
+                elif answer == QMessageBox.StandardButton.No:
+                    self.project_service.discard_recovery(document, selected)
             self._activate_project_document(document, recent_path=path, discover_root=path.parent)
+            if document.recovered_inputs:
+                notice = QMessageBox(self)
+                notice.setIcon(QMessageBox.Icon.Warning)
+                notice.setWindowTitle("恢复未提交的输入")
+                notice.setText("部分表格、正文、窗体属性或调用参数输入未能合并。请展开详细信息，复制原文后再保存项目。")
+                # 长正文放入可滚动的纯文本区，避免代码中的标签被解释成富文本。
+                notice.setDetailedText("\n\n".join(document.recovered_inputs))
+                notice.exec()
             self.output_message(f"已打开：{path}")
             if document.load_diagnostics:
                 self.show_output_tab("错误列表")
@@ -187,6 +209,7 @@ class ProjectLifecycleMixin:
         """每个 IDE 窗口只保留一个项目，替换文档并重建标签页及项目树。"""
         self._launch_debug_after_config = False
         self._clear_pending_debug()
+        previous_document = self.document
         self.document = document
         self.current_file = document.path
         self._restore_workspace_panels()
@@ -206,12 +229,12 @@ class ProjectLifecycleMixin:
         self._refresh_project_syntax_registry()
         diagnostics = [
             *(f"[代码] {message}" for message in document.load_diagnostics),
-            *(f"[支持库] {message}" for message in self._support_library_diagnostics()),
+            *(f"[支持库] {message.removeprefix('支持库 ')}" for message in self._support_library_diagnostics()),
         ]
         self.output_panel.errors.clear()
         if diagnostics:
             self.output_panel.errors.appendPlainText(
-                "项目打开时发现以下问题（未阻止打开）："
+                "项目已打开，请检查以下提示："
             )
             self.output_panel.errors.appendPlainText("\n".join(diagnostics))
             self.show_output_tab("错误列表")
@@ -250,6 +273,8 @@ class ProjectLifecycleMixin:
             self.recent_projects.add(recent_path)
             self.startup_page.refresh()
         self._update_window_title()
+        if previous_document is not None and previous_document.path != document.path:
+            previous_document.discard_owned_draft()
 
     def new_project(self: MainWindowProtocol) -> None:
         self.new_project_from_template()
@@ -276,20 +301,22 @@ class ProjectLifecycleMixin:
             if template_id == E_PROJECT_TEMPLATE_ID:
                 if project_file is None:
                     raise ValueError("从易项目创建需要指定项目保存位置")
-                imported = import_e_project(source, project_file.parent, name)
-                program = imported.program
+                with staged_new_project(project_file) as staged:
+                    imported = import_e_project(source, staged.parent, name)
+                    program, _ = initialize_default_support_libraries(imported.program, self.module_registry)
+                    self.project_service.save(self.project_service.create(program), staged)
+                    # 发布前验证分文件源码可以完整重开。
+                    self.project_service.open(staged)
+                document = self.project_service.open(project_file)
                 warnings = imported.warnings
                 template_name = "从易项目创建"
             else:
                 program = create_project(template_id, name)
+                program, _ = initialize_default_support_libraries(program, self.module_registry)
                 template_name = template_by_id(template_id).name
-            program, _default_references = initialize_default_support_libraries(
-                program,
-                self.module_registry,
-            )
-            document = self.project_service.create(program)
-            if project_file is not None:
-                self.project_service.save(document, project_file)
+                document = self.project_service.create(program)
+                if project_file is not None:
+                    self.project_service.save(document, project_file)
             self._activate_project_document(
                 document,
                 recent_path=project_file,
@@ -327,27 +354,7 @@ class ProjectLifecycleMixin:
         try:
             self.sync_all_pages(validate=False)
             result = import_e_module_file(file_name, self.document.program, root)
-            written: list[tuple[Path, str | None]] = []
-            try:
-                for relative, source in result.files:
-                    target = (root / relative).resolve()
-                    if target != root and root not in target.parents:
-                        raise ValueError(f"模块源码路径越界：{relative}")
-                    previous = (
-                        target.read_text(encoding="utf-8")
-                        if target.is_file()
-                        else None
-                    )
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write_text(target, source)
-                    written.append((target, previous))
-            except (OSError, ValueError):
-                for target, previous in reversed(written):
-                    if previous is None:
-                        target.unlink(missing_ok=True)
-                    else:
-                        atomic_write_text(target, previous)
-                raise
+            self.document.publish_module_sources(root, result.files)
             self.document.replace_program(
                 result.program,
                 f"导入易模块：{result.module_name}",
@@ -453,7 +460,7 @@ class ProjectLifecycleMixin:
             try:
                 saved = self.document.save_source(file_name)
                 self.output_message(f"源码已保存：{saved}")
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 QMessageBox.critical(self, "保存源码失败", str(error))
 
     def _confirm_discard_or_save(self: MainWindowProtocol) -> bool:

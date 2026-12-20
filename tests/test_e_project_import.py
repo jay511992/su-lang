@@ -22,6 +22,26 @@ from services.e_project_import import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_unpack_failure_only_cleans_owned_directory(tmp_path, monkeypatch):
+    source = tmp_path / "project.e"
+    source.write_bytes(b"test")
+    owned = tmp_path / "sulang-estage-auto"
+    supplied = tmp_path / "sulang-estage-explicit"
+    monkeypatch.setattr(module, "find_e_packager", lambda *_: tmp_path / "example.exe")
+    monkeypatch.setattr(module.tempfile, "mkdtemp", lambda **_: str(owned))
+
+    def fail(args, cwd):
+        (Path(args[-1]) / "diagnostic.txt").write_bytes(b"partial")
+        raise OSError("模拟解包失败")
+
+    monkeypatch.setattr(module, "_run_hidden", fail)
+    for path in (None, supplied):
+        with pytest.raises(EProjectImportError, match="模拟解包失败"):
+            unpack_e_project(source, path)
+    assert not owned.exists()
+    assert (supplied / "diagnostic.txt").read_bytes() == b"partial"
+
+
 def test_import_range_components_and_position_event(tmp_path):
     from modules.loader import ModuleLoader
 
@@ -247,7 +267,7 @@ def test_cpp_generator_translates_component_assignment_without_rewriting_source(
     assert generator._component_bridge_statement("编辑框1.取文本 ()") is None
 
 
-def test_double_underscore_window_create_is_recognized_as_startup(unpacked: Path) -> None:
+def test_explicit_window_create_event_runs_once(unpacked: Path) -> None:
     page = unpacked / "src" / "窗口程序集1.txt"
     page.write_text(CODE_PAGE.replace("_启动窗口_将被销毁", "__启动窗口_创建完毕"), encoding="utf-8-sig")
     xml = WINDOW_XML.replace("::_启动窗口_将被销毁", "::__启动窗口_创建完毕").replace(
@@ -273,23 +293,16 @@ def test_double_underscore_window_create_is_recognized_as_startup(unpacked: Path
     assert app.count("::__启动窗口_创建完毕();") == 1
 
 
-def test_dui_startup_helper_keeps_existing_entry() -> None:
-    from model.ast import Assembly, DataType, Program, Subroutine
-    from model.window_form import WindowForm
+@pytest.mark.parametrize("name", ["_startup", "_window_created", "_启动子程序", "_启动窗口_创建完毕"])
+def test_import_does_not_run_unbound_routines(unpacked: Path, name: str) -> None:
+    from compiler.dui_generator import DuiProjectGenerator
 
-    form = WindowForm(name="_启动窗口")
-    existing = Subroutine(name="_启动窗口_创建完毕", return_type=DataType("无返回值"))
-    program = Program(
-        assemblies=[Assembly(name="窗口程序集1", subroutines=[existing])],
-        forms=[form],
-    )
-    warnings: list[str] = []
-
-    module._ensure_dui_startup(program, {"_启动窗口": "窗口程序集1"}, warnings)
-
-    assert [item.name for item in program.assemblies[0].subroutines] == ["_启动窗口_创建完毕"]
-    assert form.events == {}
-    assert warnings == []
+    _write(unpacked / "src" / "窗口程序集1.txt", CODE_PAGE + f"\n.子程序 {name}\n")
+    program = convert_unpacked_project(unpacked, "示例项目").program
+    assert "window_create" not in program.forms[0].events
+    project = DuiProjectGenerator().generate(program)
+    app = next(item.content for item in project.files if item.relative_path == "SuDuiApplication.cpp")
+    assert f"::{name}(" not in app
 
 
 def test_find_e_packager_uses_bundled_tool(tmp_path: Path, monkeypatch) -> None:
@@ -328,6 +341,10 @@ def test_startup_component_literals_become_design_values(unpacked: Path) -> None
         encoding="utf-8-sig",
     )
 
+    unbound = convert_unpacked_project(unpacked, "示例项目")
+    assert not any("设计期初始值" in line for line in unbound.warnings)
+    xml = WINDOW_XML.replace("将被销毁", "创建完毕")
+    _write(unpacked / "src" / "_启动窗口.xml", xml)
     conversion = convert_unpacked_project(unpacked, "示例项目")
     program = conversion.program
     form = program.forms[0]
@@ -357,7 +374,6 @@ def test_conversion_maps_code_fixed_tables_and_forms(unpacked: Path) -> None:
     assert [item.name for item in assembly.subroutines] == [
         "_按钮1_被单击",
         "_启动窗口_将被销毁",
-        "_启动窗口_创建完毕",
     ]
     subroutine = assembly.subroutines[0]
     assert [item.name for item in subroutine.parameters] == ["参数1"]
@@ -390,16 +406,12 @@ def test_conversion_maps_code_fixed_tables_and_forms(unpacked: Path) -> None:
     assert form.components[0].events == {"click": routine_ids["_按钮1_被单击"]}
     assert form.events == {
         "window_destroy": routine_ids["_启动窗口_将被销毁"],
-        "window_create": routine_ids["_启动窗口_创建完毕"],
     }
     assert program.metadata["e_project"]["window_bindings"] == {"_启动窗口": "窗口程序集1"}
     assert program.metadata["e_project"]["source_name"] == "示例.e"
     assert program.metadata["subsystem"] == "windows"
-    startup_name = program.metadata["e_project"]["synthesized_startup"]
-    assert startup_name == "_启动窗口_创建完毕"
-    startup = next(item for item in assembly.subroutines if item.name == startup_name)
-    assert form.events["window_create"] == startup.id
-    assert any("启动子程序" in line for line in conversion.warnings)
+    assert "synthesized_startup" not in program.metadata["e_project"]
+    assert not any("启动子程序" in line for line in conversion.warnings)
 
     assert conversion.stats["assemblies"] == 1
     assert conversion.stats["forms"] == 1

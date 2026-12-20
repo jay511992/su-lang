@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 
@@ -39,6 +41,29 @@ class ComponentEventDefinition:
 COMPONENT_EVENT_DEFINITIONS: dict[str, ComponentEventDefinition] = {}
 
 
+_local_events: ContextVar[dict[str, ComponentEventDefinition] | None] = ContextVar("component_events", default=None)
+
+
+def event_registry() -> dict[str, ComponentEventDefinition]:
+    local = _local_events.get()
+    return local if local is not None else COMPONENT_EVENT_DEFINITIONS
+
+
+@contextmanager
+def isolated_events(events: dict[str, ComponentEventDefinition]):
+    token = _local_events.set(events)
+    try:
+        yield
+    finally:
+        _local_events.reset(token)
+
+
+def replace_events(events: dict[str, ComponentEventDefinition]) -> None:
+    target = event_registry()
+    target.clear()
+    target.update(events)
+
+
 def register_event_definition(
     definition: ComponentEventDefinition,
     *,
@@ -48,19 +73,19 @@ def register_event_definition(
     key = str(definition.key).strip()
     if not key:
         raise ValueError("组件事件 key 不能为空")
-    if key in COMPONENT_EVENT_DEFINITIONS and not replace:
+    if key in event_registry() and not replace:
         raise ValueError(f"组件事件已存在：{key}")
-    COMPONENT_EVENT_DEFINITIONS[key] = definition
+    event_registry()[key] = definition
 
 
 def reset_event_definitions() -> None:
     """清除上一次支持库扫描注册的全部事件接口。"""
-    COMPONENT_EVENT_DEFINITIONS.clear()
+    event_registry().clear()
 
 
 def event_definition(event_name: str) -> ComponentEventDefinition | None:
     """按稳定事件 key 查找定义，未知事件保留可扩展兼容性。"""
-    return COMPONENT_EVENT_DEFINITIONS.get(event_name)
+    return event_registry().get(event_name)
 
 
 def event_display_name(event_name: str) -> str:
