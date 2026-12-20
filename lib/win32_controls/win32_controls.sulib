@@ -1,0 +1,122 @@
+{
+  "id": "sulang-win32-controls",
+  "name": "基础组件支持库",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "api_version": "1.0.0",
+  "ide_version": ">=0.1,<1.0",
+  "abi": "source",
+  "author": "SuLang IDE",
+  "description": "提供基于 Win32 CreateWindowExW 的标准控件（按钮、编辑框、标签等）设计期和运行期接口。",
+  "kind": "component",
+  "capabilities": [
+    "win32_components"
+  ],
+  "component_mode": "source",
+  "component_entry": "",
+  "component_runtime": "",
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "llvm-mingw"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/component_interfaces.h",
+    "include/button.h",
+    "include/edit.h",
+    "include/label.h",
+    "include/checkbox.h",
+    "include/combobox.h",
+    "include/listbox.h",
+    "include/radiobutton.h",
+    "src/button.cpp",
+    "src/edit.cpp",
+    "src/label.cpp",
+    "src/checkbox.cpp",
+    "src/combobox.cpp",
+    "src/listbox.cpp",
+    "src/radiobutton.cpp",
+    "include/progress.h",
+    "include/slider.h",
+    "include/hscrollbar.h",
+    "include/vscrollbar.h",
+    "include/spin.h",
+    "include/tabs.h",
+    "include/tree.h",
+    "include/listview.h",
+    "include/date_picker.h",
+    "include/calendar.h",
+    "include/picture.h",
+    "include/hyperlink.h",
+    "include/rich_edit.h",
+    "include/common_dialog.h",
+    "include/timer.h",
+    "include/common_controls.h",
+    "src/common_controls.cpp"
+  ],
+  "headers": [
+    "include/component_interfaces.h",
+    "include/button.h",
+    "include/edit.h",
+    "include/label.h",
+    "include/checkbox.h",
+    "include/combobox.h",
+    "include/listbox.h",
+    "include/radiobutton.h",
+    "include/progress.h",
+    "include/slider.h",
+    "include/hscrollbar.h",
+    "include/vscrollbar.h",
+    "include/spin.h",
+    "include/tabs.h",
+    "include/tree.h",
+    "include/listview.h",
+    "include/date_picker.h",
+    "include/calendar.h",
+    "include/picture.h",
+    "include/hyperlink.h",
+    "include/rich_edit.h",
+    "include/common_dialog.h",
+    "include/timer.h",
+    "include/common_controls.h"
+  ],
+  "sources": [
+    "src/button.cpp",
+    "src/edit.cpp",
+    "src/label.cpp",
+    "src/checkbox.cpp",
+    "src/combobox.cpp",
+    "src/listbox.cpp",
+    "src/radiobutton.cpp",
+    "src/common_controls.cpp"
+  ],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [],
+  "libraries": [
+    "user32",
+    "gdi32",
+    "comctl32"
+  ],
+  "runtime_files": [],
+  "compile_definitions": [
+    "UNICODE",
+    "_UNICODE"
+  ],
+  "dependencies": [
+    {
+      "id": "sulang-win32-sdk",
+      "version": ">=1.0,<2.0"
+    }
+  ],
+  "documentation": "docs/系统原生UI控件支持库创建方案.md"
+}

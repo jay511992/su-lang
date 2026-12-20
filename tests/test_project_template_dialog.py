@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QFileDialog, QSpinBox
 
@@ -38,6 +39,7 @@ def _make_dialog(qtbot, monkeypatch, tmp_path: Path) -> ProjectTemplateDialog:
     )
     dialog = ProjectTemplateDialog()
     qtbot.addWidget(dialog)
+    assert dialog.template_list.currentItem().data(Qt.ItemDataRole.UserRole) == "window_win32"
     _select_template(dialog, "console")
     dialog.name_edit.setText("示例项目")
     dialog.location_edit.setText(str(tmp_path))
@@ -100,7 +102,8 @@ def test_browsing_existing_folder_does_not_close_dialog(
         dialog.deleteLater()
 
 
-def test_window_size_from_template_survives_reopen(qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("template", ["window", "window_win32"])
+def test_window_size_from_template_survives_reopen(qtbot, monkeypatch, tmp_path, template):
     import json
     from unittest.mock import Mock
 
@@ -110,16 +113,17 @@ def test_window_size_from_template_survives_reopen(qtbot, monkeypatch, tmp_path)
 
     monkeypatch.setattr(project_templates, "TEMPLATE_DIRECTORY", tmp_path / "templates")
     directory = project_templates.ensure_template_directory()
-    path = directory / "window.json"
+    path = directory / f"{template}.json"
     data = json.loads(path.read_text(encoding="utf8"))
     assert (data["window_width"], data["window_height"]) == (960, 640)
     data.update(window_width=1280, window_height=720)
     path.write_text(json.dumps(data), encoding="utf8")
-    form = project_templates.create_project("window").forms[0]
+    form = project_templates.create_project(template).forms[0]
     assert (form.width, form.height) == (1280, 720)
     dialog = _make_dialog(qtbot, monkeypatch, tmp_path)
     dialog.show()
-    _select_template(dialog, "window")
+    _select_template(dialog, template)
+    project_templates.validate_project_name(dialog.name_edit.text())
     assert not dialog.findChildren(QSpinBox)
     dialog.name_edit.setText("窗口测试")
     monkeypatch.setattr(dialog, "exec", lambda: QDialog.DialogCode.Accepted)

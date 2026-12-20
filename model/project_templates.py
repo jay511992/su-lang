@@ -55,7 +55,7 @@ def _to_dict(template: ProjectTemplate) -> dict[str, object]:
         "code_file_name": template.code_file_name,
         "routine_name": template.routine_name,
     }
-    if template.ui_framework == "dui":
+    if template.ui_framework in {"dui", "win32"}:
         data.update(window_width=template.window_width, window_height=template.window_height)
     return data
 
@@ -131,7 +131,7 @@ def _from_dict(data: object, path: Path) -> ProjectTemplate:
         sample_statements=strings("sample_statements", ("返回（0）",)),
         file_embeds=embeds("file_embeds"),
         startup_embeds=embeds("startup_embeds"),
-        ui_framework="dui" if window else project_metadata.ui_framework(data),
+        ui_framework=project_metadata.ui_framework(data),
         initial_content=initial_content,
         assembly_name=str(data.get("assembly_name", default_assembly)),
         code_file_name=str(data.get("code_file_name", default_code_file)),
@@ -198,7 +198,9 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     name = validate_project_name(name)
     content_kind = template.initial_content
     assemblies: list[Assembly] = []
-    if template.ui_framework != "dui":
+    # 窗口项目（DUI 或 Win32）由设计器承载启动窗体，不生成启动子程序。
+    is_window_project = template.target_kind == "executable" and template.subsystem == "windows"
+    if not is_window_project:
         library = template.target_kind != "executable"
         routine = startup_routine(public=library)
         lines = template.sample_statements if content_kind == "library" else template.startup_statements
@@ -216,7 +218,7 @@ def create_project(template_id: str = "console", name: str = "未命名项目") 
     })
     if template.ui_framework:
         program.metadata[project_metadata.KEY_UI_FRAMEWORK] = template.ui_framework
-    if template.ui_framework == "dui":
+    if is_window_project:
         program.forms.append(WindowForm(title=name, width=template.window_width, height=template.window_height))
     program.ensure_code_files()
     # 新建项目使用模板约定的初始源码文件名；已有项目打开时保留原文件名。

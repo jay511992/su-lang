@@ -362,9 +362,9 @@ public:
     SULANG_DUI_EVENT(text_changed);
 };
 
-// @component_base list_items
-// @dui_event selection_changed itemselect none
-class SuListItems {
+// @component_base list_commands
+// 列表类组件共用的属性与命令；不含事件，事件路由由各组件按后端自行声明。
+class SuListCommands {
 public:
     // @name 背景颜色
     // @description 设置组件背景颜色。
@@ -471,7 +471,13 @@ public:
     // @param_name arg1 欲选择的项目文本
     // @param_type arg1 文本型
     SULANG_DUI_METHOD(select_item_text, arg1);
+};
 
+// @component_base list_items
+// @dui_event selection_changed itemselect none
+// duilib 列表控件（组合框、列表框）在列表公共命令之上提供选择变化事件。
+class SuListItems : public SuListCommands {
+public:
     // @name 列表项被选择
     // @description 组件当前选择发生变化时触发。
     // @group 事件

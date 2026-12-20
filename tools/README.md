@@ -5,6 +5,10 @@ Win32 使用 `debuggers/x86/lldb-mi.exe`，x64 使用 `bin/lldb-mi.exe`；需要
 支持库重编：`.venv/Scripts/python.exe -B tools/build_llvm_libraries.py --toolchain tools/llvm`。
 迁移范围与待清理的历史分支见 [LLVM 迁移验证](../docs/LLVM迁移验证.md)。工具链维护入口统一使用 LLVM。
 
+## 基础组件支持库预览
+
+使用 Python 3.14 虚拟环境执行 `.venv/Scripts/python.exe -B tools/build_win32_designer.py`。脚本读取内置 SDK 和控件清单，使用随项目提供的 LLVM-MinGW 编译 `tools/SuWin32Designer-v3.exe`。宿主只链接内置源码。宿主与场景协议变更后需要重新生成，二进制文件按工具目录规则不进入 Git。缺少宿主时画布回退到 Qt 示意预览。
+
 ## Agent 互联网 API 兼容探测
 
 探测器仅发送合成消息，结果不保存 URL、模型名、提示词、响应正文、项目源码或密钥：

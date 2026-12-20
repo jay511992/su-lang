@@ -46,7 +46,6 @@ from model.editor_settings import EditorSettings
 from model.form_events import form_event_display_name, form_event_keys
 from model.window_form import (
     COMPONENT_COLORREF_PROPERTIES,
-    COMPONENT_DEFINITION_BY_KEY,
     COMPONENT_GEOMETRY_PROPERTIES,
     CONTAINER_COMPONENT_KINDS,
     RANGE_COMPONENT_KINDS,
@@ -54,6 +53,7 @@ from model.window_form import (
     WindowForm,
     component_alignment,
     component_color_text,
+    component_definition,
     component_tab_order,
 )
 from ui.font_controls import LimitedFontComboBox
@@ -554,9 +554,9 @@ class FormPropertyEditor(QWidget):
                 values = (0, 0, form.width, form.height)
                 self.width_spin.setMinimum(form.MIN_WIDTH)
                 self.height_spin.setMinimum(form.MIN_HEIGHT)
-                title = "DUI 窗体"
+                title = "Win32 窗体" if program.metadata.get("ui_framework") == "win32" else "DUI 窗体"
             else:
-                definition = COMPONENT_DEFINITION_BY_KEY[component.kind]
+                definition = component_definition(component.kind)
                 self._dynamic_rows["core:text"][0].setText(
                     definition.property_display_name("text")
                 )
@@ -630,7 +630,7 @@ class FormPropertyEditor(QWidget):
         self.target.clear()
         self.target.addItem(f"{form.name} (窗体)", ("form", form.id))
         for component in form.components:
-            definition = COMPONENT_DEFINITION_BY_KEY[component.kind]
+            definition = component_definition(component.kind)
             self.target.addItem(
                 f"{component.name} ({definition.display_name})",
                 ("form_component", component.id),
@@ -732,7 +732,7 @@ class FormPropertyEditor(QWidget):
             self._set_visible_dynamic_rows(visible_rows)
             return
 
-        definition = COMPONENT_DEFINITION_BY_KEY[component.kind]
+        definition = component_definition(component.kind)
         declared_properties = set(definition.properties)
         properties = component.properties
         if "text" in declared_properties:
@@ -756,7 +756,7 @@ class FormPropertyEditor(QWidget):
                 self._interface_group(definition.property_interface(field), "基本"),
             )
             value = properties.get(field, dict(definition.property_defaults).get(field, True))
-            check.setChecked(not bool(properties.get("enabled", True)) if field == "disabled" else bool(value))
+            check.setChecked(not bool(properties.get("enabled", True)) if field == "disabled" and not definition.win32 else bool(value))
             visible_rows.add(f"component:{field}")
         if CURSOR_PROPERTY in declared_properties:
             self._sync_cursor_choice(properties.get(CURSOR_PROPERTY))
@@ -1107,14 +1107,15 @@ class FormPropertyEditor(QWidget):
         return (parent.x, parent.y) if parent is not None and parent.kind in CONTAINER_COMPONENT_KINDS else (0, 0)
 
     def _commit_property(self, field: str, value: bool) -> None:
-        if field == "disabled":
+        definition = component_definition(self._component.kind) if self._component else None
+        if field == "disabled" and not (definition and definition.win32):
             field, value = "enabled", not value
         self._emit_change(f"property:{field}", value)
 
     def _commit_alignment(self, alignment: str, checked: bool) -> None:
         if checked:
             component = self._component
-            definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind) if component is not None else None
+            definition = component_definition(component.kind) if component is not None else None
             interface = definition.property_interface("alignment") if definition is not None else None
             value = ("left", "center", "right").index(alignment) if interface and interface.type_name == "整数型" else alignment
             self._emit_change("property:alignment", value)

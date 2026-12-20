@@ -59,10 +59,12 @@ from PySide6.QtWidgets import (
     QToolBar,
     QToolButton,
     QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from model import project_metadata
 from model.component_cursor import CURSOR_PROPERTY, cursor_preview_image, decode_cursor_data, system_cursor_index
 from model.window_form import (
     BUILTIN_COMPONENT_KEYS,
@@ -84,6 +86,7 @@ from model.window_form import (
 )
 from state.document import ProjectDocument
 from state.form_editor import FormEditor
+from ui.designer_backend import DesignerBackend
 from ui.designer_controls import (
     DesignerCheckBox,
     DesignerComboBox,
@@ -92,7 +95,7 @@ from ui.designer_controls import (
     DesignerPicture,
     DesignerRadioButton,
 )
-from ui.dui_designer import DuiDesigner, attach_designer
+from ui.dui_designer import attach_designer
 from ui.extended_component_preview import (
     AnimationPreview,
     CanvasPreview,
@@ -204,7 +207,7 @@ def create_component_preview(
 ) -> QWidget:
     """创建与运行时控件类型对应的 Qt 预览控件。
 
-    设计器只负责显示和编辑布局，模型中的组件类型仍由 DUI 生成器负责转换。
+    组件模型由对应后端转换，宿主不可用时使用 Qt 控件示意。
     这里使用真实 Qt 控件而不是绘制近似图形，使设计态的字体、边框、内边距和
     控件内容更接近最终窗口。``project_root`` 只用于解析图片框的相对路径。
     """
@@ -324,6 +327,18 @@ def _apply_component_preview(
                 current_index = -1
             widget.setCurrentIndex(current_index)
             widget.blockSignals(old_block)
+    elif isinstance(widget, QTreeWidget) and component.kind == "tree":
+        widget.setHeaderHidden(True)
+        widget.clear()
+        parents = []
+        for index, value in enumerate(properties.get("items", [])):
+            label = str(value).lstrip("\t")
+            parents = parents[:len(str(value)) - len(label)]
+            node = QTreeWidgetItem(parents[-1] if parents else widget, [label])
+            parents.append(node)
+            if index == properties.get("current_index"):
+                widget.setCurrentItem(node)
+        widget.expandAll()
     elif isinstance(widget, QListWidget):
         items = properties.get("items", [])
         multi_select = component.kind == "listbox" and bool(properties.get("multi_select", False))
@@ -389,7 +404,7 @@ def _apply_component_preview(
             resolve_component_image_path(properties.get("image"), project_root),
             text,
         )
-    widget.setEnabled(bool(properties.get("enabled", True)))
+    widget.setEnabled(bool(properties.get("enabled", True)) and not properties.get("disabled", False))
     widget.setVisible(component.kind in NONVISUAL_COMPONENT_KINDS or bool(properties.get("visible", True)))
     if isinstance(widget, DesignerComboBox):
         widget.apply_preview_colors(
@@ -537,11 +552,12 @@ def _preview_style(kind: str, properties: dict | None = None) -> str:
             "QToolButton:disabled { background: #ededed; color: #8f8f8f; }"
         )
     if kind == "checked_list":
+        # 列表公共属性（文本颜色、背景颜色、行间距）与列表框预览保持一致。
         return (
-            "QListWidget { background: white; color: #202124; border: 1px inset #9aa5b1; }"
-            "QListWidget::item { padding: 0 2px; }"
-            "QListWidget::item:selected:!active { background: #eee; color: #202124; }"
-            "QListWidget::indicator { width: 11px; height: 11px; }"
+            f"QListWidget#FormPreviewWidget {{ {common} border: 1px inset #9aa5b1; outline: none; }}"
+            f"QListWidget#FormPreviewWidget::item {{ padding: 0 2px; margin-bottom: {properties.get('row_spacing', 0)}px; }}"
+            f"QListWidget#FormPreviewWidget::item:selected:!active {{ background: #eee; color: {text_color.name()}; }}"
+            "QListWidget#FormPreviewWidget::indicator { width: 11px; height: 11px; }"
         )
     if kind == "grid":
         return ""
@@ -696,13 +712,24 @@ class ComponentToolbox(QListWidget):
         self.set_display_mode("list")
         self.reload_components()
 
-    def reload_components(self) -> None:
-        """刷新支持库时按组件 key 恢复选择。"""
+    def reload_components(self, ui_framework: str | None = None) -> None:
+        """刷新工具箱，可选按项目 ui_framework 过滤组件。
+
+        过滤规则：
+          - framework="dui" → 只显示有 dui 定义的组件
+          - framework="win32" → 只显示有 win32 定义的组件
+          - framework=None 或空 → 显示所有
+        """
         current = self.currentItem()
         selected = current.data(Qt.ItemDataRole.UserRole) if current is not None and current.isSelected() else None
         scroll = self.verticalScrollBar().value()
         self.clear()
         for definition in component_definitions():
+            # 按后端能力过滤：DUI 项目跳过无 dui 定义的，Win32 项目跳过无 win32 定义的
+            if ui_framework == "dui" and definition.dui is None:
+                continue
+            if ui_framework == "win32" and definition.win32 is None:
+                continue
             item = QListWidgetItem(self._icons.icon(component_icon_name(definition.key)), definition.display_name)
             item.setData(Qt.ItemDataRole.UserRole, definition.key)
             description = definition.description.strip()
@@ -1312,7 +1339,7 @@ class FormCanvas(QFrame):
         self.selection_overlay.hide()
         self.preview_mode = False
         self.form_properties: dict = {}
-        self.dui: DuiDesigner | None = None
+        self.dui: DesignerBackend | None = None
 
     def request_dui(self, bounds: dict[str, QRect] | None = None) -> None:
         if self.dui is not None:
@@ -2251,7 +2278,7 @@ class FormWindowFrame(QFrame):
 
 
 class FormDesignerPage(QWidget):
-    """组合工具箱和画布的 DUI 窗体设计页。"""
+    """组合工具箱和画布的窗体设计页。"""
 
     document_changed = Signal()
     component_added = Signal()
@@ -2274,12 +2301,19 @@ class FormDesignerPage(QWidget):
         self.active_component_id = ""
         self.selection_anchor_id = ""
         self.preview_mode = False
+        framework = project_metadata.ui_framework(document.program.metadata)
         self.toolbox = ComponentToolbox()
+        self.toolbox.reload_components(framework)
         self.toolbox_panel = self._toolbox_panel()
         self.window_frame = FormWindowFrame()
         self.canvas = self.window_frame.canvas
         self._preview_form: WindowForm | None = None
-        self.canvas.dui = attach_designer(self.canvas)
+        if framework == "win32":
+            from ui.win32_designer import Win32Designer
+
+            self.canvas.dui = Win32Designer(self.canvas)
+        else:
+            self.canvas.dui = attach_designer(self.canvas)
         if self.canvas.dui is not None:
             self.canvas.dui.exit_preview.connect(lambda: self.set_preview_mode(False))
         self.window_frame.form_selected.connect(lambda: self.select_component(""))
@@ -2488,8 +2522,9 @@ class FormDesignerPage(QWidget):
         self._update_action_states()
 
     def reload_components(self) -> None:
-        """支持库重新扫描后刷新当前设计页工具箱。"""
-        self.toolbox.reload_components()
+        """支持库重新扫描或项目后端变更后刷新工具箱。"""
+        framework = project_metadata.ui_framework(self.document.program.metadata)
+        self.toolbox.reload_components(framework)
         self._preview_form = None
         if self.canvas.pending_component_kind and self.toolbox.currentItem() is None:
             self._clear_toolbox_component()

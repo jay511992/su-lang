@@ -11,8 +11,8 @@ STARTUP_FORM = WindowForm.DEFAULT_NAME
 
 def is_window_project(program: Program) -> bool:
     return (
-        project_metadata.ui_framework(program.metadata) == "dui"
-        or program.metadata.get(project_metadata.KEY_PROJECT_TEMPLATE) == "window"
+        project_metadata.ui_framework(program.metadata) in {"dui", "win32"}
+        or program.metadata.get(project_metadata.KEY_PROJECT_TEMPLATE) in {"window", "window_win32"}
         or (project_metadata.target_kind(program.metadata) == "executable"
             and project_metadata.subsystem(program.metadata) == "windows")
     )
@@ -59,8 +59,10 @@ def entry_issue(program: Program) -> tuple[str, str, str] | None:
         if not any(form.name == STARTUP_FORM for form in program.forms):
             return ("missing_startup_form", f"窗口程序必须包含名为“{STARTUP_FORM}”的窗体",
                     program.forms[0].id if program.forms else program.id)
-        if project_metadata.ui_framework(program.metadata) != "dui":
-            return ("missing_window_framework", f"请启用 DUI 以加载“{STARTUP_FORM}”", program.id)
+        framework = project_metadata.ui_framework(program.metadata)
+        if framework not in {"dui", "win32"}:
+            return ("missing_window_framework",
+                    f"请启用 DUI 或 Win32 以加载“{STARTUP_FORM}”", program.id)
         return None
     candidates = startup_candidates(program)
     if not candidates:

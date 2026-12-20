@@ -123,7 +123,10 @@ class ProjectDocument:
             document.program.ensure_code_files()
             document.path = project_file
             document._migrate_debug_breakpoints()
-            document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
+            from modules.loader import project_component_context
+
+            with project_component_context(document.program, project_file.parent):
+                document.reload_all_code_files(project_file.parent, require_all=True, strict=False)
         document.history.clear()
         document._mark_clean()
         return document

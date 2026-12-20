@@ -44,6 +44,10 @@ METHOD_CASES = {
     "set_item_selected": ([0, True], "true"),
     "caret_index": ([], "0"),
     "set_caret_index": ([0], "true"),
+    "is_item_checked": ([0], "false"),
+    "set_item_checked": ([0, True], "true"),
+    "is_item_allowed": ([0], "true"),
+    "set_item_allowed": ([0, False], "true"),
     "set_caret": ([1, 2], "null"),
     "select_cells": ([1, 1, 2, 2], "null"),
     "caret_row": ([], "1"),
@@ -272,7 +276,8 @@ def _runtime_checks(program):
             if method.key in {"item_count", "item_value", "set_item_value", "item_text", "set_item_text", "add_item",
                               "insert_item", "delete_item", "select_item_text", "top_index", "set_top_index",
                               "selected_count", "selected_indices", "is_item_selected", "set_item_selected",
-                              "caret_index", "set_caret_index"}:
+                              "caret_index", "set_caret_index",
+                              "is_item_checked", "set_item_checked", "is_item_allowed", "set_item_allowed"}:
                 lines.append(f'            property("{component.kind}", "items", "[\\"甲\\",\\"乙\\"]");')
                 lines.append(f'            property("{component.kind}", "current_index", "-1");')
             expected = "-1" if component.kind == "listbox" and method.key == "select_item_text" else result

@@ -159,12 +159,18 @@ class BuildManager:
                     project = DuiProjectGenerator(self.generator).generate(
                         program, root, source_dir, symbol_mode=symbol_mode,
                     )
+            elif project_metadata.ui_framework(program.metadata) == "win32":
+                # Win32 原生后端 — 独立生成器，不依赖 DUI XML 或 duilib。
+                from compiler.win32_generator import Win32ProjectGenerator
+                project = Win32ProjectGenerator(self.generator).generate(
+                    program, root, source_dir, symbol_mode=symbol_mode,
+                )
             else:
                 project = self.generator.generate(program, root, source_dir, symbol_mode=symbol_mode)
         finally:
             self.generator.debug_output = False
         generated = project.write_to(source_dir, include_cmake=False)
-        if project_metadata.ui_framework(program.metadata) == "dui":
+        if project_metadata.ui_framework(program.metadata) in {"dui", "win32"}:
             # 图片框的图片要编入 EXE：先落到生成目录，rc.exe 才能以相对路径读取。
             generated.extend(materialize_picture_resources(program, root, source_dir))
         return project, generated
@@ -178,6 +184,12 @@ class BuildManager:
             register_component_definition,
         )
 
+        if any((item := component_definition(key)) and item.win32 for key in BUILTIN_COMPONENT_KEYS):
+            from model.component_events import reset_event_definitions
+            from model.window_form import reset_component_definitions
+
+            reset_component_definitions()
+            reset_event_definitions()
         if all(
             (definition := component_definition(key)) is not None
             and definition.dui is not None
@@ -437,6 +449,13 @@ class BuildManager:
             artifact = self.generator.target_name(program)
         output_path = self._output_path(target_kind, artifact, build_dir)
         program, reference_messages = refresh_references_from_paths(program, root)
+        if project_metadata.ui_framework(program.metadata) == "win32":
+            from compiler.win32_generator import native_program
+
+            try:
+                program = native_program(program)
+            except ValueError as error:
+                return BuildResult(False, False, output=str(error))
         resource_error = self._resource_input_error(program, root)
         if resource_error:
             return BuildResult(
@@ -915,6 +934,11 @@ class BuildManager:
         for reference in program.module_references:
             if not reference.enabled or not reference.module_id:
                 continue
+            framework = project_metadata.ui_framework(program.metadata)
+            if reference.module_component_mode:
+                native = "win32_components" in reference.module_capabilities
+                if framework != ("win32" if native else "dui"):
+                    issues.append(f"{reference.name} 与当前项目的界面框架不匹配")
             reference_issues = compatibility_issues(
                 manifest_version=reference.module_manifest_version,
                 api_version=reference.module_api_version or "1.0.0",
@@ -1375,8 +1399,10 @@ class BuildManager:
 
         environment = environment or tool_environment(root, process_environment(config.environment))
 
-        # --- 跨项目编译缓存：检测 sccache 并注入环境 ---
-        sccache_exe = detect_sccache()
+        # Windows 上 sccache 生成的 LLVM 对象可能无法读写。已有项目对象缓存时只使用该缓存。
+        local_llvm_cache = (os.name == "nt" and object_cache is not None
+                            and any(is_llvm_mingw(cmd[0]) for cmd in commands))
+        sccache_exe = None if local_llvm_cache else detect_sccache()
         if sccache_exe is not None:
             environment = sccache_environment(environment)
 
@@ -1482,11 +1508,11 @@ class BuildManager:
                 if command_output:
                     outputs.append(command_output)
                 token.check()
+                last_completed = completed
                 if completed.returncode != 0:
                     break
                 if object_cache is not None:
                     object_cache.record_success(command)
-                last_completed = completed
 
             assert last_completed is not None
             token.seal()

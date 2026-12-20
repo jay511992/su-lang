@@ -47,12 +47,23 @@ class CProjectExporter:
         generator = CppGenerator()
         if project_metadata.ui_framework(export_program.metadata) == "dui":
             project = DuiProjectGenerator(generator).generate(export_program, output.parent, output)
+        elif project_metadata.ui_framework(export_program.metadata) == "win32":
+            from compiler.win32_generator import Win32ProjectGenerator
+
+            project = Win32ProjectGenerator(generator).generate(export_program, output.parent, output)
+            if project.diagnostics:
+                raise ValueError("\n".join(project.diagnostics))
         else:
             project = generator.generate(export_program, output.parent, output)
-        artifacts: list[tuple[Path, str]] = []
+        artifacts: list[tuple[Path, str | bytes]] = []
         for generated in project.files:
             relative = self._safe_relative_path(generated.relative_path)
             artifacts.append((relative, generated.content))
+        if project_metadata.ui_framework(export_program.metadata) == "win32":
+            from compiler.picture_assets import picture_resource_files
+
+            for source, relative, _ in picture_resource_files(export_program, output.parent):
+                artifacts.append((self._safe_relative_path(relative), source.read_bytes()))
         if options.include_cmake:
             artifacts.append((Path("CMakeLists.txt"), project.cmake))
         if options.include_readme:
@@ -84,7 +95,7 @@ class CProjectExporter:
         return Path(*normalized.parts)
 
     @staticmethod
-    def _validate_targets(output: Path, artifacts: list[tuple[Path, str]]) -> list[Path]:
+    def _validate_targets(output: Path, artifacts: list[tuple[Path, str | bytes]]) -> list[Path]:
         """一次性校验全部目标，确保提交前不产生部分写入。"""
         targets: list[Path] = []
         seen: set[str] = set()
@@ -101,7 +112,7 @@ class CProjectExporter:
             targets.append(target)
         return targets
 
-    def _commit(self, output: Path, artifacts: list[tuple[Path, str]], overwrite: bool) -> tuple[int, int]:
+    def _commit(self, output: Path, artifacts: list[tuple[Path, str | bytes]], overwrite: bool) -> tuple[int, int]:
         """先完整暂存，再提交文件；提交失败时恢复导出前状态。"""
         output.parent.mkdir(parents=True, exist_ok=True)
         output_existed = output.exists()
@@ -119,7 +130,10 @@ class CProjectExporter:
                     continue
                 staged = stage / relative
                 staged.parent.mkdir(parents=True, exist_ok=True)
-                staged.write_text(content, encoding="utf-8")
+                if isinstance(content, bytes):
+                    staged.write_bytes(content)
+                else:
+                    staged.write_text(content, encoding="utf-8")
             try:
                 output.mkdir(parents=True, exist_ok=True)
                 for relative, _content in artifacts:

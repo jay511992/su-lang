@@ -24,6 +24,8 @@ def initialize_default_support_libraries(
     module_ids: tuple[str, ...] = DEFAULT_SUPPORT_LIBRARY_IDS,
 ) -> tuple[Program, tuple[str, ...]]:
     """首次打开项目时加入默认支持库，用户后续移除后不再自动恢复。"""
+    if module_ids == DEFAULT_SUPPORT_LIBRARY_IDS and program.metadata.get("ui_framework") == "win32":
+        module_ids = (*module_ids, "sulang-win32-controls")
     raw_initialized = program.metadata.get(_DEFAULT_SUPPORT_LIBRARY_MARKER, [])
     initialized = (
         {

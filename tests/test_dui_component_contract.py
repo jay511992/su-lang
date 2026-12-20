@@ -162,7 +162,9 @@ def test_edit_component_access_builds_with_llvm(tmp_path, platform):
     assert built.output_path is not None and built.output_path.is_file()
 
 
-@pytest.mark.parametrize(("kind", "reference"), [("combo", "组合框"), ("listbox", "列表框")])
+@pytest.mark.parametrize(("kind", "reference"), [
+    ("combo", "组合框"), ("listbox", "列表框"), ("checked_list", "选择列表框"),
+])
 def test_list_commands_match_documented_signatures(kind, reference):
     ModuleLoader().discover([ROOT / "lib"])
     source = (ROOT / "支持库" / "界面组件支持库" / f"{reference}.txt").read_bytes().decode("gb18030")
@@ -176,16 +178,19 @@ def test_list_commands_match_documented_signatures(kind, reference):
     methods = {
         method.display_name: method for method in COMPONENT_DEFINITION_BY_KEY[kind].method_interfaces
     }
-    names = (
+    names = [
         "取项目数", "取项目数值", "置项目数值", "取项目文本", "置项目文本",
         "加入项目", "插入项目", "删除项目", "选择",
         "取顶端可见项目", "置顶端可见项目",
-    )
+    ]
     if kind == "listbox":
-        names += (
+        names += [
             "取已选择项目数", "取所有被选择项目",
             "是否被选择", "选择项目", "取焦点项目", "置焦点项目",
-        )
+        ]
+    elif kind == "checked_list":
+        # 选择列表框的“选中”指勾选状态，“允许”控制用户能否改变勾选；无返回值方法由审计工具比对。
+        names += ["是否被选中", "选中项目", "是否被允许", "允许"]
     for name in names:
         method = methods[name]
         assert (method.return_display_type, [

@@ -44,7 +44,7 @@ _TYPE_START_RE = re.compile(
 _DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*?))?\s*$")
 _CONST_RE = re.compile(r"^\s*(?:extern\s+)?const\s+([\w:\s\*&<>]+?)\s+([A-Za-z_]\w*)\s*(?:=\s*(.*?))?\s*;\s*$")
 _COMPONENT_INTERFACE_RE = re.compile(
-    r"^\s*SULANG_DUI_(PROPERTY|METHOD|EVENT)\s*\((.*?)\)\s*;?\s*$"
+    r"^\s*(?:SULANG_DUI|SU_WIN32)_(PROPERTY|METHOD|EVENT)\s*\((.*?)\)\s*;?\s*$"
 )
 _COMPONENT_CLASS_RE = re.compile(
     r"\bclass\s+(?:(?:[A-Z_][A-Z0-9_]*\s+)*)([A-Za-z_]\w*)"
@@ -572,6 +572,7 @@ class HeaderParser:
                 dui_control=component_meta.get("dui_control", ""),
                 dui_style=component_meta.get("dui_style", ""),
                 dui_events=tuple(component_dui_events),
+                win32_factory=component_meta.get("win32_factory", ""),
                 properties=tuple(interfaces["property"]),
                 methods=tuple(interfaces["method"]),
                 events=tuple(interfaces["event"]),
@@ -613,6 +614,8 @@ class HeaderParser:
             if class_name:
                 declaration = _COMPONENT_INTERFACE_RE.match(stripped)
                 if declaration:
+                    if not is_base and stripped.startswith("SU_WIN32_") != bool(component_meta.get("win32_factory")):
+                        raise ValueError(f"组件 {component_key} 的接口宏与界面框架不匹配")
                     append_interface(declaration.group(1).casefold(), declaration.group(2))
                 elif not stripped or (
                     not stripped.startswith("//")

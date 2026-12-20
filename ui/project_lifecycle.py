@@ -56,16 +56,18 @@ class ProjectLifecycleMixin:
         normalized_directories = tuple(path.resolve() for path in directories if path.is_dir())
         # 文件关联启动时主窗口已经按同一个项目目录完成过一次发现；复用这次
         # 结果，避免窗口刚创建就同步扫描、解析全部支持库两遍。
+        framework = project_metadata.ui_framework(self.document.program.metadata) if hasattr(self, "document") else ""
         bootstrap_root = getattr(self, "_module_registry_bootstrap_root", None)
         if (
             bootstrap_root is not None
+            and self.module_registry.ui_framework == framework
             and project_root is not None
             and Path(project_root).resolve() == bootstrap_root
             and getattr(self, "_module_registry_directories", ()) == normalized_directories
         ):
             self._module_registry_bootstrap_root = None
         else:
-            self.module_registry = self.module_loader.discover(normalized_directories)
+            self.module_registry = self.module_loader.discover(normalized_directories, ui_framework=framework)
             self._module_registry_directories = normalized_directories
         # 模块可以放在任意目录，只通过项目引用记录路径；发现全局目录后
         # 再把引用清单注册进来，保证重新打开项目时仍能查看和参与构建。
@@ -85,8 +87,7 @@ class ProjectLifecycleMixin:
         if hasattr(self, "project_panel"):
             self.project_panel.set_support_libraries(
                 self.module_registry.modules.values(),
-                self.module_registry.component_definitions.values(),
-                self.module_registry.component_event_definitions,
+                component_catalog=self.module_registry.component_catalog(),
             )
         if hasattr(self, "code_tabs"):
             from ui.form_designer import FormDesignerPage
@@ -302,7 +303,13 @@ class ProjectLifecycleMixin:
                 if project_file is None:
                     raise ValueError("从易项目创建需要指定项目保存位置")
                 with staged_new_project(project_file) as staged:
-                    imported = import_e_project(source, staged.parent, name)
+                    from model.window_form import isolated_component_definitions
+                    from modules.loader import ModuleLoader
+
+                    # 易项目窗体仍按 DUI 语义导入，不改变当前项目的组件注册表。
+                    with isolated_component_definitions():
+                        ModuleLoader().discover([ide_application_root() / "lib"], ui_framework="dui")
+                        imported = import_e_project(source, staged.parent, name)
                     program, _ = initialize_default_support_libraries(imported.program, self.module_registry)
                     self.project_service.save(self.project_service.create(program), staged)
                     # 发布前验证分文件源码可以完整重开。

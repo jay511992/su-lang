@@ -128,7 +128,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             path.resolve() for path in bootstrap_directories if path.is_dir()
         )
         self.module_registry = self.module_loader.discover(
-            self._module_registry_directories
+            self._module_registry_directories, ui_framework="win32"
         )
         self.syntax_registry = build_syntax_registry(self.module_registry, ())
         self.build_configuration = self.document.get_build_configuration()
@@ -243,8 +243,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
         self.library_tree = self.project_panel.library_tree
         self.project_panel.set_support_libraries(
             self.module_registry.modules.values(),
-            self.module_registry.component_definitions.values(),
-            self.module_registry.component_event_definitions,
+            component_catalog=self.module_registry.component_catalog(),
         )
         self.project_panel.support_library_selected.connect(self._show_support_library)
         self.project_panel.support_library_enabled_changed.connect(
@@ -2393,7 +2392,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
             page.code_page_requested.connect(self.open_code_page)
             page.previous_location_requested.connect(self.jump_to_previous_location)
             index = self._add_code_tab(page, page.page_name, "form")
-            self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {form.title}")
+            self.code_tabs.setTabToolTip(index, f"窗体设计器 · {form.title}")
         self.code_tabs.setCurrentWidget(page)
         if component_id:
             page.select_component(component_id)
@@ -2893,7 +2892,7 @@ class MainWindow(QMainWindow, BuildMixin, DebugMixin, ProjectLifecycleMixin, Mod
                     page.refresh_navigation()
             elif isinstance(page, FormDesignerPage):
                 self.code_tabs.setTabText(index, page.page_name)
-                self.code_tabs.setTabToolTip(index, f"DUI 窗体设计器 · {page.editor.form.title}")
+                self.code_tabs.setTabToolTip(index, f"窗体设计器 · {page.editor.form.title}")
             elif isinstance(page, ConstantTablePage):
                 self.code_tabs.setTabText(index, page.page_name)
                 self.code_tabs.setTabToolTip(index, "工程常量表 · 双击单元格编辑")

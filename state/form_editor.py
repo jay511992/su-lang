@@ -10,11 +10,11 @@ from model.component_events import EventParameterDefinition, event_definition, e
 from model.form_events import form_event_definition
 from model.identifiers import is_identifier
 from model.window_form import (
-    COMPONENT_DEFINITION_BY_KEY,
     CONTAINER_COMPONENT_KINDS,
     NONVISUAL_COMPONENT_KINDS,
     WindowComponent,
     WindowForm,
+    component_definition,
     normalize_range_component_properties,
 )
 from state.document import ProjectDocument
@@ -51,7 +51,7 @@ class FormEditor:
         *,
         parent_id: str = "",
     ) -> str:
-        definition = COMPONENT_DEFINITION_BY_KEY.get(kind)
+        definition = component_definition(kind)
         if definition is None:
             raise ValueError(f"不支持的窗体组件类型：{kind}")
         form = self.form
@@ -120,7 +120,7 @@ class FormEditor:
             return_type = event.event.return_type
         else:
             component = self._component(form, component_id)
-            definition = COMPONENT_DEFINITION_BY_KEY.get(component.kind)
+            definition = component_definition(component.kind)
             if definition is None or event_name not in definition.events:
                 raise ValueError(f"组件“{component.name}”不支持事件：{event_name}")
             events = component.events
@@ -140,11 +140,16 @@ class FormEditor:
 
         assembly = self.event_assembly()
         handler_name = self._unique_routine_name(assembly, base_name) if assembly is not None else base_name
+        statements = []
+        if return_type == "逻辑型":
+            body = _DEFAULT_IDLE_EVENT_BODY if event_name == "window_idle" else _DEFAULT_BOOLEAN_EVENT_BODY
+            statements.append(Statement(text=body))
+        elif event_name == "feedback":
+            statements.append(Statement(text="返回 (0)"))
         routine = Subroutine(
             name=handler_name,
             return_type=DataType(return_type),
-            statements=[Statement(text=_DEFAULT_IDLE_EVENT_BODY if event_name == "window_idle" else _DEFAULT_BOOLEAN_EVENT_BODY)]
-            if return_type == "逻辑型" else [],
+            statements=statements,
             parameters=self._event_parameter_list(event_name, definitions),
         )
         binding = {**events, event_name: routine.id}
@@ -394,11 +399,15 @@ class FormEditor:
         if not sources:
             return []
         invalid_kind = next(
-            (item.kind for item in sources if item.kind not in COMPONENT_DEFINITION_BY_KEY),
+            (item.kind for item in sources if component_definition(item.kind) is None),
             "",
         )
         if invalid_kind:
             raise ValueError(f"不支持的窗体组件类型：{invalid_kind}")
+        for source in sources:
+            definition = component_definition(source.kind)
+            if definition and (source.library_id or definition.win32) and source.library_id != definition.module_id:
+                raise ValueError(f"不能跨支持库粘贴组件：{source.name}")
         pasted_ids: list[str] = []
 
         def operation(program: Program) -> None:
@@ -620,7 +629,8 @@ def apply_form_property(document: ProjectDocument, kind: str, node_id: str, fiel
             if component is None:
                 raise KeyError(f"找不到窗体组件：{node_id}")
             events = dict(component.events)
-            supported_events = COMPONENT_DEFINITION_BY_KEY[component.kind].events
+            definition = component_definition(component.kind)
+            supported_events = definition.events if definition else ()
             if supported_events:
                 if value:
                     events[supported_events[0]] = str(value)

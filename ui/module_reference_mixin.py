@@ -125,6 +125,10 @@ class ModuleReferenceMixin:
             if manifest is None:
                 raise ValueError(f"找不到支持库：{module_id}")
             manifests = self.module_registry.resolve_dependencies(module_id)
+            framework = project_metadata.ui_framework(self.document.program.metadata)
+            for item in manifests:
+                if item.is_component_library and framework != ("win32" if item.is_win32_component else "dui"):
+                    raise ValueError(f"{item.name} 与当前项目的界面框架不匹配")
             available_ids = set(self.module_registry.modules)
             issues = [
                 f"{item.name}：{message}"

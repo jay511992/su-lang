@@ -40,7 +40,7 @@ def build_commands(program, root, config, compiler, workspace, sources, output, 
         obj = f"llvm_obj_{index}.o"
         commands.append([*flags, "-c", str(source), "-o", obj])
         objects.append(obj)
-    resource = workspace / "SuDuiResources.rc"
+    resource = workspace / ("SuWin32Resources.rc" if project_metadata.ui_framework(program.metadata) == "win32" else "SuDuiResources.rc")
     if resource.is_file():
         commands.append([str(tool_bin / (prefix + "-windres.exe")), "-I", str(workspace),
                          "-i", resource.name, "-o", "llvm_resources.o"])

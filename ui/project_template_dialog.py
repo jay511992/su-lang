@@ -43,6 +43,7 @@ TEMPLATE_ICON_NAMES = {
     "blank": "code_file",
     "console": "syntax_command",
     "window": "form",
+    "window_win32": "form",
     "static_library": "library",
     "dynamic_library": "library_function",
     "module": "assembly",
@@ -127,7 +128,7 @@ class ProjectTemplateDialog(QDialog):
         icons = SolutionIcons()
         for template in self.templates:
             icon_name = TEMPLATE_ICON_NAMES.get(template.id, "program")
-            item = QListWidgetItem(icons.icon(icon_name), template.name)
+            item = QListWidgetItem(icons.icon(icon_name), "窗口程序 (DUI)" if template.id == "window" else template.name)
             item.setData(Qt.ItemDataRole.UserRole, template.id)
             item.setToolTip(template.description)
             item.setSizeHint(QSize(0, 42))
@@ -185,7 +186,7 @@ class ProjectTemplateDialog(QDialog):
         layout.addLayout(type_panel, 1)
         layout.addWidget(self.error_label)
         layout.addWidget(buttons)
-        self.template_list.setCurrentRow(0)
+        self.template_list.setCurrentRow(next((i for i, t in enumerate(self.templates) if t.id == "window_win32"), 0))
 
     def _selection_changed(self, current, _previous) -> None:
         template_id = current.data(Qt.ItemDataRole.UserRole) if current else "console"
@@ -203,7 +204,7 @@ class ProjectTemplateDialog(QDialog):
                 source = Path(self.source_edit.text().strip())
                 self.name_edit.setText(source.stem if source.name else "易项目导入_项目1")
             return
-        if template.ui_framework == "dui":
+        if template.target_kind == "executable" and template.subsystem == "windows":
             initial_text = f"启动窗体：{STARTUP_FORM}（可在设计器中修改标题）"
         else:
             initial_text = (
@@ -214,7 +215,8 @@ class ProjectTemplateDialog(QDialog):
             template.description + (f"\n\n{initial_text}" if initial_text else "")
         )
         if self._default_name:
-            self.name_edit.setText(f"{template.name}_项目1")
+            prefix = "Win32窗口程序" if template.id == "window_win32" else template.name
+            self.name_edit.setText(f"{prefix}_项目1")
 
     def _import_description(self) -> str:
         tool = find_e_packager()

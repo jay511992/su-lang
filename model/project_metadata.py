@@ -164,6 +164,8 @@ def target_metadata_issues(metadata: Mapping[str, object]) -> list[tuple[str, st
         issues.append(("invalid_ui_framework", "UI 框架必须是文本"))
     elif framework not in VALID_UI_FRAMEWORKS:
         issues.append(("invalid_ui_framework", f"不支持的 UI 框架：{framework}"))
+    elif kind == TARGET_KIND_EXECUTABLE and system == SUBSYSTEM_WINDOWS and not framework:
+        issues.append(("missing_window_framework", "窗口项目必须指定 ui_framework（dui 或 win32）"))
     elif framework in (UI_FRAMEWORK_DUI, UI_FRAMEWORK_WIN32) and (kind != TARGET_KIND_EXECUTABLE or system != SUBSYSTEM_WINDOWS):
         issues.append(("invalid_ui_target", f"{framework} 项目必须是 Windows 可执行目标"))
     return issues

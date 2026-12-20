@@ -354,7 +354,7 @@ class ProjectPanel(QWidget):
         self,
         library_item: QTreeWidgetItem,
         manifest,
-        component_definitions: list,
+        component_definitions: Sequence,
         event_definitions: dict,
     ) -> dict[str, int]:
         """把一个支持库注册的组件及其公开接口加入树。"""
@@ -463,6 +463,7 @@ class ProjectPanel(QWidget):
         manifests,
         component_definitions=(),
         component_event_definitions=None,
+        *, component_catalog=None,
     ) -> None:
         """在支持库树中直接展示已发现的 .sulib 支持库列表。"""
         self._library_statistics.clear()
@@ -496,11 +497,12 @@ class ProjectPanel(QWidget):
             item.setData(0, NODE_ROLE, ("support_library", manifest.id))
             item.setData(0, DEFAULT_EXPANDED_ROLE, False)
             self.library_tree.addTopLevelItem(item)
+            catalog = (component_catalog or {}).get(manifest.id)
             component_statistics = self._append_component_nodes(
                 item,
                 manifest,
-                component_definitions,
-                component_event_definitions,
+                catalog.definitions if catalog else component_definitions,
+                {event.key: event for event in catalog.events} if catalog else component_event_definitions,
             )
             self._library_statistics[manifest.id, "components"] = component_statistics
             symbols, parse_error = self._parse_library_symbols(manifest)
@@ -1940,21 +1942,45 @@ class SupportLibraryPage(QWidget):
             self.show_empty()
             return
         self._set_manifest_actions(manifest)
+        is_sdk = manifest.supports_capability("development_sdk")
+        kind = "开发 SDK" if is_sdk else "组件支持库" if manifest.is_component_library else "普通支持库"
+        catalog = self.registry.component_catalog() if self.registry and (is_sdk or manifest.is_component_library) else {}
+        owners = [manifest]
+        if is_sdk and self.registry:
+            # SDK 不直接声明控件，反向查找依赖它的组件库。
+            owners = [
+                item for item in self.registry.modules.values()
+                if item.id in catalog and manifest.id in item.dependencies
+            ]
+        components = [
+            (owner.name, definition)
+            for owner in owners if owner.id in catalog
+            for definition in catalog[owner.id].definitions
+        ]
+        if is_sdk and components:
+            statistics = {"关联组件": len(components)}
         self._show_reference_header(manifest.name, [
             ("支持库 ID", manifest.id), ("版本", manifest.version),
             ("清单版本", manifest.manifest_version), ("API 版本", manifest.api_version),
-            ("ABI", manifest.abi), ("类型", "组件支持库" if manifest.is_component_library else "普通支持库"),
+            ("ABI", manifest.abi), ("类型", kind),
             ("来源目录", manifest.root), ("作者", manifest.author), ("说明", manifest.documentation),
+            ("关联组件库", "、".join(owner.name for owner in owners) if is_sdk else ""),
+            ("解析提示", "；".join(catalog[manifest.id].diagnostics) if manifest.id in catalog else ""),
         ], statistics=statistics)
+        if components:
+            self._add_detail_table(
+                "关联组件" if is_sdk else "组件列表",
+                ("组件名称", "所属支持库", "组件 key", "属性", "方法", "事件", "说明"),
+                ((item.display_name, owner, item.key, len(item.properties), len(item.methods),
+                  len(item.events), item.description) for owner, item in components),
+            )
 
     def _find_component_definition(self, module_id: str, component_key: str):
         """只在指定支持库中查找组件，避免重复 key 显示到错误来源。"""
         if self.registry is None:
             return None
-        definition = self.registry.component_definitions.get(component_key)
-        if definition is None or definition.module_id != module_id:
-            return None
-        return definition
+        catalog = self.registry.component_catalog().get(module_id)
+        return next((item for item in catalog.definitions if item.key == component_key), None) if catalog else None
 
     def _show_component_symbol(
         self,
@@ -1993,13 +2019,19 @@ class SupportLibraryPage(QWidget):
         repeats_last_parameter = False
         statistics = None
         if symbol_kind == "component":
-            rows = base_rows + [
-                ("说明", definition.description or "未填写"),
+            backend_rows = [
+                ("Win32 工厂", definition.win32.factory_key),
+                ("Win32 头文件", definition.win32.header),
+            ] if definition.win32 else [
                 ("DUI 类", getattr(definition.dui, "class_name", "") or "未声明"),
                 ("DUI 头文件", getattr(definition.dui, "header", "") or "未声明"),
                 ("创建方式", getattr(definition.dui, "create_mode", "") or "未声明"),
-                ("实现方式", manifest.effective_component_mode),
                 ("窗口样式", getattr(definition.dui, "style", "") or "未声明"),
+            ]
+            rows = base_rows + [
+                ("说明", definition.description or "未填写"),
+                *backend_rows,
+                ("实现方式", manifest.effective_component_mode),
                 ("名称前缀", definition.name_prefix),
                 ("默认文本", definition.default_text),
                 ("默认尺寸", f"{definition.default_width} × {definition.default_height}"),
@@ -2050,11 +2082,8 @@ class SupportLibraryPage(QWidget):
             ]
             title = f"组件方法 · {routine_name}"
         else:
-            event = (
-                self.registry.component_event_definitions.get(interface_key)
-                if self.registry is not None
-                else None
-            )
+            catalog = self.registry.component_catalog()[manifest.id]
+            event = next((item for item in catalog.events if item.key == interface_key), None)
             parameters = tuple(getattr(event, "parameters", ()))
             routine_name = getattr(event, "display_name", "") or interface_key
             return_type = getattr(event, "return_type", "") or "无返回值"

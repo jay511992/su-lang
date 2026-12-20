@@ -1,0 +1,90 @@
+{
+  "id": "sulang-win32-sdk",
+  "name": "SuLang Win32 原生 UI SDK",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "api_version": "1.0.0",
+  "ide_version": ">=0.1,<1.0",
+  "abi": "source",
+  "author": "SuLang IDE",
+  "description": "为原生 Win32 窗体项目提供应用对象、组件工厂、属性/事件桥和消息分发基础设施。",
+  "kind": "static",
+  "capabilities": [
+    "development_sdk"
+  ],
+  "systems": [
+    "windows-x64",
+    "windows-x86"
+  ],
+  "toolchains": [
+    "llvm-mingw"
+  ],
+  "configurations": [
+    "Debug",
+    "Release",
+    "RelWithDebInfo",
+    "MinSizeRel"
+  ],
+  "files": [
+    "include/su_win32_sdk.h",
+    "include/su_win32_component_api.h",
+    "include/su_win32_resources.h",
+    "include/su_win32_window.h",
+    "src/application.cpp",
+    "src/component_registry.cpp",
+    "src/event_dispatch.cpp",
+    "src/resources.cpp",
+    "src/window_runtime.cpp",
+    "src/window_events.cpp",
+    "include/su_win32_extended.h",
+    "src/extended_controls.cpp",
+    "src/window_services.cpp",
+    "include/su_win32_interfaces.h",
+    "src/component_methods.cpp",
+    "src/control_properties.cpp",
+    "include/su_win32_cursor.h"
+  ],
+  "headers": [
+    "include/su_win32_sdk.h",
+    "include/su_win32_component_api.h",
+    "include/su_win32_resources.h",
+    "include/su_win32_window.h",
+    "include/su_win32_extended.h",
+    "include/su_win32_interfaces.h",
+    "include/su_win32_cursor.h"
+  ],
+  "sources": [
+    "src/application.cpp",
+    "src/component_registry.cpp",
+    "src/event_dispatch.cpp",
+    "src/resources.cpp",
+    "src/window_runtime.cpp",
+    "src/window_events.cpp",
+    "src/extended_controls.cpp",
+    "src/window_services.cpp",
+    "src/component_methods.cpp",
+    "src/control_properties.cpp"
+  ],
+  "include_dirs": [
+    "include"
+  ],
+  "library_dirs": [],
+  "libraries": [
+    "user32",
+    "gdi32",
+    "comctl32",
+    "comdlg32",
+    "gdiplus",
+    "shlwapi",
+    "shell32",
+    "crypt32"
+  ],
+  "runtime_files": [],
+  "compile_definitions": [
+    "UNICODE",
+    "_UNICODE",
+    "SULANG_WIN32_SDK=1"
+  ],
+  "dependencies": [],
+  "documentation": "docs/系统原生UI控件支持库创建方案.md"
+}

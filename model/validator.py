@@ -98,6 +98,8 @@ class ModelValidator:
         self._check_name(program.name, "项目", program.id, issues)
         issues.extend(ValidationIssue("error", code, message, program.id)
                       for code, message in target_metadata_issues(program.metadata))
+        if ui_framework(program.metadata) == "win32" and len(program.forms) != 1:
+            issues.append(ValidationIssue("error", "native_form_count", "Win32 项目当前需要一个主窗体", program.id))
         if ui_framework(program.metadata) == "dui":
             if not program.forms:
                 issues.append(ValidationIssue("error", "missing_form", "DUI 项目至少需要一个窗体", program.id))
@@ -340,6 +342,12 @@ class ModelValidator:
                 self._check_name(component.name, "窗体组件", component.id, issues)
                 self._check_unique(component_names, component.name, "窗体组件", component.id, issues)
                 component_definition = lookup_component(component.kind)
+                if component_definition and (component.library_id or ui_framework(program.metadata) == "win32") and (
+                    component.library_id != component_definition.module_id
+                    or (ui_framework(program.metadata) == "win32") != bool(component_definition.win32)
+                ):
+                    issues.append(ValidationIssue("error", "component_library_mismatch",
+                                                  f"组件 {component.name} 与当前支持库不匹配", component.id))
                 if component_definition is None:
                     issues.append(ValidationIssue("error", "invalid_component_kind", f"不支持的组件类型：{component.kind}", component.id))
                 if min(component.x, component.y) < 0 or component.width < 8 or component.height < 8:

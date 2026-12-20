@@ -58,11 +58,23 @@ DEFAULT_TEMPLATES = (
     ProjectTemplate(
         id="window",
         name="窗口程序",
-        description="使用 DUI 的 Windows 桌面应用，以 _启动窗口 为主窗体。",
+        description="使用 DUI界面支持库的 Windows 桌面应用，以 _启动窗口 为主窗体。",
         target_kind="executable",
         subsystem="windows",
         sample_statements=(),
         ui_framework="dui",
+        initial_content="blank",
+        assembly_name="",
+        code_file_name="",
+    ),
+    ProjectTemplate(
+        id="window_win32",
+        name="窗口程序 (Win32)",
+        description="使用基础组件支持库（Win32）的 Windows 桌面应用，以 _启动窗口 为主窗体。",
+        target_kind="executable",
+        subsystem="windows",
+        sample_statements=(),
+        ui_framework="win32",
         initial_content="blank",
         assembly_name="",
         code_file_name="",
@@ -103,4 +115,4 @@ DEFAULT_TEMPLATES = (
 )
 # 写入项目元数据的模板分类；名称与顺序分别由 JSON 和稳定 ID 顺序决定。
 PROJECT_METADATA_KEYS = ("project_template", "target_kind", "subsystem", "ui_framework")
-TEMPLATE_ORDER = ("blank", "console", "window", "static_library", "dynamic_library", "module")
+TEMPLATE_ORDER = ("blank", "console", "window", "window_win32", "static_library", "dynamic_library", "module")

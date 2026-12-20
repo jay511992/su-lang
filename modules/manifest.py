@@ -141,6 +141,7 @@ class ModuleManifest:
                     dependency_versions.append((dependency_id, version_specifier))
 
         systems = values("systems") or values("platforms") or ("windows-x64",)
+        native = data.get("kind") == "win32_component" or "win32_components" in values("capabilities")
         manifest = cls(
             id=str(data["id"]),
             name=str(data.get("name", data["id"])),
@@ -154,7 +155,7 @@ class ModuleManifest:
             component_mode=str(data.get("component_mode", "")).strip().casefold(),
             component_runtime=str(data.get("component_runtime", "")).strip(),
             component_adapter=str(data.get("component_adapter", "")).strip(),
-            component_entry=str(data.get("component_entry", "SuDuiGetComponentApi")).strip(),
+            component_entry=str(data.get("component_entry", "" if native else "SuDuiGetComponentApi")).strip(),
             platforms=systems,
             include_dirs=values("include_dirs"),
             library_dirs=values("library_dirs"),
@@ -417,12 +418,14 @@ class ModuleManifest:
         if self.component_mode not in {"", "source", "static", "dynamic", "metadata"}:
             raise ValueError(f"组件支持库 component_mode 必须是 metadata、source、static 或 dynamic：{self.id}")
         # Win32 组件首版仅允许源码模式，禁止进入 DUI 动态组件加载链路。
-        if self.is_win32_component and self.component_mode not in {"", "source"}:
+        if self.is_win32_component and self.supports_capability("dui_components"):
+            raise ValueError(f"一个组件支持库只能声明一种界面框架：{self.id}")
+        if self.is_win32_component and self.component_mode != "source":
             raise ValueError(f"Win32 组件支持库首版仅支持 component_mode=source：{self.id}")
         if self.component_entry and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.component_entry):
             raise ValueError(f"组件支持库 component_entry 不是有效导出名：{self.component_entry}")
-        if self.is_win32_component and self.component_entry == "SuDuiGetComponentApi":
-            raise ValueError(f"Win32 组件支持库禁止使用 DUI 组件入口：{self.id}")
+        if self.is_win32_component and (self.component_entry or self.component_runtime or self.component_adapter):
+            raise ValueError(f"Win32 源码组件禁止指定动态入口或适配器：{self.id}")
         if self.is_component_library and self.component_mode:
             mode = self.effective_component_mode
             if mode == "source" and not self.sources:
@@ -507,6 +510,7 @@ class ModuleManifest:
                 "module": "module_library",
                 "component": "dynamic_library",
                 "dui_component": "dynamic_library",
+                "win32_component": "static_library",
             }[self.kind],
             path=str(root),
             include_dirs=include_dirs,

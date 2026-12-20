@@ -1,4 +1,4 @@
-"""六类项目的标准入口、落盘、编译与进程退出码。"""
+"""各类项目的标准入口、落盘、编译与进程退出码。"""
 
 import subprocess
 from dataclasses import replace
@@ -20,21 +20,23 @@ from state.structure_editor import AssemblyEditor
 def test_entry_survives_save_and_generation(tmp_path, template):
     configured = template_by_id(template)
     expected = next(t for t in DEFAULT_TEMPLATES if t.id == template)
-    if template == "window":
+    if template in {"window", "window_win32"}:
         # 模板文件允许独立修改宽高，入口约定仍与内置模板一致。
         expected = replace(expected, window_width=configured.window_width, window_height=configured.window_height)
     assert configured == expected
     doc = ProjectDocument(create_project(template, "入口测试"))
     path = doc.save(tmp_path / "入口测试.suproj")
     loaded = ProjectDocument.load(path)
+    is_window = template in {"window", "window_win32"}
     assert not loaded.load_diagnostics
     program = loaded.program
     assert not entry_issue(program)
-    if template == "window":
+    if is_window:
         assert [form.name for form in program.forms] == ["_启动窗口"]
         assert (program.forms[0].width, program.forms[0].height) == (configured.window_width, configured.window_height)
         assert not list(program.all_subroutines())
-        assert not DuiProjectGenerator().generate(program).diagnostics
+        if template == "window":
+            assert not DuiProjectGenerator().generate(program).diagnostics
         return
     routine, = program.all_subroutines()
     assert routine.name == "_启动子程序"
@@ -50,7 +52,7 @@ def test_entry_survives_save_and_generation(tmp_path, template):
 @pytest.mark.parametrize("template", TEMPLATE_ORDER)
 def test_invalid_entry_is_reported_on_save_and_generation(tmp_path, template):
     doc = ProjectDocument(create_project(template))
-    if template == "window":
+    if template in {"window", "window_win32"}:
         doc.program.forms[0].name = "其他窗口"
         expected = "_启动窗口"
     else:
@@ -145,7 +147,7 @@ def test_dialog_describes_all_builtin_entries(qtbot):
             continue
         dialog.template_list.setCurrentRow(index)
         description = dialog.template_info_description.text()
-        if template.id == "window":
+        if template.id in {"window", "window_win32"}:
             assert "_启动窗口" in description and "_启动子程序" not in description
         else:
             assert "_启动子程序" in description and "整数型" in description

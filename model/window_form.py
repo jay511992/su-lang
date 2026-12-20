@@ -85,7 +85,7 @@ class ComponentInterfaceDefinition:
 
 @dataclass(frozen=True, slots=True)
 class ComponentDefinition:
-    """描述设计器、校验器和 DUI 生成器共同支持的组件类型。"""
+    """描述设计器、校验器和 DUI/Win32 生成器共同支持的组件类型。"""
 
     key: str
     display_name: str
@@ -99,6 +99,7 @@ class ComponentDefinition:
     properties: tuple[str, ...] = ()
     preview: ComponentPreviewDefinition | None = None
     dui: ComponentDuiDefinition | None = None
+    win32: ComponentWin32Definition | None = None
     module_id: str = ""
     property_defaults: tuple[tuple[str, Any], ...] = ()
     property_interfaces: tuple[ComponentInterfaceDefinition, ...] = ()
@@ -430,9 +431,9 @@ def _replace_components(items: dict[str, ComponentDefinition]) -> None:
         COMPONENT_DEFINITIONS[:] = definitions.values()
 
 
-def reset_component_definitions() -> None:
+def reset_component_definitions(*, include_builtin: bool = True) -> None:
     """清除上一次支持库扫描的动态组件，恢复内置组件集合。"""
-    _replace_components({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS})
+    _replace_components({item.key: item for item in _BUILTIN_COMPONENT_DEFINITIONS} if include_builtin else {})
 
 
 @contextmanager
@@ -469,7 +470,7 @@ def default_component_properties(kind: str) -> dict[str, Any]:
     return {
         key: deepcopy(value)
         for key, value in definition.property_defaults
-        if key != "text"
+        if key != "text" and not (definition.win32 and key in COMPONENT_GEOMETRY_PROPERTIES)
     }
 
 
@@ -527,9 +528,13 @@ class WindowComponent:
     locked: bool = False
     events: dict[str, str] = field(default_factory=dict)
     properties: dict[str, Any] = field(default_factory=dict)
+    library_id: str = ""
 
     def __post_init__(self) -> None:
         """统一补齐组件声明中的默认属性。"""
+        definition = component_definition(self.kind)
+        if self.library_id and (not definition or definition.module_id != self.library_id):
+            return
         normalized_properties = default_component_properties(self.kind)
         normalized_properties.update(deepcopy(self.properties))
         normalize_range_component_properties(self.kind, normalized_properties)
@@ -539,6 +544,7 @@ class WindowComponent:
         return {
             "id": self.id,
             "kind": self.kind,
+            "library_id": self.library_id,
             "name": self.name,
             "text": self.text,
             "x": self.x,
@@ -578,6 +584,7 @@ class WindowComponent:
         return cls(
             id=str(data.get("id") or _new_id("component")),
             kind=kind,
+            library_id=str(data.get("library_id", "")),
             name=str(data.get("name", "标签1")),
             text=str(data.get("text", "")),
             x=geometry["x"],
@@ -679,6 +686,7 @@ class WindowForm:
             raise ValueError(f"不支持的窗体组件类型：{kind}")
         return WindowComponent(
             kind=kind,
+            library_id=definition.module_id,
             name=self.next_component_name(kind),
             text=definition.default_text,
             x=max(0, int(x)),

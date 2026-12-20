@@ -264,3 +264,46 @@ def test_call_properties_use_library_parameter_names(qtbot):
         assert [field.name for field in fields] == [parameter]
         assert parameter in signature
 
+
+
+def test_component_browser_is_independent_of_project_framework(qtbot):
+    from model.project_templates import create_project
+    from model.window_form import component_definition, isolated_component_definitions
+    from state.document import ProjectDocument
+    from ui.main_window import MainWindow
+
+    with isolated_component_definitions():
+        window = MainWindow()
+        qtbot.addWidget(window)
+        window.autosave_timer.stop()
+        panel = window.project_panel
+        page = window.support_library_page
+        for template in (None, "window_win32", "window"):
+            if template:
+                window._activate_project_document(ProjectDocument(create_project(template)))
+            active = component_definition("button")
+            native = "sulang-win32-controls"
+            assert panel.locate_support_library("sulang-win32-sdk")
+            assert "关联组件库：基础组件支持库" in page.detail_header.text()
+            assert "关联组件 22 项" in page.detail_header.text()
+            table = page.detail_tables.currentWidget().model()
+            assert table.rowCount() == 22
+            assert all(table.index(i, 1).data() == "基础组件支持库" for i in range(22))
+            assert panel.locate_support_library(native)
+            assert "组件 22 项" in page.detail_header.text()
+            group = _child_by_text(panel.library_tree.currentItem(), "组件")
+            assert group.childCount() == 22
+            button = _child_by_text(group, "按钮")
+            panel.library_tree.setCurrentItem(button)
+            assert "Win32 工厂：button" in page.detail_header.text()
+            assert "DUI 类" not in page.detail_header.text()
+            panel.library_tree.setCurrentItem(_child_by_text(_child_by_text(button, "属性"), "按钮类型"))
+            assert "button_type" in page.detail_header.text()
+            panel.library_tree.setCurrentItem(_child_by_text(_child_by_text(button, "事件"), "被单击"))
+            assert "用户单击组件时触发" in page.detail_header.text()
+            assert panel.locate_support_library("sulang-dui-controls")
+            dui = _child_by_text(panel.library_tree.currentItem(), "组件")
+            panel.library_tree.setCurrentItem(_child_by_text(dui, "按钮"))
+            assert "DUI 类" in page.detail_header.text()
+            assert component_definition("button") is active
+            assert bool(active.win32) == (template != "window")

@@ -94,6 +94,11 @@ class DuiProjectGenerator:
             raise ValueError("DUI 项目至少需要一个窗体，请创建“_启动窗口”")
         if len(program.forms) > 1:
             raise ValueError("当前 DUI 生成器暂只支持一个主窗体")
+        for component in program.forms[0].components:
+            if component.library_id:
+                definition = component_definition(component.kind)
+                if not definition or not definition.dui or component.library_id != definition.module_id:
+                    raise ValueError(f"{component.name} 的支持库与 DUI 项目不匹配")
         project = self.cpp_generator.generate(
             program,
             project_root,

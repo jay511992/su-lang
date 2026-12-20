@@ -421,15 +421,19 @@ class CppGenerator:
             component.name: component.kind
             for form in program.forms
             for component in form.components
-        } if self._ui_framework == "dui" else {}
+        } if self._ui_framework in {"dui", "win32"} else {}
+        if self._ui_framework == "win32":
+            self._component_names.update({form.name: "window" for form in program.forms})
         self._component_properties.clear()
         self._component_methods.clear()
         self._typed_component_methods.clear()
         self._component_property_types.clear()
         for name, kind in self._component_names.items():
-            if kind not in BUILTIN_COMPONENT_KEYS:
+            if self._ui_framework == "dui" and kind not in BUILTIN_COMPONENT_KEYS:
                 continue
             aliases = [("标题", "get_text"), ("内容", "get_text"), ("文本", "get_text"), ("启用", "get_enabled")]
+            if self._ui_framework == "win32" and kind in NONVISUAL_COMPONENT_KINDS:
+                aliases = []
             # 「可见」为旧工程别名，「可视」遵守当前组件声明。
             if kind not in NONVISUAL_COMPONENT_KINDS:
                 aliases.extend((("可见", "get_visible"), ("可视", "get_visible")))
@@ -456,7 +460,7 @@ class CppGenerator:
                             member_access = f"{access}.{label}"
                             self._component_properties[member_access] = (name, key)
                             self._component_property_types[member_access] = member_type
-                    if kind in {"combo", "listbox"} and prop.key == "current_index":
+                    if kind in {"combo", "combobox", "listbox"} and prop.key == "current_index":
                         self._component_properties[f"{name}.当前索引"] = (name, prop.key)
                         self._component_property_types[f"{name}.当前索引"] = prop.type_name
                 for method in definition.method_interfaces:
@@ -1558,6 +1562,14 @@ class CppGenerator:
                 break
             owner = target.name.rpartition(".")[0]
             method = self._typed_component_methods[target.name]
+            if self._ui_framework == "win32":
+                params = method.parameters
+                supplied = target.arguments
+                if ((not method.repeat_last_parameter and len(supplied) > len(params))
+                        or any(not p.is_optional and (i >= len(supplied) or not supplied[i].strip())
+                               for i, p in enumerate(params))):
+                    self._library_diagnostics.append(f"{target.name} 的参数数量或必填参数不正确")
+                    return value
             result = {
                 "整数型": "call_integer", "逻辑型": "call_boolean", "文本型": "call_text",
                 "整数型数组": "call_integer_array",
@@ -1813,6 +1825,7 @@ class CppGenerator:
         lines = [
             "cmake_minimum_required(VERSION 3.20)",
             f"project({self._target_name(program)} LANGUAGES C CXX RC)" if self._ui_framework == "dui"
+            else f"project({self._target_name(program)} LANGUAGES CXX RC)" if self._ui_framework == "win32"
             else f"project({self._target_name(program)} LANGUAGES CXX)",
             "set(CMAKE_CXX_STANDARD 20)",
             "set(CMAKE_CXX_STANDARD_REQUIRED ON)",
@@ -2129,7 +2142,12 @@ class CppGenerator:
         prop = re.sub(r"\s*\.\s*", ".", match.group("prop"))
         quoted_name = self._cpp_string(name)
         interface = self._component_properties.get(f"{name}.{prop}")
-        if prop in {"标题", "内容", "文本"} or interface == (name, "get_text"):
+        if (self._ui_framework == "win32" and self._component_names[name] in NONVISUAL_COMPONENT_KINDS
+                and interface is None):
+            self._library_diagnostics.append(f"非可视组件不支持该属性：{name}.{prop}")
+            return f"// E: {text}"
+        if (prop in {"标题", "内容", "文本"} and self._component_names[name] != "common_dialog"
+                or interface == (name, "get_text")):
             # 右侧既可以是字面量，也可以是模块方法、变量等字符串表达式。
             # 字面量继续走 _cpp_string，避免中文引号被 _expression 当普通文本。
             if len(raw_value) >= 2 and raw_value[0] in "“\"" and raw_value[-1] in "”\"":
@@ -2147,6 +2165,9 @@ class CppGenerator:
                 bool_value = self._expression(raw_value, condition=True)
             return f"sulang::component_bridge::{function}({quoted_name}, {bool_value});"
         if interface is not None:
+            if self._ui_framework == "win32" and not self._native_runtime_property(interface[1]):
+                self._library_diagnostics.append(f"{name}.{prop} 仅支持在设计器中设置")
+                return f"// E: {text}"
             if interface[1] == "allow_multiline":
                 diagnostic = f"{name}.是否允许多行在窗口创建时应用，请在窗体设计器设置"
                 if diagnostic not in self._library_diagnostics:
@@ -2644,6 +2665,17 @@ class CppGenerator:
         parts.append(tail)
         return "".join(parts)
 
+    @staticmethod
+    def _native_runtime_property(key: str) -> bool:
+        return key in {
+            "get_text", "get_enabled", "get_visible", "left", "top", "width", "height",
+            "disabled", "checked", "read_only", "focused", "max_length", "items", "current_index",
+            "minimum", "maximum", "value", "date", "image", "file_name", "interval",
+            CURSOR_PROPERTY, "tag", "url", "tab_stop", "tab_order", "font_size", "font_family", "font_bold", "font_italic",
+            "selection_start", "selection_length", "selected_text", "title", "filter", "initial_directory",
+            "default_extension",
+        }
+
     def _rewrite_component_access(self, value: str) -> str:
         """此方法只处理字符串外的片段；同名局部变量优先。"""
         def replace(match: re.Match[str]) -> str:
@@ -2652,6 +2684,10 @@ class CppGenerator:
                 return match.group()
             key = f"{owner}." + re.sub(r"\s*\.\s*", ".", member)
             interface = (self._component_methods if call else self._component_properties).get(key)
+            if (self._ui_framework == "win32" and owner in self._component_names
+                    and (interface is None or (not call and not self._native_runtime_property(interface[1])))):
+                self._library_diagnostics.append(f"原生组件不支持该运行时接口：{key}")
+                return match.group()
             if interface is None:
                 return match.group()
             name, symbol = interface

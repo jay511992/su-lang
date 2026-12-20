@@ -12,7 +12,7 @@
 - `name`、`description`：新建项目界面显示文本。
 - `target_kind`：`executable`、`static`、`shared` 或 `module`。
 - `subsystem`：`console`、`windows` 或 `library`。
-- `ui_framework`：可选 UI 框架；`dui` 表示项目使用 DUI 窗体模型和 LLVM-MinGW 构建链。
+- `ui_framework`：窗口项目必填。`dui` 使用 DUI界面支持库，`win32` 使用基础组件支持库，均使用 LLVM-MinGW 构建。
 - `window_width`、`window_height` 为启动窗口宽度和高度，单位为像素。缺省时使用内置回退值 960 和 640。宽度范围为 240 到 10000，高度范围为 160 到 10000，均须填写整数。修改模板仅影响之后新建的项目。
 - `initial_content`：必填。窗口程序使用 `blank`，其余内置模板使用 `startup` 或 `library`。
 - `assembly_name`、`code_file_name`、`routine_name`：初始程序集、源码文件和子程序名称。

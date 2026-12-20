@@ -674,10 +674,26 @@ public:
             int index = -1;
             if (!json_int(json, index)) return kInvalidValue;
             select(index);
-        } else if (std::strcmp(name, "checked_indices") == 0 && !tabs_) {
+        } else if (tabs_) {
+            return kUnsupported;
+        } else if (std::strcmp(name, "checked_indices") == 0) {
             std::wstring indices;
             if (!json_string(json, indices)) return kInvalidValue;
             update_checks(indices);
+        } else if (std::strcmp(name, "single_check") == 0) {
+            if (!json_bool(json, single_check_)) return kInvalidValue;
+            enforce_single_check(first_checked());
+        } else if (std::strcmp(name, "row_spacing") == 0) {
+            int spacing = 0;
+            if (!json_int(json, spacing)) return kInvalidValue;
+            row_spacing_ = (std::clamp)(spacing, 0, 255);
+            apply_row_spacing();
+        } else if (std::strcmp(name, "text_color") == 0) {
+            if (!json_color(json, text_color_)) return kInvalidValue;
+            ListView_SetTextColor(child(), native_color(text_color_, COLOR_WINDOWTEXT));
+        } else if (std::strcmp(name, "background_color") == 0) {
+            if (!json_color(json, background_color_)) return kInvalidValue;
+            apply_background();
         } else return kUnsupported;
         return kSuccess;
     }
@@ -689,7 +705,7 @@ public:
     }
 
     int call_extended_method(const char* name, const char* json, std::string& result) override {
-        if (!tabs_) return ExtendedControl::call_extended_method(name, json, result);
+        if (!tabs_) return list_command(name, json, result);
         if (std::strcmp(name, "tab_count") == 0) {
             result = std::to_string(titles_.size());
             return kSuccess;
@@ -718,8 +734,24 @@ public:
     }
 
     bool extended_integer(const char* name, int& value) const override {
-        if (std::strcmp(name, "current_index") != 0) return false;
-        value = tabs_ ? TabCtrl_GetCurSel(child()) : ListView_GetNextItem(child(), -1, LVNI_SELECTED);
+        if (std::strcmp(name, "current_index") == 0) {
+            value = tabs_ ? TabCtrl_GetCurSel(child()) : ListView_GetNextItem(child(), -1, LVNI_SELECTED);
+            return true;
+        }
+        if (tabs_) return false;
+        if (std::strcmp(name, "row_spacing") == 0) {
+            value = row_spacing_;
+        } else if (std::strcmp(name, "text_color") == 0) {
+            value = static_cast<int>(ListView_GetTextColor(child()));
+        } else if (std::strcmp(name, "background_color") == 0) {
+            value = static_cast<int>(ListView_GetBkColor(child()));
+        } else return false;
+        return true;
+    }
+
+    bool extended_bool(const char* name, bool& value) const override {
+        if (tabs_ || std::strcmp(name, "single_check") != 0) return false;
+        value = single_check_;
         return true;
     }
 
@@ -789,12 +821,19 @@ protected:
             notify_component(*this, L"tabchanged");
         } else if (!tabs_ && msg.code == NM_DBLCLK) {
             notify_component(*this, L"checklistdoubleclick");
+        } else if (!tabs_ && msg.code == LVN_ITEMCHANGING) {
+            // “允许”为假的项目拒绝用户改变勾选状态；程序内部修改时 building_ 已拦截在前。
+            const auto& item = reinterpret_cast<const NMLISTVIEW&>(msg);
+            const bool check_changed = (item.uChanged & LVIF_STATE)
+                && (item.uOldState & LVIS_STATEIMAGEMASK) != (item.uNewState & LVIS_STATEIMAGEMASK);
+            if (check_changed && !is_allowed(item.iItem)) return TRUE;
         } else if (!tabs_ && msg.code == LVN_ITEMCHANGED) {
             const auto& item = reinterpret_cast<const NMLISTVIEW&>(msg);
             if ((item.uNewState & LVIS_SELECTED) && !(item.uOldState & LVIS_SELECTED)) {
                 notify_component(*this, L"checklistselection");
             }
             if ((item.uOldState & LVIS_STATEIMAGEMASK) != (item.uNewState & LVIS_STATEIMAGEMASK)) {
+                enforce_single_check(item.iItem);
                 notify_component(*this, L"checkstatechanged");
             }
         }
@@ -806,7 +845,10 @@ private:
         building_ = true;
         ::SendMessageW(child(), WM_SETREDRAW, FALSE, 0);
         if (tabs_) TabCtrl_DeleteAllItems(child());
-        else ListView_DeleteAllItems(child());
+        else {
+            ListView_DeleteAllItems(child());
+            allowed_.clear();
+        }
         for (size_t i = 0; i < items.size(); ++i) {
             if (tabs_) {
                 TCITEMW item{};
@@ -815,10 +857,10 @@ private:
                 TabCtrl_InsertItem(child(), i, &item);
             } else {
                 LVITEMW item{};
-                item.mask = LVIF_TEXT;
+                item.mask = LVIF_TEXT | LVIF_PARAM;
                 item.iItem = static_cast<int>(i);
                 item.pszText = items[i].data();
-                ListView_InsertItem(child(), &item);
+                insert_list_item(item);
             }
         }
         ::SendMessageW(child(), WM_SETREDRAW, TRUE, 0);
@@ -856,6 +898,184 @@ private:
         building_ = false;
     }
 
+    // 列表命令统一入口：项目索引一律零基，越界返回失败值，与 duilib 列表框语义一致。
+    int list_command(const char* name, const char* json, std::string& result) {
+        const EventArguments args(json);
+        const int count = ListView_GetItemCount(child());
+        const auto bounded = [count](long long index) {
+            return index >= 0 && index < count ? static_cast<int>(index) : -1;
+        };
+        if (std::strcmp(name, "item_count") == 0) {
+            result = std::to_string(count);
+        } else if (std::strcmp(name, "top_index") == 0) {
+            result = std::to_string(ListView_GetTopIndex(child()));
+        } else if (std::strcmp(name, "item_value") == 0) {
+            LVITEMW item{};
+            item.mask = LVIF_PARAM;
+            item.iItem = bounded(args.integer_value(0));
+            result = std::to_string(item.iItem < 0 || !ListView_GetItem(child(), &item) ? -1 : static_cast<int>(item.lParam));
+        } else if (std::strcmp(name, "set_item_value") == 0) {
+            LVITEMW item{};
+            item.mask = LVIF_PARAM;
+            item.iItem = bounded(args.integer_value(0));
+            item.lParam = static_cast<LPARAM>(args.integer_value(1));
+            result = ListView_SetItem(child(), &item) ? "true" : "false";
+        } else if (std::strcmp(name, "item_text") == 0) {
+            result = json_string_value(item_text(bounded(args.integer_value(0))));
+        } else if (std::strcmp(name, "set_item_text") == 0) {
+            const int index = bounded(args.integer_value(0));
+            const auto text = utf8_to_wide(args.string_value(1).c_str());
+            if (index >= 0) {
+                LVITEMW item{};
+                item.iSubItem = 0;
+                item.pszText = const_cast<wchar_t*>(text.c_str());
+                ::SendMessageW(child(), LVM_SETITEMTEXTW, static_cast<WPARAM>(index), reinterpret_cast<LPARAM>(&item));
+            }
+            result = index >= 0 ? "true" : "false";
+        } else if (std::strcmp(name, "add_item") == 0 || std::strcmp(name, "insert_item") == 0) {
+            const bool insert = std::strcmp(name, "insert_item") == 0;
+            const long long requested = insert ? args.integer_value(0) : count;
+            const int position = insert ? (requested < 0 || requested > count ? -1 : static_cast<int>(requested)) : count;
+            const auto text = utf8_to_wide(args.string_value(insert ? 1 : 0).c_str());
+            const int value = static_cast<int>(args.integer_value(insert ? 2 : 1));
+            LVITEMW item{};
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.iItem = position;
+            item.pszText = const_cast<wchar_t*>(text.c_str());
+            item.lParam = static_cast<LPARAM>(value);
+            result = std::to_string(position < 0 ? -1 : insert_list_item(item));
+        } else if (std::strcmp(name, "delete_item") == 0) {
+            const int index = bounded(args.integer_value(0));
+            if (index >= 0) {
+                building_ = true;
+                ListView_DeleteItem(child(), index);
+                building_ = false;
+                if (static_cast<size_t>(index) < allowed_.size()) allowed_.erase(allowed_.begin() + index);
+            }
+            result = index >= 0 ? "true" : "false";
+        } else if (std::strcmp(name, "select_item_text") == 0) {
+            const auto prefix = utf8_to_wide(args.string_value(0).c_str());
+            int found = -1;
+            for (int i = 0; i < count && found < 0; ++i) {
+                if (item_text(i).starts_with(prefix)) {
+                    select(i);
+                    found = i;
+                }
+            }
+            result = std::to_string(found);
+        } else if (std::strcmp(name, "set_top_index") == 0) {
+            const int index = bounded(args.integer_value(0));
+            if (index >= 0) ListView_EnsureVisible(child(), index, FALSE);
+            result = index >= 0 ? "true" : "false";
+        } else if (std::strcmp(name, "is_item_checked") == 0) {
+            const int index = bounded(args.integer_value(0));
+            result = index >= 0 && ListView_GetCheckState(child(), index) ? "true" : "false";
+        } else if (std::strcmp(name, "set_item_checked") == 0) {
+            const int index = bounded(args.integer_value(0));
+            if (index >= 0) {
+                const bool before = ListView_GetCheckState(child(), index) != 0;
+                building_ = true;
+                ListView_SetCheckState(child(), index, args.boolean_value(1, true));
+                building_ = false;
+                enforce_single_check(index);
+                if (before != (ListView_GetCheckState(child(), index) != 0)) {
+                    notify_component(*this, L"checkstatechanged");
+                }
+            }
+            result = index >= 0 ? "true" : "false";
+        } else if (std::strcmp(name, "is_item_allowed") == 0) {
+            result = is_allowed(bounded(args.integer_value(0))) ? "true" : "false";
+        } else if (std::strcmp(name, "set_item_allowed") == 0) {
+            const int index = bounded(args.integer_value(0));
+            if (index >= 0) allowed_[static_cast<size_t>(index)] = args.boolean_value(1, true);
+            result = index >= 0 ? "true" : "false";
+        } else return kUnsupported;
+        return kSuccess;
+    }
+
+    // 插入条目并同步“允许”标记；返回实际插入位置，失败返回 -1。
+    int insert_list_item(const LVITEMW& item) {
+        const int index = ListView_InsertItem(child(), &item);
+        if (index >= 0) allowed_.insert(allowed_.begin() + index, true);
+        return index;
+    }
+
+    // MinGW 的 ListView_GetItemText 是语句宏，这里直接发 LVM_GETITEMTEXTW 以取得返回长度。
+    std::wstring item_text(int index) const {
+        std::wstring buffer(256, L'\0');
+        while (index >= 0) {
+            LVITEMW item{};
+            item.iSubItem = 0;
+            item.cchTextMax = static_cast<int>(buffer.size());
+            item.pszText = buffer.data();
+            const auto length = static_cast<int>(::SendMessageW(
+                child(), LVM_GETITEMTEXTW, static_cast<WPARAM>(index), reinterpret_cast<LPARAM>(&item)));
+            if (length < item.cchTextMax - 1) {
+                buffer.resize(static_cast<size_t>(length));
+                return buffer;
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+        return {};
+    }
+
+    bool is_allowed(int index) const {
+        return index >= 0 && (static_cast<size_t>(index) >= allowed_.size() || allowed_[static_cast<size_t>(index)]);
+    }
+
+    int first_checked() const {
+        const int count = ListView_GetItemCount(child());
+        for (int i = 0; i < count; ++i) {
+            if (ListView_GetCheckState(child(), i)) return i;
+        }
+        return -1;
+    }
+
+    // 单选：只保留 index 的勾选，其余项目全部取消；不触发“选中状态被改变”事件。
+    void enforce_single_check(int index) {
+        if (!single_check_ || index < 0 || !ListView_GetCheckState(child(), index)) return;
+        building_ = true;
+        const int count = ListView_GetItemCount(child());
+        for (int i = 0; i < count; ++i) {
+            if (i != index && ListView_GetCheckState(child(), i)) ListView_SetCheckState(child(), i, FALSE);
+        }
+        building_ = false;
+    }
+
+    // 报表视图的行高跟随小图标列表的高度，用 1 像素宽的空图像列表撑出行间距。
+    void apply_row_spacing() {
+        if (auto* previous = ListView_SetImageList(child(), nullptr, LVSIL_SMALL)) ::ImageList_Destroy(previous);
+        if (row_spacing_ <= 0) return;
+        const int height = text_height() + row_spacing_;
+        if (HIMAGELIST images = ::ImageList_Create(1, (std::max)(height, 1), ILC_COLOR32, 1, 1)) {
+            ListView_SetImageList(child(), images, LVSIL_SMALL);
+        }
+    }
+
+    int text_height() const {
+        HDC dc = ::GetDC(child());
+        if (!dc) return 0;
+        auto* font = reinterpret_cast<HFONT>(::SendMessageW(child(), WM_GETFONT, 0, 0));
+        auto* previous = font ? static_cast<HFONT>(::SelectObject(dc, font)) : nullptr;
+        TEXTMETRICW metrics{};
+        const int height = ::GetTextMetricsW(dc, &metrics) ? metrics.tmHeight : 0;
+        if (previous) ::SelectObject(dc, previous);
+        ::ReleaseDC(child(), dc);
+        return height;
+    }
+
+    void apply_background() {
+        const auto color = native_color(background_color_, COLOR_WINDOW);
+        ListView_SetBkColor(child(), color);
+        ListView_SetTextBkColor(child(), color);
+    }
+
+    // SuLang 颜色为 ARGB；0 表示透明，退回系统色。
+    static COLORREF native_color(uint32_t argb, int system) {
+        if (argb == 0) return ::GetSysColor(system);
+        return RGB((argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff);
+    }
+
     void update_pages() {
         if (!tabs_) return;
         const int page = TabCtrl_GetCurSel(child());
@@ -866,6 +1086,12 @@ private:
 
     std::vector<std::pair<DuiLib::CControlUI*, int>> pages_;
     std::vector<std::wstring> titles_;
+    // 与列表条目一一对应：是否允许用户改变该项目勾选状态。
+    std::vector<bool> allowed_;
+    uint32_t text_color_ = 0xff000000u;
+    uint32_t background_color_ = 0xffffffffu;
+    int row_spacing_ = 0;
+    bool single_check_ = false;
     const bool tabs_;
     bool building_ = false;
 };

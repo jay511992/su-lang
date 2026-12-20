@@ -101,13 +101,16 @@ try {
         New-Item -ItemType Directory -Path $ToolStage | Out-Null
         $ToolFiles = @(
             "README.md", "package_windows.ps1", "build_llvm_libraries.py",
-            "generate_release_manifest.py",
+            "generate_release_manifest.py", "build_win32_designer.py",
             "validate_support_library.py", "probe_agent_compatibility.py",
             "benchmark_performance.py", "benchmark_editing.py", "benchmark_new_subroutine.py"
         )
         # 原生设计宿主静态链接，未附带 MSVC 的便携包也能使用。
         if (Test-Path -LiteralPath (Join-Path $ToolSource "SuDuiDesigner-v2.exe") -PathType Leaf) {
             $ToolFiles += "SuDuiDesigner-v2.exe"
+        }
+        if (Test-Path -LiteralPath (Join-Path $ToolSource "SuWin32Designer-v3.exe") -PathType Leaf) {
+            $ToolFiles += "SuWin32Designer-v3.exe"
         }
         foreach ($ToolFile in $ToolFiles) {
             Copy-Item -LiteralPath (Join-Path $ToolSource $ToolFile) -Destination $ToolStage

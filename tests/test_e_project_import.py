@@ -645,6 +645,7 @@ def test_template_dialog_exposes_import_entry(qtbot) -> None:
     qtbot.addWidget(dialog)
     first = dialog.template_list.item(0)
     assert first.data(Qt.ItemDataRole.UserRole) == E_PROJECT_TEMPLATE_ID
+    dialog.template_list.setCurrentItem(first)
     assert dialog.source_row.isHidden() is False
     values = dialog.values()
     assert len(values) == 4

@@ -208,6 +208,7 @@ class LibraryComponent:
     dui_control: str = ""
     dui_style: str = ""
     dui_events: tuple[tuple[str, str, str], ...] = ()
+    win32_factory: str = ""  # 引用 SDK 工厂 key，如 "button"、"edit"
     properties: tuple[LibraryComponentInterface, ...] = ()
     methods: tuple[LibraryComponentInterface, ...] = ()
     events: tuple[LibraryComponentInterface, ...] = ()

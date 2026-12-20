@@ -22,6 +22,7 @@ from model.window_form import (
     ComponentDuiEventDefinition,
     ComponentInterfaceDefinition,
     ComponentPreviewDefinition,
+    ComponentWin32Definition,
 )
 from modules.header_parser import HeaderParser
 from modules.manifest import ModuleManifest
@@ -52,8 +53,20 @@ def _header_include_name(manifest: ModuleManifest, header: Path) -> str:
     return header.name
 
 
-def _validate_component(component: LibraryComponent, source: Path) -> None:
-    """校验头文件元数据，尽早报告不可生成的组件定义。"""
+def _validate_component(
+    component: LibraryComponent,
+    source: Path,
+    manifest: ModuleManifest | None = None,
+) -> None:
+    """校验头文件元数据，尽早报告不可生成的组件定义。
+
+    按 manifest 类型分支校验：
+      - Win32 组件：必须有 @win32_factory，不强制 @dui_create/@dui_control
+      - DUI 组件：必须有 @dui_create/@dui_control，@win32_factory 禁止
+    manifest 为 None 时按 DUI 规则校验（向后兼容）。
+    """
+    is_win32 = manifest is not None and manifest.is_win32_component
+
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", component.key):
         raise ValueError(f"组件 key 无效：{component.key}")
     if not component.display_name:
@@ -62,14 +75,25 @@ def _validate_component(component: LibraryComponent, source: Path) -> None:
         raise ValueError(f"组件 {component.key} 的 C++ 类名无效：{component.class_name}")
     if not 1 <= component.default_width <= 4096 or not 1 <= component.default_height <= 4096:
         raise ValueError(f"组件 {component.key} 的 @default_size 必须在 1 到 4096 之间")
-    if component.dui_create_mode not in {"xml", "code"}:
-        raise ValueError(f"组件 {component.key} 的 @dui_create 只支持 xml 或 code")
-    if component.dui_create_mode == "xml" and not component.dui_control:
-        raise ValueError(f"组件 {component.key} 的 @dui_control 必须声明 duilib 控件标签")
-    if component.dui_control and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", component.dui_control):
-        raise ValueError(f"组件 {component.key} 的 @dui_control 不是有效的 duilib 控件标签")
-    if not re.fullmatch(r"[A-Za-z0-9_=\"#%,.()|\- ]*", component.dui_style):
-        raise ValueError(f"组件 {component.key} 的 @dui_style 包含不安全字符")
+
+    if is_win32:
+        # Win32 组件：必须声明工厂 key；dui_create/dui_control 可选
+        if not component.win32_factory:
+            raise ValueError(f"Win32 组件 {component.key} 缺少 @win32_factory")
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", component.win32_factory):
+            raise ValueError(f"Win32 组件 {component.key} 的 @win32_factory 必须是小写字母开头的标识符")
+    else:
+        # DUI 组件：强校验 dui_create / dui_control
+        if component.dui_create_mode not in {"xml", "code"}:
+            raise ValueError(f"组件 {component.key} 的 @dui_create 只支持 xml 或 code")
+        if component.dui_create_mode == "xml" and not component.dui_control:
+            raise ValueError(f"组件 {component.key} 的 @dui_control 必须声明 duilib 控件标签")
+        if component.dui_control and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", component.dui_control):
+            raise ValueError(f"组件 {component.key} 的 @dui_control 不是有效的 duilib 控件标签")
+        if not re.fullmatch(r"[A-Za-z0-9_=\"#%,.()|\- ]*", component.dui_style):
+            raise ValueError(f"组件 {component.key} 的 @dui_style 包含不安全字符")
+        if component.win32_factory:
+            raise ValueError(f"DUI 组件 {component.key} 不应声明 @win32_factory")
     for kind, interfaces in (
         ("属性", component.properties),
         ("方法", component.methods),
@@ -107,7 +131,7 @@ def _build_definition(
     header: Path,
 ) -> tuple[ComponentDefinition, tuple[ComponentEventDefinition, ...]]:
     """把头文件解析模型转换成设计器和生成器共享模型。"""
-    _validate_component(component, header)
+    _validate_component(component, header, manifest)
     property_interfaces = tuple(
         ComponentInterfaceDefinition(
             key=item.key,
@@ -177,15 +201,27 @@ def _build_definition(
         if component.preview_qt_class
         else None
     )
-    dui = ComponentDuiDefinition(
-        class_name=component.dui_control or component.class_name,
-        header=_header_include_name(manifest, header),
-        create_mode=component.dui_create_mode,
-        style=component.dui_style,
-        events=tuple(
-            (event_key, ComponentDuiEventDefinition(notify_type, arguments))
-            for event_key, notify_type, arguments in component.dui_events
-        ),
+    # 按 manifest 类型分支：Win32 组件不生成假的 DUI 定义，避免 merge 时假定义覆盖已有后端。
+    is_win32_lib = manifest.is_win32_component
+    dui = (
+        None if is_win32_lib else ComponentDuiDefinition(
+            class_name=component.dui_control or component.class_name,
+            header=_header_include_name(manifest, header),
+            create_mode=component.dui_create_mode,
+            style=component.dui_style,
+            events=tuple(
+                (event_key, ComponentDuiEventDefinition(notify_type, arguments))
+                for event_key, notify_type, arguments in component.dui_events
+            ),
+        )
+    )
+    win32 = (
+        ComponentWin32Definition(
+            factory_key=component.win32_factory,
+            header=_header_include_name(manifest, header),
+        )
+        if component.win32_factory
+        else None
     )
     definition = ComponentDefinition(
         key=component.key,
@@ -200,6 +236,7 @@ def _build_definition(
         properties=tuple(item.key for item in property_interfaces),
         preview=preview,
         dui=dui,
+        win32=win32,
         module_id=manifest.id,
         property_defaults=tuple(property_defaults.items()),
         property_interfaces=property_interfaces,
@@ -283,7 +320,7 @@ def load_component_headers(manifest: ModuleManifest) -> ComponentHeaderResult:
             if component.key in seen:
                 raise ValueError(f"组件 key 重复：{component.key}")
             inherited = _inherit_component_interfaces(
-                component, bases, require_declared_bases=manifest.id == BUNDLED_COMPONENT_MODULE_ID,
+                component, bases, require_declared_bases=manifest.is_win32_component or manifest.id == BUNDLED_COMPONENT_MODULE_ID,
             )
             definition, component_events = _build_definition(inherited, manifest, header)
         except (TypeError, ValueError) as error:

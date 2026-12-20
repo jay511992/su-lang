@@ -3,21 +3,19 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from model.component_events import ComponentEventDefinition, event_definition, reset_event_definitions
 from model.window_form import (
-    BUILTIN_COMPONENT_KEYS,
-    BUNDLED_COMPONENT_MODULE_ID,
     ComponentDefinition,
-    component_definition,
     isolated_component_definitions,
     register_component_definition,
     reset_component_definitions,
 )
 from modules.compatibility import version_matches
-from modules.component_header import load_component_headers, register_component_events
+from modules.component_header import ComponentHeaderResult, load_component_headers, register_component_events
 from modules.dui_component_runtime import DuiComponentRuntime, DuiComponentRuntimeLoader, RuntimePreparation
 from modules.manifest import ModuleManifest
 
@@ -33,6 +31,16 @@ class ModuleRegistry:
     component_sources: dict[str, str] = field(default_factory=dict)
     component_runtime_preparations: dict[str, RuntimePreparation] = field(default_factory=dict)
     component_runtimes: dict[str, DuiComponentRuntime] = field(default_factory=dict)
+
+    ui_framework: str = "dui"
+    _component_headers: dict[str, ComponentHeaderResult] = field(default_factory=dict, init=False)
+
+    def component_catalog(self) -> dict[str, ComponentHeaderResult]:
+        """浏览全部已安装库的声明，按库隔离同名接口，不注册事件或加载运行时。"""
+        for manifest in self.modules.values():
+            if manifest.is_component_library and manifest.id not in self._component_headers:
+                self._component_headers[manifest.id] = load_component_headers(manifest)
+        return self._component_headers.copy()
 
     def register(self, manifest: ModuleManifest) -> None:
         if manifest.id in self.modules:
@@ -50,7 +58,7 @@ class ModuleRegistry:
     def unregister(self, module_id: str) -> None:
         self.modules.pop(module_id, None)
         # 重新建立全局注册表，确保移除项目私有库后工具箱和事件不会残留。
-        reset_component_definitions()
+        reset_component_definitions(include_builtin=self.ui_framework == "dui")
         reset_event_definitions()
         self.component_definitions.clear()
         self.component_event_definitions.clear()
@@ -83,8 +91,9 @@ class ModuleRegistry:
 
     def _load_components(self, target_platform: str | None, configuration: str, toolchain: str,
                          operating_system: str | None, register_global: bool) -> tuple[ComponentDefinition, ...]:
-        reset_component_definitions()
+        reset_component_definitions(include_builtin=self.ui_framework == "dui")
         reset_event_definitions()
+        self._component_headers.clear()
         self.component_definitions.clear()
         self.component_module_ids.clear()
         self.component_sources.clear()
@@ -95,7 +104,7 @@ class ModuleRegistry:
         self.component_runtimes.clear()
         runtime_loader = DuiComponentRuntimeLoader()
         for manifest in self.modules.values():
-            if not manifest.is_component_library:
+            if not manifest.is_component_library or manifest.is_win32_component != (self.ui_framework != "dui"):
                 continue
             try:
                 self.resolve_dependencies(manifest.id)
@@ -112,13 +121,15 @@ class ModuleRegistry:
                 if issues:
                     self.diagnostics.extend(f"支持库 {manifest.id}：{item}" for item in issues)
                     continue
-            preparation = runtime_loader.prepare(manifest)
-            self.component_runtime_preparations[manifest.id] = preparation
-            for message in preparation.diagnostics:
-                # source/static 首次扫描时只记录待构建状态，不阻止元数据进入工具箱。
-                if "需要构建组件适配 DLL" not in message:
-                    self.diagnostics.append(message)
+            if not manifest.is_win32_component:
+                preparation = runtime_loader.prepare(manifest)
+                self.component_runtime_preparations[manifest.id] = preparation
+                for message in preparation.diagnostics:
+                    # source/static 首次扫描时只记录待构建状态，不阻止元数据进入工具箱。
+                    if "需要构建组件适配 DLL" not in message:
+                        self.diagnostics.append(message)
             result = load_component_headers(manifest)
+            self._component_headers[manifest.id] = result
             self.diagnostics.extend(result.diagnostics)
             self.diagnostics.extend(
                 f"支持库 {manifest.id}：{item}" for item in register_component_events(result.events)
@@ -132,39 +143,17 @@ class ModuleRegistry:
                 elif existing_event != event:
                     self.diagnostics.append(f"支持库 {manifest.id}：事件定义冲突：{event.key}")
             for definition in result.definitions:
-                existing = self.component_definitions.get(definition.key)
-                if existing is not None:
+                if definition.key in self.component_definitions:
                     self.diagnostics.append(
                         f"组件 key 重复：{definition.key}；保留支持库 {self.component_module_ids[definition.key]}，"
                         f"忽略支持库 {manifest.id}"
                     )
                     continue
-                try:
-                    if register_global:
-                        current_definition = component_definition(definition.key)
-                        register_component_definition(
-                            definition,
-                            replace=(
-                                current_definition is not None
-                                and (
-                                    current_definition.module_id == manifest.id
-                                    or (
-                                        manifest.id == BUNDLED_COMPONENT_MODULE_ID
-                                        and definition.key in BUILTIN_COMPONENT_KEYS
-                                    )
-                                )
-                            ),
-                        )
-                except ValueError as error:
-                    self.diagnostics.append(f"支持库 {manifest.id}：注册组件 {definition.key} 失败：{error}")
-                    continue
                 self.component_definitions[definition.key] = definition
                 self.component_module_ids[definition.key] = manifest.id
-                self.component_sources[definition.key] = getattr(
-                    definition.dui,
-                    "header",
-                    "",
-                )
+                self.component_sources[definition.key] = getattr(definition.dui or definition.win32, "header", "")
+                if register_global:
+                    register_component_definition(definition, replace=True)
                 for event_key in definition.events:
                     event_definition_item = event_definition(event_key)
                     if event_definition_item is not None:
@@ -179,6 +168,9 @@ class ModuleRegistry:
         manifest = self.modules.get(module_id)
         if manifest is None or not manifest.is_component_library:
             self.diagnostics.append(f"找不到组件支持库：{module_id}")
+            return None
+        if manifest.is_win32_component:
+            self.diagnostics.append(f"原生组件仅支持源码构建：{module_id}")
             return None
         try:
             runtime = DuiComponentRuntimeLoader().load(manifest)
@@ -259,8 +251,10 @@ class ModuleLoader:
                 result.append(resolved)
         return result
 
-    def discover(self, directories: Sequence[str | Path]) -> ModuleRegistry:
-        registry = ModuleRegistry()
+    def discover(self, directories: Sequence[str | Path], *, ui_framework: str = "dui") -> ModuleRegistry:
+        if ui_framework not in {"dui", "win32", ""}:
+            raise ValueError(f"未知界面框架：{ui_framework}")
+        registry = ModuleRegistry(ui_framework=ui_framework)
         for directory in directories:
             root = Path(directory).resolve()
             if not root.is_dir():
@@ -316,3 +310,19 @@ class ModuleLoader:
         # 发现支持库后立即识别组件能力，工具箱无需额外手动刷新。
         registry.load_components()
         return registry
+
+
+@contextmanager
+def project_component_context(program, project_root: Path):
+    """载入源码早于 IDE 激活，按待打开项目校验事件并保留当前项目工具箱。"""
+    from compiler.environment import ide_application_root
+    from model.project_metadata import ui_framework
+
+    framework = ui_framework(program.metadata)
+    if not framework or not any(form.components for form in program.forms):
+        yield
+        return
+    with isolated_component_definitions():
+        directories = ModuleLoader.default_directories(project_root=project_root, application_root=ide_application_root())
+        ModuleLoader().discover(directories, ui_framework=framework)
+        yield

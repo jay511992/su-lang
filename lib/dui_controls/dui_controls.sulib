@@ -1,6 +1,6 @@
 {
   "id": "sulang-dui-controls",
-  "name": "基础组件库",
+  "name": "DUI界面支持库",
   "version": "1.0.0",
   "manifest_version": 2,
   "api_version": "1.0.0",
@@ -105,6 +105,6 @@
       "version": ">=4.0,<5.0"
     }
   ],
-  "documentation": "基础组件由 duilib 与 DUI SDK 实现，组件属性、方法和事件在头文件中声明。",
+  "documentation": "DUI界面支持库由 duilib 与 DUI SDK 实现，组件属性、方法和事件在头文件中声明。",
   "component_mode": "metadata"
 }

@@ -49,6 +49,7 @@ test_output.txt
 !/tools/probe_llvm_mingw.py
 !/tools/verify_llvm_exports.py
 !/tools/build_llvm_libraries.py
+!/tools/build_win32_designer.py
 !/tools/llvm-toolchain.json
 !/tools/build_e_packager.py
 !/tools/e_packager_unpack_entry.cpp
