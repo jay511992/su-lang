@@ -98,7 +98,6 @@ AI 助手通过“视图 → AI Agent”（Ctrl+Alt+A）打开，在设置中填
 
 在 Windows、Linux、macOS 安装 Node.js 22.13+ 后，首次执行 `npm --prefix backend ci`，再运行 `npm --prefix backend start` 启动[Web 管理后台与 IDE 服务](docs/后端服务.md)。IDE 的“工具 → 支持库中心”和“帮助 → 检查更新 / 意见反馈”由部署方统一配置，默认连接本机。
 
-欢迎加入 QQ 群 1124418524，讨论项目开发、使用问题与建议反馈。
 
 ## 文档与贡献
 
